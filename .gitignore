@@ -1,0 +1,14 @@
+.lake/
+lake-packages/
+*.olean
+
+# editor lock and autosave files
+\#*#
+.#*
+
+.direnv
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
