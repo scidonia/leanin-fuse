@@ -41,12 +41,16 @@ namespace LeanInFuseDevice
 namespace Pump
 
 /-- Pump configuration. Both bounds default to 16; either being zero is refused with
-`Error.invalidConfig` before any source or device contact. -/
+`Error.invalidConfig` before any source or device contact. `sessionConfig` is the pure
+`Fuse.Session.Config` handed to `Fuse.Session.init`; its defaults preserve the conservative
+non-passthrough behavior. -/
 structure Config where
   /-- Maximum admitted-but-unsettled requests. Must be positive. -/
   maxInFlight : Nat := 16
   /-- Maximum complete reply frames buffered awaiting the ordered writer. Must be positive. -/
   maxQueuedReplies : Nat := 16
+  /-- The session negotiation and limit configuration. -/
+  sessionConfig : Fuse.Session.Config := {}
   deriving Repr, BEq, Inhabited
 
 namespace Config
@@ -92,12 +96,18 @@ def describe : Error → String
 
 end Error
 
-/-- The FUSE protocol version negotiated by the kernel `INIT` exchange. -/
+/-- The FUSE protocol version and flags negotiated by the kernel `INIT` exchange. -/
 structure ProtocolVersion where
   /-- The negotiated protocol major version. -/
   major : UInt32
   /-- The negotiated protocol minor version, bounded by the session and kernel minor versions. -/
   minor : UInt32
+  /-- The negotiated `fuse_init_out.flags`. -/
+  flags : UInt32 := 0
+  /-- The negotiated `fuse_init_out.flags2`. -/
+  flags2 : UInt32 := 0
+  /-- The negotiated `fuse_init_out.maxStackDepth`. -/
+  maxStackDepth : UInt32 := 0
   deriving Repr, BEq, Inhabited
 
 /-- The deterministic interruption signal for one pending request. The pump marks it when an
@@ -130,14 +140,22 @@ structure Handler where
   handle : Fuse.Request → InterruptContext → IO (Except Fuse.Errno Fuse.Reply)
   forget : UInt64 → UInt64 → IO Unit := fun _ _ => pure ()
 
-/-- One-shot shutdown hooks run after the pump has drained and closed both sources. -/
+/-- Lifecycle hooks for one pump run. -/
 structure Hooks where
-  /-- Run once after drain and source close (for example, unmounting the fuse mount). A returned
-  failure is recorded as `Error.cleanupFailed` when the run has no earlier failure. -/
+  /-- Run once after the pump has drained and closed both sources (for example, unmounting the
+  fuse mount). A returned failure is recorded as `Error.cleanupFailed` when the run has no
+  earlier failure. -/
    onShutdown : IO (Except String Unit) := pure (.ok ())
   /-- Run once when the session has negotiated a FUSE protocol version from the `INIT` exchange.
   The pump has recorded the version before the hook runs. -/
   onNegotiated : ProtocolVersion → IO Unit := fun _ => pure ()
+  /-- Run once after configuration validation and before the pump loop starts, receiving the
+  live fuse source (for example, to capture it for backing-id ioctls). -/
+  onFuseSource : Source → IO Unit := fun _ => pure ()
+  /-- Run once after the pump has drained and flushed replies, and before either source is
+  closed (for example, to close kernel backing ids while the fuse descriptor is still live). A
+  returned failure is recorded as `Error.cleanupFailed` when the run has no earlier failure. -/
+  onBeforeClose : IO (Except String Unit) := pure (.ok ())
 
 instance : Inhabited Hooks := ⟨{}⟩
 
@@ -220,7 +238,7 @@ an invalid configuration is refused by `runAsync`/`run` before any contact. -/
 def new (config : Config) (fuse stop : Source) (handler : Handler)
     (hooks : Hooks := {}) : IO Pump := do
   let state ← Std.Mutex.new
-    ({ session := Fuse.Session.init {}
+    ({ session := Fuse.Session.init config.sessionConfig
        pending := []
        replies := []
        writerStop := false
@@ -586,7 +604,13 @@ private def kernelInitMinorOf (bytes : ByteArray) : Option UInt32 :=
 
 private def negotiatedProtocolOf : List Fuse.Session.Action → Option ProtocolVersion
   | [] => none
-  | .reply _ (.ok (.init out)) :: _ => some { major := out.major, minor := out.minor }
+  | .reply _ (.ok (.init out)) :: _ =>
+    some
+      { major := out.major
+        minor := out.minor
+        flags := out.flags
+        flags2 := out.flags2
+        maxStackDepth := out.maxStackDepth }
   | _ :: rest => negotiatedProtocolOf rest
 
 private def advanceSession (pump : Pump) (bytes : ByteArray) :
@@ -662,6 +686,11 @@ private def closeSources (pump : Pump) : LeanIn.Task.Async Unit := do
   pump.closeFuseOnce
   pump.closeStopOnce
 
+private def runBeforeCloseHook (pump : Pump) : LeanIn.Task.Async Unit := do
+  match ← LeanIn.Task.Async.ofIO pump.hooks.onBeforeClose with
+  | .ok () => pure ()
+  | .error detail => pump.recordFailure (.cleanupFailed detail)
+
 private def runShutdownHook (pump : Pump) : LeanIn.Task.Async Unit := do
   match ← LeanIn.Task.Async.ofIO pump.hooks.onShutdown with
   | .ok () => pure ()
@@ -669,8 +698,9 @@ private def runShutdownHook (pump : Pump) : LeanIn.Task.Async Unit := do
 
 /-- Shutdown drain: signal pending request contexts, await every admitted request task, stop the
 writer and await it so every queued complete reply is flushed (none after an abort), clear the
-tables, close the fuse and stop sources once each, run the shutdown hook once, and return the typed
-result (the first recorded connection/cleanup failure, or ok). -/
+tables, run the before-close hook while the fuse source is still live, close the fuse and stop
+sources once each, run the shutdown hook once, and return the typed result (the first recorded
+connection/cleanup failure, or ok). -/
 private def finish (pump : Pump)
     (tasks : List (LeanIn.Task.Task (Except Fuse.Errno Fuse.Reply)))
     (writer : LeanIn.Task.Task (Except Error Unit)) :
@@ -682,6 +712,7 @@ private def finish (pump : Pump)
   releaseCount pump.replySignal 1
   let writerResult ← LeanIn.Task.Async.await writer
   pump.modifyState fun st => ((), { st with replies := [], pending := [] })
+  pump.runBeforeCloseHook
   pump.closeSources
   pump.runShutdownHook
   let abort? ← pump.abortError
@@ -761,6 +792,7 @@ def runAsync (pump : Pump) : LeanIn.Task.Async (Except Error Unit) := do
     let base := max Fuse.minReadBuffer abi.minReadBuffer
     pump.modifyState fun st =>
       ((), { st with minReadBuffer := base, readBufferSize := base })
+    LeanIn.Task.Async.ofIO (pump.hooks.onFuseSource pump.fuse)
     let writer ← LeanIn.Task.Async.spawn (writerLoop pump)
     pumpLoop pump [] writer
 

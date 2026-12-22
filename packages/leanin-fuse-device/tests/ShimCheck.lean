@@ -105,7 +105,11 @@ private def abiGroupIO (pairs : List (String × String)) (abi : Abi) : CheckGrou
     , ("fuse_in_header_size", toString abi.fuseInHeaderSize)
     , ("fuse_out_header_size", toString abi.fuseOutHeaderSize)
     , ("fuse_init_in_size", toString abi.fuseInitInSize)
-    , ("fuse_init_out_size", toString abi.fuseInitOutSize) ]
+    , ("fuse_init_out_size", toString abi.fuseInitOutSize)
+    , ("fuse_init_ext", toString abi.fuseInitExt)
+    , ("fopen_passthrough", toString abi.fopenPassthrough)
+    , ("fuse_passthrough_flags2", toString abi.fusePassthroughFlags2)
+    , ("fuse_writeback_cache", toString abi.fuseWritebackCache) ]
   let cases := expectations.map fun (key, shimValue) =>
     match fixtureValue pairs key with
     | none => failCase key s!"fixture produced no value for {key}"
@@ -238,6 +242,133 @@ private def fdIoctlGroup (abi : Abi) : IO CheckGroup := do
         cases := cases ++ [checkEq "raw fd is closed after close" ebadf err]
   pure { name := "raw-fd accessor and ioctl hook", cases }
 
+-- Passthrough ABI constants and native argument helpers ---------------------------------------
+
+private def passthroughGroup (abi : Abi) : IO CheckGroup := do
+  let mut cases : List CheckCase := []
+  match ← backingMapNew 23 0 0 with
+  | .error err => cases := cases ++ [failCase "backingMapNew succeeds" s!"errno {err}"]
+  | .ok mapPtr =>
+    let fd ← backingMapFd mapPtr
+    let flags ← backingMapFlags mapPtr
+    let padding ← backingMapPadding mapPtr
+    backingMapFree mapPtr
+    cases := cases ++
+      [ checkEq "fuse_backing_map fd field preserves value" (23 : Int32) fd
+      , checkEq "fuse_backing_map flags field preserves value" (0 : UInt32) flags
+      , checkEq "fuse_backing_map padding field preserves value" (0 : UInt64) padding ]
+  match ← backingU32New 41 with
+  | .error err => cases := cases ++ [failCase "backingU32New succeeds" s!"errno {err}"]
+  | .ok ptr =>
+    let value ← backingU32Get ptr
+    backingU32Free ptr
+    cases := cases ++ [checkEq "uint32 argument preserves value" (41 : UInt32) value]
+  let sessionConfig := LeanInFuseDevice.Backing.passthroughSessionConfig abi
+  cases := cases ++
+    [ checkEq "FUSE_INIT_EXT is bit 30" (1 : UInt32) (abi.fuseInitExt >>> 30)
+    , checkEq "FOPEN_PASSTHROUGH is bit 7" (1 : UInt32) (abi.fopenPassthrough >>> 7)
+    , checkEq "FUSE_PASSTHROUGH flags2 is bit 5" (1 : UInt32)
+        (abi.fusePassthroughFlags2 >>> 5)
+    , checkEq "passthroughSessionConfig offers INIT_EXT" abi.fuseInitExt
+        sessionConfig.supportedFlags
+    , checkEq "passthroughSessionConfig offers FUSE_PASSTHROUGH" abi.fusePassthroughFlags2
+        sessionConfig.supportedFlags2
+    , checkEq "passthroughSessionConfig sets maxStackDepth 1" (1 : UInt32)
+        sessionConfig.maxStackDepth
+    , checkCond "passthroughSessionConfig does not offer writeback cache"
+        ((sessionConfig.supportedFlags &&& abi.fuseWritebackCache) == 0)
+        s!"flags {sessionConfig.supportedFlags}, writeback {abi.fuseWritebackCache}" ]
+  pure { name := "passthrough ABI constants and argument helpers", cases }
+
+private def openReadOnlyGroup : IO CheckGroup := do
+  let mut cases : List CheckCase := []
+  match ← openReadOnly "/dev/null" with
+  | .error err => cases := cases ++ [failCase "openReadOnly opens /dev/null" s!"errno {err}"]
+  | .ok raw =>
+    let cloexec ← fdIsCloexec raw
+    let closeResult ← closeFd raw
+    cases := cases ++
+      [ checkEq "openReadOnly returns an FD_CLOEXEC descriptor"
+          (Except.ok true : Except Int32 Bool) cloexec
+      , checkEq "closing the openReadOnly descriptor succeeds"
+          (Except.ok () : Except Int32 Unit) closeResult ]
+  let missing ← openReadOnly "/nonexistent-leanin-fuse-open-read-only-check-path"
+  cases := cases ++
+    [ checkEq "openReadOnly on a missing path is ENOENT"
+        (Except.error (2 : Int32) : Except Int32 UInt32) missing ]
+  let empty ← openReadOnly ""
+  cases := cases ++
+    [ checkEq "openReadOnly on an empty path is EINVAL"
+        (Except.error (22 : Int32) : Except Int32 UInt32) empty ]
+  pure { name := "openReadOnly helper", cases }
+
+private def backingIoctlGroup (abi : Abi) : IO CheckGroup := do
+  let mut cases : List CheckCase := []
+  let mapSeen ← IO.mkRef (none : Option (UInt64 × Int32 × UInt32 × UInt64))
+  let openPlatform (reply : Except Int32 Int32) : LeanInFuseDevice.Backing.Platform :=
+    { abi := abi
+      ioctl := fun request arg => do
+        let fd ← backingMapFd arg
+        let flags ← backingMapFlags arg
+        let padding ← backingMapPadding arg
+        mapSeen.set (some (request, fd, flags, padding))
+        pure reply
+      openBacking := fun _ => pure (.error 2)
+      closeBacking := fun _ => pure (.ok ()) }
+  let okResult ← LeanInFuseDevice.Backing.rawOpen (openPlatform (.ok 7)) 23
+  let seen ← mapSeen.get
+  cases := cases ++
+    [ checkEq "rawOpen accepts a positive backing id" (Except.ok (7 : UInt32)) okResult
+    , match seen with
+      | none => failCase "rawOpen issues one ioctl with a map pointer" "no ioctl recorded"
+      | some (request, fd, flags, padding) =>
+        if request == abi.iocBackingOpen && fd == 23 && flags == 0 && padding == 0 then
+          okCase "rawOpen issues BACKING_OPEN with map fd, zero flags, zero padding"
+        else
+          failCase "rawOpen issues BACKING_OPEN with map fd, zero flags, zero padding"
+            s!"request {request}, fd {fd}, flags {flags}, padding {padding}" ]
+  let zeroResult ← LeanInFuseDevice.Backing.rawOpen (openPlatform (.ok 0)) 23
+  cases := cases ++
+    [ checkEq "rawOpen refuses a zero backing id as EINVAL"
+        (Except.error (22 : Int32)) zeroResult ]
+  let negativeResult ← LeanInFuseDevice.Backing.rawOpen (openPlatform (.ok (-1))) 23
+  cases := cases ++
+    [ checkEq "rawOpen refuses a negative backing id as EINVAL"
+        (Except.error (22 : Int32)) negativeResult ]
+  let errorResult ← LeanInFuseDevice.Backing.rawOpen (openPlatform (.error 13)) 23
+  cases := cases ++
+    [ checkEq "rawOpen propagates ioctl errno" (Except.error (13 : Int32)) errorResult ]
+  let u32Seen ← IO.mkRef (none : Option (UInt64 × UInt32))
+  let closePlatform (reply : Except Int32 Int32) : LeanInFuseDevice.Backing.Platform :=
+    { abi := abi
+      ioctl := fun request arg => do
+        let value ← backingU32Get arg
+        u32Seen.set (some (request, value))
+        pure reply
+      openBacking := fun _ => pure (.error 2)
+      closeBacking := fun _ => pure (.ok ()) }
+  let closeResult ← LeanInFuseDevice.Backing.rawClose (closePlatform (.ok 0)) 7
+  let closeSeen ← u32Seen.get
+  cases := cases ++
+    [ checkEq "rawClose succeeds on a zero ioctl result"
+        (Except.ok () : Except Int32 Unit) closeResult
+    , match closeSeen with
+      | none => failCase "rawClose passes a uint32 backing id pointer" "no ioctl recorded"
+      | some (request, value) =>
+        if request == abi.iocBackingClose && value == 7 then
+          okCase "rawClose issues BACKING_CLOSE with the uint32 backing id"
+        else
+          failCase "rawClose issues BACKING_CLOSE with the uint32 backing id"
+            s!"request {request}, value {value}" ]
+  let closeZero ← LeanInFuseDevice.Backing.rawClose (closePlatform (.ok 0)) 0
+  cases := cases ++
+    [ checkEq "rawClose refuses a zero backing id as EINVAL"
+        (Except.error (22 : Int32)) closeZero ]
+  let closeError ← LeanInFuseDevice.Backing.rawClose (closePlatform (.error 13)) 7
+  cases := cases ++
+    [ checkEq "rawClose propagates ioctl errno" (Except.error (13 : Int32)) closeError ]
+  pure { name := "backing raw ioctl wrappers", cases }
+
 -- Tool version and mount error paths ----------------------------------------------------------
 
 private def trimText (s : String) : String := s.trimAscii.toString
@@ -361,7 +492,16 @@ def main : IO UInt32 := do
   let gMount ← try mountErrorGroup catch err =>
     pure { name := "mount/unmount error paths"
            cases := [failCase "unexpected IO error" (toString err)] }
-  let ok ← runGroups (groups ++ [gStop, gIoctl, gVersion, gMount])
+  let gPassthrough ← try passthroughGroup headerAbi catch err =>
+    pure { name := "passthrough ABI constants and argument helpers"
+           cases := [failCase "unexpected IO error" (toString err)] }
+  let gOpen ← try openReadOnlyGroup catch err =>
+    pure { name := "openReadOnly helper"
+           cases := [failCase "unexpected IO error" (toString err)] }
+  let gBacking ← try backingIoctlGroup headerAbi catch err =>
+    pure { name := "backing raw ioctl wrappers"
+           cases := [failCase "unexpected IO error" (toString err)] }
+  let ok ← runGroups (groups ++ [gStop, gIoctl, gVersion, gMount, gPassthrough, gOpen, gBacking])
   if ok then return 0 else return 1
 
 end ShimCheck

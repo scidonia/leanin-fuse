@@ -38,6 +38,14 @@ structure Abi where
   fuseOutHeaderSize : Nat
   fuseInitInSize : Nat
   fuseInitOutSize : Nat
+  /-- `FUSE_INIT_EXT` from `<linux/fuse.h>`. -/
+  fuseInitExt : UInt32
+  /-- `FOPEN_PASSTHROUGH` from `<linux/fuse.h>`. -/
+  fopenPassthrough : UInt32
+  /-- `FUSE_PASSTHROUGH` shifted into the 32-bit `flags2` word. -/
+  fusePassthroughFlags2 : UInt32
+  /-- `FUSE_WRITEBACK_CACHE` from `<linux/fuse.h>`. -/
+  fuseWritebackCache : UInt32
   deriving Repr, BEq, Inhabited
 
 /-- A typed mount/unmount failure. `errno` values are Linux errno numbers. -/
@@ -67,6 +75,11 @@ inductive Error where
 @[extern "lf_shim_abi_fuse_out_header_size"] private opaque abiFuseOutHeaderSize : BaseIO UInt64
 @[extern "lf_shim_abi_fuse_init_in_size"] private opaque abiFuseInitInSize : BaseIO UInt64
 @[extern "lf_shim_abi_fuse_init_out_size"] private opaque abiFuseInitOutSize : BaseIO UInt64
+@[extern "lf_shim_abi_fuse_init_ext"] private opaque abiFuseInitExt : BaseIO UInt32
+@[extern "lf_shim_abi_fopen_passthrough"] private opaque abiFopenPassthrough : BaseIO UInt32
+@[extern "lf_shim_abi_fuse_passthrough_flags2"] private opaque abiFusePassthroughFlags2 :
+  BaseIO UInt32
+@[extern "lf_shim_abi_fuse_writeback_cache"] private opaque abiFuseWritebackCache : BaseIO UInt32
 
 /-- Read the kernel FUSE protocol version, the `FUSE_DEV_IOC_*` requests, and the relevant struct
 sizes from the shim compiled against the active `<linux/fuse.h>`. -/
@@ -84,6 +97,10 @@ def abi : IO Abi := do
   let fuseOutHeaderSize ← abiFuseOutHeaderSize
   let fuseInitInSize ← abiFuseInitInSize
   let fuseInitOutSize ← abiFuseInitOutSize
+  let fuseInitExt ← abiFuseInitExt
+  let fopenPassthrough ← abiFopenPassthrough
+  let fusePassthroughFlags2 ← abiFusePassthroughFlags2
+  let fuseWritebackCache ← abiFuseWritebackCache
   pure
     { kernelVersion := kernelVersion
       kernelMinorVersion := kernelMinorVersion
@@ -97,7 +114,11 @@ def abi : IO Abi := do
       fuseInHeaderSize := fuseInHeaderSize.toNat
       fuseOutHeaderSize := fuseOutHeaderSize.toNat
       fuseInitInSize := fuseInitInSize.toNat
-      fuseInitOutSize := fuseInitOutSize.toNat }
+      fuseInitOutSize := fuseInitOutSize.toNat
+      fuseInitExt := fuseInitExt
+      fopenPassthrough := fopenPassthrough
+      fusePassthroughFlags2 := fusePassthroughFlags2
+      fuseWritebackCache := fuseWritebackCache }
 
 @[extern "lf_shim_mount"] private opaque mountRaw (mountpoint : @& String) (fsname : @& String) :
   BaseIO UInt64
@@ -128,6 +149,19 @@ def abi : IO Abi := do
 @[extern "lf_shim_fd_is_nonblocking"] private opaque fdIsNonblockingRaw (fd : Int32) : BaseIO Int32
 @[extern "lf_shim_ioctl"] private opaque ioctlRaw (fd : Int32) (request : UInt64) (arg : UInt64) :
   BaseIO Int64
+@[extern "lf_shim_backing_map_new"] private opaque backingMapNewRaw
+  (fd : Int32) (flags : UInt32) (padding : UInt64) : BaseIO UInt64
+@[extern "lf_shim_backing_map_fd"] private opaque backingMapFdRaw (ptr : UInt64) : BaseIO Int32
+@[extern "lf_shim_backing_map_flags"] private opaque backingMapFlagsRaw (ptr : UInt64) :
+  BaseIO UInt32
+@[extern "lf_shim_backing_map_padding"] private opaque backingMapPaddingRaw (ptr : UInt64) :
+  BaseIO UInt64
+@[extern "lf_shim_backing_map_free"] private opaque backingMapFreeRaw (ptr : UInt64) : BaseIO Unit
+@[extern "lf_shim_u32_new"] private opaque u32NewRaw (value : UInt32) : BaseIO UInt64
+@[extern "lf_shim_u32_get"] private opaque u32GetRaw (ptr : UInt64) : BaseIO UInt32
+@[extern "lf_shim_u32_free"] private opaque u32FreeRaw (ptr : UInt64) : BaseIO Unit
+@[extern "lf_shim_open_read_only"] private opaque openReadOnlyRaw (path : @& String) :
+  BaseIO Int32
 @[extern "lf_shim_pipe_pair"] private opaque pipePairRaw : BaseIO UInt64
 @[extern "lf_shim_socket_pair"] private opaque socketPairRaw : BaseIO UInt64
 
@@ -250,6 +284,45 @@ def socketPair : IO (Except Error (OwnedFd × OwnedFd)) := do
 /-- Duplicate a raw descriptor with `FD_CLOEXEC`. Returns the new descriptor or a typed errno. -/
 def dupFd (rawFd : UInt32) : IO (Except Int32 UInt32) := do
   let rc ← dupCloexecRaw rawFd.toInt32
+  if rc >= 0 then
+    pure (.ok rc.toUInt32)
+  else
+    pure (.error (-rc))
+
+/-- Allocate a native `struct fuse_backing_map` initialized with `fd`, `flags`, and `padding`.
+Returns its address or typed `ENOMEM` (12). Free it with `backingMapFree`. -/
+def backingMapNew (fd : Int32) (flags : UInt32 := 0) (padding : UInt64 := 0) :
+    IO (Except Int32 UInt64) := do
+  let ptr ← backingMapNewRaw fd flags padding
+  if ptr == 0 then pure (.error 12) else pure (.ok ptr)
+
+/-- The backing descriptor field of a native `struct fuse_backing_map`. -/
+def backingMapFd (ptr : UInt64) : IO Int32 := backingMapFdRaw ptr
+
+/-- The flags field of a native `struct fuse_backing_map`. -/
+def backingMapFlags (ptr : UInt64) : IO UInt32 := backingMapFlagsRaw ptr
+
+/-- The padding field of a native `struct fuse_backing_map`. -/
+def backingMapPadding (ptr : UInt64) : IO UInt64 := backingMapPaddingRaw ptr
+
+/-- Free a native `struct fuse_backing_map` allocated by `backingMapNew`. -/
+def backingMapFree (ptr : UInt64) : IO Unit := backingMapFreeRaw ptr
+
+/-- Allocate a native `uint32_t` argument initialized with `value`. Returns its address or typed
+`ENOMEM` (12). Free it with `backingU32Free`. -/
+def backingU32New (value : UInt32) : IO (Except Int32 UInt64) := do
+  let ptr ← u32NewRaw value
+  if ptr == 0 then pure (.error 12) else pure (.ok ptr)
+
+/-- Read the value of a native `uint32_t` argument. -/
+def backingU32Get (ptr : UInt64) : IO UInt32 := u32GetRaw ptr
+
+/-- Free a native `uint32_t` argument allocated by `backingU32New`. -/
+def backingU32Free (ptr : UInt64) : IO Unit := u32FreeRaw ptr
+
+/-- Open `path` read-only with `FD_CLOEXEC`, returning the raw descriptor or a typed errno. -/
+def openReadOnly (path : String) : IO (Except Int32 UInt32) := do
+  let rc ← openReadOnlyRaw path
   if rc >= 0 then
     pure (.ok rc.toUInt32)
   else

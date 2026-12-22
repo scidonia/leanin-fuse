@@ -146,7 +146,9 @@ registration and its ordered writes use an owned close-on-exec duplicate registr
 separate stop descriptor is registered as a borrowed source. After the pump drains and closes
 both sources once, the stop descriptor is closed and the mount is unmounted through the shim
 exactly once. An invalid configuration is refused before any descriptor is registered. The
-optional `hooks` extend the shutdown hook; the unmount/close cleanup always runs first. -/
+optional `hooks` extend the shutdown hook; `hooks.onBeforeClose` runs inside the pump after drain
+and reply flush while the fuse source is still live, and the unmount/close cleanup always runs
+afterwards in the shutdown hook. -/
 def runMounted (mounted : Shim.Mounted) (stopDesc : Shim.StopDescriptor)
     (config : Pump.Config) (handler : Pump.Handler) (hooks : Pump.Hooks := {}) :
     IO (Except Pump.Error Unit) := do

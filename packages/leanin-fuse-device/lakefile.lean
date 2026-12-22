@@ -82,3 +82,23 @@ lean_exe «leanin-fuse-mounted-smoke» where
     "-L", ".lake/packages/leanin/leanin-core/.lake/build/lib",
     "-lnetuv", "-luv"
   ]
+
+/-- The passthrough behavior contract check executable under `tests/passthrough/`. -/
+lean_exe «leanin-fuse-passthrough-contract-check» where
+  root := `PassthroughContractCheck
+  srcDir := "../../tests/passthrough"
+  moreLinkArgs := #[
+    "-L", ".lake/packages/leanin/.lake/build/lib",
+    "-L", ".lake/packages/leanin/leanin-core/.lake/build/lib",
+    "-lnetuv", "-luv"
+  ]
+
+/-- The mounted passthrough server over a mixed backing/virtual tree under `tests/passthrough/`. -/
+lean_exe «leanin-fuse-mounted-passthrough» where
+  root := `MountedPassthrough
+  srcDir := "../../tests/passthrough"
+  moreLinkArgs := #[
+    "-L", ".lake/packages/leanin/.lake/build/lib",
+    "-L", ".lake/packages/leanin/leanin-core/.lake/build/lib",
+    "-lnetuv", "-luv"
+  ]
