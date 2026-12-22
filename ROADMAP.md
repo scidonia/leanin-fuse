@@ -258,11 +258,13 @@ work is dependency-ordered below.
    ioctl hook, backing fd/id mapping and cleanup, `FOPEN_PASSTHROUGH`, and `backing_id` replies;
    verify mixed backing/virtual trees and that backing-file data reads stay in kernel while
    virtual files still dispatch `READ`.
-1. **P6 — Real cache, metadata, and permission backend.** Implement the user-scoped cache/download
-   store, download on miss through the blocking pool, metadata database to virtual
-   `.metadata.json` generation, and the changing permission store checked on every open. Keep it
-   read-only and isolate it behind the P2 provider interface; define locking and invalidation on
-   policy change.
+1. **P6 — Reference cached-projection composition using library primitives.** Build a consumer
+   example under `examples/cached-projection/` over the public `Fuse.Provider`, `Fuse.Mem`,
+   `Fuse.Session`, and LeanIn primitives: download on miss into a persistent per-user cache
+   through the blocking pool, metadata records rendered as virtual `.metadata.json` files, and a
+   changing permission policy evaluated on every open. Do not add cache, download, metadata, or
+   permission backend APIs to the library; the example and its checks prove the primitives
+   suffice, and any missing primitive is recorded as a library gap.
 1. **P7 — End-to-end goal verification and hardening.** Run mounted multi-user contracts: changing
    permissions between opens, mixed passthrough and virtual files, `.metadata.json`, shadowed and
    remapped paths, cache misses, concurrent opens, error paths, graceful shutdown/unmount, and
@@ -302,12 +304,79 @@ JSON block is the plan of record for the conductor:
 ```json
 {
   "version": 2,
+  "amendments": [
+    {
+      "revision": 2,
+      "source": "#user",
+      "reason": "P6 must not ship an application-shaped cache/download backend as library API; replace it with a reference composition example over existing library primitives, and update P7 accordingly",
+      "changes": [
+        {
+          "item": "P6",
+          "field": "ownedPaths",
+          "kind": "ownership",
+          "from": [
+            "packages/cache-backend",
+            "tests/backend"
+          ],
+          "to": [
+            "examples/cached-projection",
+            "tests/example"
+          ],
+          "basis": "boundary"
+        },
+        {
+          "item": "P6",
+          "field": "evidence",
+          "kind": "criterion",
+          "from": [
+            "backend contract tests for per-user cache isolation, download-on-miss, .metadata.json content stability, policy changes between opens, and invalidation",
+            "integration tests over the P2 provider interface without a mount",
+            "the cache remains read-only and never exposes cached data across user scopes without policy authorization"
+          ],
+          "to": [
+            "composition checks over the public library primitives for per-user cache isolation, download-on-miss, .metadata.json content stability, policy changes between opens, invalidation, and read-only errors",
+            "no new cache/download/metadata/permission backend API is added to the Fuse library; any missing primitive is recorded as a library gap rather than implemented in the example",
+            "the example remains read-only and never exposes cached data across user scopes without policy authorization"
+          ]
+        },
+        {
+          "item": "P6",
+          "field": "outcome",
+          "kind": "criterion",
+          "from": "A separate packages/cache-backend package implements the user-scoped read-only projection behind the P2 provider: download-on-miss into a persistent per-user cache through the LeanIn blocking pool, metadata database records rendered as virtual .metadata.json files with stable per-open content, and a changing permission store evaluated on every OPEN; cache locks, invalidation on policy change, and read-only errors are defined and tested.",
+          "to": "A consumer example package under examples/cached-projection builds the user-scoped read-only projection on the existing library primitives without adding cache/download/metadata/permission backend APIs: it composes Fuse.Provider, Fuse.Mem, and LeanIn tasks, BlockingPool, and keyed locks to implement download-on-miss into a persistent per-user cache, metadata records rendered as virtual .metadata.json files with stable per-open content, and a changing permission policy evaluated on every OPEN; composition checks show the primitives suffice for this shape."
+        },
+        {
+          "item": "P7",
+          "field": "evidence",
+          "kind": "criterion",
+          "from": [
+            "mounted multi-user end-to-end suite covering permission changes between opens, mixed passthrough/virtual/shadowed entries, .metadata.json, cache misses, concurrent opens, errors, and clean unmount",
+            "measured control-plane latency and throughput with the LeanIn IoSource pump and passthrough path",
+            "reported mount tool, negotiated FUSE protocol version, and no dedicated reader/writer or foreign-thread workaround"
+          ],
+          "to": [
+            "mounted multi-user end-to-end suite covering permission changes between opens, mixed passthrough/virtual/shadowed entries, .metadata.json, cache misses through the reference composition, concurrent opens, errors, and clean unmount",
+            "measured control-plane latency and throughput with the LeanIn IoSource pump and passthrough path",
+            "reported mount tool, negotiated FUSE protocol version, and no dedicated reader/writer or foreign-thread workaround"
+          ]
+        },
+        {
+          "item": "P7",
+          "field": "outcome",
+          "kind": "criterion",
+          "from": "The complete user-scoped cached read-only projection is verified on a mounted FUSE filesystem: multiple users observe changing permissions on reopen, backing files use kernel passthrough while virtual .metadata.json and shadowed/remapped entries stay in userspace, cache misses over the real backend work, concurrent opens and error paths behave, shutdown/unmount is clean, and control-plane latency/throughput is measured; no fallback device workaround remains.",
+          "to": "The complete user-scoped cached read-only projection is verified on a mounted FUSE filesystem: multiple users observe changing permissions on reopen, backing files use kernel passthrough while virtual .metadata.json and shadowed/remapped entries stay in userspace, cache misses through the reference composition work, concurrent opens and error paths behave, shutdown/unmount is clean, and control-plane latency/throughput is measured; no fallback device workaround remains."
+        }
+      ]
+    }
+  ],
   "collector": "dag/pure-projection",
   "base": "main",
   "merge": "merge",
   "delivery": "branch",
   "ci": "advisory",
-  "gate": "nix develop \"path:$PWD\" -c bash -c 'set -e; lake build; lake build fuse-check; lake exe fuse-check; lake build fuse-session-check; lake exe fuse-session-check; for f in tests/FuseProjectionCheck.lean tests/FuseMemCheck.lean; do if [ -f \"$f\" ]; then lake env lean --run \"$f\"; fi; done; if [ -d packages/leanin-fuse ]; then (cd packages/leanin-fuse && lake build && lake exe leanin-fuse-check); fi; if [ -d packages/leanin-fuse-device ]; then (cd packages/leanin-fuse-device && lake build); fi; if [ -d packages/cache-backend ]; then (cd packages/cache-backend && lake build); fi; if [ -f tests/mounted/run.sh ]; then bash tests/mounted/run.sh; fi'",
+  "gate": "nix develop \"path:$PWD\" -c bash -c 'set -e; lake build; lake build fuse-check; lake exe fuse-check; lake build fuse-session-check; lake exe fuse-session-check; for f in tests/FuseProjectionCheck.lean tests/FuseMemCheck.lean; do if [ -f \"$f\" ]; then lake env lean --run \"$f\"; fi; done; if [ -d packages/leanin-fuse ]; then (cd packages/leanin-fuse && lake build && lake exe leanin-fuse-check); fi; if [ -d packages/leanin-fuse-device ]; then (cd packages/leanin-fuse-device && lake build); fi; if [ -d examples/cached-projection ]; then (cd examples/cached-projection && lake build); fi; if [ -f tests/example/run.sh ]; then bash tests/example/run.sh; fi; if [ -f tests/mounted/run.sh ]; then bash tests/mounted/run.sh; fi'",
   "interfaces": [
     {
       "id": "PRJ",
@@ -353,8 +422,12 @@ JSON block is the plan of record for the conductor:
       "id": "P2",
       "title": "In-memory provider, cache, and policy model",
       "outcome": "A pure projection provider contract and in-memory reference provider exist: path resolution with remapping and shadowing, user-scoped metadata, synthetic virtual files such as .metadata.json generated from metadata with stable per-open content, cache-miss actions and invalidation rules, and per-open credential policy evaluated for every open; fake-kernel checks drive Session plus Mem without a backend or mount.",
-      "dependsOn": ["P1"],
-      "consumes": ["PRJ"],
+      "dependsOn": [
+        "P1"
+      ],
+      "consumes": [
+        "PRJ"
+      ],
       "ownedPaths": [
         "Fuse/Provider.lean",
         "Fuse/Mem.lean",
@@ -375,8 +448,12 @@ JSON block is the plan of record for the conductor:
       "id": "P3",
       "title": "Transport-neutral LeanIn adapter core and fake device",
       "outcome": "A separate packages/leanin-fuse package provides a transport-neutral message device boundary, deterministic fake device, per-request LeanIn task dispatch over Fuse.Session actions, pending/handle/reply correlation, bounded in-flight request and reply semantics, and shutdown drain, with no /dev/fuse, mount, or dedicated reader/writer threads; its fake-device check proves concurrent requests, interrupt handling, and clean drain.",
-      "dependsOn": ["P1"],
-      "consumes": ["PRJ"],
+      "dependsOn": [
+        "P1"
+      ],
+      "consumes": [
+        "PRJ"
+      ],
       "ownedPaths": [
         "packages/leanin-fuse/"
       ],
@@ -394,7 +471,10 @@ JSON block is the plan of record for the conductor:
       "id": "P4",
       "title": "Native mount and device shim with LeanIn IoSource pump",
       "outcome": "A separate packages/leanin-fuse-device package mounts and unmounts a read-only FUSE filesystem through /dev/fuse (using fusermount3 and its SCM_RIGHTS handshake when unprivileged), provides the stop descriptor and raw-fd/ioctl hooks, and pumps requests and replies on LeanIn's carrier loop through the generic IoSource API at release/0.31.0 commit eb4b065; the pump preserves one request per read, one complete reply per write with short-write abort, bounded in-flight requests, per-request tasks, reply correlation, and shutdown drain without dedicated reader/writer threads; a mounted smoke check over the in-memory provider exercises ls, cat, concurrent readers, and clean unmount.",
-      "dependsOn": ["P2", "P3"],
+      "dependsOn": [
+        "P2",
+        "P3"
+      ],
       "ownedPaths": [
         "packages/leanin-fuse-device/",
         "tests/device/"
@@ -413,7 +493,11 @@ JSON block is the plan of record for the conductor:
       "id": "P5",
       "title": "Kernel passthrough backing path",
       "outcome": "Backing nodes can be opened as kernel FUSE passthrough: the adapter registers a backing file descriptor with FUSE_DEV_IOC_BACKING_OPEN through the raw-fd ioctl hook, maps backing ids across open/release, returns FOPEN_PASSTHROUGH with a backing_id on allowed opens, and cleans up ids on release/unmount; mixed trees verify backing data reads stay in kernel while virtual files continue to dispatch READ.",
-      "dependsOn": ["P1", "P2", "P4"],
+      "dependsOn": [
+        "P1",
+        "P2",
+        "P4"
+      ],
       "ownedPaths": [
         "packages/leanin-fuse-device/",
         "tests/passthrough/"
@@ -430,28 +514,34 @@ JSON block is the plan of record for the conductor:
     },
     {
       "id": "P6",
-      "title": "Real cache, metadata, and permission backend",
-      "outcome": "A separate packages/cache-backend package implements the user-scoped read-only projection behind the P2 provider: download-on-miss into a persistent per-user cache through the LeanIn blocking pool, metadata database records rendered as virtual .metadata.json files with stable per-open content, and a changing permission store evaluated on every OPEN; cache locks, invalidation on policy change, and read-only errors are defined and tested.",
-      "dependsOn": ["P2"],
+      "title": "Reference cached-projection composition using library primitives",
+      "outcome": "A consumer example package under examples/cached-projection builds the user-scoped read-only projection on the existing library primitives without adding cache/download/metadata/permission backend APIs: it composes Fuse.Provider, Fuse.Mem, and LeanIn tasks, BlockingPool, and keyed locks to implement download-on-miss into a persistent per-user cache, metadata records rendered as virtual .metadata.json files with stable per-open content, and a changing permission policy evaluated on every OPEN; composition checks show the primitives suffice for this shape.",
+      "dependsOn": [
+        "P2"
+      ],
       "ownedPaths": [
-        "packages/cache-backend/",
-        "tests/backend/"
+        "examples/cached-projection",
+        "tests/example"
       ],
       "profile": "Assurance",
       "workflow": "build-first",
       "delivery": "branch",
       "evidence": [
-        "backend contract tests for per-user cache isolation, download-on-miss, .metadata.json content stability, policy changes between opens, and invalidation",
-        "integration tests over the P2 provider interface without a mount",
-        "the cache remains read-only and never exposes cached data across user scopes without policy authorization"
+        "composition checks over the public library primitives for per-user cache isolation, download-on-miss, .metadata.json content stability, policy changes between opens, invalidation, and read-only errors",
+        "no new cache/download/metadata/permission backend API is added to the Fuse library; any missing primitive is recorded as a library gap rather than implemented in the example",
+        "the example remains read-only and never exposes cached data across user scopes without policy authorization"
       ],
-      "commit": "Add user-scoped cache and permission backend"
+      "commit": "Add reference cached projection composition example"
     },
     {
       "id": "P7",
       "title": "End-to-end mounted projection verification and hardening",
-      "outcome": "The complete user-scoped cached read-only projection is verified on a mounted FUSE filesystem: multiple users observe changing permissions on reopen, backing files use kernel passthrough while virtual .metadata.json and shadowed/remapped entries stay in userspace, cache misses over the real backend work, concurrent opens and error paths behave, shutdown/unmount is clean, and control-plane latency/throughput is measured; no fallback device workaround remains.",
-      "dependsOn": ["P4", "P5", "P6"],
+      "outcome": "The complete user-scoped cached read-only projection is verified on a mounted FUSE filesystem: multiple users observe changing permissions on reopen, backing files use kernel passthrough while virtual .metadata.json and shadowed/remapped entries stay in userspace, cache misses through the reference composition work, concurrent opens and error paths behave, shutdown/unmount is clean, and control-plane latency/throughput is measured; no fallback device workaround remains.",
+      "dependsOn": [
+        "P4",
+        "P5",
+        "P6"
+      ],
       "ownedPaths": [
         "tests/mounted/"
       ],
@@ -459,7 +549,7 @@ JSON block is the plan of record for the conductor:
       "workflow": "build-first",
       "delivery": "branch",
       "evidence": [
-        "mounted multi-user end-to-end suite covering permission changes between opens, mixed passthrough/virtual/shadowed entries, .metadata.json, cache misses, concurrent opens, errors, and clean unmount",
+        "mounted multi-user end-to-end suite covering permission changes between opens, mixed passthrough/virtual/shadowed entries, .metadata.json, cache misses through the reference composition, concurrent opens, errors, and clean unmount",
         "measured control-plane latency and throughput with the LeanIn IoSource pump and passthrough path",
         "reported mount tool, negotiated FUSE protocol version, and no dedicated reader/writer or foreign-thread workaround"
       ],
