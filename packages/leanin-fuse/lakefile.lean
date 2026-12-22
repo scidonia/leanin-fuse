@@ -6,9 +6,10 @@ The `leanin-fuse` package: the transport-neutral LeanIn adapter core over the pu
 library. Its root module is `LeanInFuse`; the library holds the message-level device boundary, the
 deterministic fake device, and the LeanIn task adapter built on `Fuse.Session`.
 
-The package requires the repository root `fuse` library by relative path and LeanIn by released git
-tag `v0.30.0`. `precompileImports := true` is needed because Lean 4.35 elaborates non-module files
-whose imported modules carry `@[extern]`-backed initializers (LeanIn's `AtomicUInt64`).
+The package requires the repository root `fuse` library by relative path and LeanIn at commit
+`eb4b06527652b3e5cf20e3207638c6736fc5052c` (the `IoSource` primitive). `precompileImports := true`
+is needed because Lean 4.35 elaborates non-module files whose imported modules carry
+`@[extern]`-backed initializers (LeanIn's `AtomicUInt64`).
 -/
 
 package «leanin-fuse» where
@@ -20,7 +21,7 @@ package «leanin-fuse» where
   fixedToolchain := true
   precompileImports := true
 
-require leanin from git "https://github.com/scidonia/leanin" @ "v0.30.0"
+require leanin from git "https://github.com/scidonia/leanin" @ "eb4b06527652b3e5cf20e3207638c6736fc5052c"
 require fuse from "../.."
 
 /-- The adapter library. Its root module is `LeanInFuse`; the submodule glob covers every module
