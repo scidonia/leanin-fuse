@@ -1,0 +1,239 @@
+#!/usr/bin/env bash
+# Driven by tests/device/run.sh (or directly from the worktree root inside the flake dev shell).
+#
+# Runs the mounted read-only smoke over the `Fuse.Mem` provider: starts the
+# `leanin-fuse-mounted-smoke` server for a temporary mountpoint, waits for its machine-readable
+# READY report (mount tool and negotiated FUSE protocol version), performs `ls`, `cat`,
+# concurrent readers, and a read-only write refusal against the mount, stops the server, checks
+# the clean-unmount report and that the mountpoint is no longer mounted, and unmounts on every
+# exit path. When the caller lacks CAP_SYS_ADMIN and is not root, the whole mount + clients +
+# server run is re-executed inside `unshare -Urm`; a mount or userns failure is reported with its
+# exact blocker and exits nonzero.
+set -u
+
+script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+root="${LEANIN_FUSE_WORKTREE:-$(cd "$script_dir/../.." && pwd)}"
+
+if [ "${LEANIN_FUSE_SMOKE_IN_USERNS:-0}" != "1" ]; then
+  capeff=""
+  if [ -r /proc/self/status ]; then
+    capeff="$(sed -n 's/^CapEff:[[:space:]]*//p' /proc/self/status | head -n1)"
+  fi
+  has_cap_admin=0
+  if [ -n "$capeff" ]; then
+    if (( (16#$capeff & 0x200000) != 0 )); then
+      has_cap_admin=1
+    fi
+  fi
+  if [ "$(id -u)" -ne 0 ] || [ "$has_cap_admin" -eq 0 ]; then
+    if ! command -v unshare >/dev/null 2>&1; then
+      echo "FAIL mounted smoke: no CAP_SYS_ADMIN/root and unshare is unavailable" >&2
+      exit 1
+    fi
+    exec unshare -Urm -- env LEANIN_FUSE_SMOKE_IN_USERNS=1 \
+      LEANIN_FUSE_WORKTREE="$root" bash "$script_dir/mounted-smoke.sh" "$@"
+  fi
+fi
+
+tmp=""
+mnt=""
+report=""
+log=""
+server_pid=""
+server_proc_pid=""
+
+is_mounted() {
+  local path="$1"
+  local line fields
+  while IFS= read -r line; do
+    read -r -a fields <<< "$line"
+    if [ "${fields[4]:-}" = "$path" ]; then
+      return 0
+    fi
+  done < /proc/self/mountinfo
+  return 1
+}
+
+field() {
+  local key="$1"
+  local line="$2"
+  printf '%s\n' "$line" | tr ' ' '\n' | sed -n "s/^${key}=//p" | head -n1
+}
+
+fail() {
+  echo "FAIL mounted smoke: $*" >&2
+  exit 1
+}
+
+cleanup() {
+  local rc=$?
+  trap - EXIT INT TERM
+  local pid
+  for pid in "$server_pid" "$server_proc_pid"; do
+    if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+      kill -TERM "$pid" 2>/dev/null || true
+    fi
+  done
+  if [ -n "$server_proc_pid" ]; then
+    wait "$server_proc_pid" 2>/dev/null || true
+  fi
+  if [ -n "$mnt" ] && [ -d "$mnt" ]; then
+    if is_mounted "$mnt"; then
+      fusermount3 -u -z -- "$mnt" >/dev/null 2>&1 || true
+    fi
+  fi
+  if [ -n "$tmp" ] && [ -d "$tmp" ]; then
+    rm -rf "$tmp"
+  fi
+  exit "$rc"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+tmp="$(mktemp -d "${TMPDIR:-/tmp}/leanin-fuse-mounted-smoke.XXXXXX")" || fail "mktemp failed"
+mnt="$tmp/mnt"
+mkdir "$mnt" || fail "cannot create mountpoint $mnt"
+report="$tmp/report"
+log="$tmp/server.log"
+
+printf 'hello from leanin-fuse mounted smoke\n' > "$tmp/expected.hello"
+printf '42\n' > "$tmp/expected.answer"
+printf 'nested value\n' > "$tmp/expected.nested"
+
+(
+  cd "$root/packages/leanin-fuse-device" || exit 1
+  lake exe leanin-fuse-mounted-smoke "$mnt" "$report"
+) > "$log" 2>&1 &
+server_proc_pid=$!
+
+ready=0
+for _ in $(seq 1 600); do
+  if [ -f "$report" ] && grep -q '^READY ' "$report"; then
+    ready=1
+    break
+  fi
+  if ! kill -0 "$server_proc_pid" 2>/dev/null; then
+    break
+  fi
+  sleep 0.05
+done
+
+if [ "$ready" -ne 1 ]; then
+  wait "$server_proc_pid" 2>/dev/null
+  server_rc=$?
+  server_proc_pid=""
+  echo "FAIL mounted smoke: server did not report READY (exit $server_rc)" >&2
+  if [ -f "$log" ]; then
+    echo "--- server log ---" >&2
+    cat "$log" >&2
+  fi
+  if [ -f "$report" ]; then
+    echo "--- report ---" >&2
+    cat "$report" >&2
+  fi
+  exit 1
+fi
+
+ready_line="$(grep -m1 '^READY ' "$report")"
+server_pid="$(field pid "$ready_line")"
+mount_tool="$(field mountTool "$ready_line")"
+mount_tool_version="$(field mountToolVersion "$ready_line")"
+protocol="$(field protocol "$ready_line")"
+reported_mountpoint="$(field mountpoint "$ready_line")"
+
+[ "$mount_tool" = "fusermount3" ] || fail "unexpected mount tool '$mount_tool' (expected fusermount3)"
+[[ "$mount_tool_version" =~ ^[0-9]+\.[0-9]+(\.[0-9]+)*$ ]] || fail "mountToolVersion '$mount_tool_version' is not dotted-numeric"
+[[ "$protocol" =~ ^[0-9]+\.[0-9]+$ ]] || fail "protocol '$protocol' is not major.minor"
+[ "${protocol%%.*}" = "7" ] || fail "unexpected negotiated FUSE protocol major '$protocol'"
+[ "$reported_mountpoint" = "$mnt" ] || fail "reported mountpoint '$reported_mountpoint' != '$mnt'"
+[[ "$server_pid" =~ ^[0-9]+$ ]] || fail "reported server pid '$server_pid' is not numeric"
+
+echo "mounted smoke: mountTool=$mount_tool mountToolVersion=$mount_tool_version protocol=$protocol mountpoint=$mnt"
+
+# Directory listing: direct children sorted, dotfiles hidden by ls.
+ls_out="$(LC_ALL=C ls -1 "$mnt" | LC_ALL=C sort)" || fail "ls of mountpoint failed"
+expected_ls=$'answer.txt\nhello.txt\nsub'
+[ "$ls_out" = "$expected_ls" ] || fail "ls listing mismatch: observed $(printf '%q' "$ls_out"), expected $(printf '%q' "$expected_ls")"
+
+sub_ls="$(LC_ALL=C ls -1 "$mnt/sub" | LC_ALL=C sort)" || fail "ls of nested directory failed"
+[ "$sub_ls" = "nested.txt" ] || fail "nested listing mismatch: observed $(printf '%q' "$sub_ls")"
+
+# Sequential reads with exact byte comparison.
+check_cat() {
+  local rel="$1"
+  local expected="$2"
+  local actual="$tmp/actual.$(printf '%s' "$rel" | tr '/' '_')"
+  cat "$mnt/$rel" > "$actual" || fail "cat $rel failed"
+  cmp -s "$expected" "$actual" || fail "cat $rel bytes differ from expected content"
+}
+check_cat "hello.txt" "$tmp/expected.hello"
+check_cat "answer.txt" "$tmp/expected.answer"
+check_cat "sub/nested.txt" "$tmp/expected.nested"
+
+# Concurrent readers: several simultaneous cat processes over the mounted files.
+reader_pids=()
+reader_expected=()
+reader_output=()
+for i in $(seq 1 12); do
+  case $((i % 3)) in
+    0) rel="hello.txt"; exp="$tmp/expected.hello" ;;
+    1) rel="answer.txt"; exp="$tmp/expected.answer" ;;
+    *) rel="sub/nested.txt"; exp="$tmp/expected.nested" ;;
+  esac
+  out="$tmp/reader.$i.out"
+  ( cat "$mnt/$rel" > "$out" ) &
+  reader_pids+=("$!")
+  reader_expected+=("$exp")
+  reader_output+=("$out")
+done
+for idx in "${!reader_pids[@]}"; do
+  wait "${reader_pids[$idx]}" || fail "concurrent reader $((idx + 1)) exited nonzero"
+  cmp -s "${reader_expected[$idx]}" "${reader_output[$idx]}" ||
+    fail "concurrent reader $((idx + 1)) bytes differ from expected content"
+done
+
+# The mount is read-only: opening a file for writing must fail and the content stay unchanged.
+if (printf 'x' > "$mnt/hello.txt") 2>/dev/null; then
+  fail "write to read-only mount unexpectedly succeeded"
+fi
+check_cat "hello.txt" "$tmp/expected.hello"
+
+if [ -n "$server_pid" ]; then
+  kill -TERM "$server_pid" 2>/dev/null || true
+fi
+server_rc=0
+wait "$server_proc_pid" || server_rc=$?
+server_proc_pid=""
+[ "$server_rc" -eq 0 ] || {
+  echo "--- server log ---" >&2
+  cat "$log" >&2 || true
+  echo "--- report ---" >&2
+  cat "$report" >&2 || true
+  fail "server exited $server_rc after stop signal"
+}
+
+done_line="$(grep -m1 '^DONE ' "$report" || true)"
+[ -n "$done_line" ] || {
+  echo "--- server log ---" >&2
+  cat "$log" >&2 || true
+  fail "server did not report a DONE line"
+}
+done_status="$(field status "$done_line")"
+clean_unmount="$(field cleanUnmount "$done_line")"
+done_protocol="$(field protocol "$done_line")"
+done_mount_tool="$(field mountTool "$done_line")"
+[ "$done_status" = "ok" ] || {
+  cat "$report" >&2 || true
+  fail "server reported DONE status '$done_status'"
+}
+[ "$clean_unmount" = "ok" ] || fail "server reported cleanUnmount '$clean_unmount'"
+[ "$done_mount_tool" = "fusermount3" ] || fail "DONE reported mountTool '$done_mount_tool'"
+[ "$done_protocol" = "$protocol" ] || fail "DONE protocol '$done_protocol' != READY protocol '$protocol'"
+
+if is_mounted "$mnt"; then
+  fail "mountpoint $mnt is still mounted after server exit"
+fi
+
+echo "ok mounted smoke: mountTool=$mount_tool mountToolVersion=$mount_tool_version protocol=$protocol cleanUnmount=ok"
+exit 0
