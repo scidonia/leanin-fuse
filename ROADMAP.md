@@ -36,12 +36,12 @@ naturally become concurrent tasks that await backing-store work.
 
 The hard parts are not the task model:
 
-1. **Device integration.** LeanIn's I/O layer is a libuv loop over sockets, pipes, processes and
-   signals; it exposes no generic descriptor or `/dev/fuse` handle. A first adapter can hand-roll
-   the device boundary with dedicated Lean threads and a small C shim, without changing LeanIn.
-   That workaround is sufficient for correctness and for the first mounted goal, but it is real
-   engineering we own (two threads per mount, a cross-thread handoff, and shutdown code); measure
-   it before treating upstream generic fd support as unnecessary.
+1. **Device integration.** LeanIn now has generic `IoSource` support on release/0.31.0 (commit
+   `eb4b065`): carrier-loop readiness, one-shot read/write over `ByteArray`, exact-ticket
+   withdrawal, close safety, and a `rawFd?` accessor. A FUSE adapter can therefore own one
+   `IoSource` for `/dev/fuse` and one for the stop descriptor without dedicated reader/writer
+   threads. Mount/open/`fusermount3`/`SCM_RIGHTS` and the passthrough ioctl remain in a small C
+   shim; FUSE framing, interrupt semantics, and reply ordering remain in this repository.
 1. **FUSE protocol breadth and kernel semantics.** The kernel ABI is fixed-layout binary
    structures; `INIT` capability negotiation, inode lookup refcounts, open handles, `READDIR`
    packing and offsets, `INTERRUPT` handling, and caching flags each need explicit treatment.
@@ -159,86 +159,63 @@ Useful kernel-checked invariants for the pure layers:
 The kernel device, mount helper, C shim and actual kernel behavior remain the trusted boundary;
 those are covered by conformance fixtures and mounted checks, not theorems about the kernel.
 
-## 4. LeanIn adapter without generic fd support
+## 4. LeanIn adapter with generic IoSource support
 
 The adapter package (`packages/leanin-fuse`, planned) turns dispatched operations into LeanIn
-tasks and moves bytes between the runtime and `/dev/fuse`. It can be built without modifying
-LeanIn.
+tasks and moves bytes between the runtime and a message device. It stays transport-neutral and
+runs against a fake device in its contract checks. The real device package
+(`packages/leanin-fuse-device`, planned) mounts `/dev/fuse` and pumps it on the carrier loop over
+LeanIn's generic `IoSource` API.
 
 ### Device boundary
 
-A small C shim, compiled as an `extern_lib` by the adapter package, exposes message-level
-operations only:
+LeanIn's release/0.31.0 IoSource work (commit `eb4b065`) provides owned/borrowed
+adopt/register, carrier-loop readiness, one-shot read/write over `ByteArray`, exact-ticket
+withdrawal, close safety, and a `rawFd?` accessor; it deliberately contains no writev and no FUSE
+protocol knowledge. Its contract determines the FUSE pump:
 
-- open/mount and unmount (through `fusermount3` or a privileged `mount(2)` path);
-- poll readiness on `/dev/fuse` plus a stop descriptor;
-- one blocking read returning one request as `ByteArray`;
-- one blocking `writev` of one complete reply (header plus payload as separate buffers);
-- signal-to-stop-descriptor plumbing for clean shutdown.
+- one `IoSource.read size` is one nonblocking syscall returning `none` or the exact bytes read,
+  with no coalescing; the adapter supplies a buffer at least `FUSE_MIN_READ_BUFFER` (8192) and
+  the negotiated request size so one `/dev/fuse` request arrives whole;
+- a loop holds up to 256 independent IoSource slots; fuse readiness and stop readiness are
+  separate sources, raced as non-consuming waits. Stop is an explicit source (pipe/eventfd), never
+  inferred from fuse readiness; withdraw the losing wait only, never an in-flight read that could
+  drop a consumed request;
+- `IoSource.write bytes` copies at submission, performs one write, and returns the accepted count;
+  header and payload are concatenated into one `ByteArray` until writev exists, and a count below
+  the buffer size aborts/closes the connection rather than sending a remainder;
+- withdrawal and close are idempotent and safe for pending waits/reads; `rawFd?` is available while
+  open and not closing and covers passthrough `FUSE_DEV_IOC_BACKING_OPEN`.
 
-The API stays message-oriented rather than a byte stream: `/dev/fuse` preserves request and reply
-boundaries, and a generic stream abstraction would mis-model framing. A `FakeDevice` with the
-same `readMessage`/`writeReply`/`close` contract drives the LeanIn adapter in checks without a
-mount.
+The C shim, compiled as an `extern_lib` by `packages/leanin-fuse-device`, owns only what
+`IoSource` does not: open `/dev/fuse`, mount/unmount through `fusermount3` and its
+`SCM_RIGHTS` handshake (or privileged `mount(2)`), create the stop descriptor, signal handling,
+and the passthrough ioctl wrapper. It adopts the received descriptor into the IoSource. A
+`FakeDevice` with the same message-level `readMessage`/`writeReply`/`close` contract drives the
+transport-neutral adapter in checks without a mount.
 
-### Off-engine threads and tasks
+### Carrier-loop pump and tasks
 
-1. **Reader thread.** A Lean-created dedicated thread (`IO.asTask … Task.Priority.dedicated`,
-   the same mechanism LeanIn's `BlockingPool` uses) polls `[fuse_fd, stop_fd]`, reads one
-   request, converts it to a `ByteArray`, and places it in a bounded request queue. A raw C
-   thread is avoided because it must not touch Lean objects.
-1. **Dispatcher.** Either the reader calls `Runtime.Handle.spawn` per request, or it pushes into
-   a bounded locked queue and wakes one carrier-side dispatcher only when no dispatcher is
-   active. The dispatcher drains a batch and spawns one LeanIn task per request using
-   `LeanIn.Task.Async.spawn` on the carrier. A task decodes the request, calls the filesystem
-   handler (`Fuse.Mem` first, an async backend later), encodes the reply, and enqueues it.
-1. **Writer thread.** A second dedicated Lean thread pops replies from a bounded queue and
-   performs one `writev(header, payload)` per reply. Each write to `/dev/fuse` must be one
-   complete reply; a short or failed write aborts the connection rather than writing a remainder
-   as a second message.
-1. **Back-pressure.** Bound in-flight requests with a queue limit or credit count. Before the
-   reader consumes more requests, a full queue makes it stop reading, which pushes back on the
-   kernel. The stop descriptor must still wake the reader while it is parked or stopped.
+1. **Readiness.** The pump registers the `/dev/fuse` IoSource and a stop IoSource on the carrier
+   loop. It races their one-shot readiness waits and withdraws the loser; a stop wake never
+   resumes a fuse read. In-flight reads are issued only after fuse readiness is observed.
+1. **Request tasks.** Each request becomes a LeanIn task on the carrier loop: decode, dispatch
+   through `Fuse.Session`, run the handler against the projection provider, encode the reply, and
+   enqueue it. A bounded in-flight count stops issuing reads when full, applying back-pressure to
+   the kernel; the stop source remains independently wakeable.
+1. **Replies.** Replies carry the request `unique` and may be written out of order. Each reply is
+   one `IoSource.write` of the concatenated out-header plus payload; a short write aborts the
+   connection. `FORGET`/`BATCH_FORGET` never enqueue a reply.
+1. **Shutdown and lifecycle.** On `DESTROY`, unmount, or termination: stop admitting requests,
+   cancel or drain in-flight tasks, flush queued replies, close the IoSource(s), unmount, and
+   return from the runtime carrier run. The adapter owns the mount and descriptors; `BlockingPool`
+   is used only for finite genuinely blocking backing operations, not for the device loop.
 
-Measured LeanIn costs that shape this design (recorded in LeanIn's `docs/PERFORMANCE.md`):
-
-| LeanIn operation | Recorded cost | Implication |
-| --- | --- | --- |
-| task spawn + await round trip | 1.0–1.4 µs | per-request task overhead is small for non-trivial handlers |
-| 10 000 tasks spawn + join | 7.7–11.1 ms | a task per request is affordable |
-| `Handle.spawn` from a non-carrier thread | 7–13 µs, plus 2–3 µs wake | avoid one foreign spawn per request at high throughput; batch through a dispatcher |
-| `BlockingPool` trivial spawn-and-await | 34.7–40.1 µs per job | do not route FUSE read/reply framing through the blocking pool |
-
-`BlockingPool` remains the right route for finite, genuinely blocking backing operations (local
-disk or synchronous client calls), not for the infinite reader loop: a pool job cannot be
-cancelled and `shutdownAndWait` waits for its jobs. The dedicated reader uses an explicit stop
-descriptor and is joined on shutdown.
-
-### Shutdown and lifecycle
-
-The adapter owns mounting, the device descriptors, the executor and both threads. On `DESTROY`,
-unmount, or a termination signal: stop admitting requests, wake the reader through the stop
-descriptor, cancel or drain in-flight tasks, flush queued replies, close/unmount, and join both
-threads before the runtime run returns. The runtime can be driven with `Runtime.runCarriers` for
-multiple carriers or `Runtime.run` for one; reader/writer threads reach the executor through a
-`Runtime.Handle` built from the same executor.
-
-### LeanIn upstream boundary
-
-LeanIn currently exposes no public generic pollable-descriptor handle. The first adapter therefore
-owns the `/dev/fuse` reader and writer boundary itself, using dedicated Lean threads, a bounded
-queue, and the runtime's foreign-thread submission path. That is enough to reach the goal, but it
-is not merely a performance detail: it adds two OS threads per mount, cross-thread handoff cost,
-and queue/shutdown lifecycle code that lives in this repository.
-
-Measure that boundary early (with the fake device and a second measurement under a real mount).
-If the handoff or thread count is acceptable for the target workload, generic fd support can stay
-optional. If it dominates latency or throughput, the shared, non-FUSE-specific improvement is a
-generic pollable-descriptor capability in LeanIn so a carrier loop can drive `/dev/fuse` directly.
-libuv can supply readiness (`uv_poll` on Linux character devices) and async file operations, but
-it does not speak FUSE or mount filesystems, and LeanIn's current shim exposes no generic
-descriptor handle. FUSE framing, passthrough ioctl, the `fusermount3` handshake, and interrupt
-semantics stay in this repository either way.
+`FakeDevice` checks cover concurrent requests, interrupt handling, bounded in-flight work, and
+shutdown drain without `/dev/fuse`; the mounted checks cover mount/unmount, `ls`/`cat`, concurrent
+readers, and passthrough data paths. The mount shim reports the mount tool and negotiated protocol
+version. FUSE framing, passthrough ioctl, the `fusermount3` handshake, and interrupt semantics stay
+in this repository either way.
 
 ## 5. End-to-end roadmap: user-scoped cached read-only projection
 
@@ -266,17 +243,21 @@ work is dependency-ordered below.
    scopes, dynamic permission policy, virtual metadata generation, cache-miss actions, and
    invalidation/validity rules. Implement an in-memory provider and pure model harness, including
    `.metadata.json` synthetic files beside real and shadowed entries.
-1. **P3 — LeanIn adapter with fake device.** Add the message-level device interface
-   (`readMessage`, `writeReply`/writev, close/stop), fake device, per-request LeanIn tasks, bounded
-   request/reply queues, dispatcher, handle table, shutdown drain, and reply correlation. Measure
-   foreign-thread submission and batching early to validate the no-upstream-fd path.
-1. **P4 — Native shim and mount lifecycle.** Add the `/dev/fuse` C shim (`poll`, one request per
-   `read`, one complete `writev` reply, stop wake), `fusermount3` mount/unmount with `SCM_RIGHTS`,
-   signal handling, and mounted read-only smoke over the in-memory provider (`ls`, `cat`, concurrent
-   readers, clean unmount).
-1. **P5 — Kernel passthrough path.** Implement `FUSE_DEV_IOC_BACKING_OPEN`, backing fd/id mapping
-   and cleanup, `FOPEN_PASSTHROUGH`, and `backing_id` replies; verify mixed backing/virtual trees
-   and that backing-file data reads stay in kernel while virtual files still dispatch `READ`.
+1. **P3 — Transport-neutral LeanIn adapter core with fake device.** Add the message-level device
+   interface (`readMessage`, `writeReply`/writev, close/stop), fake device, per-request LeanIn
+   tasks, bounded request/reply queues, handle table, shutdown drain, and reply correlation. This
+   item contains no `/dev/fuse`, mount, or dedicated reader/writer thread code.
+1. **P4 — Native mount/device shim and LeanIn IoSource pump.** Add the `/dev/fuse` mount shim
+   (`/dev/fuse` open, `fusermount3`/`SCM_RIGHTS`, unmount, stop descriptor, raw-fd ioctl hook) and
+   the carrier-loop pump over LeanIn's generic IoSource API (pinned at release/0.31.0 commit
+   `eb4b065`): one request per read, one complete reply per write with short-write abort, separate
+   fuse and stop readiness waits, bounded in-flight requests, per-request tasks, reply
+   correlation, and shutdown drain. Run a mounted read-only smoke over the in-memory provider
+   (`ls`, `cat`, concurrent readers, clean unmount); no dedicated reader/writer threads.
+1. **P5 — Kernel passthrough path.** Implement `FUSE_DEV_IOC_BACKING_OPEN` through the raw-fd
+   ioctl hook, backing fd/id mapping and cleanup, `FOPEN_PASSTHROUGH`, and `backing_id` replies;
+   verify mixed backing/virtual trees and that backing-file data reads stay in kernel while
+   virtual files still dispatch `READ`.
 1. **P6 — Real cache, metadata, and permission backend.** Implement the user-scoped cache/download
    store, download on miss through the blocking pool, metadata database to virtual
    `.metadata.json` generation, and the changing permission store checked on every open. Keep it
@@ -285,17 +266,11 @@ work is dependency-ordered below.
 1. **P7 — End-to-end goal verification and hardening.** Run mounted multi-user contracts: changing
    permissions between opens, mixed passthrough and virtual files, `.metadata.json`, shadowed and
    remapped paths, cache misses, concurrent opens, error paths, graceful shutdown/unmount, and
-   latency/throughput measurement. Decide whether the LeanIn generic pollable-fd path (P8) is
-   warranted.
-1. **P8 — Optional LeanIn pollable-fd adoption.** If measurements justify it, replace the
-   hand-rolled device threads/queue with a generic carrier-loop fd capability in LeanIn and remove
-   the fallback boundary. This is not a correctness prerequisite and does not change the FUSE
-   protocol or projection model.
+   latency/throughput measurement.
 
-Dependency shape: P1 is foundational; P2 and P3 can run in parallel after P1; P4 follows P3; P5
-follows P1 and P4; P6 follows P2; P7 follows P5 and P6. Write operations, full POSIX ACLs, cache
-writeback, and generic fd support in LeanIn are outside this goal unless they become a measured
-prerequisite.
+Dependency shape: P1 is foundational; P2 and P3 can run in parallel after P1; P4 follows P2 and
+P3; P5 follows P1, P2, and P4; P6 follows P2; P7 follows P4, P5, and P6. Write operations, full
+POSIX ACLs, and cache writeback are outside this goal unless they become a measured prerequisite.
 
 ## 6. Risks and open questions
 
@@ -312,13 +287,17 @@ prerequisite.
   deterministic protocol and adapter checks must not depend on a mount, and the mounted check
   must report the mount tool and negotiated protocol version.
 - **Linux-only scope.** LeanIn targets Linux; macOS/Windows FUSE is out of scope.
-- **LeanIn version pin.** The adapter package will pin a released LeanIn tag (the repository has
-  tags through `v0.29.2`; `leanin-quic` pins `v0.29.0`) rather than depending on `main`.
+- **LeanIn version pin.** The adapter package pins a released LeanIn tag rather than depending on
+  `main`; the real-device pump needs the generic IoSource work merged on release/0.31.0 at commit
+  `eb4b065` until that release is tagged, so the pin records that commit explicitly until the tag
+  exists.
 
 ## 7. Work-DAG manifest for the projection foundation
 
-This blocked manifest covers the pure model, in-memory provider, and transport-neutral adapter
-core up to the real-device pump fork. The JSON block is the plan of record for the conductor:
+This blocked manifest now covers the whole path from the pure model through the mounted
+user-scoped cached projection. The real device pump uses LeanIn's merged generic IoSource support
+on release/0.31.0 (commit `eb4b065`) rather than a dedicated reader/writer-thread workaround. The
+JSON block is the plan of record for the conductor:
 
 ```json
 {
@@ -328,7 +307,7 @@ core up to the real-device pump fork. The JSON block is the plan of record for t
   "merge": "merge",
   "delivery": "branch",
   "ci": "advisory",
-  "gate": "nix develop \"path:$PWD\" -c bash -c 'set -e; lake build; lake build fuse-check; lake exe fuse-check; lake build fuse-session-check; lake exe fuse-session-check; for f in tests/FuseProjectionCheck.lean tests/FuseMemCheck.lean; do if [ -f \"$f\" ]; then lake env lean --run \"$f\"; fi; done; if [ -d packages/leanin-fuse ]; then (cd packages/leanin-fuse && lake build && lake exe leanin-fuse-check); fi'",
+  "gate": "nix develop \"path:$PWD\" -c bash -c 'set -e; lake build; lake build fuse-check; lake exe fuse-check; lake build fuse-session-check; lake exe fuse-session-check; for f in tests/FuseProjectionCheck.lean tests/FuseMemCheck.lean; do if [ -f \"$f\" ]; then lake env lean --run \"$f\"; fi; done; if [ -d packages/leanin-fuse ]; then (cd packages/leanin-fuse && lake build && lake exe leanin-fuse-check); fi; if [ -d packages/leanin-fuse-device ]; then (cd packages/leanin-fuse-device && lake build); fi; if [ -d packages/cache-backend ]; then (cd packages/cache-backend && lake build); fi; if [ -f tests/mounted/run.sh ]; then bash tests/mounted/run.sh; fi'",
   "interfaces": [
     {
       "id": "PRJ",
@@ -410,6 +389,81 @@ core up to the real-device pump fork. The JSON block is the plan of record for t
         "no /dev/fuse, mount, or dedicated reader/writer thread implementation is present in this item"
       ],
       "commit": "Add transport-neutral LeanIn adapter core and fake device"
+    },
+    {
+      "id": "P4",
+      "title": "Native mount and device shim with LeanIn IoSource pump",
+      "outcome": "A separate packages/leanin-fuse-device package mounts and unmounts a read-only FUSE filesystem through /dev/fuse (using fusermount3 and its SCM_RIGHTS handshake when unprivileged), provides the stop descriptor and raw-fd/ioctl hooks, and pumps requests and replies on LeanIn's carrier loop through the generic IoSource API at release/0.31.0 commit eb4b065; the pump preserves one request per read, one complete reply per write with short-write abort, bounded in-flight requests, per-request tasks, reply correlation, and shutdown drain without dedicated reader/writer threads; a mounted smoke check over the in-memory provider exercises ls, cat, concurrent readers, and clean unmount.",
+      "dependsOn": ["P2", "P3"],
+      "ownedPaths": [
+        "packages/leanin-fuse-device/",
+        "tests/device/"
+      ],
+      "profile": "Assurance",
+      "workflow": "build-first",
+      "delivery": "branch",
+      "evidence": [
+        "mounted smoke check over the in-memory provider (ls, cat, concurrent readers, clean unmount) reporting the mount tool and negotiated FUSE protocol version",
+        "device-pump contract tests for one-request reads, complete-reply writes with short-write abort, separate fuse and stop readiness, bounded in-flight work, interrupt handling, and shutdown drain",
+        "no dedicated reader/writer thread or foreign-thread workaround remains; the real pump uses LeanIn IoSource at the pinned release/0.31.0 commit"
+      ],
+      "commit": "Add native FUSE mount shim and LeanIn device pump"
+    },
+    {
+      "id": "P5",
+      "title": "Kernel passthrough backing path",
+      "outcome": "Backing nodes can be opened as kernel FUSE passthrough: the adapter registers a backing file descriptor with FUSE_DEV_IOC_BACKING_OPEN through the raw-fd ioctl hook, maps backing ids across open/release, returns FOPEN_PASSTHROUGH with a backing_id on allowed opens, and cleans up ids on release/unmount; mixed trees verify backing data reads stay in kernel while virtual files continue to dispatch READ.",
+      "dependsOn": ["P1", "P2", "P4"],
+      "ownedPaths": [
+        "packages/leanin-fuse-device/",
+        "tests/passthrough/"
+      ],
+      "profile": "Assurance",
+      "workflow": "build-first",
+      "delivery": "branch",
+      "evidence": [
+        "mounted passthrough contract proving backing reads bypass userspace while virtual files and metadata still dispatch READ/OPEN",
+        "backing id lifecycle tests across open, release, errors, and unmount",
+        "raw-fd ioctl path uses the pinned LeanIn IoSource interface and keeps all FUSE-specific knowledge in this repository"
+      ],
+      "commit": "Add kernel FUSE passthrough backing path"
+    },
+    {
+      "id": "P6",
+      "title": "Real cache, metadata, and permission backend",
+      "outcome": "A separate packages/cache-backend package implements the user-scoped read-only projection behind the P2 provider: download-on-miss into a persistent per-user cache through the LeanIn blocking pool, metadata database records rendered as virtual .metadata.json files with stable per-open content, and a changing permission store evaluated on every OPEN; cache locks, invalidation on policy change, and read-only errors are defined and tested.",
+      "dependsOn": ["P2"],
+      "ownedPaths": [
+        "packages/cache-backend/",
+        "tests/backend/"
+      ],
+      "profile": "Assurance",
+      "workflow": "build-first",
+      "delivery": "branch",
+      "evidence": [
+        "backend contract tests for per-user cache isolation, download-on-miss, .metadata.json content stability, policy changes between opens, and invalidation",
+        "integration tests over the P2 provider interface without a mount",
+        "the cache remains read-only and never exposes cached data across user scopes without policy authorization"
+      ],
+      "commit": "Add user-scoped cache and permission backend"
+    },
+    {
+      "id": "P7",
+      "title": "End-to-end mounted projection verification and hardening",
+      "outcome": "The complete user-scoped cached read-only projection is verified on a mounted FUSE filesystem: multiple users observe changing permissions on reopen, backing files use kernel passthrough while virtual .metadata.json and shadowed/remapped entries stay in userspace, cache misses over the real backend work, concurrent opens and error paths behave, shutdown/unmount is clean, and control-plane latency/throughput is measured; no fallback device workaround remains.",
+      "dependsOn": ["P4", "P5", "P6"],
+      "ownedPaths": [
+        "tests/mounted/"
+      ],
+      "profile": "Assurance",
+      "workflow": "build-first",
+      "delivery": "branch",
+      "evidence": [
+        "mounted multi-user end-to-end suite covering permission changes between opens, mixed passthrough/virtual/shadowed entries, .metadata.json, cache misses, concurrent opens, errors, and clean unmount",
+        "measured control-plane latency and throughput with the LeanIn IoSource pump and passthrough path",
+        "reported mount tool, negotiated FUSE protocol version, and no dedicated reader/writer or foreign-thread workaround"
+      ],
+      "commit": "Verify mounted cached projection end to end"
     }
   ]
 }
