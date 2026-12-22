@@ -1,0 +1,343 @@
+/-!
+# `LeanInFuseDevice.Shim`
+
+Lean bindings for the native Linux FUSE device shim in `c/fuse_device_shim.c`.
+
+The shim exposes the pieces the pure `Fuse` library and LeanIn's `IoSource` do not own:
+
+- the read-only `fusermount3` mount using its `_FUSE_COMMFD` socketpair and `SCM_RIGHTS` descriptor
+  handshake, with the helper tool name and version retrieval;
+- the idempotent `fusermount3 --unmount --quiet --lazy --` unmount helper;
+- the separate stop eventfd descriptor (nonblocking, close-on-exec) and optional SIGINT/SIGTERM
+  handlers that write to it;
+- an owned descriptor wrapper with a live `rawFd?` accessor, a close that is idempotent and clears
+  that accessor, and a generic `ioctl` hook with typed errno;
+- header-derived `FUSE_DEV_IOC_*` constants and kernel ABI facts.
+
+The C shim creates no threads and runs no Lean code from a foreign thread. All operations are
+called directly by the calling Lean thread.
+-/
+
+namespace LeanInFuseDevice.Shim
+
+/-- The mount helper program used for every unprivileged mount and unmount. -/
+def mountTool : String := "fusermount3"
+
+/-- Header-derived kernel FUSE ABI facts, read from the compiled C shim. -/
+structure Abi where
+  kernelVersion : UInt32
+  kernelMinorVersion : UInt32
+  minReadBuffer : Nat
+  fuseDevIocMagic : UInt32
+  iocClone : UInt64
+  iocBackingOpen : UInt64
+  iocBackingClose : UInt64
+  iocSyncInit : UInt64
+  fuseBackingMapSize : Nat
+  fuseInHeaderSize : Nat
+  fuseOutHeaderSize : Nat
+  fuseInitInSize : Nat
+  fuseInitOutSize : Nat
+  deriving Repr, BEq, Inhabited
+
+/-- A typed mount/unmount failure. `errno` values are Linux errno numbers. -/
+inductive Error where
+  /-- A caller argument was rejected before any helper was started. -/
+  | invalidArgument (message : String)
+  /-- A system call or descriptor operation failed with `errno`. -/
+  | system (errno : Int32) (message : String)
+  /-- The `fusermount3` helper could not be started. -/
+  | helperUnavailable (errno : Int32) (message : String)
+  /-- The `fusermount3` helper ran and did not complete successfully. -/
+  | helperFailed (exitCode : Option Int32) (signal : Option Int32) (message : String)
+  /-- The helper's descriptor handshake was malformed. -/
+  | protocol (message : String)
+  deriving Repr, BEq, Inhabited
+
+@[extern "lf_shim_abi_kernel_version"] private opaque abiKernelVersion : BaseIO UInt32
+@[extern "lf_shim_abi_kernel_minor_version"] private opaque abiKernelMinorVersion : BaseIO UInt32
+@[extern "lf_shim_abi_min_read_buffer"] private opaque abiMinReadBuffer : BaseIO UInt32
+@[extern "lf_shim_abi_fuse_dev_ioc_magic"] private opaque abiFuseDevIocMagic : BaseIO UInt32
+@[extern "lf_shim_abi_ioc_clone"] private opaque abiIocClone : BaseIO UInt64
+@[extern "lf_shim_abi_ioc_backing_open"] private opaque abiIocBackingOpen : BaseIO UInt64
+@[extern "lf_shim_abi_ioc_backing_close"] private opaque abiIocBackingClose : BaseIO UInt64
+@[extern "lf_shim_abi_ioc_sync_init"] private opaque abiIocSyncInit : BaseIO UInt64
+@[extern "lf_shim_abi_fuse_backing_map_size"] private opaque abiFuseBackingMapSize : BaseIO UInt64
+@[extern "lf_shim_abi_fuse_in_header_size"] private opaque abiFuseInHeaderSize : BaseIO UInt64
+@[extern "lf_shim_abi_fuse_out_header_size"] private opaque abiFuseOutHeaderSize : BaseIO UInt64
+@[extern "lf_shim_abi_fuse_init_in_size"] private opaque abiFuseInitInSize : BaseIO UInt64
+@[extern "lf_shim_abi_fuse_init_out_size"] private opaque abiFuseInitOutSize : BaseIO UInt64
+
+/-- Read the kernel FUSE protocol version, the `FUSE_DEV_IOC_*` requests, and the relevant struct
+sizes from the shim compiled against the active `<linux/fuse.h>`. -/
+def abi : IO Abi := do
+  let kernelVersion ← abiKernelVersion
+  let kernelMinorVersion ← abiKernelMinorVersion
+  let minReadBuffer ← abiMinReadBuffer
+  let fuseDevIocMagic ← abiFuseDevIocMagic
+  let iocClone ← abiIocClone
+  let iocBackingOpen ← abiIocBackingOpen
+  let iocBackingClose ← abiIocBackingClose
+  let iocSyncInit ← abiIocSyncInit
+  let fuseBackingMapSize ← abiFuseBackingMapSize
+  let fuseInHeaderSize ← abiFuseInHeaderSize
+  let fuseOutHeaderSize ← abiFuseOutHeaderSize
+  let fuseInitInSize ← abiFuseInitInSize
+  let fuseInitOutSize ← abiFuseInitOutSize
+  pure
+    { kernelVersion := kernelVersion
+      kernelMinorVersion := kernelMinorVersion
+      minReadBuffer := minReadBuffer.toNat
+      fuseDevIocMagic := fuseDevIocMagic
+      iocClone := iocClone
+      iocBackingOpen := iocBackingOpen
+      iocBackingClose := iocBackingClose
+      iocSyncInit := iocSyncInit
+      fuseBackingMapSize := fuseBackingMapSize.toNat
+      fuseInHeaderSize := fuseInHeaderSize.toNat
+      fuseOutHeaderSize := fuseOutHeaderSize.toNat
+      fuseInitInSize := fuseInitInSize.toNat
+      fuseInitOutSize := fuseInitOutSize.toNat }
+
+@[extern "lf_shim_mount"] private opaque mountRaw (mountpoint : @& String) (fsname : @& String) :
+  BaseIO UInt64
+@[extern "lf_shim_unmount"] private opaque unmountRaw (fuseFd : Int32) (mountpoint : @& String) :
+  BaseIO UInt64
+@[extern "lf_shim_result_kind"] private opaque resultKind (ptr : UInt64) : BaseIO Int32
+@[extern "lf_shim_result_fd"] private opaque resultFd (ptr : UInt64) : BaseIO Int32
+@[extern "lf_shim_result_errno"] private opaque resultErrno (ptr : UInt64) : BaseIO Int32
+@[extern "lf_shim_result_helper_exit"] private opaque resultHelperExit (ptr : UInt64) :
+  BaseIO Int32
+@[extern "lf_shim_result_helper_signal"] private opaque resultHelperSignal (ptr : UInt64) :
+  BaseIO Int32
+@[extern "lf_shim_result_message"] private opaque resultMessage (ptr : UInt64) : BaseIO String
+@[extern "lf_shim_result_free"] private opaque resultFree (ptr : UInt64) : BaseIO Unit
+
+@[extern "lf_shim_mount_tool_version"] private opaque mountToolVersionRaw : IO String
+@[extern "lf_shim_stop_create"] private opaque stopCreateRaw : BaseIO Int32
+@[extern "lf_shim_stop_signal"] private opaque stopSignalRaw (fd : Int32) : BaseIO Int32
+@[extern "lf_shim_stop_read"] private opaque stopReadRaw (fd : Int32) : BaseIO Int64
+@[extern "lf_shim_stop_install_signals"] private opaque stopInstallSignalsRaw (fd : Int32) :
+  BaseIO Int32
+@[extern "lf_shim_stop_uninstall_signals"] private opaque stopUninstallSignalsRaw :
+  BaseIO Int32
+@[extern "lf_shim_fd_close"] private opaque fdCloseRaw (fd : Int32) : BaseIO Int32
+@[extern "lf_shim_fd_is_cloexec"] private opaque fdIsCloexecRaw (fd : Int32) : BaseIO Int32
+@[extern "lf_shim_fd_is_nonblocking"] private opaque fdIsNonblockingRaw (fd : Int32) : BaseIO Int32
+@[extern "lf_shim_ioctl"] private opaque ioctlRaw (fd : Int32) (request : UInt64) (arg : UInt64) :
+  BaseIO Int64
+
+/-- The `fusermount3` version string retrieved from the installed helper. Fails loudly if the
+helper cannot be started, exits nonzero, or produces no parseable version. -/
+def mountToolVersion : IO String := mountToolVersionRaw
+
+private structure NativeResult where
+  kind : Int32
+  fd : Int32
+  errNo : Int32
+  helperExit : Int32
+  helperSignal : Int32
+  message : String
+
+private def takeResult (ptr : UInt64) : BaseIO NativeResult := do
+  let kind ← resultKind ptr
+  let fd ← resultFd ptr
+  let errNo ← resultErrno ptr
+  let helperExit ← resultHelperExit ptr
+  let helperSignal ← resultHelperSignal ptr
+  let message ← resultMessage ptr
+  resultFree ptr
+  pure { kind, fd, errNo, helperExit, helperSignal, message }
+
+private def resultError (r : NativeResult) : Error :=
+  match r.kind with
+  | 1 => .invalidArgument r.message
+  | 2 => .system r.errNo r.message
+  | 3 => .helperUnavailable r.errNo r.message
+  | 4 =>
+    let exitCode := if r.helperExit >= 0 then some r.helperExit else none
+    let sig := if r.helperSignal > 0 then some r.helperSignal else none
+    .helperFailed exitCode sig r.message
+  | 5 => .protocol r.message
+  | other => .protocol s!"unknown shim result kind {other}: {r.message}"
+
+/-- An owned Linux descriptor. Reads its raw descriptor through `rawFd?` while it is open; `close`
+clears that accessor and is idempotent. The ioctl hook reports a typed errno and refuses a closed
+descriptor with `EBADF` without making a syscall. -/
+structure OwnedFd where
+  private mk ::
+  private cell : IO.Ref (Option UInt32)
+
+namespace OwnedFd
+
+private def ofRaw (fd : UInt32) : IO OwnedFd := do
+  let cell ← IO.mkRef (some fd)
+  pure ⟨cell⟩
+
+/-- The open raw descriptor, or `none` once this wrapper has been closed. -/
+def rawFd? (fd : OwnedFd) : IO (Option UInt32) :=
+  fd.cell.get
+
+/-- Whether this wrapper still owns an open descriptor. -/
+def isOpen (fd : OwnedFd) : IO Bool := do
+  pure (← fd.rawFd?).isSome
+
+private def takeRaw (fd : OwnedFd) : IO (Option UInt32) :=
+  fd.cell.modifyGet fun current => (current, none)
+
+/-- Close the descriptor once. A second close succeeds without touching any descriptor. A real
+close failure is still reported with its errno, and the wrapper is closed either way. -/
+def close (fd : OwnedFd) : IO (Except Int32 Unit) := do
+  let current ← fd.takeRaw
+  match current with
+  | none => pure (.ok ())
+  | some raw =>
+    let rc ← fdCloseRaw raw.toInt32
+    if rc == 0 then
+      pure (.ok ())
+    else
+      pure (.error (-rc))
+
+/-- Issue `ioctl(fd, request, arg)`. Returns the nonnegative ioctl result, `Errno`-typed error on
+failure, or `EBADF` when the wrapper is already closed. -/
+def ioctl (fd : OwnedFd) (request : UInt64) (arg : UInt64 := 0) :
+    IO (Except Int32 Int32) := do
+  match ← fd.rawFd? with
+  | none => pure (.error 9)
+  | some raw =>
+    let rc ← ioctlRaw raw.toInt32 request arg
+    if rc >= 0 then
+      pure (.ok rc.toInt32)
+    else
+      pure (.error ((-rc).toInt32))
+
+end OwnedFd
+
+/-- Whether the raw descriptor has `FD_CLOEXEC` set. Diagnostic for descriptor creation checks. -/
+def fdIsCloexec (rawFd : UInt32) : IO (Except Int32 Bool) := do
+  let rc ← fdIsCloexecRaw rawFd.toInt32
+  if rc >= 0 then pure (.ok (rc == 1)) else pure (.error (-rc))
+
+/-- Whether the raw descriptor has `O_NONBLOCK` set. Diagnostic for descriptor creation checks. -/
+def fdIsNonblocking (rawFd : UInt32) : IO (Except Int32 Bool) := do
+  let rc ← fdIsNonblockingRaw rawFd.toInt32
+  if rc >= 0 then pure (.ok (rc == 1)) else pure (.error (-rc))
+
+/-- A live read-only mount returned by `mount`. It owns the fuse descriptor and records the
+mountpoint and helper tool name. -/
+structure Mounted where
+  fd : OwnedFd
+  mountpoint : String
+  tool : String := mountTool
+
+namespace Mounted
+
+/-- The live raw fuse descriptor while the mount's descriptor is open, `none` after close. -/
+def rawFd? (m : Mounted) : IO (Option UInt32) := m.fd.rawFd?
+
+/-- The raw-fd ioctl hook on the mount's fuse descriptor. -/
+def ioctl (m : Mounted) (request : UInt64) (arg : UInt64 := 0) :
+    IO (Except Int32 Int32) := m.fd.ioctl request arg
+
+/-- Close the mount's fuse descriptor once. -/
+def close (m : Mounted) : IO (Except Int32 Unit) := m.fd.close
+
+end Mounted
+
+/-- Mount `mountpoint` read-only through `fusermount3` and its `_FUSE_COMMFD` / `SCM_RIGHTS`
+handshake. The options sent to the helper are `ro,nosuid,nodev,fsname=<fsname>`. -/
+def mount (mountpoint : String) (fsname : String := "leanin-fuse") :
+    IO (Except Error Mounted) := do
+  let ptr ← mountRaw mountpoint fsname
+  if ptr == 0 then
+    pure (.error (.system 12 "mount: allocating the shim result failed"))
+  else
+    let r ← takeResult ptr
+    if r.kind == 0 then
+      if r.fd < 0 then
+        pure (.error (.protocol "mount succeeded without a fuse descriptor"))
+      else do
+        let fd ← OwnedFd.ofRaw r.fd.toUInt32
+        pure (.ok { fd, mountpoint, tool := mountTool })
+    else
+      pure (.error (resultError r))
+
+/-- Unmount `mountpoint`. If a mount's owned descriptor is supplied it is closed first (via the
+C shim) before the helper runs; the descriptor's `rawFd?` becomes `none` regardless of the helper
+result. A path that is not mounted succeeds idempotently, and an unavailable helper falls back to
+a direct detaching `umount2`. -/
+def unmount (mountpoint : String) (fd : Option OwnedFd := none) :
+    IO (Except Error Unit) := do
+  let rawFd ← match fd with
+    | none => pure (-1 : Int32)
+    | some owned => do
+      match ← owned.takeRaw with
+      | none => pure (-1 : Int32)
+      | some raw => pure raw.toInt32
+  let ptr ← unmountRaw rawFd mountpoint
+  if ptr == 0 then
+    pure (.error (.system 12 "unmount: allocating the shim result failed"))
+  else
+    let r ← takeResult ptr
+    if r.kind == 0 then
+      pure (.ok ())
+    else
+      pure (.error (resultError r))
+
+/-- A separate stop descriptor: a nonblocking, close-on-exec eventfd that is never an alias of the
+fuse descriptor. `signal` makes it readable; `read` drains its counter in one nonblocking read. -/
+structure StopDescriptor where
+  fd : OwnedFd
+
+namespace StopDescriptor
+
+/-- Create the stop eventfd. Returns the Linux errno on failure. -/
+def create : IO (Except Int32 StopDescriptor) := do
+  let raw ← stopCreateRaw
+  if raw >= 0 then
+    let fd ← OwnedFd.ofRaw raw.toUInt32
+    pure (.ok ⟨fd⟩)
+  else
+    pure (.error (-raw))
+
+/-- The live raw stop descriptor, or `none` after close. -/
+def rawFd? (s : StopDescriptor) : IO (Option UInt32) := s.fd.rawFd?
+
+/-- Signal stop by writing one to the eventfd. Returns success when the eventfd is already
+saturated, since stop is a level rather than a count. A closed descriptor reports `EBADF`. -/
+def signal (s : StopDescriptor) : IO (Except Int32 Unit) := do
+  match ← s.fd.rawFd? with
+  | none => pure (.error 9)
+  | some raw =>
+    let rc ← stopSignalRaw raw.toInt32
+    if rc == 0 then pure (.ok ()) else pure (.error (-rc))
+
+/-- Nonblocking read of the stop eventfd counter: the counter value when signaled, a typed errno
+(`EAGAIN` when no signal is pending) otherwise. -/
+def read (s : StopDescriptor) : IO (Except Int32 UInt64) := do
+  match ← s.fd.rawFd? with
+  | none => pure (.error 9)
+  | some raw =>
+    let rc ← stopReadRaw raw.toInt32
+    if rc >= 0 then pure (.ok rc.toUInt64) else pure (.error ((-rc).toInt32))
+
+/-- Close the stop descriptor once. -/
+def close (s : StopDescriptor) : IO (Except Int32 Unit) := s.fd.close
+
+/-- Install async-signal-safe SIGINT/SIGTERM handlers that write to this stop descriptor. -/
+def installSignalHandlers (s : StopDescriptor) : IO (Except Int32 Unit) := do
+  match ← s.fd.rawFd? with
+  | none => pure (.error 9)
+  | some raw =>
+    let rc ← stopInstallSignalsRaw raw.toInt32
+    if rc == 0 then pure (.ok ()) else pure (.error (-rc))
+
+end StopDescriptor
+
+/-- Restore the signal dispositions saved by the first `installSignalHandlers` call. Idempotent
+when no handlers are installed. -/
+def uninstallStopSignalHandlers : IO (Except Int32 Unit) := do
+  let rc ← stopUninstallSignalsRaw
+  if rc == 0 then pure (.ok ()) else pure (.error (-rc))
+
+end LeanInFuseDevice.Shim
