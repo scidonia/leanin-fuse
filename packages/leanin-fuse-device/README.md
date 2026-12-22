@@ -1,31 +1,38 @@
 # leanin-fuse-device
 
 The native Linux FUSE mount and device shim for the `leanin-fuse` package. It provides a read-only
-`/dev/fuse` mount/unmount shim and a request pump that runs on LeanIn's carrier loop over the
-generic `IoSource` API, serving the pure `Fuse` library's `Fuse.Session` protocol state machine and
-the in-memory `Fuse.Mem` provider. There are no dedicated reader or writer threads: the C shim
-creates no threads and never enters Lean from a foreign thread, and every concurrency step of the
-pump is a LeanIn task on the carrier loop.
+`/dev/fuse` mount/unmount shim, a request pump that runs on LeanIn's carrier loop over the generic
+`IoSource` API serving the pure `Fuse` library's `Fuse.Session` protocol state machine and the
+in-memory `Fuse.Mem` provider, and the kernel passthrough backing path: header-derived
+`FUSE_DEV_IOC_BACKING_OPEN`/`CLOSE` wrappers over the raw-fd ioctl hook, a per-node
+reference-counted backing-id adapter, and a mixed backing/virtual request handler over `Fuse.Mem`.
+There are no dedicated reader or writer threads: the C shim creates no threads and never enters
+Lean from a foreign thread, and every concurrency step of the pump is a LeanIn task on the carrier
+loop.
 
 The package requires the repository root `fuse` library by relative path and pins LeanIn to tag
 `v0.31.0` (commit `3eac1a15a77ece901ddb66cbfc07e9f195114cba`, which contains the `IoSource`
 primitive). The C shim is built by Lake as the `extern_lib fuse_device_shim` from
-`c/fuse_device_shim.c` against the active `<linux/fuse.h>`, so its ioctl numbers and ABI sizes come
-from the header rather than hardcoded constants.
+`c/fuse_device_shim.c` against the active `<linux/fuse.h>`, so its ioctl numbers, passthrough
+flags, and ABI sizes — including `struct fuse_backing_map` and the `uint32_t` backing-close
+argument — come from the header rather than hardcoded constants.
 
 ## Layout
 
 | path | role |
 | --- | --- |
 | `LeanInFuseDevice.lean` | root module, importing every submodule below |
-| `LeanInFuseDevice/Shim.lean` | lean bindings for the native mount, stop descriptor, owned descriptor, and header-derived ABI facts |
+| `LeanInFuseDevice/Shim.lean` | lean bindings for the native mount, stop descriptor, owned descriptor, header-derived ABI facts, and native passthrough argument buffers |
 | `LeanInFuseDevice/Source.lean` | generic pollable-descriptor boundary and its production adapter over LeanIn `IoSource` |
+| `LeanInFuseDevice/Backing.lean` | raw-fd `FUSE_DEV_IOC_BACKING_OPEN`/`CLOSE` wrappers, injected `Platform`, passthrough session configuration, and the per-node backing-id `Adapter` |
 | `LeanInFuseDevice/FakeSource.lean` | `ScriptedSource`, the deterministic in-memory `Source` for unmounted checks |
 | `LeanInFuseDevice/Pump.lean` | the FUSE session pump over separate fuse and stop sources |
+| `LeanInFuseDevice/Passthrough.lean` | mixed backing/virtual request handler over `Fuse.Mem` and the backing adapter, with `FOPEN_PASSTHROUGH` open replies and statistics |
 | `LeanInFuseDevice/Device.lean` | mounted and raw-descriptor session entry points |
-| `c/fuse_device_shim.c` | native mount/unmount, stop eventfd, descriptor, and ioctl shim |
+| `c/fuse_device_shim.c` | native mount/unmount, stop eventfd, descriptor and ioctl shim, header-derived passthrough ABI, `fuse_backing_map`/`uint32_t` argument buffers, and read-only path open |
 | `tests/ShimCheck.lean`, `tests/shim_abi.c` | focused package check (`leanin-fuse-device-check`) and its header fixture |
 | `../../tests/device/` | shim, pump, and mounted-smoke behavior contracts, check executables, and `run.sh` |
+| `../../tests/passthrough/` | deterministic passthrough contract check and ABI fixture, mounted mixed-tree server and runners, and the scope audit script |
 
 ## Public API
 
@@ -45,8 +52,14 @@ All modules live under `LeanInFuseDevice`:
   the saved dispositions idempotently. `pipePair`, `socketPair`, `dupFd`, `closeFd`, `ioctlFd`,
   `fdIsCloexec`, and `fdIsNonblocking` cover the descriptor operations the checks use. `abi` and
   `Abi` report `kernelVersion`, `kernelMinorVersion`, `minReadBuffer`, `fuseDevIocMagic`, the
-  `FUSE_DEV_IOC_*` requests (`iocClone`, `iocBackingOpen`, `iocBackingClose`, `iocSyncInit`), and
-  the relevant struct sizes.
+  `FUSE_DEV_IOC_*` requests (`iocClone`, `iocBackingOpen`, `iocBackingClose`, `iocSyncInit`), the
+  relevant struct sizes, and the header-derived passthrough values (`fuseInitExt`,
+  `fopenPassthrough`, `fusePassthroughFlags2`, `fuseWritebackCache`). `backingMapNew`,
+  `backingMapFd`, `backingMapFlags`, `backingMapPadding`, and `backingMapFree`, together with
+  `backingU32New`, `backingU32Get`, and `backingU32Free`, build, read, and free native
+  `struct fuse_backing_map` and `uint32_t` argument buffers; `openReadOnly` opens a path read-only
+  with `FD_CLOEXEC` returning a raw descriptor or typed errno, and `closeFd` closes a raw
+  descriptor.
 - **`Source`** — the descriptor boundary the pump is written against: `waitReadyWithdrawable`,
   one-shot `read`, one `write`, idempotent `close`, `isClosed`, `rawFd?`, plus `Source.ioctl`.
   `Source.startWait` packages a withdrawable readiness wait as a `PendingWait` (`await`,
@@ -61,10 +74,60 @@ All modules live under `LeanInFuseDevice`:
   `Source` with an injectable `rawFd`, set/unset readiness, scripted read and write outcomes,
   LeanIn `Join`-cell rendezvous, and a `ScriptedSnapshot` of wait/read/write/close counters. It
   uses no clock, sleep, timeout, descriptor, or thread.
+- **`Backing`** — `RawIoctl` (a request and argument pointer to a nonnegative ioctl result or typed
+  errno) with `sourceIoctl`/`ownedFdIoctl`, and `Platform` (`abi`, `ioctl`, and defaulted
+  `openBacking`/`closeBacking`) injected into every operation. `rawOpen` builds a
+  `struct fuse_backing_map` with the backing descriptor and zero flags/padding, issues the
+  header-derived `FUSE_DEV_IOC_BACKING_OPEN` request through the injected transport, frees the map
+  on every path, and accepts only a positive backing id; `rawClose` passes a `uint32_t` backing id
+  to `FUSE_DEV_IOC_BACKING_CLOSE` through the same transport, refuses zero with typed `EINVAL`,
+  frees the argument on every path, and succeeds only on a zero result.
+  `passthroughSessionConfig` returns a `Fuse.Session.Config` offering `FUSE_INIT_EXT`, the
+  header-derived `FUSE_PASSTHROUGH` `flags2` bit, and `maxStackDepth = 1`, with the other fields at
+  their defaults and no writeback cache; `passthroughEnabled` checks those negotiated
+  `flags`/`flags2`/`maxStackDepth` fields and the absent `FUSE_WRITEBACK_CACHE`; `logicalIdKey`
+  encodes a signed model logical id into its unsigned platform key. `Adapter` (`new`, `abi`,
+  `setNegotiated`, `isNegotiated`, `setProtocol`, `snapshot`, `register`, `release`, `closeAll`)
+  keys one reference-counted kernel backing id per FUSE node: the first open of a node opens the
+  backing file once through `Platform.openBacking`, registers it through
+  `FUSE_DEV_IOC_BACKING_OPEN`, closes the userspace descriptor on success and every error path,
+  rolls back the kernel id when that close fails, and maps the handle; later opens of the same node
+  reuse the same kernel id without another open or ioctl; the last release removes the mapping and
+  entry before issuing `FUSE_DEV_IOC_BACKING_CLOSE` and never retries a stale id after a failure;
+  a duplicate handle or conflicting logical id for a live node is refused; an unknown release is a
+  no-op; and `closeAll` clears all entries and handles, closes each remaining id once, aggregates
+  failures as `CloseFailure`, and succeeds idempotently on a second call. `Error` carries the typed
+  constructors (`notNegotiated`, `duplicateHandle`, `nodeConflict`, `openBackingFailed`,
+  `registerFailed`, `closeBackingFailed`, `closeFailed`, `closeAllFailed`) with `toErrno` and
+  `describe`; `Entry`, `HandleBinding`, `Snapshot`, and the optional error callback expose live
+  state and counters.
+- **`Passthrough`** — `handler`/`handlerWithStats` return a `Pump.Handler` over a shared
+  `Fuse.Mem.State` and a `Backing.Adapter`, with a `StatsCell` exposed through `snapshot`. Every
+  request runs `Fuse.Mem.handleRequest` under the Mem state mutex. A successful `OPEN` whose newly
+  allocated Mem handle carries a `passthrough` payload registers that handle with the adapter
+  (which refuses before any file open or ioctl unless passthrough was negotiated) and rewrites the
+  reply to `openFlags = FOPEN_PASSTHROUGH` with the kernel backing id as `backingId`; a
+  registration failure removes the allocated Mem handle (the monotonic handle counter is not rolled
+  back), records the failure, and replies with the mapped errno while leaving no adapter entry or
+  descriptor behind. Virtual and denied opens keep the Mem reply unchanged, and virtual opens reply
+  `openFlags = 0` and `backingId = 0`. `RELEASE` removes the Mem handle and then releases the
+  adapter mapping, closing the kernel backing id when the node's last handle releases, and replies
+  with a mapped error when that close fails while leaving the mapping and entry removed. Metadata,
+  directory, and virtual read requests pass through unchanged; a backing `READ` keeps the Mem
+  `ENOSYS` refusal and is counted rather than served in userspace. `errnoToFuse` maps `1` to
+  `.perm`, `2` to `.noent`, `21` to `.isdir`, `22` to `.inval`, `95` to `.notsupp`, and every other
+  errno to `.io`; `protocolPassthroughEnabled` applies the negotiated-passthrough predicate to a
+  `Pump.ProtocolVersion`; `Stats` counts backing and virtual opens and reads, metadata requests,
+  releases, denied opens, registration and release failures, and the most recent error.
 - **`Pump`** — `Config` (`maxInFlight` and `maxQueuedReplies`, both default `16` and required
-  positive), `new`, `runAsync`, `run`, `snapshot`, `Error`, `Snapshot`, `Handler` (`handle` and
-  `forget`), `InterruptContext` (`interrupted`, `signal`), `Hooks` (`onShutdown` once after drain
-  and source close; `onNegotiated` on the negotiated `ProtocolVersion`), `readBufferSizeFor`, and
+  positive, plus `sessionConfig : Fuse.Session.Config := {}` handed to `Fuse.Session.init`), `new`,
+  `runAsync`, `run`, `snapshot`, `Error`, `Snapshot`, `Handler` (`handle` and `forget`),
+  `InterruptContext` (`interrupted`, `signal`), `Hooks` (`onShutdown` once after drain and source
+  close; `onNegotiated` on the negotiated `ProtocolVersion`; `onFuseSource` once after
+  configuration validation and before the pump loop starts, receiving the live fuse `Source`;
+  `onBeforeClose` once after drain and reply flush and before either source closes),
+  `ProtocolVersion` (`major`, `minor`, plus the negotiated `flags`, `flags2`, and `maxStackDepth`
+  from the `INIT` reply, also exposed as `Snapshot.negotiatedProtocol`), `readBufferSizeFor`, and
   `memHandler`/`newMemHandler` over `Fuse.Mem`. An invalid configuration is refused with
   `Error.invalidConfig` before any source operation. Each cycle races separate fuse and stop
   readiness waits, withdraws the losing wait, and issues one read for exactly one complete FUSE
@@ -75,21 +138,50 @@ All modules live under `LeanInFuseDevice`:
   aborts with `Error.shortWrite` and no retry or remainder. A matched `INTERRUPT` marks the target
   context with no extra reply, while an absent or settled target is answered `EAGAIN` by the
   session. Stop, EOF, `DESTROY`, read/protocol error, or write failure drains pending work, flushes
-  the complete reply queue, closes both sources once, and runs the shutdown hook once.
+  the complete reply queue, runs `onBeforeClose`, closes both sources once, and runs the shutdown
+  hook once; a hook failure is recorded as `Error.cleanupFailed` when no earlier failure exists.
 - **`Device`** — `LiveDevice` (`fuse`, `stop`, `rawFd?`, `ioctl`), `runSources`,
   `runDescriptors`, and `runMounted`. Each validates the configuration before touching a
   descriptor and drives the pump on a carrier loop that owns its sources. `runMounted` registers
   the mount's fuse descriptor and the separate stop descriptor on the driving carrier loop; after
-  the pump drains and closes both sources, it closes the stop descriptor and unmounts through
-  `Shim.unmount` once, then runs any additional `Hooks.onShutdown`.
+  the pump drains, flushes replies, and runs `Hooks.onBeforeClose` while the fuse source is still
+  live, it closes both sources, then closes the stop descriptor and unmounts through
+  `Shim.unmount` once in the shutdown step, then runs any additional `Hooks.onShutdown`.
 
 ## Scope
 
-The package currently serves a read-only `Fuse.Mem` filesystem through the mounted smoke and the
-unmounted checks. Kernel passthrough data paths and the persistent cache backend are not part of
-this package: the shim exposes the raw-fd `ioctl` hook and header-derived `FUSE_DEV_IOC_*`
-requests as the hooks later passthrough work builds on, and `Fuse.Mem` answers passthrough reads
-with `ENOSYS`.
+The package serves a read-only `Fuse.Mem` filesystem through the mounted smoke and unmounted checks
+and provides the kernel passthrough backing path:
+
+- **Backing registration.** `LeanInFuseDevice.Backing` wraps the header-derived
+  `FUSE_DEV_IOC_BACKING_OPEN` and `FUSE_DEV_IOC_BACKING_CLOSE` requests over the raw-fd
+  `Source.ioctl` hook (`OwnedFd.ioctl` fallback), builds and frees native `struct fuse_backing_map`
+  and `uint32_t` argument buffers through the C shim, keys one reference-counted kernel backing id
+  per FUSE node, and cleans up ids on release and unmount. `Backing.passthroughSessionConfig`
+  offers `FUSE_INIT_EXT`, the `FUSE_PASSTHROUGH` `flags2` bit, and `maxStackDepth = 1` without
+  `FUSE_WRITEBACK_CACHE`, and the adapter refuses registration unless the negotiated `INIT` fields
+  enable passthrough.
+- **Mixed tree.** `LeanInFuseDevice.Passthrough` wraps `Fuse.Mem.handleRequest`: allowed backing
+  `OPEN` replies carry `FOPEN_PASSTHROUGH` and the kernel backing id, while virtual files and
+  metadata continue to dispatch through `Fuse.Mem` and a backing `READ` remains `ENOSYS` in
+  userspace (never served by the handler).
+- **Mounted server and runners.** `tests/passthrough/MountedPassthrough.lean` and its runner serve
+  a read-only mixed tree (`backing.txt` bound to a host file, `virtual.txt` from `Fuse.Mem`,
+  directory `sub`) and report `READY` with the mount tool, its version, the negotiated protocol,
+  `flags2`, `maxStackDepth`, `passthrough=negotiated`, and mountpoint; the runner checks exact
+  backing and virtual bytes, `readsBacking = 0`, virtual reads, metadata requests, releases,
+  closed registrations, and a clean unmount. `tests/passthrough/` also holds the deterministic
+  contract check, its independent header fixture, and the scope audit script.
+- **Host blocker semantics.** `FUSE_DEV_IOC_BACKING_OPEN` and `FUSE_DEV_IOC_BACKING_CLOSE`
+  require `CAP_SYS_ADMIN` in the initial user namespace. An unprivileged host or user namespace
+  therefore reports the exact `BLOCKED phase=backing-open errno=1 detail=...` line and exits
+  nonzero without faking mounted success, while the deterministic checks stay green. A privileged
+  environment holding initial-namespace `CAP_SYS_ADMIN` mounts and serves the mixed tree with
+  backing reads handled in the kernel (`readsBacking = 0`) and virtual files and metadata
+  dispatched through `Fuse.Mem`. Mounted passthrough verification uses a privileged container, but
+  no repository script invokes or depends on a container runtime.
+
+The persistent cache backend is not part of this package.
 
 ## Build and checks
 
@@ -101,7 +193,10 @@ nix develop "path:$PWD" -c bash -c 'cd packages/leanin-fuse-device && lake build
 
 `lake build` in the package builds the `LeanInFuseDevice` library, the `fuse_device_shim` archive,
 and the default check executable `leanin-fuse-device-check` (from `tests/ShimCheck.lean`). The
-contract and mounted-smoke executables are separate targets over `tests/device/`.
+contract and mounted-smoke executables are separate targets over `tests/device/`. The passthrough
+check and mounted-server executables are non-default targets: `leanin-fuse-passthrough-contract-check`
+(from `tests/passthrough/PassthroughContractCheck.lean`) and `leanin-fuse-mounted-passthrough`
+(from `tests/passthrough/MountedPassthrough.lean`).
 
 The device runner builds the package and runs the deterministic checks and the mounted smoke:
 
@@ -110,13 +205,52 @@ nix develop "path:$PWD" -c tests/device/run.sh
 nix develop "path:$PWD" -c tests/device/run.sh --deterministic-only
 ```
 
-`run.sh` runs, in order: package build, `leanin-fuse-device-check`, the shim contract check
-(`leanin-fuse-shim-contract-check`), the pump contract check (`leanin-fuse-pump-contract-check`),
-and the mounted smoke (`leanin-fuse-mounted-smoke` driven by `tests/device/mounted-smoke.sh`).
-Each step prints `ok <step>` or `FAIL <step>`, and the runner exits nonzero if any step fails. If
-`lake` is not on `PATH`, `run.sh` re-executes itself through `nix develop "path:<root>"`.
-`--deterministic-only` runs the four unmounted steps and prints an explicit skip line for the
-mounted smoke instead of reporting a mounted pass.
+`run.sh` runs, in order: package build, `leanin-fuse-device-check` (78 cases), the shim contract
+check (`leanin-fuse-shim-contract-check`, 56 cases), the pump contract check
+(`leanin-fuse-pump-contract-check`, 208 cases), and the mounted smoke (`leanin-fuse-mounted-smoke`
+driven by `tests/device/mounted-smoke.sh`). Each step prints `ok <step>` or `FAIL <step>`, and the
+runner exits nonzero if any step fails. If `lake` is not on `PATH`, `run.sh` re-executes itself
+through `nix develop "path:<root>"`. `--deterministic-only` runs the four unmounted steps and
+prints an explicit skip line for the mounted smoke instead of reporting a mounted pass.
+
+The passthrough runner builds the package and runs the deterministic passthrough contract check
+and the mounted mixed-tree passthrough check:
+
+```sh
+nix develop "path:$PWD" -c tests/passthrough/run.sh
+nix develop "path:$PWD" -c tests/passthrough/run.sh --deterministic-only
+nix develop "path:$PWD" -c tests/passthrough/run.sh --mounted-only
+```
+
+The default runs both steps and exits nonzero if either fails, including the exact mounted
+blocker on a host that refuses backing registration. `--deterministic-only` runs the contract
+check (599 cases: PASS1 92, PASS2 217, PASS3 67, PASS4 179, PASS8 44) and prints an explicit skip
+line for the mounted check; `--mounted-only` runs only the mounted step (building the server
+target and running `mounted-passthrough.sh`). Like the device runner, `run.sh` re-executes itself
+through `nix develop "path:<root>"` when `lake` is not on `PATH`.
+
+`tests/passthrough/mounted-passthrough.sh` starts `leanin-fuse-mounted-passthrough` over a
+temporary mountpoint and host backing file, waits for the machine-readable `READY` report line,
+checks the client-visible tree (`ls`, metadata, exact-byte `cat` of the virtual and backing files,
+read-only write refusal), stops the server, asserts the `STATS` and `DONE` lines, and verifies the
+mountpoint is no longer listed in `/proc/self/mountinfo`; its cleanup trap unmounts on every exit
+path. When the caller is not root or lacks `CAP_SYS_ADMIN`, it re-executes the run inside
+`unshare -Urm`. A host that refuses `FUSE_DEV_IOC_BACKING_OPEN` with `EPERM` reports the exact
+`BLOCKED phase=backing-open errno=1 detail=...` line from the report and exits nonzero without
+claiming mounted success; a privileged environment with initial-namespace `CAP_SYS_ADMIN` mounts,
+serves the mixed tree, and exits `0` with `READY`, `STATS`, and `DONE` reporting `readsBacking=0`
+and the clean unmount.
+
+`tests/passthrough/PassthroughScopeCheck.sh` is a deterministic host-only scope and absence audit
+run from the worktree root (`bash tests/passthrough/PassthroughScopeCheck.sh`). It verifies that
+changed paths stay inside `packages/leanin-fuse-device/` and `tests/passthrough/`, that the
+out-of-scope surfaces (`Fuse/`, `tests/device/`, `packages/leanin-fuse/`, root `README.md`,
+`ROADMAP.md`, `AGENTS.md`, `flake.nix`, and `docs/` when present) keep their base bytes, that
+`PassthroughContractCheck.lean` and `passthrough_abi.c` keep their earlier bytes and
+`passthrough.contract.md` preserves its earlier prefix plus the PASS5/PASS6/PASS7 headings, that
+only `packages/leanin-fuse-device/README.md` may change among README files, and that the scanned
+files contain no forbidden thread primitives, proof holes, container dependencies, or process
+vocabulary.
 
 The behavior contracts live with their checks:
 
@@ -134,6 +268,18 @@ The behavior contracts live with their checks:
   protocol version, mountpoint, clean-unmount status), `ls` and exact-byte `cat` over the
   `Fuse.Mem` tree (`hello.txt`, `answer.txt`, `sub/nested.txt`), twelve concurrent readers,
   read-only write refusal, SIGTERM stop and clean unmount, and the runner integration.
+- `../../tests/passthrough/passthrough.contract.md` — scenarios PASS1–PASS8 over the passthrough
+  surfaces: header-derived passthrough constants and raw-fd ioctl wrappers against an independent
+  `<linux/fuse.h>` fixture (`tests/passthrough/passthrough_abi.c`), passthrough session
+  configuration and `INIT` negotiation propagation, backing-id open/reuse/release/reopen lifecycle,
+  adapter errors/rollback/`closeAll`/negotiation gating, mixed handler replies over `Fuse.Mem`
+  (backing `FOPEN_PASSTHROUGH` with kernel id, virtual plain open, metadata and virtual read
+  pass-through, backing read `ENOSYS`, rollback, release failure, statistics), the mounted
+  mixed-tree passthrough run with exact bytes and `readsBacking = 0`, the exact unprivileged-host
+  `BLOCKED phase=backing-open errno=1` path with deterministic checks green, and the scope audit.
+  `tests/passthrough/PassthroughContractCheck.lean` is the deterministic executable for PASS1–PASS4,
+  PASS3, and PASS8 (599 cases) with no mount, clock, sleep, timeout, or network dependence; the
+  mounted server and runners live beside it.
 
 The mounted smoke needs `/dev/fuse` and `fusermount3`. `mounted-smoke.sh` re-executes the mount,
 clients, and server inside `unshare -Urm` when the caller is not root or lacks `CAP_SYS_ADMIN`;
@@ -144,3 +290,11 @@ machine-readable `READY` line and, after SIGTERM, a `DONE` line with `status=ok`
 Linux 6.18 `<linux/fuse.h>` carries kernel protocol `7.45`). The shell script unmounts through
 `fusermount3` on every exit path and checks that the mountpoint is no longer listed in
 `/proc/self/mountinfo`.
+
+The mounted passthrough check needs `/dev/fuse`, `fusermount3`, and initial-namespace
+`CAP_SYS_ADMIN` for `FUSE_DEV_IOC_BACKING_OPEN`/`CLOSE`. On an unprivileged host the runner wraps
+itself in `unshare -Urm` and then reports the exact `BLOCKED phase=backing-open errno=1 detail=...`
+line and exits nonzero rather than claiming a mounted pass; the deterministic contract check runs
+without a mount. On a privileged environment the server reports one `READY` line before serving,
+then `STATS` and `DONE` lines with `status=ok`, `cleanUnmount=ok`, and `readsBacking=0`, and the
+runner exits `0` after confirming the mountpoint is no longer listed.
