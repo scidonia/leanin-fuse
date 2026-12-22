@@ -1,5 +1,6 @@
 import LeanInFuse.Device
 import LeanInFuse.FakeDevice
+import LeanInFuse.Adapter
 
 /-!
 # `LeanInFuse`
