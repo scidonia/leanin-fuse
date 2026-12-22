@@ -1,9 +1,10 @@
 # A FUSE driver for Lean — protocol core, model, and LeanIn adapter
 
-Status: exploration and scaffold. `Fuse.lean` is the library root; no protocol module, proof,
-adapter package, or check has landed. This note records what the Linux FUSE kernel interface
-requires, the pure model and its verification, the LeanIn adapter shape that needs no generic fd
-support in LeanIn, and a proposed order of work.
+Status: exploration and partial implementation. `Fuse.Wire` wire codecs and the C kernel-ABI
+fixture have landed; the session model, in-memory reference filesystem, adapter package, and
+mounted checks remain. This note records what the Linux FUSE kernel interface requires, the pure
+model and its verification, the LeanIn adapter shape that needs no generic fd support in LeanIn,
+and a proposed order of work.
 
 References measured against:
 
@@ -208,9 +209,10 @@ None of this is required for the first mounted driver.
 
 ## 5. Proposed order of work
 
-1. **Scaffold.** Package, flake, docs, empty `Fuse` root. (Current state.)
+1. **Scaffold.** Package, flake, docs, empty `Fuse` root. (Landed.)
 1. **Wire codecs.** `Fuse.Wire` plus the independent C layout fixture for the read-only struct
-   subset; checked decode/encode checks and malformed-input checks.
+   subset; checked decode/encode checks and malformed-input checks. (Landed; typed operations and
+   session dispatch remain in the following steps.)
 1. **Session core.** `Fuse.Session` with `INIT` negotiation, request/reply correlation,
    `FORGET`, unknown-opcode `ENOSYS`, `INTERRUPT`, and `DESTROY`, driven by a fake kernel
    harness.

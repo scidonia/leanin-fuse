@@ -1,0 +1,309 @@
+/*
+ * Kernel ABI fixture for Fuse.Wire.
+ *
+ * Compiled against the active <linux/fuse.h> in the dev shell. It prints struct sizes, field
+ * offsets, and bytes of sample structures filled with fixed values. The Lean check decodes those
+ * bytes into Fuse.Wire records and compares them with the same sample values, then re-encodes
+ * the records and compares the bytes. This is the independent oracle for layout and endianness;
+ * Lean's own encoder/decoder round trip is not the layout authority.
+ */
+
+#include <inttypes.h>
+#include <stddef.h>
+#include <stdio.h>
+#include <string.h>
+#include <linux/fuse.h>
+
+static void print_hex(const char *name, const void *p, size_t n) {
+    const unsigned char *bytes = p;
+    printf("hex.%s=", name);
+    for (size_t i = 0; i < n; i++)
+        printf("%02x", bytes[i]);
+    printf("\n");
+}
+
+#define S(t) printf("size." #t "=%zu\n", sizeof(struct t))
+#define O(t, f) printf("offset." #t "." #f "=%zu\n", offsetof(struct t, f))
+
+int main(void) {
+    S(fuse_in_header);
+    O(fuse_in_header, len);
+    O(fuse_in_header, opcode);
+    O(fuse_in_header, unique);
+    O(fuse_in_header, nodeid);
+    O(fuse_in_header, uid);
+    O(fuse_in_header, gid);
+    O(fuse_in_header, pid);
+    O(fuse_in_header, total_extlen);
+    O(fuse_in_header, padding);
+
+    S(fuse_out_header);
+    O(fuse_out_header, len);
+    O(fuse_out_header, error);
+    O(fuse_out_header, unique);
+
+    S(fuse_attr);
+    O(fuse_attr, ino);
+    O(fuse_attr, size);
+    O(fuse_attr, blocks);
+    O(fuse_attr, atime);
+    O(fuse_attr, mtime);
+    O(fuse_attr, ctime);
+    O(fuse_attr, atimensec);
+    O(fuse_attr, mtimensec);
+    O(fuse_attr, ctimensec);
+    O(fuse_attr, mode);
+    O(fuse_attr, nlink);
+    O(fuse_attr, uid);
+    O(fuse_attr, gid);
+    O(fuse_attr, rdev);
+    O(fuse_attr, blksize);
+    O(fuse_attr, flags);
+
+    S(fuse_entry_out);
+    O(fuse_entry_out, nodeid);
+    O(fuse_entry_out, generation);
+    O(fuse_entry_out, entry_valid);
+    O(fuse_entry_out, attr_valid);
+    O(fuse_entry_out, entry_valid_nsec);
+    O(fuse_entry_out, attr_valid_nsec);
+    O(fuse_entry_out, attr);
+
+    S(fuse_attr_out);
+    O(fuse_attr_out, attr_valid);
+    O(fuse_attr_out, attr_valid_nsec);
+    O(fuse_attr_out, dummy);
+    O(fuse_attr_out, attr);
+
+    S(fuse_open_in);
+    O(fuse_open_in, flags);
+    O(fuse_open_in, open_flags);
+    S(fuse_open_out);
+    O(fuse_open_out, fh);
+    O(fuse_open_out, open_flags);
+    O(fuse_open_out, backing_id);
+
+    S(fuse_read_in);
+    O(fuse_read_in, fh);
+    O(fuse_read_in, offset);
+    O(fuse_read_in, size);
+    O(fuse_read_in, read_flags);
+    O(fuse_read_in, lock_owner);
+    O(fuse_read_in, flags);
+    O(fuse_read_in, padding);
+
+    S(fuse_release_in);
+    O(fuse_release_in, fh);
+    O(fuse_release_in, flags);
+    O(fuse_release_in, release_flags);
+    O(fuse_release_in, lock_owner);
+
+    S(fuse_forget_in);
+    O(fuse_forget_in, nlookup);
+    S(fuse_forget_one);
+    O(fuse_forget_one, nodeid);
+    O(fuse_forget_one, nlookup);
+    S(fuse_batch_forget_in);
+    O(fuse_batch_forget_in, count);
+    O(fuse_batch_forget_in, dummy);
+    S(fuse_interrupt_in);
+    O(fuse_interrupt_in, unique);
+    S(fuse_getattr_in);
+    O(fuse_getattr_in, getattr_flags);
+    O(fuse_getattr_in, dummy);
+    O(fuse_getattr_in, fh);
+
+    S(fuse_init_in);
+    O(fuse_init_in, major);
+    O(fuse_init_in, minor);
+    O(fuse_init_in, max_readahead);
+    O(fuse_init_in, flags);
+    O(fuse_init_in, flags2);
+    S(fuse_init_out);
+    O(fuse_init_out, major);
+    O(fuse_init_out, minor);
+    O(fuse_init_out, max_readahead);
+    O(fuse_init_out, flags);
+    O(fuse_init_out, max_background);
+    O(fuse_init_out, congestion_threshold);
+    O(fuse_init_out, max_write);
+    O(fuse_init_out, time_gran);
+    O(fuse_init_out, max_pages);
+    O(fuse_init_out, map_alignment);
+    O(fuse_init_out, flags2);
+    O(fuse_init_out, max_stack_depth);
+    O(fuse_init_out, request_timeout);
+
+    S(fuse_kstatfs);
+    O(fuse_kstatfs, blocks);
+    O(fuse_kstatfs, bfree);
+    O(fuse_kstatfs, bavail);
+    O(fuse_kstatfs, files);
+    O(fuse_kstatfs, ffree);
+    O(fuse_kstatfs, bsize);
+    O(fuse_kstatfs, namelen);
+    O(fuse_kstatfs, frsize);
+    O(fuse_kstatfs, padding);
+    S(fuse_statfs_out);
+    S(fuse_dirent);
+    O(fuse_dirent, ino);
+    O(fuse_dirent, off);
+    O(fuse_dirent, namelen);
+    O(fuse_dirent, type);
+    O(fuse_dirent, name);
+
+    struct fuse_in_header in_header = {
+        .len = 0x11223344u,
+        .opcode = 1u,
+        .unique = UINT64_C(0x0102030405060708),
+        .nodeid = UINT64_C(0x1112131415161718),
+        .uid = 0x21222324u,
+        .gid = 0x31323334u,
+        .pid = 0x41424344u,
+        .total_extlen = 0x5152u,
+        .padding = 0x6162u,
+    };
+    print_hex("fuse_in_header", &in_header, sizeof(in_header));
+
+    struct fuse_out_header out_header = {
+        .len = 0x11223344u,
+        .error = -2,
+        .unique = UINT64_C(0x0102030405060708),
+    };
+    print_hex("fuse_out_header", &out_header, sizeof(out_header));
+
+    struct fuse_attr attr = {
+        .ino = UINT64_C(0x0102030405060708),
+        .size = UINT64_C(0x1112131415161718),
+        .blocks = UINT64_C(0x2122232425262728),
+        .atime = UINT64_C(0x3132333435363738),
+        .mtime = UINT64_C(0x4142434445464748),
+        .ctime = UINT64_C(0x5152535455565758),
+        .atimensec = 0x61626364u,
+        .mtimensec = 0x71727374u,
+        .ctimensec = 0x81828384u,
+        .mode = 0x91929394u,
+        .nlink = 0xa1a2a3a4u,
+        .uid = 0xb1b2b3b4u,
+        .gid = 0xc1c2c3c4u,
+        .rdev = 0xd1d2d3d4u,
+        .blksize = 0xe1e2e3e4u,
+        .flags = 0xf1f2f3f4u,
+    };
+    print_hex("fuse_attr", &attr, sizeof(attr));
+
+    struct fuse_entry_out entry_out = {
+        .nodeid = UINT64_C(0x0102030405060708),
+        .generation = UINT64_C(0x1112131415161718),
+        .entry_valid = UINT64_C(0x2122232425262728),
+        .attr_valid = UINT64_C(0x3132333435363738),
+        .entry_valid_nsec = 0x41424344u,
+        .attr_valid_nsec = 0x51525354u,
+        .attr = attr,
+    };
+    print_hex("fuse_entry_out", &entry_out, sizeof(entry_out));
+
+    struct fuse_attr_out attr_out = {
+        .attr_valid = UINT64_C(0x2122232425262728),
+        .attr_valid_nsec = 0x41424344u,
+        .dummy = 0x51525354u,
+        .attr = attr,
+    };
+    print_hex("fuse_attr_out", &attr_out, sizeof(attr_out));
+
+    struct fuse_open_in open_in = { .flags = 0x11223344u, .open_flags = 0x55667788u };
+    print_hex("fuse_open_in", &open_in, sizeof(open_in));
+    struct fuse_open_out open_out = {
+        .fh = UINT64_C(0x0102030405060708),
+        .open_flags = 0x11223344u,
+        .backing_id = -2,
+    };
+    print_hex("fuse_open_out", &open_out, sizeof(open_out));
+
+    struct fuse_read_in read_in = {
+        .fh = UINT64_C(0x0102030405060708),
+        .offset = UINT64_C(0x1112131415161718),
+        .size = 0x21222324u,
+        .read_flags = 0x31323334u,
+        .lock_owner = UINT64_C(0x4142434445464748),
+        .flags = 0x51525354u,
+        .padding = 0x61626364u,
+    };
+    print_hex("fuse_read_in", &read_in, sizeof(read_in));
+
+    struct fuse_release_in release_in = {
+        .fh = UINT64_C(0x0102030405060708),
+        .flags = 0x11223344u,
+        .release_flags = 0x55667788u,
+        .lock_owner = UINT64_C(0x2122232425262728),
+    };
+    print_hex("fuse_release_in", &release_in, sizeof(release_in));
+
+    struct fuse_forget_in forget_in = { .nlookup = UINT64_C(0x0102030405060708) };
+    print_hex("fuse_forget_in", &forget_in, sizeof(forget_in));
+    struct fuse_forget_one forget_one = {
+        .nodeid = UINT64_C(0x0102030405060708),
+        .nlookup = UINT64_C(0x1112131415161718),
+    };
+    print_hex("fuse_forget_one", &forget_one, sizeof(forget_one));
+    struct fuse_batch_forget_in batch_forget_in = { .count = 0x11223344u, .dummy = 0x55667788u };
+    print_hex("fuse_batch_forget_in", &batch_forget_in, sizeof(batch_forget_in));
+    struct fuse_interrupt_in interrupt_in = { .unique = UINT64_C(0x0102030405060708) };
+    print_hex("fuse_interrupt_in", &interrupt_in, sizeof(interrupt_in));
+    struct fuse_getattr_in getattr_in = {
+        .getattr_flags = 0x11223344u,
+        .dummy = 0x55667788u,
+        .fh = UINT64_C(0x0102030405060708),
+    };
+    print_hex("fuse_getattr_in", &getattr_in, sizeof(getattr_in));
+
+    struct fuse_init_in init_in = {0};
+    init_in.major = 7;
+    init_in.minor = 45;
+    init_in.max_readahead = 0x11223344u;
+    init_in.flags = 0x55667788u;
+    init_in.flags2 = 0x99aabbccu;
+    print_hex("fuse_init_in", &init_in, sizeof(init_in));
+
+    struct fuse_init_out init_out = {0};
+    init_out.major = 7;
+    init_out.minor = 45;
+    init_out.max_readahead = 0x11223344u;
+    init_out.flags = 0x55667788u;
+    init_out.max_background = 0x1122u;
+    init_out.congestion_threshold = 0x3344u;
+    init_out.max_write = 0x5566778au;
+    init_out.time_gran = 0x99aabbccu;
+    init_out.max_pages = 0x1123u;
+    init_out.map_alignment = 0x3345u;
+    init_out.flags2 = 0x55667789u;
+    init_out.max_stack_depth = 0x99aabbcdu;
+    init_out.request_timeout = 0x1124u;
+    print_hex("fuse_init_out", &init_out, sizeof(init_out));
+
+    struct fuse_kstatfs kstatfs = {
+        .blocks = UINT64_C(0x0102030405060708),
+        .bfree = UINT64_C(0x1112131415161718),
+        .bavail = UINT64_C(0x2122232425262728),
+        .files = UINT64_C(0x3132333435363738),
+        .ffree = UINT64_C(0x4142434445464748),
+        .bsize = 0x11223344u,
+        .namelen = 0x55667788u,
+        .frsize = 0x99aabbccu,
+        .padding = 0xddeeff00u,
+    };
+    print_hex("fuse_kstatfs", &kstatfs, sizeof(kstatfs));
+    struct fuse_statfs_out statfs_out = { .st = kstatfs };
+    print_hex("fuse_statfs_out", &statfs_out, sizeof(statfs_out));
+
+    unsigned char dirent[32] = {0};
+    struct fuse_dirent *fd = (struct fuse_dirent *)dirent;
+    fd->ino = UINT64_C(0x0102030405060708);
+    fd->off = UINT64_C(0x1112131415161718);
+    fd->namelen = 3;
+    fd->type = 0x21222324u;
+    memcpy(fd->name, "abc", 3);
+    print_hex("fuse_dirent", dirent, sizeof(dirent));
+
+    return 0;
+}

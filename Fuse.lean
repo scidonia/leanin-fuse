@@ -1,3 +1,5 @@
+import Fuse.Wire
+
 /-!
 # `Fuse`
 
@@ -8,6 +10,6 @@ machine, and an in-memory reference filesystem model. It imports no `LeanIn`, no
 performs no `IO`; it reads no clock and opens no `/dev/fuse` descriptor. The LeanIn adapter and the
 native device shim are planned as a separate package under `packages/`.
 
-This module imports nothing yet. The wire codecs, session model, and reference filesystem arrive
-in the order `ROADMAP.md` records.
+This module imports the wire codecs. The session model and reference filesystem arrive in the
+order `ROADMAP.md` records.
 -/

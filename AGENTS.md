@@ -21,17 +21,18 @@ which of the two ran.
   Everything under `tests/` and `packages/` stays out of the default target.
 - `lake build` is compilation evidence only: it proves no kernel exchange, request handling, or
   mount behavior, and opens no device.
-- Status: the repository is a scaffold. Only the library root exists; no protocol module, model,
-  adapter package, or check has landed.
+- Status: `Fuse.Wire` wire codecs and `fuse-check` have landed. The session model, in-memory
+  reference filesystem, adapter package, and mounted checks remain.
 
 ## Verification and checks
 
 - Pure wire and model properties are proved as kernel-checked theorems or checked by executable
-  checks under `tests/`; a check prints one PASS or FAIL line per case and exits nonzero on a
-  mismatch. A case that silently skips is a defect.
+  checks under `tests/`; a check prints an `ok` or `FAIL` summary per group and a `FAIL` line for
+  every failing case, and exits nonzero on any failure. A case that silently skips is a defect.
 - The FUSE kernel ABI is defined by Linux `<linux/fuse.h>`. Byte-layout conformance is
-  established against a C fixture generated from that header (`sizeof`/`offsetof` and fixed
-  request bytes), not by a Lean encoder/decoder round trip alone.
+  established against a C fixture compiled from that header: the check compares struct sizes
+  and fixed sample bytes (which pin field offsets), and the fixture also prints field offsets
+  for diagnosis. A Lean encoder/decoder round trip alone is not the layout authority.
 - No check reads or writes a real backend until a backend exists; protocol and session checks
   drive a fake kernel/transport and the in-memory reference filesystem. A real `/dev/fuse` mount
   check is added with the adapter and is not a `lake build` dependency.
@@ -46,8 +47,9 @@ which of the two ran.
   binder is a statement revision, not a proof detail.
 - Every delivered theorem carries a non-triviality witness and an axiom report
   (`#print axioms`).
-- The pure core imports no `LeanIn` and no `Std.Async`, performs no `IO`, reads no clock, and
-  opens no device. Requests and replies reach it as values; the adapter performs the effects.
+- The pure core imports no `LeanIn` and no `Std.Async` (do not add `import Std` to a pure
+  module: it transitively imports `Std.Async`), performs no `IO`, reads no clock, and opens no
+  device. Requests and replies reach it as values; the adapter performs the effects.
 
 ## Structure
 
