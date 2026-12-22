@@ -305,5 +305,16 @@ int main(void) {
     memcpy(fd->name, "abc", 3);
     print_hex("fuse_dirent", dirent, sizeof(dirent));
 
+    S(fuse_access_in);
+    O(fuse_access_in, mask);
+    O(fuse_access_in, padding);
+    struct fuse_access_in access_in = {
+        .mask = 0x11223344u,
+        .padding = 0x55667788u,
+    };
+    print_hex("fuse_access_in", &access_in, sizeof(access_in));
+    printf("const.FUSE_ACCESS=%" PRIu32 "\n", (uint32_t)FUSE_ACCESS);
+    printf("const.FUSE_PASSTHROUGH_FLAGS2=%" PRIu32 "\n", (uint32_t)(FUSE_PASSTHROUGH >> 32));
+
     return 0;
 }

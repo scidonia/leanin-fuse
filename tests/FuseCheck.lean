@@ -1,4 +1,5 @@
 import Fuse.Wire
+import Fuse.Op
 import Std
 
 /-!
@@ -180,6 +181,9 @@ def sampleInterruptIn : Fuse.InterruptIn := { unique := 0x0102030405060708 }
 def sampleGetattrIn : Fuse.GetattrIn :=
   { getattrFlags := 0x11223344, dummy := 0x55667788, fh := 0x0102030405060708 }
 
+def sampleAccessIn : Fuse.AccessIn :=
+  { mask := 0x11223344, padding := 0x55667788 }
+
 def sampleInitIn : Fuse.InitIn :=
   { major := 7, minor := 45, maxReadahead := 0x11223344, flags := 0x55667788,
     flags2 := 0x99aabbcc }
@@ -216,6 +220,46 @@ def sizeCheck (pairs : List (String × String)) (key : String) (expected : Nat) 
     match s.toNat? with
     | none => { label := s!"size {key}", passed := false, detail := s!"not a number: {s}" }
     | some actual => checkEq s!"size {key}" expected actual
+
+def natFixtureCheck (pairs : List (String × String)) (label : String) (key : String)
+    (expected : Nat) : CheckCase :=
+  match lookup? pairs key with
+  | none => { label := label, passed := false, detail := s!"missing {key} line" }
+  | some s =>
+    match s.toNat? with
+    | none => { label := label, passed := false, detail := s!"{key} is not a number: {s}" }
+    | some actual => checkEq label expected actual
+
+def constCheck (pairs : List (String × String)) (key : String) (operand : String)
+    (expected : Nat) : CheckCase :=
+  let label := s!"{key} equals {operand}"
+  match lookup? pairs key with
+  | none =>
+    { label := label, passed := false, detail := s!"fixture {key} missing; {operand} = {expected}" }
+  | some s =>
+    match s.toNat? with
+    | none =>
+      { label := label, passed := false
+        detail := s!"fixture {key} is not a number: {s}; {operand} = {expected}" }
+    | some actual =>
+      if actual == expected then
+        { label := label, passed := true, detail := "" }
+      else
+        { label := label, passed := false, detail := s!"{key} = {actual}, {operand} = {expected}" }
+
+def truncatedAtCheck (label : String) (expectedNeeded expectedAvailable : Nat)
+    (result : Except Fuse.DecodeError α) : CheckCase :=
+  match result with
+  | .error (.truncated needed available) =>
+    if needed == expectedNeeded && available == expectedAvailable then
+      { label, passed := true, detail := "" }
+    else
+      { label, passed := false
+        detail := s!"expected truncated needed={expectedNeeded} available={expectedAvailable}, " ++
+          s!"observed needed={needed} available={available}" }
+  | .error (.malformed reason) =>
+    { label, passed := false, detail := s!"expected truncated, observed malformed ({reason})" }
+  | .ok _ => { label, passed := false, detail := "expected truncated, observed ok" }
 
 def sampleGroup (pairs : List (String × String)) : CheckGroup :=
   { name := "wire samples"
@@ -283,6 +327,7 @@ def abiSizeGroup (pairs : List (String × String)) : CheckGroup :=
       ] }
 
 def malformedGroup : CheckGroup :=
+  let shortAccess := ByteArray.mk (Array.replicate 7 (0 : UInt8))
   { name := "malformed inputs"
     cases :=
       [ checkTruncated "empty in_header" (decodeInHeader (ByteArray.mk #[]) 0)
@@ -294,6 +339,27 @@ def malformedGroup : CheckGroup :=
           (decodeInitIn (ByteArray.mk (Array.replicate 15 (0 : UInt8))) 0)
       , checkTruncated "dirent name past end"
           (decodeDirent ((encodeDirent sampleDirent).extract 0 26) 0)
+      , truncatedAtCheck "access_in shorter than 8" accessInSize shortAccess.size
+          (decodeAccessIn shortAccess 0)
+      ] }
+
+def fs23Group (pairs : List (String × String)) : CheckGroup :=
+  { name := "FS23"
+    cases :=
+      [ decodeCheck pairs "hex.fuse_access_in" (decodeAccessIn · 0) sampleAccessIn
+      , encodeCheck pairs "hex.fuse_access_in" encodeAccessIn sampleAccessIn
+      , sizeCheck pairs "fuse_access_in" accessInSize
+      , natFixtureCheck pairs "offset fuse_access_in mask" "offset.fuse_access_in.mask" 0
+      , natFixtureCheck pairs "offset fuse_access_in padding" "offset.fuse_access_in.padding" 4
+      , natFixtureCheck pairs "offset fuse_open_out backing_id"
+          "offset.fuse_open_out.backing_id" 12
+      , natFixtureCheck pairs "offset fuse_init_out flags2" "offset.fuse_init_out.flags2" 32
+      , natFixtureCheck pairs "offset fuse_init_out max_stack_depth"
+          "offset.fuse_init_out.max_stack_depth" 36
+      , natFixtureCheck pairs "offset fuse_init_in flags2" "offset.fuse_init_in.flags2" 16
+      , constCheck pairs "const.FUSE_ACCESS" "opcodeAccess.toNat" opcodeAccess.toNat
+      , constCheck pairs "const.FUSE_PASSTHROUGH_FLAGS2" "passthroughFlags2.toNat"
+          passthroughFlags2.toNat
       ] }
 
 def direntGroup (pairs : List (String × String)) : CheckGroup :=
@@ -326,6 +392,7 @@ def main : IO Unit := do
               (decodeInitIn ((encodeInitIn sampleInitIn).extract 0 16) 0)
           ] }
     , malformedGroup
+    , fs23Group pairs
     ]
   let ok ← runGroups groups
   if !ok then IO.Process.exit 1

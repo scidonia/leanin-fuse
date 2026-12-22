@@ -70,6 +70,7 @@ def opcodeInit : UInt32 := 26
 def opcodeOpendir : UInt32 := 27
 def opcodeReaddir : UInt32 := 28
 def opcodeReleasedir : UInt32 := 29
+def opcodeAccess : UInt32 := 34
 def opcodeInterrupt : UInt32 := 36
 def opcodeDestroy : UInt32 := 38
 def opcodeBatchForget : UInt32 := 42
@@ -81,6 +82,7 @@ inductive RequestBody where
   | lookup (name : ByteArray)
   | getattr (getattr : GetattrIn)
   | open (open' : OpenIn)
+  | access (access : AccessIn)
   | read (read : ReadIn)
   | release (release : ReleaseIn)
   | opendir (opendir : OpenIn)
@@ -104,6 +106,7 @@ instance : Repr RequestBody where
     | .lookup name => "RequestBody.lookup " ++ reprBytes name
     | .getattr getattr => "RequestBody.getattr " ++ repr getattr
     | .open open' => "RequestBody.open " ++ repr open'
+    | .access access => "RequestBody.access " ++ repr access
     | .read read => "RequestBody.read " ++ repr read
     | .release release => "RequestBody.release " ++ repr release
     | .opendir opendir => "RequestBody.opendir " ++ repr opendir
@@ -240,6 +243,10 @@ private def decodeBody (bytes : ByteArray) (opcode : UInt32) :
     let _ ← checkBodySize bytes releaseInSize
     let releasedir ← decodeReleaseIn bytes inHeaderSize
     pure (.releasedir releasedir)
+  | 34 => do
+    let _ ← checkBodySize bytes accessInSize
+    let access ← decodeAccessIn bytes inHeaderSize
+    pure (.access access)
   | 36 => do
     let _ ← checkBodySize bytes interruptInSize
     let interrupt ← decodeInterruptIn bytes inHeaderSize
@@ -291,6 +298,7 @@ def encodeRequest (request : Request) : ByteArray :=
       (opcodeLookup, name.append (ByteArray.mk #[(0 : UInt8)]))
     | .getattr getattr => (opcodeGetattr, encodeGetattrIn getattr)
     | .open open' => (opcodeOpen, encodeOpenIn open')
+    | .access access => (opcodeAccess, encodeAccessIn access)
     | .read read => (opcodeRead, encodeReadIn read)
     | .release release => (opcodeRelease, encodeReleaseIn release)
     | .opendir opendir => (opcodeOpendir, encodeOpenIn opendir)
