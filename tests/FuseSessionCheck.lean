@@ -106,6 +106,9 @@ def sampleInitIn : InitIn :=
 def sampleGetattrIn : GetattrIn :=
   { getattrFlags := 1, dummy := 2, fh := 3 }
 
+def sampleAccessIn : AccessIn :=
+  { mask := 0x11223344, padding := 0x55667788 }
+
 def sampleOpenIn : OpenIn := { flags := 4, openFlags := 5 }
 
 def sampleReadIn : ReadIn :=
@@ -170,6 +173,8 @@ def fs1Group : CheckGroup :=
         (RequestBody.lookup name))
     , ("getattr", canonRequest 103 13 1021 1022 1023 opcodeGetattr getattrInSize 3
         (RequestBody.getattr sampleGetattrIn))
+    , ("access", canonRequest 116 26 1151 1152 1153 opcodeAccess accessInSize 16
+        (RequestBody.access sampleAccessIn))
     , ("open", canonRequest 104 14 1031 1032 1033 opcodeOpen openInSize 4
         (RequestBody.open sampleOpenIn))
     , ("read", canonRequest 105 15 1041 1042 1043 opcodeRead readInSize 5
@@ -450,6 +455,7 @@ def fs8Group : CheckGroup :=
   let ops : List (String × UInt64 × UInt64 × RequestBody) :=
     [ ("lookup", 811, 11, RequestBody.lookup "entry".toUTF8)
     , ("getattr", 812, 12, RequestBody.getattr sampleGetattrIn)
+    , ("access", 820, 20, RequestBody.access sampleAccessIn)
     , ("open", 813, 13, RequestBody.open sampleOpenIn)
     , ("read", 814, 14, RequestBody.read sampleReadIn)
     , ("release", 815, 15, RequestBody.release sampleReleaseIn)
@@ -730,11 +736,188 @@ def fs19Group : CheckGroup :=
           (Session.pendingUniques arbitraryResult.state)
       ] }
 
+-- FS20 ------------------------------------------------------------------------------------------
+
+def hasDispatch (actions : List Action) : Bool :=
+  actions.any fun a =>
+    match a with
+    | .dispatch _ => true
+    | _ => false
+
+def hasReply (actions : List Action) : Bool :=
+  actions.any fun a =>
+    match a with
+    | .reply _ _ => true
+    | _ => false
+
+def fs20Group : CheckGroup :=
+  let unique : UInt64 := 2011
+  let nodeid : UInt64 := 201
+  let st0 := initializedState {}
+  let accessBytes := encodeRequest (mkRequest unique nodeid (RequestBody.access sampleAccessIn))
+  let decodedAccessRequest := canonRequest unique nodeid 1000 1000 4321 opcodeAccess
+    accessInSize 0 (RequestBody.access sampleAccessIn)
+  let decodeCase : CheckCase :=
+    match decodeRequest accessBytes with
+    | .ok request => checkEq "ACCESS decoded request" decodedAccessRequest request
+    | .error err => failCase "ACCESS decoded request" s!"decode error {repr err}"
+  let first := Session.onMessage st0 accessBytes
+  let dupBytes := encodeRequest
+    (mkRequest unique 202 (RequestBody.access { mask := 0xdeadbeef, padding := 0x12345678 }))
+  let second := Session.onMessage first.state dupBytes
+  let replied := Session.onReply second.state unique (okReply Reply.empty)
+  let emptyReplyBytes := encodeReply unique (okReply Reply.empty)
+  let replyHeaderCase : CheckCase :=
+    match decodeOutHeader emptyReplyBytes 0 with
+    | .ok header =>
+      checkEq "ACCESS empty reply out header"
+        { len := UInt32.ofNat outHeaderSize, error := 0, unique } header
+    | .error err => failCase "ACCESS empty reply out header" s!"decode error {repr err}"
+  { name := "FS20"
+    cases :=
+      [ decodeCase
+      , checkEq "ACCESS first actions" ([Action.dispatch decodedAccessRequest] : List Action)
+          first.actions
+      , checkBool "ACCESS first no reply" (!hasReply first.actions)
+      , checkEq "ACCESS first pending" [unique] (Session.pendingUniques first.state)
+      , checkEq "ACCESS first phase" Phase.initialized (Session.phase first.state)
+      , checkEq "ACCESS duplicate actions"
+          ([Action.reply unique (.error .inval)] : List Action) second.actions
+      , checkBool "ACCESS duplicate no dispatch" (!hasDispatch second.actions)
+      , checkEq "ACCESS duplicate pending" [unique] (Session.pendingUniques second.state)
+      , checkEq "ACCESS duplicate phase" Phase.initialized (Session.phase second.state)
+      , checkEq "ACCESS onReply actions"
+          ([Action.reply unique (okReply Reply.empty)] : List Action) replied.actions
+      , checkEq "ACCESS onReply pending" ([] : List UInt64)
+          (Session.pendingUniques replied.state)
+      , checkEq "ACCESS onReply phase" Phase.initialized (Session.phase replied.state)
+      , checkEq "ACCESS empty reply length" outHeaderSize emptyReplyBytes.size
+      , replyHeaderCase
+      , checkEq "ACCESS empty reply payload empty" ([] : List UInt8)
+          (emptyReplyBytes.extract outHeaderSize emptyReplyBytes.size).toList
+      ] }
+
+-- FS21 ------------------------------------------------------------------------------------------
+
+def fs21Group : CheckGroup :=
+  let unique : UInt64 := 2111
+  let cfg : Config := { supportedFlags2 := passthroughFlags2 ||| 0x4, maxStackDepth := 8 }
+  let kernelInit : InitIn :=
+    { major := 7, minor := 50, maxReadahead := 8192, flags := 0x7, flags2 := 0x34 }
+  let expectedFlags2 := kernelInit.flags2 &&& cfg.supportedFlags2
+  let expectedOut : InitOut :=
+    { major := 7
+      minor := min kernelInit.minor kernelMinorVersion
+      maxReadahead := min kernelInit.maxReadahead cfg.maxReadahead
+      flags := kernelInit.flags &&& cfg.supportedFlags
+      maxBackground := cfg.maxBackground
+      congestionThreshold := cfg.congestionThreshold
+      maxWrite := cfg.maxWrite
+      timeGran := cfg.timeGran
+      maxPages := cfg.maxPages
+      mapAlignment := 0
+      flags2 := expectedFlags2
+      maxStackDepth := cfg.maxStackDepth
+      requestTimeout := 0 }
+  let result := Session.onMessage (Session.init cfg)
+    (encodeRequest (mkRequest unique 0 (RequestBody.init kernelInit)))
+  let expectedActions : List Action :=
+    [ Action.reply unique (okReply (Reply.init expectedOut)) ]
+  let observedOutCases : List CheckCase :=
+    match result.actions with
+    | [Action.reply u (.ok (.init out))] =>
+      [ checkEq "INIT configured replied unique" unique u
+      , checkEq "INIT configured flags2 intersection" expectedFlags2 out.flags2
+      , checkEq "INIT configured maxStackDepth carry" cfg.maxStackDepth out.maxStackDepth
+      ]
+    | _ => [ failCase "INIT configured reply shape" s!"observed {repr result.actions}" ]
+  let unique2 : UInt64 := 2112
+  let defaultCfg : Config := {}
+  let defaultKernelInit : InitIn :=
+    { major := 7, minor := 50, maxReadahead := 8192, flags := 0x7, flags2 := 0x34 }
+  let defaultExpectedOut : InitOut :=
+    { major := 7
+      minor := min defaultKernelInit.minor kernelMinorVersion
+      maxReadahead := min defaultKernelInit.maxReadahead defaultCfg.maxReadahead
+      flags := defaultKernelInit.flags &&& defaultCfg.supportedFlags
+      maxBackground := defaultCfg.maxBackground
+      congestionThreshold := defaultCfg.congestionThreshold
+      maxWrite := defaultCfg.maxWrite
+      timeGran := defaultCfg.timeGran
+      maxPages := defaultCfg.maxPages
+      mapAlignment := 0
+      flags2 := defaultKernelInit.flags2 &&& defaultCfg.supportedFlags2
+      maxStackDepth := defaultCfg.maxStackDepth
+      requestTimeout := 0 }
+  let defaultResult := Session.onMessage (Session.init defaultCfg)
+    (encodeRequest (mkRequest unique2 0 (RequestBody.init defaultKernelInit)))
+  let defaultExpectedActions : List Action :=
+    [ Action.reply unique2 (okReply (Reply.init defaultExpectedOut)) ]
+  let defaultObservedCases : List CheckCase :=
+    match defaultResult.actions with
+    | [Action.reply u (.ok (.init out))] =>
+      [ checkEq "INIT default replied unique" unique2 u
+      , checkEq "INIT default flags2 intersection" (0 : UInt32) out.flags2
+      , checkEq "INIT default maxStackDepth carry" (0 : UInt32) out.maxStackDepth
+      ]
+    | _ => [ failCase "INIT default reply shape" s!"observed {repr defaultResult.actions}" ]
+  { name := "FS21"
+    cases :=
+      [ checkEq "INIT configured intersection value" (0x24 : UInt32) expectedFlags2
+      , checkEq "INIT configured reply action" expectedActions result.actions
+      , checkEq "INIT configured phase initialized" Phase.initialized
+          (Session.phase result.state)
+      , checkEq "INIT configured pending empty" ([] : List UInt64)
+          (Session.pendingUniques result.state)
+      ] ++ observedOutCases ++
+      [ checkEq "INIT default reply action" defaultExpectedActions defaultResult.actions
+      , checkEq "INIT default phase initialized" Phase.initialized
+          (Session.phase defaultResult.state)
+      , checkEq "INIT default pending empty" ([] : List UInt64)
+          (Session.pendingUniques defaultResult.state)
+      ] ++ defaultObservedCases }
+
+-- FS22 ------------------------------------------------------------------------------------------
+
+def fs22Group : CheckGroup :=
+  let st0 := initializedState {}
+  let uniqueShort : UInt64 := 2211
+  let uniqueLong : UInt64 := 2212
+  let shortBody := ByteArray.mk (Array.replicate 7 (0 : UInt8))
+  let longBody := ByteArray.mk (Array.replicate 9 (0 : UInt8))
+  let shortFrame := frameOf opcodeAccess uniqueShort shortBody
+  let longFrame := frameOf opcodeAccess uniqueLong longBody
+  let shortDecoded := decodeRequest shortFrame
+  let longDecoded := decodeRequest longFrame
+  let shortResult := Session.onMessage st0 shortFrame
+  let longResult := Session.onMessage st0 longFrame
+  { name := "FS22"
+    cases :=
+      [ checkTruncatedAt "ACCESS short body truncated" (inHeaderSize + accessInSize)
+          shortFrame.size shortDecoded
+      , checkMalformed "ACCESS overlong body malformed" longDecoded
+      , checkEq "ACCESS short body reply actions"
+          ([Action.reply uniqueShort (.error .inval)] : List Action) shortResult.actions
+      , checkBool "ACCESS short body no dispatch" (!hasDispatch shortResult.actions)
+      , checkEq "ACCESS short body phase initialized" Phase.initialized
+          (Session.phase shortResult.state)
+      , checkEq "ACCESS short body pending unchanged" (Session.pendingUniques st0)
+          (Session.pendingUniques shortResult.state)
+      , checkEq "ACCESS overlong body reply actions"
+          ([Action.reply uniqueLong (.error .inval)] : List Action) longResult.actions
+      , checkBool "ACCESS overlong body no dispatch" (!hasDispatch longResult.actions)
+      , checkEq "ACCESS overlong body phase initialized" Phase.initialized
+          (Session.phase longResult.state)
+      , checkEq "ACCESS overlong body pending unchanged" (Session.pendingUniques st0)
+          (Session.pendingUniques longResult.state)
+      ] }
+
 def main : IO Unit := do
   let groups :=
     [ fs1Group, fs2Group, fs3Group, fs4Group, fs5Group, fs6Group, fs7Group
     , fs8Group, fs9Group, fs10Group, fs11Group, fs12Group, fs13Group, fs14Group
     , fs15Group, fs16Group, fs17Group, fs18Group, fs19Group
+    , fs20Group, fs21Group, fs22Group
     ]
   let ok ← runGroups groups
   if !ok then IO.Process.exit 1

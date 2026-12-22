@@ -1,0 +1,64 @@
+# FUSE projection and authorization model behavior scenarios
+
+### PRJ1 — Mixed directory, backing, and virtual nodes with per-node attributes
+
+- **Actor:** a pure model/fake-kernel harness constructing projected node values for the three node kinds.
+- **Boundary:** public `Fuse.Projection.NodeId`, `NodeAttr`, `NodeKind` (`.directory`, `.backing`, `.virtual`), `VirtualContent`, and `Node` with fields `id`, `kind`, `attr`, `openPolicy` (default `.mode`).
+- **Given:** three nodes constructed in-process with distinct identities, kinds, and per-node attributes — a directory node, a backing node carrying an `Int32` backing id, and a virtual node carrying versioned content — with `openPolicy` omitted from each constructor and every attribute field (`ino`, `size`, `mode`, `nlink`, `uid`, `gid`, `mtime`, `mtimeNsec`) given distinct values per node.
+- **When:** inspect each constructed node's `id`, `kind`, `attr`, and `openPolicy`.
+- **Then:** for each node `n`, `n.id` equals its constructed identity, `n.kind` equals its constructed variant (`.directory`, `.backing` with its backing id, or `.virtual` with its content), `n.attr` equals its own constructed `NodeAttr`, every attribute field of `n.attr` equals that node's constructed value and differs from the corresponding fields of the other two nodes, and `n.openPolicy` equals `.mode`.
+- **Why:** so a projected node preserves its kind tag, identity, attributes, and default open policy without cross-node confusion.
+
+### PRJ2 — Mode-based open authorization matrix with owner precedence and `S_IRGRP = 0o040 = 0x20`
+
+- **Actor:** a pure model/fake-kernel harness opening a backing node with credentials of distinct `uid`/`gid` under a `.mode` policy.
+- **Boundary:** public `Fuse.Projection.OpenPolicy.mode`, `HandleTable.openNode`, `HandleTable` (`nextFh`, `handles`, `findHandle?`), `OpenOutcome`, `NodeAttr.mode`, and `Credential`.
+- **Given:** a fixed backing node (id `21`, backing id `7`, `openPolicy := .mode`) whose `NodeAttr` has `uid = 1000`, `gid = 2000`, and a per-case mode, opened from a fresh `HandleTable` (`nextFh = 1`, `handles = []`) with credentials covering owner, same-primary-gid non-owner, and unrelated uid/gid, under modes `0o400`, `0o044`, `0o040`, `0o444`, `0o100`, `0o004`, and `0o000`.
+- **When:** call `HandleTable.openNode table node cred` for each credential/mode case.
+- **Then:** each case yields its exact `OpenOutcome` bound to the credential's `uid`/`gid` and the node's mode bits: owner uid with `0o400` grants; owner uid with owner read absent (`0o044`) denies `.acces` even when the primary gid matches and other read is set; non-owner with matching primary gid grants on `0o040` and on `0o444 = 0x100 | 0x20 | 0x4`; non-owner with matching primary gid denies `.acces` on `0o100` (owner execute, not group read) and on `0o004` (group match excludes other read); unrelated uid and gid grants on `0o004` and denies `.acces` on `0o000`. Every grant allocates `fh = 1` at `nextFh = 2` and stores `findHandle? 1 = some { fh := 1, nodeId := 21, payload := .passthrough 7 }`; every denial returns `.denied .acces` with the table unchanged (`nextFh = 1`, `handles = []`, `findHandle? 1 = none`).
+- **Why:** so open authorization follows POSIX owner precedence and the `0x100`/`0x20`/`0x4` read bits without treating owner execute as group read.
+
+### PRJ3 — Explicit allow/deny policy and directory `.isdir` denial before policy
+
+- **Actor:** a pure model/fake-kernel harness opening backing and directory nodes under explicit policies.
+- **Boundary:** public `Fuse.Projection.OpenPolicy.allow`, `OpenPolicy.deny (errno : Errno)`, `NodeKind.directory`, `NodeKind.backing`, `HandleTable.openNode`, `OpenOutcome`, and `HandleTable`.
+- **Given:** a fresh `HandleTable`, a backing node with mode `0o000` and mismatched uid/gid under `.allow`; readable backing nodes (mode `0o444`, owner-matching credential) under `.deny .perm` and under `.deny .acces`; and three directory nodes under `.allow` with mode `0o444`, under `.deny .perm` with mode `0o444`, and under `.mode` with owner read.
+- **When:** call `HandleTable.openNode table node cred` for each node and policy case.
+- **Then:** `.allow` grants the backing node regardless of mode and credential with `.passthrough 8` and stores a handle at `fh = 1`; `.deny .perm` yields `.denied .perm` exactly and `.deny .acces` yields `.denied .acces` exactly, each with the table unchanged; every directory open yields `.denied .isdir` — including under `.allow`, under `.deny .perm` (not `.perm`), and under `.mode` with owner read — with the table unchanged (`nextFh`, `handles`, and `findHandle?` equal to the input table).
+- **Why:** so explicit policies refuse with their own errno and a directory is refused with `EISDIR` before any open policy is evaluated.
+
+### PRJ4 — Backing passthrough outcome, fresh handle allocation, stored payload, release, and denied-open table invariance
+
+- **Actor:** a pure model/fake-kernel harness opening, inspecting, and releasing handles over a threaded `HandleTable`.
+- **Boundary:** public `Fuse.Projection.OpenOutcome.passthrough`, `HandlePayload.passthrough`, `Handle`, `HandleTable.openNode`, `HandleTable.findHandle?`, `HandleTable.releaseHandle`, `HandleTable.nextFh`, and `HandleTable.handles`.
+- **Given:** a fresh table (`nextFh = 1`, `handles = []`), granting policy `.allow` on backing nodes id `41` backing id `-7`, id `42` backing id `9`, id `44` backing id `13`, and id `45` backing id `17`; a mode-`0o000` backing node id `43` backing id `11` under `.mode` for a denied open; and release calls for handle `1`, for an unknown `fh = 99`, and the next granted open after release.
+- **When:** call `HandleTable.openNode` sequentially over the threaded table (granting opens for `41` and `42`, then the denied open for `43`, then a granting open for `44`), inspect `findHandle?` after each step, call `HandleTable.releaseHandle 1` and `releaseHandle 99`, then call `HandleTable.openNode` for `45`.
+- **Then:** opening id `41` yields outcome `.passthrough (-7)`, `nextFh = 2`, and `findHandle? 1 = some { fh := 1, nodeId := 41, payload := .passthrough (-7) }` with outcome backing id, node kind backing id, and stored payload backing id equal and stored `nodeId` equal to node id; opening id `42` yields `.passthrough 9`, `nextFh = 3`, `findHandle? 2 = some { fh := 2, nodeId := 42, payload := .passthrough 9 }`, and both handles `1` and `2` remain stored with distinct `fh` values; the denied open returns `.denied .acces` with the table equal to its input (`nextFh = 3`, same `handles`, `findHandle? 3 = none`); opening id `44` allocates the unconsumed `fh = 3` at `nextFh = 4` with stored payload `.passthrough 13`; `releaseHandle 1` removes handle `1` (`findHandle? 1 = none`) while `nextFh = 4` is unchanged and handles `2` and `3` remain stored; `releaseHandle 99` leaves the table equal with `nextFh = 4`; and opening id `45` allocates `fh = 4` at `nextFh = 5`, never reusing released `1`, with stored payload `.passthrough 17`.
+- **Why:** so handle allocation is fresh and monotone across grants and denials, payloads bind to the node opened, and release frees only the matching handle.
+
+### PRJ5 — Virtual content snapshot, version pinning, and bounded reads
+
+- **Actor:** a pure model/fake-kernel harness reading virtual content and opening a virtual node before and after its content changes.
+- **Boundary:** public `Fuse.Projection.VirtualContent` (`version`, `data`, `size`, `read`), `NodeKind.virtual`, `OpenOutcome.virtual`, `HandlePayload.virtual`, `HandleTable.openNode`, and `HandleTable.findHandle?`.
+- **Given:** `v1 = { version := 1, data := [10, 20, 30, 40, 50] }` and `v2 = { version := 2, data := [1, 2, 3] }`, a virtual node (id `51`, attrs, `.allow`) holding `v1`, then the same node value holding `v2`, and a threaded `HandleTable`.
+- **When:** read `v1` through `VirtualContent.size` and `VirtualContent.read` at the offsets and lengths `(0,5)`, `(0,2)`, `(1,2)`, `(4,10)`, `(5,10)`, `(100,4)`, `(0,0)`, and `(2,0)`; open the node holding `v1`, then open the node holding `v2` over the resulting table, and inspect both stored handles and their snapshots.
+- **Then:** `v1.size = 5` and `v2.size = 3`; `read` returns exactly `[10,20,30,40,50]` for `(0,5)`, `[10,20]` for `(0,2)`, `[20,30]` for `(1,2)`, `[50]` for `(4,10)`, and `[]` for `(5,10)`, `(100,4)`, `(0,0)`, and `(2,0)`; the first open yields `.virtual v1` and stores `findHandle? 1 = some { fh := 1, nodeId := 51, payload := .virtual v1 }` whose snapshot has `version = 1`, `data = v1.data`, `size = 5`, and `read (0,5) = [10,20,30,40,50]`; the second open yields `.virtual v2` and stores `findHandle? 2 = some { fh := 2, nodeId := 51, payload := .virtual v2 }` whose snapshot has `version = 2`, `data = [1,2,3]`, `size = 3`, and `read (0,10) = [1,2,3]`; the previously stored handle `1` still carries `.virtual v1` with `version = 1`, `data = [10,20,30,40,50]`, `size = 5`, and its `read (0,5)` still returns the `v1` bytes.
+- **Why:** so a granted virtual open pins an immutable content snapshot that later node-content updates do not mutate.
+
+### PRJ6 — `Credential.ofHeader` binding and primary-gid-only group check
+
+- **Actor:** a pure model/fake-kernel harness projecting a request header's identity into a credential and opening a node under group-sensitive mode bits.
+- **Boundary:** public `Fuse.Projection.Credential`, `Credential.ofHeader`, public `Fuse.InHeader` (`uid`, `gid`, `pid`), `OpenPolicy.mode`, `HandleTable.openNode`, and `OpenOutcome`.
+- **Given:** an `InHeader` with distinct `uid = 1001`, `gid = 1002`, `pid = 1003`; and a backing node (id `61`, backing id `33`, `.mode`) with `attr.uid = 2001`, `attr.gid = 2002`, opened from a fresh table with credentials derived through `Credential.ofHeader` from headers carrying matched or differing primary gids and different node modes.
+- **When:** call `Credential.ofHeader header`, inspect its fields, and call `HandleTable.openNode table node cred` for each header/mode case.
+- **Then:** `Credential.ofHeader h` equals `{ uid := 1001, gid := 1002, pid := 1003 }` and each of `cred.uid`, `cred.gid`, `cred.pid` equals `h.uid`, `h.gid`, `h.pid` respectively; a credential whose primary `gid` matches `attr.gid = 2002` grants on mode `0o040` and on mode `0o444` via group read `0o040 = 0x20`, allocating `fh = 1` with payload `.passthrough 33`; a credential with primary `gid = 1002` (no supplementary groups) denies `.acces` on mode `0o040`; a matching-gid credential denies `.acces` on mode `0o100` (owner execute); and an owner credential (`uid = 2001`, `gid = 3000`) grants on mode `0o400` via owner read, with every denial leaving the table unchanged.
+- **Why:** so the request header's caller identity is projected field-for-field and group permission depends only on primary gid equality.
+
+### PRJ7 — Per-open re-evaluation after node attribute or policy changes
+
+- **Actor:** a pure model/fake-kernel harness opening the same projected node across successive node-value and policy updates over a threaded `HandleTable`.
+- **Boundary:** public `Fuse.Projection.HandleTable.openNode`, `Node` values with changed `attr`/`openPolicy`, `OpenPolicy.mode`/`OpenPolicy.allow`/`OpenPolicy.deny`, `OpenOutcome`, `HandleTable.nextFh`, and `HandleTable.findHandle?`.
+- **Given:** a backing node (id `71`, backing id `5`, `attr.uid = 1000`, `attr.gid = 2000`, mode `0o000`, policy `.mode`) and credential `uid = 1500`, `gid = 2000`, then successive node values changing `attr.mode` to `0o040`, changing `openPolicy` to `.deny .perm`, changing policy to `.allow` with mode `0o000`, and changing `attr.uid` to `3000` with `.mode` and mode `0o400` (owner read only, group read absent).
+- **When:** call `HandleTable.openNode` on the threaded table with each successive node value and the same credential.
+- **Then:** the mode-`0o000` node denies `.acces` from a fresh table (table unchanged: `nextFh = 1`, `handles = []`); the node with `attr.mode = 0o040` grants `.passthrough 5` with `nextFh = 2` and `findHandle? 1 = some { fh := 1, nodeId := 71, payload := .passthrough 5 }`; the `.deny .perm` policy on that table yields `.denied .perm` with the table unchanged (`nextFh = 2`, handle `1` intact); the `.allow` policy with mode `0o000` grants `fh = 2` at `nextFh = 3` with `findHandle? 2 = some { fh := 2, nodeId := 71, payload := .passthrough 5 }` while handle `1` remains stored unchanged; and the updated node with `attr.uid = 3000`, `attr.gid = 2000`, mode `0o400`, and policy `.mode` denies the same credential `.acces` (credential is no longer owner and group read is absent), leaving the table unchanged (`nextFh = 3`, handles `1` and `2` intact).
+- **Why:** so each open evaluates the node value supplied at that open rather than stale authorization state.

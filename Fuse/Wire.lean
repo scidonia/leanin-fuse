@@ -26,6 +26,11 @@ def kernelMinorVersion : UInt32 := 45
 def rootId : UInt64 := 1
 def minReadBuffer : Nat := 8192
 
+/-- `FUSE_PASSTHROUGH` as carried in the `flags2` word of `fuse_init_out`. The kernel header
+defines `FUSE_PASSTHROUGH = 1ULL << 37` and comments that bits 32..63 of the 64-bit init flags
+are shifted down 32 bits into the 32-bit `flags2` field, placing it at bit `37 - 32 = 5`. -/
+def passthroughFlags2 : UInt32 := 32
+
 /-- Fixed wire sizes. -/
 def inHeaderSize : Nat := 40
 def outHeaderSize : Nat := 16
@@ -34,6 +39,7 @@ def entryOutSize : Nat := 128
 def attrOutSize : Nat := 104
 def openInSize : Nat := 8
 def openOutSize : Nat := 16
+def accessInSize : Nat := 8
 def readInSize : Nat := 40
 def releaseInSize : Nat := 24
 def forgetInSize : Nat := 8
@@ -310,6 +316,23 @@ def decodeOpenOut (b : ByteArray) (off : Nat := 0) : Except DecodeError OpenOut 
   let openFlags ← getU32 b (off + 8)
   let backingId ← getU32 b (off + 12)
   pure { fh, openFlags, backingId := Int32.ofUInt32 backingId }
+
+/-- `struct fuse_access_in`: the access mode mask and padding word. -/
+structure AccessIn where
+  mask : UInt32
+  padding : UInt32
+  deriving Repr, BEq, Inhabited
+
+def encodeAccessIn (a : AccessIn) : ByteArray :=
+  let b := emptyBytes accessInSize
+  let b := putU32 b 0 a.mask
+  putU32 b 4 a.padding
+
+def decodeAccessIn (b : ByteArray) (off : Nat := 0) : Except DecodeError AccessIn := do
+  requireSize b off accessInSize
+  let mask ← getU32 b off
+  let padding ← getU32 b (off + 4)
+  pure { mask, padding }
 
 /-- `struct fuse_read_in`. -/
 structure ReadIn where

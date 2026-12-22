@@ -24,6 +24,7 @@ structure Config where
   timeGran : UInt32 := 0
   supportedFlags : UInt32 := 0
   supportedFlags2 : UInt32 := 0
+  maxStackDepth : UInt32 := 0
   deriving Repr, BEq, Inhabited
 
 /-- The session phase. -/
@@ -108,7 +109,7 @@ private def negotiate (config : Config) (root : InitIn) : InitOut :=
     maxPages := config.maxPages
     mapAlignment := 0
     flags2 := root.flags2 &&& config.supportedFlags2
-    maxStackDepth := 0
+    maxStackDepth := config.maxStackDepth
     requestTimeout := 0 }
 
 private def onInitMessage (state : State) (bytes : ByteArray) (header : InHeader) :
@@ -154,7 +155,7 @@ private def onInitializedMessage (state : State) (bytes : ByteArray) (header : I
         step state [.reply request.header.unique (.error .nosys)]
       | .init _ =>
         step state [.reply request.header.unique (.error .io)]
-      | .lookup _ | .getattr _ | .open _ | .read _ | .release _
+      | .lookup _ | .getattr _ | .open _ | .access _ | .read _ | .release _
       | .opendir _ | .readdir _ | .releasedir _ | .statfs =>
         if containsUnique state.pending request.header.unique then
           step state [.reply request.header.unique (.error .inval)]

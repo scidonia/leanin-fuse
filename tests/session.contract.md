@@ -4,9 +4,9 @@
 
 - **Actor:** a FUSE adapter building and decoding kernel request frames.
 - **Boundary:** public `Fuse.Op.encodeRequest` and `Fuse.Op.decodeRequest` over `Fuse.Request`, `Fuse.RequestBody`, and `Fuse.Wire.InHeader`.
-- **Given:** typed requests covering every read-only body (`init`, `lookup` with a non-empty name, `getattr`, `open`, `read`, `release`, `opendir`, `readdir`, `releasedir`, `statfs`, `forget`, `batchForget` with two `ForgetOne` items, `interrupt`, `destroy`) and a request whose body is `.unknown 99`, each carrying distinct header unique, nodeid, uid, gid, and pid.
+- **Given:** typed requests covering every read-only body (`init`, `lookup` with a non-empty name, `getattr`, `open`, `access` with an `AccessIn` mask and padding, `read`, `release`, `opendir`, `readdir`, `releasedir`, `statfs`, `forget`, `batchForget` with two `ForgetOne` items, `interrupt`, `destroy`) and a request whose body is `.unknown 99`, each carrying distinct header unique, nodeid, uid, gid, and pid.
 - **When:** encode each request with `encodeRequest`, then decode the resulting bytes with `decodeRequest`; also decode a valid header frame for opcode 99.
-- **Then:** for every supported request the decoded `Request` equals the original in both `decoded.header` and `decoded.body`, the encoded header's `len` equals `40 + body size` and its `opcode` equals the opcode the body names, lookup's decoded name excludes the terminating NUL, and the unknown opcode decodes as `.unknown 99` with no body.
+- **Then:** for every supported request the decoded `Request` equals the original in both `decoded.header` and `decoded.body`, the encoded header's `len` equals `40 + body size` and its `opcode` equals the opcode the body names, the `access` request round-trips to the same `.access` body carrying both its mask and padding, encodes opcode 34 with an 8-byte body, and its canonical header carries `len = 40 + 8 = 48` and `opcode = 34`, lookup's decoded name excludes the terminating NUL, and the unknown opcode decodes as `.unknown 99` with no body.
 - **Why:** so a request frame survives canonical encoding and decoding with its typed body intact and unimplemented opcodes remain decodable for an `ENOSYS` reply.
 
 ### FS2 — reply encoder framing and errno mapping
@@ -67,9 +67,9 @@
 
 - **Actor:** a fake kernel harness sending supported operations to an initialized session.
 - **Boundary:** public `Session.onMessage`, `Session.pendingUniques`, and `Action.dispatch`.
-- **Given:** an initialized session and encoded requests for every dispatchable read-only operation (`lookup`, `getattr`, `open`, `read`, `release`, `opendir`, `readdir`, `releasedir`, `statfs`) with distinct uniques and distinct header/body values.
+- **Given:** an initialized session and encoded requests for every dispatchable read-only operation (`lookup`, `getattr`, `open`, `access`, `read`, `release`, `opendir`, `readdir`, `releasedir`, `statfs`) with distinct uniques and distinct header/body values.
 - **When:** call `Session.onMessage` for each request in sequence.
-- **Then:** each step emits exactly one `dispatch request` whose `header` and `body` equal the decoded request, and `Session.pendingUniques` after each step equals the prior list followed by that request's unique in dispatch order; no `reply` is emitted by these steps.
+- **Then:** each step emits exactly one `dispatch request` whose `header` and `body` equal the decoded request, and `Session.pendingUniques` after each step equals the prior list followed by that request's unique in dispatch order; the `access` step dispatches its decoded `.access` request once and appends its unique to pending in dispatch order with no reply; no `reply` is emitted by these steps.
 - **Why:** so each supported operation reaches the adapter once with its decoded request and remains correlated until answered.
 
 ### FS9 — a duplicate pending unique is refused with `EINVAL`
@@ -170,3 +170,39 @@
 - **When:** call `Session.onMessage destroyedState msgBytes` and `Session.onReply destroyedState U result`.
 - **Then:** each call returns an empty action list; the phase remains `.destroyed`; pending uniques remain empty.
 - **Why:** so a destroyed session never emits further replies, dispatches, or close actions.
+
+### FS20 — `ACCESS` dispatches once with a pending unique and replies empty
+
+- **Actor:** a fake kernel harness sending an `ACCESS` request to an initialized session and returning an empty success reply.
+- **Boundary:** public `Session.onMessage`, `Session.onReply`, `Session.pendingUniques`, `Session.phase`, `Action`, `Fuse.Op.encodeRequest`, `Fuse.Op.decodeRequest`, `Fuse.Op.encodeReply`, and `Fuse.Wire.decodeOutHeader`.
+- **Given:** an initialized session and an encoded `ACCESS` request with unique `U`, nodeid `N`, and an `AccessIn` carrying a fixed mask and padding; a duplicate `ACCESS` frame reusing unique `U` with a distinct nodeid and body; and an `onReply` result `(.ok .empty)` for `U`.
+- **When:** call `Session.onMessage` for the first `ACCESS` frame and then for the duplicate frame, call `Session.onReply U (.ok .empty)`, and call `encodeReply U (.ok .empty)`.
+- **Then:** the first `onMessage` emits exactly one `Action.dispatch` whose request header and `.access` body equal the decoded request with both mask and padding bound to the supplied sample, sets `Session.pendingUniques` to `[U]`, keeps phase `.initialized`, and emits no reply; the duplicate emits exactly `Action.reply U (.error .inval)`, emits no second dispatch, keeps pending `[U]` and phase `.initialized`; `onReply` emits exactly `Action.reply U (.ok .empty)` binding the unique to `U` and the result to `.ok .empty`, clears `U` from pending to `[]`, and keeps phase `.initialized`; `encodeReply U (.ok .empty)` has length `16`, its decoded out header equals `{ len := 16, error := 0, unique := U }`, and its payload slice from offset 16 is empty.
+- **Why:** so an ACCESS request reaches the adapter once, a duplicate in-flight unique is refused with `EINVAL`, and the empty success reply correlates to the requesting unique.
+
+### FS21 — `INIT` negotiates the configured `flags2` intersection and `maxStackDepth`
+
+- **Actor:** a fake kernel harness negotiating `INIT` against sessions with configured `supportedFlags2` and `maxStackDepth`.
+- **Boundary:** public `Session.Config` (`supportedFlags2`, `maxStackDepth`), `Session.init`, `Session.onMessage`, `Action.reply`, `Reply.init`, `Fuse.Wire.passthroughFlags2`, `Fuse.Wire.InitIn`, and `Fuse.Wire.InitOut`.
+- **Given:** a session configured with `supportedFlags2 := passthroughFlags2 ||| 0x4` (equal to `0x24`) and `maxStackDepth := 8`, and an encoded `INIT` request with unique `U`, kernel major 7, minor 50, `maxReadahead = 8192`, `flags = 0x7`, and kernel `flags2 = 0x34` (passthrough bit `32`, unsupported bit `16`, and supported bit `4`); separately a session with default `Config {}` and an encoded `INIT` request whose kernel `flags2` contains the passthrough bit `32` with unique `U2`.
+- **When:** call `Session.onMessage` on each fresh session with its encoded `INIT` request.
+- **Then:** the configured session emits exactly one `reply U (.ok (.init out))` whose `out.flags2` equals `kernel.flags2 &&& cfg.supportedFlags2 = 0x24` (the passthrough bit `32` is preserved and the unsupported bit `16` is cleared) and whose `out.maxStackDepth` equals `cfg.maxStackDepth = 8`; the default session emits exactly one `reply U2 (.ok (.init out))` whose `out.flags2` is `0` and whose `out.maxStackDepth` is `0`; in both cases the phase is `.initialized`, pending uniques are empty, and no other action is emitted.
+- **Why:** so passthrough capability is negotiated strictly as the intersection of offered and supported `flags2` bits, the configured stack depth is carried in the reply, and default negotiation stays conservative with a zero tail.
+
+### FS22 — `ACCESS` requires an exact 8-byte body and refuses short or overlong bodies with `EINVAL`
+
+- **Actor:** a fake kernel harness sending short and overlong `ACCESS` request bodies behind valid headers.
+- **Boundary:** public `Session.onMessage`, `Session.pendingUniques`, `Session.phase`, `Fuse.Op.decodeRequest`, `Fuse.Op.opcodeAccess`, and `Fuse.Wire.accessInSize`.
+- **Given:** an initialized session and two frames with valid matching header lengths: one with unique `U_short`, opcode 34, and a 7-byte body (frame size 47), and one with unique `U_long`, opcode 34, and a 9-byte body (frame size 49).
+- **When:** call `decodeRequest` on each frame and call `Session.onMessage` on the initialized session with each frame.
+- **Then:** `decodeRequest` on the short frame yields `.error (.truncated 48 47)` binding the needed end `inHeaderSize + accessInSize = 48` to the required frame length and the available `47` to the frame size; `decodeRequest` on the overlong frame yields `.error (.malformed _)` and never `.ok` or `.truncated`; `Session.onMessage` on each frame emits exactly `Action.reply U_short (.error .inval)` or `Action.reply U_long (.error .inval)` respectively, emits no dispatch, keeps phase `.initialized`, and leaves pending uniques unchanged.
+- **Why:** so an `ACCESS` body must be exactly 8 bytes and a short or overlong body behind a readable header is refused with `EINVAL` without reaching the adapter.
+
+### FS23 — `ACCESS`/`OPEN`/`INIT` wire layout and constants match the active kernel header
+
+- **Actor:** a FUSE adapter checking wire layouts and protocol constants against the active `<linux/fuse.h>` fixture.
+- **Boundary:** the compiled `tests/abi/fuse_abi.c` output (`size.fuse_access_in`, `offset.fuse_access_in.mask`, `offset.fuse_access_in.padding`, `hex.fuse_access_in`, `const.FUSE_ACCESS`, `const.FUSE_PASSTHROUGH_FLAGS2`, and the existing `offset.fuse_open_out.backing_id`, `offset.fuse_init_out.flags2`, `offset.fuse_init_out.max_stack_depth`, and `offset.fuse_init_in.flags2` keys), public `Fuse.Wire` (`accessInSize`, `AccessIn`, `encodeAccessIn`, `decodeAccessIn`, `passthroughFlags2`, `OpenOut`, `InitOut`, `InitIn`), and `Fuse.Op.opcodeAccess`.
+- **Given:** the ABI fixture compiled against the active `<linux/fuse.h>` with a `fuse_access_in` sample carrying mask `0x11223344` and padding `0x55667788`, constant lines derived from `FUSE_ACCESS` and `FUSE_PASSTHROUGH >> 32`, and the existing `OpenOut`, `InitOut`, and `InitIn` size/offset/sample lines.
+- **When:** compile and run the fixture, parse its printed keys, decode and re-encode the `fuse_access_in` sample bytes with `Fuse.Wire`, and compare fixture sizes, offsets, and constants with the public `Fuse.Wire`/`Fuse.Op` values.
+- **Then:** fixture `size.fuse_access_in` equals `accessInSize = 8`; fixture offsets equal `offset.fuse_access_in.mask = 0`, `offset.fuse_access_in.padding = 4`, `offset.fuse_open_out.backing_id = 12`, `offset.fuse_init_out.flags2 = 32`, `offset.fuse_init_out.max_stack_depth = 36`, and `offset.fuse_init_in.flags2 = 16`; `decodeAccessIn` of `hex.fuse_access_in` at offset 0 equals `AccessIn { mask := 0x11223344, padding := 0x55667788 }` binding both fields, and `encodeAccessIn` of that sample equals the fixture `hex.fuse_access_in` bytes; fixture `const.FUSE_ACCESS` equals `opcodeAccess` (both 34); fixture `const.FUSE_PASSTHROUGH_FLAGS2` equals `passthroughFlags2` (both 32); existing `OpenOut.backingId`, `InitOut.maxStackDepth`, `InitIn` 16-byte compat, and all other wire samples and ABI sizes remain green.
+- **Why:** so the wire layouts and protocol constants the codecs expose match the active kernel header, and existing carries stay pinned.
