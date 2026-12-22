@@ -958,3 +958,90 @@ LEAN_EXPORT uint64_t lf_shim_abi_fuse_init_in_size(void) {
 LEAN_EXPORT uint64_t lf_shim_abi_fuse_init_out_size(void) {
     return (uint64_t)sizeof(struct fuse_init_out);
 }
+
+LEAN_EXPORT uint32_t lf_shim_abi_fuse_init_ext(void) {
+    return (uint32_t)FUSE_INIT_EXT;
+}
+
+LEAN_EXPORT uint32_t lf_shim_abi_fopen_passthrough(void) {
+    return (uint32_t)FOPEN_PASSTHROUGH;
+}
+
+/* FUSE_PASSTHROUGH is a 64-bit bit in the kernel init flags; bits 32..63 are carried in the
+ * 32-bit flags2 word, so shift down by 32 to expose the header-derived flags2 bit. */
+LEAN_EXPORT uint32_t lf_shim_abi_fuse_passthrough_flags2(void) {
+    return (uint32_t)(FUSE_PASSTHROUGH >> 32);
+}
+
+LEAN_EXPORT uint32_t lf_shim_abi_fuse_writeback_cache(void) {
+    return (uint32_t)FUSE_WRITEBACK_CACHE;
+}
+
+/* Allocate and initialise a `struct fuse_backing_map` argument for FUSE_DEV_IOC_BACKING_OPEN.
+ * Returns NULL on allocation failure; the caller frees it with lf_shim_backing_map_free. */
+LEAN_EXPORT uint64_t lf_shim_backing_map_new(int32_t fd, uint32_t flags, uint64_t padding) {
+    struct fuse_backing_map *map = (struct fuse_backing_map *)calloc(1, sizeof(*map));
+    if (map == NULL)
+        return 0;
+    map->fd = fd;
+    map->flags = flags;
+    map->padding = padding;
+    return (uint64_t)(uintptr_t)map;
+}
+
+LEAN_EXPORT int32_t lf_shim_backing_map_fd(uint64_t ptr) {
+    const struct fuse_backing_map *map = (const struct fuse_backing_map *)(uintptr_t)ptr;
+    return map == NULL ? -1 : map->fd;
+}
+
+LEAN_EXPORT uint32_t lf_shim_backing_map_flags(uint64_t ptr) {
+    const struct fuse_backing_map *map = (const struct fuse_backing_map *)(uintptr_t)ptr;
+    return map == NULL ? 0 : map->flags;
+}
+
+LEAN_EXPORT uint64_t lf_shim_backing_map_padding(uint64_t ptr) {
+    const struct fuse_backing_map *map = (const struct fuse_backing_map *)(uintptr_t)ptr;
+    return map == NULL ? 0 : map->padding;
+}
+
+LEAN_EXPORT lean_object *lf_shim_backing_map_free(uint64_t ptr) {
+    free((void *)(uintptr_t)ptr);
+    return lean_box(0);
+}
+
+/* Allocate a `uint32_t` argument buffer for FUSE_DEV_IOC_BACKING_CLOSE. Returns NULL on
+ * allocation failure; the caller frees it with lf_shim_u32_free. */
+LEAN_EXPORT uint64_t lf_shim_u32_new(uint32_t value) {
+    uint32_t *p = (uint32_t *)calloc(1, sizeof(uint32_t));
+    if (p == NULL)
+        return 0;
+    *p = value;
+    return (uint64_t)(uintptr_t)p;
+}
+
+LEAN_EXPORT uint32_t lf_shim_u32_get(uint64_t ptr) {
+    const uint32_t *p = (const uint32_t *)(uintptr_t)ptr;
+    return p == NULL ? 0 : *p;
+}
+
+LEAN_EXPORT lean_object *lf_shim_u32_free(uint64_t ptr) {
+    free((void *)(uintptr_t)ptr);
+    return lean_box(0);
+}
+
+/* Open a path read-only with FD_CLOEXEC and return the raw descriptor, or -errno on failure. */
+LEAN_EXPORT int32_t lf_shim_open_read_only(lean_object *path_obj) {
+    size_t size = lean_string_size(path_obj);
+    const char *path = lean_string_cstr(path_obj);
+    if (size <= 1 || path[0] == '\0')
+        return -EINVAL;
+    if (memchr(path, '\0', size - 1) != NULL)
+        return -EINVAL;
+    int fd;
+    do {
+        fd = open(path, O_RDONLY | O_CLOEXEC);
+    } while (fd < 0 && errno == EINTR);
+    if (fd < 0)
+        return -errno;
+    return (int32_t)fd;
+}

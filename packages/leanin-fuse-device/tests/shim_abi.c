@@ -25,5 +25,9 @@ int main(void) {
     printf("fuse_out_header_size=%zu\n", sizeof(struct fuse_out_header));
     printf("fuse_init_in_size=%zu\n", sizeof(struct fuse_init_in));
     printf("fuse_init_out_size=%zu\n", sizeof(struct fuse_init_out));
+    printf("fuse_init_ext=%u\n", (unsigned)FUSE_INIT_EXT);
+    printf("fopen_passthrough=%u\n", (unsigned)FOPEN_PASSTHROUGH);
+    printf("fuse_passthrough_flags2=%u\n", (unsigned)(FUSE_PASSTHROUGH >> 32));
+    printf("fuse_writeback_cache=%u\n", (unsigned)FUSE_WRITEBACK_CACHE);
     return 0;
 }

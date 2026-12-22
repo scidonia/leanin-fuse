@@ -1,5 +1,6 @@
 import LeanInFuseDevice.Shim
 import LeanInFuseDevice.Source
+import LeanInFuseDevice.Backing
 import LeanInFuseDevice.FakeSource
 import LeanInFuseDevice.Pump
 import LeanInFuseDevice.Device
@@ -15,6 +16,8 @@ The root module of the `leanin-fuse-device` package. It exposes:
   LeanIn `IoSource` at commit `eb4b065`, and the withdrawable readiness-wait bridge;
 - `LeanInFuseDevice.ScriptedSource`: the deterministic in-memory source with injectable readiness
   and scripted read/write outcomes for unmounted checks;
+- `LeanInFuseDevice.Backing`: the raw-fd `FUSE_DEV_IOC_BACKING_OPEN`/`CLOSE` wrappers over an
+  injected ioctl transport, header-derived passthrough flags, and the passthrough session config;
 - `LeanInFuseDevice.Pump`: the FUSE session pump over separate fuse and stop sources, with its own
   session state, handler/interrupt context, per-request LeanIn tasks, bounded in-flight and reply
   queues, ordered reply writer, interrupt handling, and shutdown drain;
