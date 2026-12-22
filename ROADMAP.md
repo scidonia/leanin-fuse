@@ -6,7 +6,14 @@ pure protocol session state machine (`Fuse.Session`) driven by the `fuse-session
 executable. The in-memory reference filesystem (`Fuse.Mem`), adapter package, backend/mount
 support, and mounted checks remain. This note records what the Linux FUSE kernel interface
 requires, the pure model and its verification, the LeanIn adapter shape that needs no generic fd
-support in LeanIn, and a proposed order of work.
+support in LeanIn, and the end-to-end roadmap.
+
+End goal: a read-only FUSE filesystem serving a user-scoped file cache, with dynamic permissions
+checked on every open. One mount mixes backing files (which can use kernel FUSE passthrough so
+reads happen in-kernel), remapped or shadowed entries, and synthetic virtual files generated from
+metadata (for example `.metadata.json`) that have no corresponding file on disk. Each node has its
+own owner and permission attributes, and every operation is handled as a LeanIn task while the
+root package remains FFI-free and backend-free.
 
 References measured against:
 
@@ -32,7 +39,9 @@ The hard parts are not the task model:
 1. **Device integration.** LeanIn's I/O layer is a libuv loop over sockets, pipes, processes and
    signals; it exposes no generic descriptor or `/dev/fuse` handle. A first adapter can hand-roll
    the device boundary with dedicated Lean threads and a small C shim, without changing LeanIn.
-   A generic fd-watch capability is an optimization to consider only if measurements justify it.
+   That workaround is sufficient for correctness and for the first mounted goal, but it is real
+   engineering we own (two threads per mount, a cross-thread handoff, and shutdown code); measure
+   it before treating upstream generic fd support as unnecessary.
 1. **FUSE protocol breadth and kernel semantics.** The kernel ABI is fixed-layout binary
    structures; `INIT` capability negotiation, inode lookup refcounts, open handles, `READDIR`
    packing and offsets, `INTERRUPT` handling, and caching flags each need explicit treatment.
@@ -66,10 +75,11 @@ Required protocol pieces:
 - **Request/reply framing.** `fuse_in_header` is fixed-size with `len`, `opcode`, `unique`,
   `nodeid`, `uid`, `gid`, `pid`, and padding. `fuse_out_header` is fixed-size with `len`,
   `error`, and `unique`. Every decoder decision must validate lengths before reading fields.
-- **Operation subset.** Read-only first: `LOOKUP`, `GETATTR`, `OPEN`, `READ`, `RELEASE`,
-  `OPENDIR`, `READDIR`, `RELEASEDIR`, `FORGET`, `STATFS`, `DESTROY`, and `INIT`. Read-write adds
-  `CREATE`, `MKDIR`, `WRITE`, `UNLINK`, `RMDIR`, `RENAME2`, `SETATTR`, `FLUSH`, `FSYNC`,
-  `ACCESS`, and eventually `READDIRPLUS`, `STATX`, and others.
+- **Operation subset.** Read-only goal: `INIT`, `LOOKUP`, `GETATTR`, `OPEN`, `READ`, `RELEASE`,
+  `OPENDIR`, `READDIR`, `RELEASEDIR`, `FORGET`, `BATCH_FORGET`, `INTERRUPT`, `ACCESS`, `STATFS`,
+  and `DESTROY`. `READ` is required for virtual files even when backing files use passthrough.
+  Read-write later adds `CREATE`, `MKDIR`, `WRITE`, `UNLINK`, `RMDIR`, `RENAME2`, `SETATTR`,
+  `FLUSH`, `FSYNC`, and eventually `READDIRPLUS`, `STATX`, and others.
 - **Names and inodes.** Node id `1` is the root. `LOOKUP` returns a `fuse_entry_out` with a node
   id, generation, validity times and `fuse_attr`; lookup counts are incremented and `FORGET` /
   `BATCH_FORGET` decrement them with **no reply**. Inode lifetime must not free a nodeid the
@@ -110,13 +120,18 @@ operations. Proposed modules:
   unknown opcodes with `ENOSYS`, and moves to destroyed after `DESTROY`. (Landed; `Fuse.Session`
   exports `Config`, `Phase`, `State`, `Action`, `StepResult`, `init`, `onMessage`, `onReply`, and
   read-only state observations.)
-- **`Fuse.Mem`** — pure in-memory reference filesystem over explicit state: inode table,
-  directory entries, chunked file bytes, open handles, offsets, and lookup counts. It is the only
-  filesystem implementation in the model and performs no real filesystem access. (Planned.)
+- **Projection model** — mixed node kinds in one tree: directory, backing file (passthrough
+  eligible), and virtual file (served by userspace `READ`; for example generated `.metadata.json`).
+  Each node carries `uid`, `gid`, `mode`, timestamps, and validity. `OPEN` is the authorization and
+  routing decision point: allow as passthrough, allow as virtual handle, or deny. Virtual handles
+  snapshot or version generated content so `GETATTR` size and `READ` offsets agree. (Planned.)
+- **`Fuse.Mem`** — pure in-memory reference filesystem and provider over explicit state: inode
+  table, directory entries, backing and virtual nodes, file bytes, open handles, offsets, policy
+  decisions, and lookup counts. It performs no real filesystem access. (Planned.)
 - **Fake kernel harness** — a deterministic driver that sends encoded requests into the session
-  and asserts on the captured reply bytes. It drives `Session` plus `Mem` without `/dev/fuse`
-  and without a mount. (The session-only `fuse-session-check` executable has landed under `tests/`;
-  the combined `Session` plus `Mem` harness is planned.)
+  and asserts on the captured reply bytes. It drives `Session` plus `Mem` and the projection
+  provider without `/dev/fuse` and without a mount. (The session-only `fuse-session-check` executable
+  has landed under `tests/`; the combined model harness is planned.)
 
 ### ABI oracle
 
@@ -208,46 +223,79 @@ threads before the runtime run returns. The runtime can be driven with `Runtime.
 multiple carriers or `Runtime.run` for one; reader/writer threads reach the executor through a
 `Runtime.Handle` built from the same executor.
 
-### Later LeanIn fd support
+### LeanIn upstream boundary
 
-If measurements later show the reader/dispatcher handoff or the two device threads are the
-bottleneck, the natural upstream addition is a generic pollable-descriptor capability in LeanIn
-so a carrier loop's idle step can drive `/dev/fuse` directly. libuv is a building block for
-readiness (`uv_poll` on Linux character devices) and async file operations, but it does not
-speak FUSE or mount filesystems, and LeanIn's current shim exposes no generic descriptor handle.
-None of this is required for the first mounted driver.
+LeanIn currently exposes no public generic pollable-descriptor handle. The first adapter therefore
+owns the `/dev/fuse` reader and writer boundary itself, using dedicated Lean threads, a bounded
+queue, and the runtime's foreign-thread submission path. That is enough to reach the goal, but it
+is not merely a performance detail: it adds two OS threads per mount, cross-thread handoff cost,
+and queue/shutdown lifecycle code that lives in this repository.
 
-## 5. Proposed order of work
+Measure that boundary early (with the fake device and a second measurement under a real mount).
+If the handoff or thread count is acceptable for the target workload, generic fd support can stay
+optional. If it dominates latency or throughput, the shared, non-FUSE-specific improvement is a
+generic pollable-descriptor capability in LeanIn so a carrier loop can drive `/dev/fuse` directly.
+libuv can supply readiness (`uv_poll` on Linux character devices) and async file operations, but
+it does not speak FUSE or mount filesystems, and LeanIn's current shim exposes no generic
+descriptor handle. FUSE framing, passthrough ioctl, the `fusermount3` handshake, and interrupt
+semantics stay in this repository either way.
 
-1. **Scaffold.** Package, flake, docs, empty `Fuse` root. (Landed.)
-1. **Wire codecs.** `Fuse.Wire` plus the independent C layout fixture for the read-only struct
-   subset; checked decode/encode checks and malformed-input checks. (Landed, together with the
-   typed `Fuse.Op` codecs in step 3.)
-1. **Session core.** `Fuse.Session` with `INIT` negotiation, request/reply correlation,
-   `FORGET`, unknown-opcode `ENOSYS`, `INTERRUPT`, and `DESTROY`, driven by a fake kernel
-   harness. (Landed; `fuse-session-check` runs 168 cases.)
-1. **In-memory model.** `Fuse.Mem` with lookup counts, attributes, directories, file data and
-   offsets; read-only session checks over the fake kernel.
-1. **LeanIn adapter with fake device.** Per-request tasks, bounded queues, dispatcher, writer
-   thread, shutdown drain; deterministic checks without a mount.
-1. **Real device and mount.** C shim, `fusermount3` mount/unmount, read-only mounted check
-   (`ls`, `cat`, concurrent readers, clean unmount).
-1. **Read-write semantics.** Create/mkdir/write/unlink/rmdir/rename/setattr/flush/fsync/access,
-   locking and ordering, error mapping.
-1. **Hardening and measurement.** Interrupt/cancellation behavior, `READDIRPLUS`/`STATX`,
-   capability updates, back-pressure behavior, per-operation latency and throughput compared
-   against a libfuse baseline, then decide whether generic fd support in LeanIn is warranted.
+## 5. End-to-end roadmap: user-scoped cached read-only projection
 
-### Future direction (planned, not implemented)
+The target workload is a read-only FUSE filesystem over a per-user cache. A directory combines
+backing files, remapped or shadowed entries, and synthetic virtual files (for example a generated
+`.metadata.json` backed by a metadata database, with no corresponding file on disk). Each node
+carries its own `uid`/`gid`/`mode`; authorization is evaluated on every `OPEN` against the caller's
+current permissions. Backing files may use kernel passthrough so reads bypass userspace; virtual
+files are served by userspace `READ`; both kinds coexist on one mount. All operations run as
+LeanIn tasks; the root package stays FFI-free and backend-free.
 
-These are stated directions for later slices; nothing in the current tree implements them:
+Landed foundations: scaffold, `Fuse.Wire` with the C kernel-ABI fixture, `Fuse.Op` typed read-only
+codecs, and `Fuse.Session` (the `fuse-session-check` executable runs 168 cases). The remaining
+work is dependency-ordered below.
 
-- **Read-only cached user-scoped file projection.** A read-only filesystem projecting files scoped
-  to a user, with caching, and dynamic per-open permission enforcement evaluated when a handle is
-  opened rather than only at mount time.
-- **Kernel FUSE passthrough.** Once a mounted adapter exists, a passthrough slice using
-  `FOPEN_PASSTHROUGH`, `backing_id`, and `FUSE_DEV_IOC_BACKING_OPEN` so opened files can be backed
-  by kernel-side file descriptors. This is a future slice and is not implemented.
+1. **P1 — Pure projection and authorization model.** Add mixed `Directory`/`Backing`/`Virtual`
+   nodes with per-node attributes; virtual content snapshots or versioned sizes; `OpenOutcome`
+   (`Passthrough`, `Virtual`, denied) and handle state; `ACCESS`; `INIT` `flags2` negotiation for
+   `FUSE_PASSTHROUGH`; `OpenOut.backingId`; and `InitOut.maxStackDepth`. Record the credential
+   rule: request headers carry `uid`/`gid`/`pid`, not supplementary groups, so group-sensitive
+   policy needs a documented source or `default_permissions` with fresh attrs. Pure tests and a
+   fake-kernel contract only; no backend or mount.
+1. **P2 — Provider, cache, and policy contract.** Define the projection provider interface
+   (resolve/list/open metadata and backing or virtual content), path remapping/shadowing, user
+   scopes, dynamic permission policy, virtual metadata generation, cache-miss actions, and
+   invalidation/validity rules. Implement an in-memory provider and pure model harness, including
+   `.metadata.json` synthetic files beside real and shadowed entries.
+1. **P3 — LeanIn adapter with fake device.** Add the message-level device interface
+   (`readMessage`, `writeReply`/writev, close/stop), fake device, per-request LeanIn tasks, bounded
+   request/reply queues, dispatcher, handle table, shutdown drain, and reply correlation. Measure
+   foreign-thread submission and batching early to validate the no-upstream-fd path.
+1. **P4 — Native shim and mount lifecycle.** Add the `/dev/fuse` C shim (`poll`, one request per
+   `read`, one complete `writev` reply, stop wake), `fusermount3` mount/unmount with `SCM_RIGHTS`,
+   signal handling, and mounted read-only smoke over the in-memory provider (`ls`, `cat`, concurrent
+   readers, clean unmount).
+1. **P5 — Kernel passthrough path.** Implement `FUSE_DEV_IOC_BACKING_OPEN`, backing fd/id mapping
+   and cleanup, `FOPEN_PASSTHROUGH`, and `backing_id` replies; verify mixed backing/virtual trees
+   and that backing-file data reads stay in kernel while virtual files still dispatch `READ`.
+1. **P6 — Real cache, metadata, and permission backend.** Implement the user-scoped cache/download
+   store, download on miss through the blocking pool, metadata database to virtual
+   `.metadata.json` generation, and the changing permission store checked on every open. Keep it
+   read-only and isolate it behind the P2 provider interface; define locking and invalidation on
+   policy change.
+1. **P7 — End-to-end goal verification and hardening.** Run mounted multi-user contracts: changing
+   permissions between opens, mixed passthrough and virtual files, `.metadata.json`, shadowed and
+   remapped paths, cache misses, concurrent opens, error paths, graceful shutdown/unmount, and
+   latency/throughput measurement. Decide whether the LeanIn generic pollable-fd path (P8) is
+   warranted.
+1. **P8 — Optional LeanIn pollable-fd adoption.** If measurements justify it, replace the
+   hand-rolled device threads/queue with a generic carrier-loop fd capability in LeanIn and remove
+   the fallback boundary. This is not a correctness prerequisite and does not change the FUSE
+   protocol or projection model.
+
+Dependency shape: P1 is foundational; P2 and P3 can run in parallel after P1; P4 follows P3; P5
+follows P1 and P4; P6 follows P2; P7 follows P5 and P6. Write operations, full POSIX ACLs, cache
+writeback, and generic fd support in LeanIn are outside this goal unless they become a measured
+prerequisite.
 
 ## 6. Risks and open questions
 
