@@ -26,12 +26,12 @@ namespace LeanInFuse
 
 namespace Adapter
 
-/-- Adapter configuration. Both bounds default to 16 and are carried for the request admission and
-reply queue; zero bounds are invalid once configuration validation is wired. -/
+/-- Adapter configuration. Both bounds default to 16; an invalid configuration (either bound zero)
+is refused with a typed `Error.invalidConfig` before any device contact. -/
 structure Config where
-  /-- Maximum admitted-but-unsettled requests. -/
+  /-- Maximum admitted-but-unsettled requests. Must be positive. -/
   maxInFlight : Nat := 16
-  /-- Maximum complete reply frames buffered awaiting `device.writeReply`. -/
+  /-- Maximum complete reply frames buffered awaiting `device.writeReply`. Must be positive. -/
   maxQueuedReplies : Nat := 16
   deriving Repr, BEq, Inhabited
 
@@ -59,6 +59,12 @@ def interrupted (ctx : RequestContext) : IO Bool :=
 private def fresh : IO RequestContext := do
   let cell ← Std.Mutex.new false
   pure ⟨cell⟩
+
+/-- Mark this request's context as interrupted. Called by the adapter when a matched interrupt
+targets this pending request. -/
+private def signal (ctx : RequestContext) : IO Unit :=
+  ctx.signalCell.atomically do
+    set true
 
 end RequestContext
 
@@ -106,6 +112,8 @@ structure Adapter where
   handler : Adapter.Handler
   private state : Std.Mutex Adapter.CoreState
   private replySignal : LeanIn.Task.Sync.Semaphore
+  private replyCapacity : LeanIn.Task.Sync.Semaphore
+  private inFlightCapacity : LeanIn.Task.Sync.Semaphore
 
 namespace Adapter
 
@@ -118,7 +126,9 @@ def new (config : Config) (device : Device) (handler : Handler) : IO Adapter := 
       replies := []
       writerStop := false }
   let replySignal ← LeanIn.Task.Sync.Semaphore.new 0
-  pure { config, device, handler, state, replySignal }
+  let replyCapacity ← LeanIn.Task.Sync.Semaphore.new config.maxQueuedReplies
+  let inFlightCapacity ← LeanIn.Task.Sync.Semaphore.new config.maxInFlight
+  pure { config, device, handler, state, replySignal, replyCapacity, inFlightCapacity }
 
 /-- Read-only observation of in-flight requests, queued replies, and pending uniques. -/
 def snapshot (adapter : Adapter) : IO Snapshot :=
@@ -143,12 +153,18 @@ private def releasePermits (adapter : Adapter) (count : Nat) : LeanIn.Task.Async
     let push ← LeanIn.Task.Async.push
     LeanIn.Task.Sync.Semaphore.release adapter.replySignal push
 
+/-- Return one permit to a capacity semaphore, waking any parked producer or pump. -/
+private def releaseCapacity (sem : LeanIn.Task.Sync.Semaphore) : LeanIn.Task.Async Unit := do
+  let push ← LeanIn.Task.Async.push
+  LeanIn.Task.Sync.Semaphore.release sem push
+
 /-- Called by a request task when its handler settles. The reply frame, when the session emits one,
 is encoded whole and enqueued atomically with the session state update and pending handle removal;
 the reply is therefore emitted at most once for the unique and correlates to it. -/
 private def requestTask (adapter : Adapter) (request : Fuse.Request) (ctx : RequestContext) :
     LeanIn.Task.Async (Except Fuse.Errno Fuse.Reply) := do
   let result ← adapter.handler.handle request ctx
+  let _ ← LeanIn.Task.Sync.Semaphore.acquire adapter.replyCapacity
   let frames ← adapter.modifyState fun st =>
     let step := Fuse.Session.onReply st.session request.header.unique result
     let pending := st.pending.filter (fun handle => handle.unique != request.header.unique)
@@ -162,6 +178,9 @@ private def requestTask (adapter : Adapter) (request : Fuse.Request) (ctx : Requ
         pending := pending
         replies := st.replies ++ frames })
   adapter.releasePermits frames.length
+  if frames.isEmpty then
+    releaseCapacity adapter.replyCapacity
+  releaseCapacity adapter.inFlightCapacity
   pure result
 
 /-- The actions produced while performing one session step or settling one request. -/
@@ -182,6 +201,7 @@ private def performAction (adapter : Adapter) (action : Fuse.Session.Action) :
     pure { tasks := [task] }
   | .reply unique result =>
     let frame := Fuse.encodeReply unique result
+    let _ ← LeanIn.Task.Sync.Semaphore.acquire adapter.replyCapacity
     adapter.modifyState fun st =>
       ((), { st with replies := st.replies ++ [frame] })
     adapter.releasePermits 1
@@ -192,7 +212,12 @@ private def performAction (adapter : Adapter) (action : Fuse.Session.Action) :
   | .batchForget items =>
     items.forM fun item => adapter.handler.forget item.nodeid item.nlookup
     pure {}
-  | .interrupt _ =>
+  | .interrupt target =>
+    let handle? ← adapter.modifyState fun st =>
+      (st.pending.find? (fun handle => handle.unique == target), st)
+    match handle? with
+    | some handle => LeanIn.Task.Async.ofIO (RequestContext.signal handle.context)
+    | none => pure ()
     pure {}
   | .close =>
     pure { stop := true }
@@ -208,18 +233,26 @@ private def performActions (adapter : Adapter) (actions : List Fuse.Session.Acti
   pure effects
 
 /-- The reply writer: waits for a queued frame, awaits cooperative write readiness, and writes one
-complete reply frame per `writeReply` call. It drains every queued frame before exiting after the
-pump marks the writer stopped. -/
+complete reply frame per `writeReply` call. The head frame stays queued (and its reserved capacity
+stays held) until the whole frame has been written, then it is removed and the capacity permit is
+returned. It drains every queued frame before exiting after the pump marks the writer stopped. -/
 private partial def writerLoop (adapter : Adapter) : LeanIn.Task.Async (Except Error Unit) := do
   let _ ← LeanIn.Task.Sync.Semaphore.acquire adapter.replySignal
   let step ← adapter.modifyState fun st =>
     match st.replies with
-    | frame :: rest => (some frame, { st with replies := rest })
+    | frame :: _ => (some frame, st)
     | [] => (none, st)
   match step with
   | some frame =>
     let _ ← adapter.device.writeReady
     adapter.device.writeReply frame
+    adapter.modifyState fun st =>
+      let replies :=
+        match st.replies with
+        | _ :: rest => rest
+        | [] => []
+      ((), { st with replies := replies })
+    releaseCapacity adapter.replyCapacity
     writerLoop adapter
   | none =>
     let stopped ← adapter.modifyState fun st => (st.writerStop, st)
@@ -243,14 +276,25 @@ private partial def pump (adapter : Adapter)
     (tasks : List (LeanIn.Task.Task (Except Fuse.Errno Fuse.Reply)))
     (writer : LeanIn.Task.Task (Except Error Unit)) :
     LeanIn.Task.Async (Except Error Unit) := do
+  -- Admission back-pressure: do not call `readMessage` while the admitted count is at the cap.
+  -- A dispatched request keeps this permit until its reply frame is enqueued and it settles.
+  let _ ← LeanIn.Task.Sync.Semaphore.acquire adapter.inFlightCapacity
   let message? ← adapter.device.readMessage
   match message? with
-  | none => adapter.finish tasks writer
+  | none =>
+    releaseCapacity adapter.inFlightCapacity
+    adapter.finish tasks writer
   | some bytes =>
     let actions ← adapter.modifyState fun st =>
       let step := Fuse.Session.onMessage st.session bytes
       (step.actions, { st with session := step.state })
+    let dispatched := actions.any fun action =>
+      match action with
+      | .dispatch _ => true
+      | _ => false
     let effects ← adapter.performActions actions
+    unless dispatched do
+      releaseCapacity adapter.inFlightCapacity
     let tasks := tasks ++ effects.tasks
     if effects.stop then
       adapter.finish tasks writer
@@ -261,8 +305,11 @@ private partial def pump (adapter : Adapter)
 LeanIn tasks and every dispatched request is spawned as its own LeanIn task, so the computation is
 multi-carrier safe. Returns only after end-of-input completion has flushed all admitted replies. -/
 def runAsync (adapter : Adapter) : LeanIn.Task.Async (Except Error Unit) := do
-  let writer ← LeanIn.Task.Async.spawn adapter.writerLoop
-  adapter.pump [] writer
+  if adapter.config.maxInFlight == 0 || adapter.config.maxQueuedReplies == 0 then
+    pure (.error (.invalidConfig adapter.config.maxInFlight adapter.config.maxQueuedReplies))
+  else
+    let writer ← LeanIn.Task.Async.spawn adapter.writerLoop
+    adapter.pump [] writer
 
 /-- Start the adapter on a LeanIn runtime with carriers and return after end-of-input completion. -/
 def run (adapter : Adapter) : IO (Except Error Unit) := do

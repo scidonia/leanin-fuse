@@ -709,6 +709,441 @@ private def adp6Group (sharedRoute : LeanIn.Task.Item → BaseIO Unit) :
   let cases ← adp6Cases sharedRoute
   pure { name := "ADP6", cases := cases }
 
+-- S3 helpers ------------------------------------------------------------------------------------
+
+private def interruptRequestFrame (unique target : UInt64) : ByteArray :=
+  Fuse.encodeRequest (mkRequest unique 0 (.interrupt { unique := target }))
+
+private def findFrame? (unique : UInt64) (frames : List ByteArray) : Option ByteArray :=
+  frames.find? (fun frame => frameUnique? frame == some unique)
+
+private def headerOf? (frame : ByteArray) : Option Fuse.OutHeader :=
+  match Fuse.decodeOutHeader frame with
+  | .ok header => some header
+  | .error _ => none
+
+private def checkInvalidConfig (label : String) (maxInFlight maxQueuedReplies : Nat)
+    (observed : Except Adapter.Error Unit) : CheckCase :=
+  match observed with
+  | .error (.invalidConfig observedInFlight observedQueued) =>
+      if observedInFlight == maxInFlight && observedQueued == maxQueuedReplies then
+        okCase label
+      else
+        failCase label
+          s!"expected .error (.invalidConfig {maxInFlight} {maxQueuedReplies}), observed .error (.invalidConfig {observedInFlight} {observedQueued})"
+  | .ok () =>
+      failCase label
+        s!"expected .error (.invalidConfig {maxInFlight} {maxQueuedReplies}), observed .ok ()"
+  | .error err =>
+      failCase label
+        s!"expected .error (.invalidConfig {maxInFlight} {maxQueuedReplies}), observed .error {repr err}"
+
+-- ADP7 ------------------------------------------------------------------------------------------
+
+private def adp7Cases (sharedRoute : LeanIn.Task.Item → BaseIO Unit) :
+    LeanIn.Task.Async (List CheckCase) := do
+  let u0 : UInt64 := 0x7001
+  let u1 : UInt64 := 0x7002
+  let ui : UInt64 := 0x7003
+  let entered ← (LeanIn.Task.Join.new : IO (LeanIn.Task.Join Unit))
+  let release ← (LeanIn.Task.Join.new : IO (LeanIn.Task.Join Unit))
+  let barrier ← (LeanIn.Task.Join.new : IO (LeanIn.Task.Join Unit))
+  let readCount ← Std.Mutex.new (0 : Nat)
+  let handlerState ← Std.Mutex.new ((false : Bool), (0 : Nat))
+  let handler : Adapter.Handler :=
+    { handle := fun request ctx => do
+        handlerState.atomically do
+          let (interrupted, calls) ← get
+          set (interrupted, calls + 1)
+        if request.header.unique == u1 then
+          LeanIn.Task.Join.resolve entered sharedRoute ()
+          joinWaitIO release
+          let observed ← ctx.interrupted
+          handlerState.atomically do
+            let (_, calls) ← get
+            set (observed, calls)
+          pure (.ok .empty)
+        else
+          pure (.error .inval)
+      forget := fun _ _ => pure () }
+  let fake ← FakeDevice.new
+    [initRequestFrame u0, getattrRequestFrame u1 10 1, interruptRequestFrame ui u1]
+  let baseDevice := fake.toDevice
+  let device : Device :=
+    { readMessage := do
+        let message? ← baseDevice.readMessage
+        let call ← readCount.atomically do
+          let n ← get
+          set (n + 1)
+          pure (n + 1)
+        if call == 4 then
+          LeanIn.Task.Join.resolveFirst barrier sharedRoute ()
+        pure message?
+      writeReady := baseDevice.writeReady
+      writeReply := baseDevice.writeReply
+      close := baseDevice.close }
+  let adapter ← Adapter.new
+    { maxInFlight := 2, maxQueuedReplies := 16 } device handler
+  let adapterTask ← LeanIn.Task.Async.spawn
+    (sharedSpawnRoute sharedRoute adapter.runAsync)
+  let _ ← awaitJoin entered
+  let _ ← awaitJoin barrier
+  let route ← LeanIn.Task.Async.push
+  LeanIn.Task.Join.resolve release route ()
+  let result ← LeanIn.Task.Async.await adapterTask
+  let (observedInterrupted, matchedCalls) ← LeanIn.Task.Async.ofIO
+    (handlerState.atomically do return (← get))
+  let finalSnapshot ← adapter.snapshot
+  let finalFake ← fake.snapshot
+  let frames := finalFake.replies
+  let uniques := uniquesOfFrames frames
+
+  -- Unmatched interrupt for an absent target.
+  let u0' : UInt64 := 0x7011
+  let ui' : UInt64 := 0x7012
+  let absentTarget : UInt64 := 0x7013
+  let unmatchedCalls ← Std.Mutex.new (0 : Nat)
+  let handlerB : Adapter.Handler :=
+    { handle := fun _ _ => do
+        unmatchedCalls.atomically do
+          let n ← get
+          set (n + 1)
+        pure (.ok .empty)
+      forget := fun _ _ => pure () }
+  let fakeB ← FakeDevice.new
+    [initRequestFrame u0', interruptRequestFrame ui' absentTarget]
+  let adapterB ← Adapter.new
+    { maxInFlight := 16, maxQueuedReplies := 16 } fakeB.toDevice handlerB
+  let resultB ← sharedSpawnRoute sharedRoute adapterB.runAsync
+  let unmatchedCallCount ← LeanIn.Task.Async.ofIO
+    (unmatchedCalls.atomically do return (← get))
+  let finalSnapshotB ← adapterB.snapshot
+  let finalFakeB ← fakeB.snapshot
+  let framesB := finalFakeB.replies
+  let uniquesB := uniquesOfFrames framesB
+  let eagainHeader? := (findFrame? ui' framesB).bind headerOf?
+  pure
+    [ checkEq "matched handler observes RequestContext.interrupted = true"
+        true observedInterrupted
+    , checkEq "matched handler is invoked exactly once for the target"
+        (1 : Nat) matchedCalls
+    , checkCond "matched adapter returns .ok ()"
+        (runSucceeded result) s!"observed {describeRunResult result}"
+    , checkEq "matched final inFlight is 0" (0 : Nat) finalSnapshot.inFlight
+    , checkEq "matched final pendingUniques is empty"
+        ([] : List UInt64) finalSnapshot.pendingUniques
+    , checkEq "matched final queuedReplies is 0" (0 : Nat) finalSnapshot.queuedReplies
+    , checkEq "matched reply frame count is INIT plus target reply" (2 : Nat) frames.length
+    , checkEq "matched INIT reply binds U0 exactly once" (1 : Nat) (countU u0 uniques)
+    , checkEq "matched target reply binds U1 exactly once" (1 : Nat) (countU u1 uniques)
+    , checkEq "matched no reply frame binds the interrupt unique Ui"
+        (0 : Nat) (countU ui uniques)
+    , checkCond "matched reply frames are whole frames with len = size = 16 + payload"
+        (framesFramingOk frames) (describeReplyFrames frames)
+    , checkCond "matched success replies carry error 0"
+        (framesSuccessOk frames) (describeReplyFrames frames)
+    , checkCond "unmatched adapter returns .ok ()"
+        (runSucceeded resultB) s!"observed {describeRunResult resultB}"
+    , checkEq "unmatched no handler call occurs" (0 : Nat) unmatchedCallCount
+    , checkEq "unmatched final inFlight is 0" (0 : Nat) finalSnapshotB.inFlight
+    , checkEq "unmatched final pendingUniques is empty"
+        ([] : List UInt64) finalSnapshotB.pendingUniques
+    , checkEq "unmatched final queuedReplies is 0" (0 : Nat) finalSnapshotB.queuedReplies
+    , checkEq "unmatched reply frame count is INIT plus EAGAIN" (2 : Nat) framesB.length
+    , checkEq "unmatched INIT reply binds U0' exactly once" (1 : Nat) (countU u0' uniquesB)
+    , checkEq "unmatched EAGAIN reply binds Ui' exactly once" (1 : Nat) (countU ui' uniquesB)
+    , checkEq "unmatched EAGAIN reply header binds Ui'"
+        (some ui') (eagainHeader?.map fun header => header.unique)
+    , checkEq "unmatched EAGAIN reply header has error -11"
+        (some (-11 : Int32)) (eagainHeader?.map fun header => header.error)
+    , checkEq "unmatched EAGAIN reply header declares len 16"
+        (some (UInt32.ofNat Fuse.outHeaderSize))
+        (eagainHeader?.map fun header => header.len)
+    , checkEq "unmatched EAGAIN reply frame size is 16"
+        (some Fuse.outHeaderSize) ((findFrame? ui' framesB).map ByteArray.size)
+    , checkCond "unmatched INIT reply is a whole success frame"
+        (match findFrame? u0' framesB with
+          | some frame => replyFramingOk frame && replySuccessOk frame
+          | none => false)
+        (describeReplyFrames framesB)
+    ]
+
+-- ADP8 ------------------------------------------------------------------------------------------
+
+private def adp8Cases (sharedRoute : LeanIn.Task.Item → BaseIO Unit) :
+    LeanIn.Task.Async (List CheckCase) := do
+  let u0 : UInt64 := 0x8001
+  let dummyHandler : Adapter.Handler :=
+    { handle := fun _ _ => pure (.error .inval)
+      forget := fun _ _ => pure () }
+  let fakeA ← FakeDevice.new [initRequestFrame u0]
+  let adapterA ← Adapter.new
+    { maxInFlight := 0, maxQueuedReplies := 16 } fakeA.toDevice dummyHandler
+  let newFakeA ← fakeA.snapshot
+  let newSnapA ← adapterA.snapshot
+  let fakeB ← FakeDevice.new [initRequestFrame u0]
+  let adapterB ← Adapter.new
+    { maxInFlight := 16, maxQueuedReplies := 0 } fakeB.toDevice dummyHandler
+  let newFakeB ← fakeB.snapshot
+  let newSnapB ← adapterB.snapshot
+  let fakeC ← FakeDevice.new [initRequestFrame u0]
+  let adapterC ← Adapter.new
+    { maxInFlight := 1, maxQueuedReplies := 1 } fakeC.toDevice dummyHandler
+  let newFakeC ← fakeC.snapshot
+  let newSnapC ← adapterC.snapshot
+  let resultA ← sharedSpawnRoute sharedRoute adapterA.runAsync
+  let afterFakeA ← fakeA.snapshot
+  let afterSnapA ← adapterA.snapshot
+  let resultB ← sharedSpawnRoute sharedRoute adapterB.runAsync
+  let afterFakeB ← fakeB.snapshot
+  let afterSnapB ← adapterB.snapshot
+  pure
+    [ checkEq "zero maxInFlight new reads zero" (0 : Nat) newFakeA.reads
+    , checkEq "zero maxInFlight new writes zero" (0 : Nat) newFakeA.writes
+    , checkEq "zero maxInFlight new closes zero" (0 : Nat) newFakeA.closes
+    , checkEq "zero maxInFlight new leaves empty snapshot"
+        ((0 : Nat), ([] : List UInt64), (0 : Nat))
+        (newSnapA.inFlight, newSnapA.pendingUniques, newSnapA.queuedReplies)
+    , checkEq "zero maxQueuedReplies new reads zero" (0 : Nat) newFakeB.reads
+    , checkEq "zero maxQueuedReplies new writes zero" (0 : Nat) newFakeB.writes
+    , checkEq "zero maxQueuedReplies new closes zero" (0 : Nat) newFakeB.closes
+    , checkEq "zero maxQueuedReplies new leaves empty snapshot"
+        ((0 : Nat), ([] : List UInt64), (0 : Nat))
+        (newSnapB.inFlight, newSnapB.pendingUniques, newSnapB.queuedReplies)
+    , checkInvalidConfig "runAsync refuses maxInFlight 0 with invalidConfig 0 16"
+        (0 : Nat) (16 : Nat) resultA
+    , checkEq "zero maxInFlight refusal reads zero" (0 : Nat) afterFakeA.reads
+    , checkEq "zero maxInFlight refusal writes zero" (0 : Nat) afterFakeA.writes
+    , checkEq "zero maxInFlight refusal closes zero" (0 : Nat) afterFakeA.closes
+    , checkEq "zero maxInFlight refusal leaves empty adapter snapshot"
+        ((0 : Nat), ([] : List UInt64), (0 : Nat))
+        (afterSnapA.inFlight, afterSnapA.pendingUniques, afterSnapA.queuedReplies)
+    , checkInvalidConfig "runAsync refuses maxQueuedReplies 0 with invalidConfig 16 0"
+        (16 : Nat) (0 : Nat) resultB
+    , checkEq "zero maxQueuedReplies refusal reads zero" (0 : Nat) afterFakeB.reads
+    , checkEq "zero maxQueuedReplies refusal writes zero" (0 : Nat) afterFakeB.writes
+    , checkEq "zero maxQueuedReplies refusal closes zero" (0 : Nat) afterFakeB.closes
+    , checkEq "zero maxQueuedReplies refusal leaves empty adapter snapshot"
+        ((0 : Nat), ([] : List UInt64), (0 : Nat))
+        (afterSnapB.inFlight, afterSnapB.pendingUniques, afterSnapB.queuedReplies)
+    , checkEq "positive-bound control new reads zero" (0 : Nat) newFakeC.reads
+    , checkEq "positive-bound control new writes zero" (0 : Nat) newFakeC.writes
+    , checkEq "positive-bound control new closes zero" (0 : Nat) newFakeC.closes
+    , checkEq "positive-bound control new leaves empty snapshot"
+        ((0 : Nat), ([] : List UInt64), (0 : Nat))
+        (newSnapC.inFlight, newSnapC.pendingUniques, newSnapC.queuedReplies)
+    ]
+
+-- ADP9 ------------------------------------------------------------------------------------------
+
+private def adp9Cases (sharedRoute : LeanIn.Task.Item → BaseIO Unit) :
+    LeanIn.Task.Async (List CheckCase) := do
+  -- (a) single INIT reply with maxQueuedReplies 1 and the write gate closed.
+  let u0a : UInt64 := 0x9001
+  let fakeA ← FakeDevice.new [initRequestFrame u0a]
+  let _ ← fakeA.closeWriteGate
+  let handlerA : Adapter.Handler :=
+    { handle := fun _ _ => pure (.error .inval)
+      forget := fun _ _ => pure () }
+  let adapterA ← Adapter.new
+    { maxInFlight := 16, maxQueuedReplies := 1 } fakeA.toDevice handlerA
+  let taskA ← LeanIn.Task.Async.spawn
+    (sharedSpawnRoute sharedRoute adapterA.runAsync)
+  let _ ← fakeA.awaitWriteParked
+  let midSnapA ← adapterA.snapshot
+  let midFakeA ← fakeA.snapshot
+  let _ ← fakeA.openWriteGate
+  let resultA ← LeanIn.Task.Async.await taskA
+  let finalSnapA ← adapterA.snapshot
+  let finalFakeA ← fakeA.snapshot
+  let framesA := finalFakeA.replies
+
+  -- (b) two pending requests behind one full queued reply slot.
+  let u0b : UInt64 := 0x9011
+  let u1b : UInt64 := 0x9012
+  let u2b : UInt64 := 0x9013
+  let fakeB ← FakeDevice.new
+    [initRequestFrame u0b, getattrRequestFrame u1b 10 1, getattrRequestFrame u2b 20 2]
+  let _ ← fakeB.closeWriteGate
+  let done1 ← (LeanIn.Task.Join.new : IO (LeanIn.Task.Join Unit))
+  let done2 ← (LeanIn.Task.Join.new : IO (LeanIn.Task.Join Unit))
+  let handlerB : Adapter.Handler :=
+    { handle := fun request _ctx => do
+        if request.header.unique == u1b then
+          LeanIn.Task.Join.resolve done1 sharedRoute ()
+          pure (.ok .empty)
+        else if request.header.unique == u2b then
+          LeanIn.Task.Join.resolve done2 sharedRoute ()
+          pure (.ok .empty)
+        else
+          pure (.error .inval)
+      forget := fun _ _ => pure () }
+  let adapterB ← Adapter.new
+    { maxInFlight := 16, maxQueuedReplies := 1 } fakeB.toDevice handlerB
+  let taskB ← LeanIn.Task.Async.spawn
+    (sharedSpawnRoute sharedRoute adapterB.runAsync)
+  let _ ← fakeB.awaitWriteParked
+  let _ ← awaitJoin done1
+  let _ ← awaitJoin done2
+  let midSnapB ← adapterB.snapshot
+  let midFakeB ← fakeB.snapshot
+  let _ ← fakeB.openWriteGate
+  let resultB ← LeanIn.Task.Async.await taskB
+  let finalSnapB ← adapterB.snapshot
+  let finalFakeB ← fakeB.snapshot
+  let framesB := finalFakeB.replies
+  let uniquesB := uniquesOfFrames framesB
+  let allRequestingB :=
+    uniquesB.foldl (fun ok u => ok && (u == u0b || u == u1b || u == u2b)) true
+  let u0FirstB := indexU? u0b uniquesB == some 0
+  pure
+    [ checkEq "parked INIT writer keeps the FIFO head counted in queuedReplies"
+        (1 : Nat) midSnapA.queuedReplies
+    , checkEq "parked INIT writer has made zero device writes"
+        (0 : Nat) midFakeA.writes
+    , checkCond "INIT-only adapter returns .ok () after gate opens"
+        (runSucceeded resultA) s!"observed {describeRunResult resultA}"
+    , checkEq "INIT-only final queuedReplies is 0" (0 : Nat) finalSnapA.queuedReplies
+    , checkEq "INIT-only final inFlight is 0" (0 : Nat) finalSnapA.inFlight
+    , checkEq "INIT-only final pendingUniques is empty"
+        ([] : List UInt64) finalSnapA.pendingUniques
+    , checkEq "INIT-only captures exactly one reply frame" (1 : Nat) framesA.length
+    , checkEq "INIT-only captured reply binds U0" [u0a] (uniquesOfFrames framesA)
+    , checkCond "INIT-only reply is a whole success frame"
+        (framesFramingOk framesA && framesSuccessOk framesA)
+        (describeReplyFrames framesA)
+    , checkEq "queued reply bound holds queuedReplies at 1 while handlers are blocked"
+        (1 : Nat) midSnapB.queuedReplies
+    , checkEq "queued reply bound keeps both producers inFlight at 2"
+        (2 : Nat) midSnapB.inFlight
+    , checkEq "queued reply bound keeps both producer uniques pending"
+        [u1b, u2b] midSnapB.pendingUniques
+    , checkEq "closed write gate has made zero device writes while bound holds"
+        (0 : Nat) midFakeB.writes
+    , checkCond "bounded adapter returns .ok () after gate opens"
+        (runSucceeded resultB) s!"observed {describeRunResult resultB}"
+    , checkEq "bounded final queuedReplies is 0" (0 : Nat) finalSnapB.queuedReplies
+    , checkEq "bounded final inFlight is 0" (0 : Nat) finalSnapB.inFlight
+    , checkEq "bounded final pendingUniques is empty"
+        ([] : List UInt64) finalSnapB.pendingUniques
+    , checkEq "bounded reply frame count is three" (3 : Nat) framesB.length
+    , checkEq "bounded captures accepted writes equal to reply count"
+        (3 : Nat) finalFakeB.writes
+    , checkEq "bounded INIT reply is written first" true u0FirstB
+    , checkEq "bounded U0 appears exactly once" (1 : Nat) (countU u0b uniquesB)
+    , checkEq "bounded U1 appears exactly once" (1 : Nat) (countU u1b uniquesB)
+    , checkEq "bounded U2 appears exactly once" (1 : Nat) (countU u2b uniquesB)
+    , checkCond "bounded every reply frame unique is a requesting unique"
+        allRequestingB (describeReplyFrames framesB)
+    , checkCond "bounded every reply frame is a whole frame with len = size = 16 + payload"
+        (framesFramingOk framesB) (describeReplyFrames framesB)
+    , checkCond "bounded every success reply carries error 0"
+        (framesSuccessOk framesB) (describeReplyFrames framesB)
+    ]
+
+-- ADP10 -----------------------------------------------------------------------------------------
+
+private def adp10Cases : IO (List CheckCase) := do
+  let u0 : UInt64 := 0xA001
+  let u1 : UInt64 := 0xA002
+  let u2 : UInt64 := 0xA003
+  let fake ← FakeDevice.new
+    [initRequestFrame u0, getattrRequestFrame u1 10 1, getattrRequestFrame u2 20 2]
+  let observations ← Std.Mutex.new
+    ([] : List (UInt64 × Nat × Nat × Nat × List UInt64))
+  let adapterCell ← Std.Mutex.new (none : Option Adapter)
+  let entry1 ← (LeanIn.Task.Join.new : IO (LeanIn.Task.Join Unit))
+  let entry2 ← (LeanIn.Task.Join.new : IO (LeanIn.Task.Join Unit))
+  let e10 ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
+  let push10 := LeanIn.Runtime.sharedPush e10
+  let handler : Adapter.Handler :=
+    { handle := fun request _ctx => do
+        let fakeSnap ← fake.snapshot
+        let adapter? ← adapterCell.atomically do return (← get)
+        let adapterSnap ←
+          match adapter? with
+          | some adapter => adapter.snapshot
+          | none => pure ({ inFlight := 0, queuedReplies := 0, pendingUniques := [] } : Adapter.Snapshot)
+        observations.atomically do
+          let xs ← get
+          set (xs ++ [(request.header.unique, fakeSnap.reads, fakeSnap.inputRemaining,
+            adapterSnap.inFlight, adapterSnap.pendingUniques)])
+        if request.header.unique == u1 then
+          LeanIn.Task.Join.resolve entry1 push10 ()
+        else if request.header.unique == u2 then
+          LeanIn.Task.Join.resolve entry2 push10 ()
+        else
+          pure ()
+        pure (.ok .empty)
+      forget := fun _ _ => pure () }
+  let adapter ← Adapter.new
+    { maxInFlight := 1, maxQueuedReplies := 16 } fake.toDevice handler
+  adapterCell.atomically do
+    set (some adapter)
+  let (_, result) ← LeanIn.Runtime.runCarriersWait e10 1 adapter.runAsync
+  let recorded ← observations.atomically do return (← get)
+  let obsOf (u : UInt64) : Option (Nat × Nat × Nat × List UInt64) :=
+    match recorded.find? (fun entry => entry.1 == u) with
+    | none => none
+    | some (_, reads, remaining, inFlight, pending) =>
+        some (reads, remaining, inFlight, pending)
+  let finalSnapshot ← adapter.snapshot
+  let finalFake ← fake.snapshot
+  let frames := finalFake.replies
+  let uniques := uniquesOfFrames frames
+  let allRequesting :=
+    uniques.foldl (fun ok u => ok && (u == u0 || u == u1 || u == u2)) true
+  pure
+    [ checkEq "U1 handler entry observes only INIT and U1 read (reads 2, inputRemaining 1)"
+        (some ((2 : Nat), (1 : Nat)))
+        (obsOf u1 |>.map fun (reads, remaining, _, _) => (reads, remaining))
+    , checkEq "U1 handler entry observes pendingUniques [U1] and inFlight 1"
+        (some ((1 : Nat), [u1]))
+        (obsOf u1 |>.map fun (_, _, inFlight, pending) => (inFlight, pending))
+    , checkEq "U2 handler entry observes reads 3 and inputRemaining 0"
+        (some ((3 : Nat), (0 : Nat)))
+        (obsOf u2 |>.map fun (reads, remaining, _, _) => (reads, remaining))
+    , checkEq "U2 handler entry observes pendingUniques [U2] and inFlight 1"
+        (some ((1 : Nat), [u2]))
+        (obsOf u2 |>.map fun (_, _, inFlight, pending) => (inFlight, pending))
+    , checkCond "bounded admission adapter returns .ok ()"
+        (runSucceeded result) s!"observed {describeRunResult result}"
+    , checkEq "final inFlight is 0" (0 : Nat) finalSnapshot.inFlight
+    , checkEq "final pendingUniques is empty" ([] : List UInt64) finalSnapshot.pendingUniques
+    , checkEq "final queuedReplies is 0" (0 : Nat) finalSnapshot.queuedReplies
+    , checkEq "reply frame count is three" (3 : Nat) frames.length
+    , checkEq "U0 appears exactly once across reply frames" (1 : Nat) (countU u0 uniques)
+    , checkEq "U1 appears exactly once across reply frames" (1 : Nat) (countU u1 uniques)
+    , checkEq "U2 appears exactly once across reply frames" (1 : Nat) (countU u2 uniques)
+    , checkCond "every reply frame unique is a requesting unique"
+        allRequesting (describeReplyFrames frames)
+    , checkCond "every reply frame is a whole frame with len = size = 16 + payload"
+        (framesFramingOk frames) (describeReplyFrames frames)
+    , checkCond "every success reply carries error 0"
+        (framesSuccessOk frames) (describeReplyFrames frames)
+    , checkEq "final inputRemaining is 0" (0 : Nat) finalFake.inputRemaining
+    , checkEq "final inputStopped is true" true finalFake.inputStopped
+    ]
+
+private def adp7Group (sharedRoute : LeanIn.Task.Item → BaseIO Unit) :
+    LeanIn.Task.Async CheckGroup := do
+  let cases ← adp7Cases sharedRoute
+  pure { name := "ADP7", cases := cases }
+
+private def adp8Group (sharedRoute : LeanIn.Task.Item → BaseIO Unit) :
+    LeanIn.Task.Async CheckGroup := do
+  let cases ← adp8Cases sharedRoute
+  pure { name := "ADP8", cases := cases }
+
+private def adp9Group (sharedRoute : LeanIn.Task.Item → BaseIO Unit) :
+    LeanIn.Task.Async CheckGroup := do
+  let cases ← adp9Cases sharedRoute
+  pure { name := "ADP9", cases := cases }
+
+private def adp10GroupIO : IO CheckGroup := do
+  let cases ← adp10Cases
+  pure { name := "ADP10", cases := cases }
+
 private def allGroups (sharedRoute : LeanIn.Task.Item → BaseIO Unit) :
     LeanIn.Task.Async (List CheckGroup) := do
   let h1 ← LeanIn.Task.Async.spawn adp1Group
@@ -723,13 +1158,24 @@ private def allGroups (sharedRoute : LeanIn.Task.Item → BaseIO Unit) :
   let g5 ← LeanIn.Task.Async.await h5
   let h6 ← LeanIn.Task.Async.spawn (adp6Group sharedRoute)
   let g6 ← LeanIn.Task.Async.await h6
-  pure [g1, g2, g3, g4, g5, g6]
+  let h7 ← LeanIn.Task.Async.spawn (adp7Group sharedRoute)
+  let g7 ← LeanIn.Task.Async.await h7
+  let h8 ← LeanIn.Task.Async.spawn (adp8Group sharedRoute)
+  let g8 ← LeanIn.Task.Async.await h8
+  let h9 ← LeanIn.Task.Async.spawn (adp9Group sharedRoute)
+  let g9 ← LeanIn.Task.Async.await h9
+  pure [g1, g2, g3, g4, g5, g6, g7, g8, g9]
 
 def main : IO UInt32 := do
   let e ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 3
   let (_, groups) ← LeanIn.Runtime.runCarriersWait e 3
     (allGroups (LeanIn.Runtime.sharedPush e))
-  let ok ← runGroups groups
+  let g10 ← (try
+      adp10GroupIO
+    catch err =>
+      let cases := [failCase "unexpected IO error" (toString err)]
+      pure { name := "ADP10", cases := cases })
+  let ok ← runGroups (groups ++ [g10])
   if ok then return 0 else return 1
 
 end LeanInFuseCheck
