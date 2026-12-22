@@ -1144,6 +1144,350 @@ private def adp10GroupIO : IO CheckGroup := do
   let cases ← adp10Cases
   pure { name := "ADP10", cases := cases }
 
+-- S4 helpers ------------------------------------------------------------------------------------
+
+private structure CloseRecord where
+  closes : Nat := 0
+  closed : Bool := false
+  writesAtFirstClose : Option Nat := none
+  writesAfterClose : Nat := 0
+  deriving Repr, BEq, Inhabited
+
+private abbrev CapturedRun := Except String (Except Adapter.Error Unit)
+
+private def describeCapturedRun : CapturedRun → String
+  | .ok (.ok ()) => "returned ok ()"
+  | .ok (.error e) => s!"returned error {repr e}"
+  | .error detail => s!"escaped IO exception: {detail}"
+
+private def checkWriteFailedOutcome (label : String) (expectedDetail : String)
+    (observed : CapturedRun) : CheckCase :=
+  match observed with
+  | .ok (.error (.writeFailed detail)) =>
+      if detail == expectedDetail then
+        okCase label
+      else
+        failCase label
+          s!"expected .error (.writeFailed {repr expectedDetail}), observed .error (.writeFailed {repr detail})"
+  | .ok (.ok ()) =>
+      failCase label
+        s!"expected .error (.writeFailed {repr expectedDetail}), observed .ok ()"
+  | .ok (.error err) =>
+      failCase label
+        s!"expected .error (.writeFailed {repr expectedDetail}), observed .error {repr err}"
+  | .error escaped =>
+      failCase label
+        s!"expected .error (.writeFailed {repr expectedDetail}), observed escaped IO exception: {escaped}"
+
+private def recordDeviceClose (fake : FakeDevice) (record : Std.Mutex CloseRecord) : IO Unit := do
+  let snapshot ← fake.snapshot
+  record.atomically do
+    let st ← get
+    let st := { st with closes := st.closes + 1, closed := true }
+    let st :=
+      match st.writesAtFirstClose with
+      | some _ => st
+      | none => { st with writesAtFirstClose := some snapshot.replies.length }
+    set st
+
+private def destroyRequestFrame (unique : UInt64) : ByteArray :=
+  Fuse.encodeRequest (mkRequest unique 0 .destroy)
+
+-- ADP11 -----------------------------------------------------------------------------------------
+
+private def adp11Cases (sharedRoute : LeanIn.Task.Item → BaseIO Unit) :
+    LeanIn.Task.Async (List CheckCase) := do
+  let u0 : UInt64 := 0xB001
+  let u1 : UInt64 := 0xB002
+  let entered ← (LeanIn.Task.Join.new : IO (LeanIn.Task.Join Unit))
+  let release ← (LeanIn.Task.Join.new : IO (LeanIn.Task.Join Unit))
+  let barrier ← (LeanIn.Task.Join.new : IO (LeanIn.Task.Join Unit))
+  let readCount ← Std.Mutex.new (0 : Nat)
+  let handler : Adapter.Handler :=
+    { handle := fun request _ctx => do
+        if request.header.unique == u1 then
+          LeanIn.Task.Join.resolve entered sharedRoute ()
+          joinWaitIO release
+          pure (.ok .empty)
+        else
+          pure (.error .inval)
+      forget := fun _ _ => pure () }
+  let fake ← FakeDevice.new [initRequestFrame u0, getattrRequestFrame u1 10 1]
+  let baseDevice := fake.toDevice
+  let closeRecord ← Std.Mutex.new
+    ({ closes := 0, closed := false, writesAtFirstClose := none, writesAfterClose := 0 } :
+      CloseRecord)
+  let device : Device :=
+    { readMessage := do
+        let message? ← baseDevice.readMessage
+        let call ← readCount.atomically do
+          let n ← get
+          set (n + 1)
+          pure (n + 1)
+        if call == 3 then
+          LeanIn.Task.Join.resolveFirst barrier sharedRoute ()
+        pure message?
+      writeReady := baseDevice.writeReady
+      writeReply := fun frame => do
+        closeRecord.atomically do
+          let st ← get
+          if st.closed then
+            set { st with writesAfterClose := st.writesAfterClose + 1 }
+        baseDevice.writeReply frame
+      close := do
+        recordDeviceClose fake closeRecord
+        baseDevice.close }
+  let adapter ← Adapter.new
+    { maxInFlight := 16, maxQueuedReplies := 16 } device handler
+  let completion ← (LeanIn.Task.Join.new :
+    IO (LeanIn.Task.Join (Except Adapter.Error Unit)))
+  let adapterTask ← LeanIn.Task.Async.spawn
+    (sharedSpawnRoute sharedRoute adapter.runAsync)
+  let watcher ← LeanIn.Task.Async.spawn (do
+    let result ← LeanIn.Task.Async.await adapterTask
+    let route ← LeanIn.Task.Async.push
+    LeanIn.Task.Async.ofIO (LeanIn.Task.Join.resolve completion route result))
+  let _ ← awaitJoin entered
+  let _ ← awaitJoin barrier
+  let parkedSnapshot ← adapter.snapshot
+  let completionBefore? ← LeanIn.Task.Join.value? completion
+  let completionUnresolved :=
+    match completionBefore? with
+    | none => true
+    | some _ => false
+  let route ← LeanIn.Task.Async.push
+  LeanIn.Task.Join.resolve release route ()
+  let result ← awaitJoin completion
+  let _ ← LeanIn.Task.Async.await watcher
+  let finalSnapshot ← adapter.snapshot
+  let finalFake ← fake.snapshot
+  let closeInfo ← LeanIn.Task.Async.ofIO (closeRecord.atomically do return (← get))
+  let frames := finalFake.replies
+  let uniques := uniquesOfFrames frames
+  let allRequesting :=
+    uniques.foldl (fun ok u => ok && (u == u0 || u == u1)) true
+  pure
+    [ checkCond "completion Join is unresolved while the handler is parked"
+        completionUnresolved "completion Join resolved before the handler was released"
+    , checkEq "parked EOF request keeps inFlight at 1" (1 : Nat) parkedSnapshot.inFlight
+    , checkEq "parked EOF request keeps pendingUniques at [U1]"
+        [u1] parkedSnapshot.pendingUniques
+    , checkCond "adapter returns .ok () after release"
+        (runSucceeded result) s!"observed {describeRunResult result}"
+    , checkEq "final inFlight is 0" (0 : Nat) finalSnapshot.inFlight
+    , checkEq "final pendingUniques is empty"
+        ([] : List UInt64) finalSnapshot.pendingUniques
+    , checkEq "final queuedReplies is 0" (0 : Nat) finalSnapshot.queuedReplies
+    , checkEq "reply frame count is two" (2 : Nat) frames.length
+    , checkEq "INIT reply U0 appears exactly once" (1 : Nat) (countU u0 uniques)
+    , checkEq "request reply U1 appears exactly once" (1 : Nat) (countU u1 uniques)
+    , checkCond "every reply frame unique is a requesting unique"
+        allRequesting (describeReplyFrames frames)
+    , checkCond "every reply frame is a whole frame with len = size = 16 + payload"
+        (framesFramingOk frames) (describeReplyFrames frames)
+    , checkCond "every success reply frame carries error 0"
+        (framesSuccessOk frames) (describeReplyFrames frames)
+    , checkEq "device close is called exactly once" (1 : Nat) closeInfo.closes
+    , checkEq "both reply frames are written before close"
+        (some (2 : Nat)) closeInfo.writesAtFirstClose
+    , checkEq "no reply frame is written after close" (0 : Nat) closeInfo.writesAfterClose
+    , checkEq "fake device records closed true" true finalFake.closed
+    , checkEq "fake device records one close" (1 : Nat) finalFake.closes
+    ]
+
+-- ADP12 -----------------------------------------------------------------------------------------
+
+private def adp12Cases : IO (List CheckCase) := do
+  let u0 : UInt64 := 0xB011
+  let u1 : UInt64 := 0xB012
+  let ud : UInt64 := 0xB013
+  let u2 : UInt64 := 0xB014
+  let u1Calls ← Std.Mutex.new (0 : Nat)
+  let u2Calls ← Std.Mutex.new (0 : Nat)
+  let u1Interrupted ← Std.Mutex.new (false : Bool)
+  let handler : Adapter.Handler :=
+    { handle := fun request ctx => do
+        if request.header.unique == u1 then
+          let interrupted ← ctx.interrupted
+          u1Interrupted.atomically do set interrupted
+          u1Calls.atomically do
+            let n ← get
+            set (n + 1)
+          pure (.ok .empty)
+        else if request.header.unique == u2 then
+          u2Calls.atomically do
+            let n ← get
+            set (n + 1)
+          pure (.ok .empty)
+        else
+          pure (.error .inval)
+      forget := fun _ _ => pure () }
+  let fake ← FakeDevice.new
+    [initRequestFrame u0, getattrRequestFrame u1 10 1, destroyRequestFrame ud,
+      getattrRequestFrame u2 20 2]
+  let baseDevice := fake.toDevice
+  let closeRecord ← Std.Mutex.new
+    ({ closes := 0, closed := false, writesAtFirstClose := none, writesAfterClose := 0 } :
+      CloseRecord)
+  let device : Device :=
+    { readMessage := baseDevice.readMessage
+      writeReady := baseDevice.writeReady
+      writeReply := fun frame => do
+        closeRecord.atomically do
+          let st ← get
+          if st.closed then
+            set { st with writesAfterClose := st.writesAfterClose + 1 }
+        baseDevice.writeReply frame
+      close := do
+        recordDeviceClose fake closeRecord
+        baseDevice.close }
+  let adapter ← Adapter.new
+    { maxInFlight := 16, maxQueuedReplies := 16 } device handler
+  let e12 ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
+  let (_, result) ← LeanIn.Runtime.runCarriersWait e12 1 adapter.runAsync
+  let finalSnapshot ← adapter.snapshot
+  let finalFake ← fake.snapshot
+  let closeInfo ← closeRecord.atomically do return (← get)
+  let calls1 ← u1Calls.atomically do return (← get)
+  let calls2 ← u2Calls.atomically do return (← get)
+  let interrupted1 ← u1Interrupted.atomically do return (← get)
+  let frames := finalFake.replies
+  let uniques := uniquesOfFrames frames
+  pure
+    [ checkEq "U1 handler is invoked exactly once" (1 : Nat) calls1
+    , checkEq "U1 handler observes RequestContext.interrupted = true" true interrupted1
+    , checkEq "U2 handler is never invoked" (0 : Nat) calls2
+    , checkCond "adapter returns .ok ()"
+        (runSucceeded result) s!"observed {describeRunResult result}"
+    , checkEq "reply frame count is INIT plus DESTROY" (2 : Nat) frames.length
+    , checkEq "INIT reply U0 appears exactly once" (1 : Nat) (countU u0 uniques)
+    , checkEq "DESTROY reply UD appears exactly once" (1 : Nat) (countU ud uniques)
+    , checkEq "no reply frame binds U1" (0 : Nat) (countU u1 uniques)
+    , checkEq "no reply frame binds U2" (0 : Nat) (countU u2 uniques)
+    , checkCond "every reply frame is a whole frame with len = size = 16 + payload"
+        (framesFramingOk frames) (describeReplyFrames frames)
+    , checkCond "every success reply frame carries error 0"
+        (framesSuccessOk frames) (describeReplyFrames frames)
+    , checkEq "final inFlight is 0" (0 : Nat) finalSnapshot.inFlight
+    , checkEq "final pendingUniques is empty"
+        ([] : List UInt64) finalSnapshot.pendingUniques
+    , checkEq "final queuedReplies is 0" (0 : Nat) finalSnapshot.queuedReplies
+    , checkEq "fake device read exactly INIT, U1, and DESTROY" (3 : Nat) finalFake.reads
+    , checkEq "post-DESTROY U2 frame remains unread" (1 : Nat) finalFake.inputRemaining
+    , checkEq "device close is called exactly once" (1 : Nat) closeInfo.closes
+    , checkEq "both reply frames are written before close"
+        (some (2 : Nat)) closeInfo.writesAtFirstClose
+    , checkEq "no reply frame is written after close" (0 : Nat) closeInfo.writesAfterClose
+    , checkEq "fake device records closed true" true finalFake.closed
+    , checkEq "fake device records one close" (1 : Nat) finalFake.closes
+    ]
+
+-- ADP13 -----------------------------------------------------------------------------------------
+
+private def adp13Cases : IO (List CheckCase) := do
+  let u0 : UInt64 := 0xB021
+  let u1 : UInt64 := 0xB022
+  let u2 : UInt64 := 0xB023
+  let injectedError : IO.Error := IO.userError "injected write failure marker"
+  let expectedDetail : String := toString injectedError
+  let u1Calls ← Std.Mutex.new (0 : Nat)
+  let u2Calls ← Std.Mutex.new (0 : Nat)
+  let u1Interrupted ← Std.Mutex.new (false : Bool)
+  let handler : Adapter.Handler :=
+    { handle := fun request ctx => do
+        if request.header.unique == u1 then
+          let interrupted ← ctx.interrupted
+          u1Interrupted.atomically do set interrupted
+          u1Calls.atomically do
+            let n ← get
+            set (n + 1)
+          pure (.ok .empty)
+        else if request.header.unique == u2 then
+          u2Calls.atomically do
+            let n ← get
+            set (n + 1)
+          pure (.ok .empty)
+        else
+          pure (.error .inval)
+      forget := fun _ _ => pure () }
+  let fake ← FakeDevice.new
+    [initRequestFrame u0, getattrRequestFrame u1 10 1, getattrRequestFrame u2 20 2]
+  let baseDevice := fake.toDevice
+  let closeRecord ← Std.Mutex.new
+    ({ closes := 0, closed := false, writesAtFirstClose := none, writesAfterClose := 0 } :
+      CloseRecord)
+  let writeAttempts ← Std.Mutex.new (0 : Nat)
+  let device : Device :=
+    { readMessage := baseDevice.readMessage
+      writeReady := baseDevice.writeReady
+      writeReply := fun _frame => do
+        writeAttempts.atomically do
+          let n ← get
+          set (n + 1)
+        throw injectedError
+      close := do
+        recordDeviceClose fake closeRecord
+        baseDevice.close }
+  let adapter ← Adapter.new
+    { maxInFlight := 1, maxQueuedReplies := 16 } device handler
+  let e13 ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
+  let push13 := LeanIn.Runtime.sharedPush e13
+  let outcome : CapturedRun ←
+    try
+      let (_, result) ← LeanIn.Runtime.runCarriersWait e13 1
+        (sharedSpawnRoute push13 adapter.runAsync)
+      pure (.ok result)
+    catch err =>
+      pure (.error (toString err))
+  let finalSnapshot ← adapter.snapshot
+  let finalFake ← fake.snapshot
+  let closeInfo ← closeRecord.atomically do return (← get)
+  let attempts ← writeAttempts.atomically do return (← get)
+  let calls1 ← u1Calls.atomically do return (← get)
+  let calls2 ← u2Calls.atomically do return (← get)
+  let interrupted1 ← u1Interrupted.atomically do return (← get)
+  pure
+    [ checkWriteFailedOutcome "adapter returns typed .error (.writeFailed thrown detail)"
+        expectedDetail outcome
+    , checkCond "adapter did not allow the write IO exception to escape"
+        (match outcome with
+          | .ok _ => true
+          | .error _ => false)
+        (describeCapturedRun outcome)
+    , checkEq "failing writeReply is attempted exactly once" (1 : Nat) attempts
+    , checkBytesList "no reply frame is written" ([] : List ByteArray) finalFake.replies
+    , checkEq "fake device records zero writes" (0 : Nat) finalFake.writes
+    , checkEq "U1 handler observes RequestContext.interrupted = true" true interrupted1
+    , checkCond "U1 handler is invoked at most once" (calls1 <= 1)
+        s!"observed U1 handler calls {calls1}"
+    , checkEq "U2 handler is never invoked" (0 : Nat) calls2
+    , checkEq "fake device read exactly INIT and U1" (2 : Nat) finalFake.reads
+    , checkEq "U2 frame remains unread after abort" (1 : Nat) finalFake.inputRemaining
+    , checkEq "device close is called exactly once" (1 : Nat) closeInfo.closes
+    , checkEq "zero reply frames are written before close"
+        (some (0 : Nat)) closeInfo.writesAtFirstClose
+    , checkEq "no reply frame is written after close" (0 : Nat) closeInfo.writesAfterClose
+    , checkEq "fake device records closed true" true finalFake.closed
+    , checkEq "fake device records one close" (1 : Nat) finalFake.closes
+    , checkEq "final inFlight is 0" (0 : Nat) finalSnapshot.inFlight
+    , checkEq "final pendingUniques is empty"
+        ([] : List UInt64) finalSnapshot.pendingUniques
+    , checkEq "final queuedReplies is 0" (0 : Nat) finalSnapshot.queuedReplies
+    ]
+
+private def adp11Group (sharedRoute : LeanIn.Task.Item → BaseIO Unit) :
+    LeanIn.Task.Async CheckGroup := do
+  let cases ← adp11Cases sharedRoute
+  pure { name := "ADP11", cases := cases }
+
+private def adp12GroupIO : IO CheckGroup := do
+  let cases ← adp12Cases
+  pure { name := "ADP12", cases := cases }
+
+private def adp13GroupIO : IO CheckGroup := do
+  let cases ← adp13Cases
+  pure { name := "ADP13", cases := cases }
+
 private def allGroups (sharedRoute : LeanIn.Task.Item → BaseIO Unit) :
     LeanIn.Task.Async (List CheckGroup) := do
   let h1 ← LeanIn.Task.Async.spawn adp1Group
@@ -1164,7 +1508,9 @@ private def allGroups (sharedRoute : LeanIn.Task.Item → BaseIO Unit) :
   let g8 ← LeanIn.Task.Async.await h8
   let h9 ← LeanIn.Task.Async.spawn (adp9Group sharedRoute)
   let g9 ← LeanIn.Task.Async.await h9
-  pure [g1, g2, g3, g4, g5, g6, g7, g8, g9]
+  let h11 ← LeanIn.Task.Async.spawn (adp11Group sharedRoute)
+  let g11 ← LeanIn.Task.Async.await h11
+  pure [g1, g2, g3, g4, g5, g6, g7, g8, g9, g11]
 
 def main : IO UInt32 := do
   let e ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 3
@@ -1175,7 +1521,17 @@ def main : IO UInt32 := do
     catch err =>
       let cases := [failCase "unexpected IO error" (toString err)]
       pure { name := "ADP10", cases := cases })
-  let ok ← runGroups (groups ++ [g10])
+  let g12 ← (try
+      adp12GroupIO
+    catch err =>
+      let cases := [failCase "unexpected IO error" (toString err)]
+      pure { name := "ADP12", cases := cases })
+  let g13 ← (try
+      adp13GroupIO
+    catch err =>
+      let cases := [failCase "unexpected IO error" (toString err)]
+      pure { name := "ADP13", cases := cases })
+  let ok ← runGroups (groups ++ [g10, g12, g13])
   if ok then return 0 else return 1
 
 end LeanInFuseCheck

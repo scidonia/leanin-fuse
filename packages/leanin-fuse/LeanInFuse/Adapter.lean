@@ -16,6 +16,12 @@ encoded whole with `Fuse.Op.encodeReply` and written by a dedicated LeanIn write
 admitted unique settles through `Fuse.Session.onReply` at most once, so replies may complete out of
 request order while still correlating to the requesting unique.
 
+On input stop/EOF or a protocol `DESTROY` close, the adapter stops admitting and reading, awaits
+admitted request tasks (signaling pending request contexts on `DESTROY` so handlers finish
+cooperatively), flushes queued replies, clears the pending table, closes the device exactly once,
+and returns a typed result. A `writeReply` failure aborts the connection the same way without
+writing any remaining queued frames and returns `Error.writeFailed`.
+
 The shared state is a short non-awaiting record guarded by a `Std.Mutex` (the same pattern the
 deterministic fake device uses for its IO state); every waiting and wakeup is a LeanIn task,
 `Semaphore`, or `Async.await`, so multiple carriers are safe and no carrier thread is blocked on a
@@ -101,6 +107,8 @@ private structure CoreState where
   pending : List RequestHandle
   replies : List ByteArray
   writerStop : Bool := false
+  closed : Bool := false
+  abort : Option Error := none
 
 end Adapter
 
@@ -124,7 +132,9 @@ def new (config : Config) (device : Device) (handler : Handler) : IO Adapter := 
     { session := Fuse.Session.init {}
       pending := []
       replies := []
-      writerStop := false }
+      writerStop := false
+      closed := false
+      abort := none }
   let replySignal ← LeanIn.Task.Sync.Semaphore.new 0
   let replyCapacity ← LeanIn.Task.Sync.Semaphore.new config.maxQueuedReplies
   let inFlightCapacity ← LeanIn.Task.Sync.Semaphore.new config.maxInFlight
@@ -158,6 +168,39 @@ private def releaseCapacity (sem : LeanIn.Task.Sync.Semaphore) : LeanIn.Task.Asy
   let push ← LeanIn.Task.Async.push
   LeanIn.Task.Sync.Semaphore.release sem push
 
+/-- Read the recorded connection failure, if any. -/
+private def abortError (adapter : Adapter) : LeanIn.Task.Async (Option Error) :=
+  adapter.modifyState fun st => (st.abort, st)
+
+/-- Signal every pending request handle so its handler can finish cooperatively. -/
+private def signalPending (adapter : Adapter) : LeanIn.Task.Async Unit := do
+  let contexts ← adapter.modifyState fun st =>
+    (st.pending.map (fun handle => handle.context), st)
+  for ctx in contexts do
+    RequestContext.signal ctx
+
+/-- Abort the connection after a reply write failure: record the failure, clear the remaining queued
+frames (they are never written), release the capacity they held, and signal every pending handle so
+its request task can finish cooperatively. -/
+private def abortOnWriteFailure (adapter : Adapter) (detail : String) :
+    LeanIn.Task.Async Error := do
+  let (contexts, dropped) ← adapter.modifyState fun st =>
+    let contexts := st.pending.map (fun handle => handle.context)
+    let dropped := st.replies.length
+    let abort :=
+      match st.abort with
+      | some existing => some existing
+      | none => some (.writeFailed detail)
+    ((contexts, dropped), { st with abort := abort, replies := [] })
+  for _ in [0:dropped] do
+    releaseCapacity adapter.replyCapacity
+  for ctx in contexts do
+    RequestContext.signal ctx
+  let recorded ← adapter.abortError
+  match recorded with
+  | some err => pure err
+  | none => pure (.writeFailed detail)
+
 /-- Called by a request task when its handler settles. The reply frame, when the session emits one,
 is encoded whole and enqueued atomically with the session state update and pending handle removal;
 the reply is therefore emitted at most once for the unique and correlates to it. -/
@@ -172,6 +215,7 @@ private def requestTask (adapter : Adapter) (request : Fuse.Request) (ctx : Requ
       match action with
       | .reply unique reply => some (Fuse.encodeReply unique reply)
       | _ => none
+    let frames := if st.abort.isSome then [] else frames
     (frames,
       { st with
         session := step.state
@@ -202,9 +246,15 @@ private def performAction (adapter : Adapter) (action : Fuse.Session.Action) :
   | .reply unique result =>
     let frame := Fuse.encodeReply unique result
     let _ ← LeanIn.Task.Sync.Semaphore.acquire adapter.replyCapacity
-    adapter.modifyState fun st =>
-      ((), { st with replies := st.replies ++ [frame] })
-    adapter.releasePermits 1
+    let enqueued ← adapter.modifyState fun st =>
+      if st.abort.isSome then
+        (false, st)
+      else
+        (true, { st with replies := st.replies ++ [frame] })
+    if enqueued then
+      adapter.releasePermits 1
+    else
+      releaseCapacity adapter.replyCapacity
     pure {}
   | .forget nodeid nlookup =>
     adapter.handler.forget nodeid nlookup
@@ -220,6 +270,7 @@ private def performAction (adapter : Adapter) (action : Fuse.Session.Action) :
     | none => pure ()
     pure {}
   | .close =>
+    adapter.signalPending
     pure { stop := true }
 
 private def performActions (adapter : Adapter) (actions : List Fuse.Session.Action) :
@@ -245,31 +296,64 @@ private partial def writerLoop (adapter : Adapter) : LeanIn.Task.Async (Except E
   match step with
   | some frame =>
     let _ ← adapter.device.writeReady
-    adapter.device.writeReply frame
-    adapter.modifyState fun st =>
-      let replies :=
-        match st.replies with
-        | _ :: rest => rest
-        | [] => []
-      ((), { st with replies := replies })
-    releaseCapacity adapter.replyCapacity
-    writerLoop adapter
+    let failure? ← LeanIn.Task.Async.ofIO
+      (try
+        adapter.device.writeReply frame
+        pure (none : Option String)
+      catch e =>
+        pure (some (toString e)))
+    match failure? with
+    | none =>
+      adapter.modifyState fun st =>
+        let replies :=
+          match st.replies with
+          | _ :: rest => rest
+          | [] => []
+        ((), { st with replies := replies })
+      releaseCapacity adapter.replyCapacity
+      writerLoop adapter
+    | some detail =>
+      let err ← adapter.abortOnWriteFailure detail
+      pure (.error err)
   | none =>
     let stopped ← adapter.modifyState fun st => (st.writerStop, st)
     if stopped then pure (.ok ()) else writerLoop adapter
 
-/-- Minimal end-of-input completion: stop reading, await every admitted request task, then stop
-and await the writer after every queued reply has been written. The device is left without a `close`
-call in this slice. -/
+/-- Close the device at most once for this adapter run. -/
+private def closeDeviceOnce (adapter : Adapter) : LeanIn.Task.Async Unit := do
+  let shouldClose ← adapter.modifyState fun st =>
+    if st.closed then
+      (false, st)
+    else
+      (true, { st with closed := true })
+  if shouldClose then
+    adapter.device.close
+
+/-- Shutdown completion: await every admitted request task (signaling pending handles first when the
+run was aborted), stop and await the writer so every queued reply is flushed (none are written after
+an abort), clear the pending table, close the device exactly once, and return the typed result. -/
 private def finish (adapter : Adapter)
     (tasks : List (LeanIn.Task.Task (Except Fuse.Errno Fuse.Reply)))
     (writer : LeanIn.Task.Task (Except Error Unit)) :
     LeanIn.Task.Async (Except Error Unit) := do
+  let abortBefore ← adapter.abortError
+  match abortBefore with
+  | some _ => adapter.signalPending
+  | none => pure ()
   for task in tasks do
     let _ ← LeanIn.Task.Async.await task
-  adapter.modifyState fun st => ((), { st with writerStop := true })
+  adapter.modifyState fun st => ((), { st with pending := [], writerStop := true })
   adapter.releasePermits 1
-  LeanIn.Task.Async.await writer
+  let writerResult ← LeanIn.Task.Async.await writer
+  adapter.modifyState fun st => ((), { st with replies := [], pending := [] })
+  adapter.closeDeviceOnce
+  let abort? ← adapter.abortError
+  match abort? with
+  | some err => pure (.error err)
+  | none =>
+    match writerResult with
+    | .ok () => pure (.ok ())
+    | .error err => pure (.error err)
 
 /-- Pump complete request frames into the session and perform every emitted action. -/
 private partial def pump (adapter : Adapter)
@@ -279,27 +363,38 @@ private partial def pump (adapter : Adapter)
   -- Admission back-pressure: do not call `readMessage` while the admitted count is at the cap.
   -- A dispatched request keeps this permit until its reply frame is enqueued and it settles.
   let _ ← LeanIn.Task.Sync.Semaphore.acquire adapter.inFlightCapacity
-  let message? ← adapter.device.readMessage
-  match message? with
-  | none =>
+  match ← adapter.abortError with
+  | some _ =>
     releaseCapacity adapter.inFlightCapacity
     adapter.finish tasks writer
-  | some bytes =>
-    let actions ← adapter.modifyState fun st =>
-      let step := Fuse.Session.onMessage st.session bytes
-      (step.actions, { st with session := step.state })
-    let dispatched := actions.any fun action =>
-      match action with
-      | .dispatch _ => true
-      | _ => false
-    let effects ← adapter.performActions actions
-    unless dispatched do
+  | none =>
+    let message? ← adapter.device.readMessage
+    match ← adapter.abortError with
+    | some _ =>
       releaseCapacity adapter.inFlightCapacity
-    let tasks := tasks ++ effects.tasks
-    if effects.stop then
       adapter.finish tasks writer
-    else
-      adapter.pump tasks writer
+    | none =>
+      match message? with
+      | none =>
+        releaseCapacity adapter.inFlightCapacity
+        adapter.finish tasks writer
+      | some bytes =>
+        let actions ← adapter.modifyState fun st =>
+          let step := Fuse.Session.onMessage st.session bytes
+          (step.actions, { st with session := step.state })
+        let dispatched := actions.any fun action =>
+          match action with
+          | .dispatch _ => true
+          | _ => false
+        let effects ← adapter.performActions actions
+        unless dispatched do
+          releaseCapacity adapter.inFlightCapacity
+        let tasks := tasks ++ effects.tasks
+        let abortedNow ← adapter.abortError
+        if effects.stop || abortedNow.isSome then
+          adapter.finish tasks writer
+        else
+          adapter.pump tasks writer
 
 /-- Run the adapter on the LeanIn runtime that drives this computation: the pump and writer are
 LeanIn tasks and every dispatched request is spawned as its own LeanIn task, so the computation is
