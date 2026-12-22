@@ -5,12 +5,12 @@ open Lake DSL
 The `leanin-fuse-device` package: the native Linux FUSE mount and device shim for the
 `leanin-fuse` package. Its root module is `LeanInFuseDevice`.
 
-The package requires the repository root `fuse` library by relative path and pins LeanIn to
-commit `eb4b06527652b3e5cf20e3207638c6736fc5052c` (the `IoSource` primitive). LeanIn's own
-`leanin-core` subpackage is inherited under the LeanIn package directory, so LeanIn's compiled
-object paths and its nested core archives agree. The C shim is built as a Lake `extern_lib` from
-`c/fuse_device_shim.c` against the active `<linux/fuse.h>`; no header path or architecture constant
-is hardcoded in the build flags.
+The package requires the repository root `fuse` library by relative path and pins LeanIn to tag
+`v0.31.0` (commit `3eac1a15a77ece901ddb66cbfc07e9f195114cba`, containing the `IoSource` primitive).
+LeanIn's own `leanin-core` subpackage is inherited under the LeanIn package directory, so LeanIn's
+compiled object paths and its nested core archives agree. The C shim is built as a Lake
+`extern_lib` from `c/fuse_device_shim.c` against the active `<linux/fuse.h>`; no header path or
+architecture constant is hardcoded in the build flags.
 -/
 
 package «leanin-fuse-device» where
@@ -22,7 +22,7 @@ package «leanin-fuse-device» where
   fixedToolchain := true
   precompileImports := true
 
-require leanin from git "https://github.com/scidonia/leanin" @ "eb4b06527652b3e5cf20e3207638c6736fc5052c"
+require leanin from git "https://github.com/scidonia/leanin" @ "v0.31.0"
 require fuse from "../.."
 
 /-- The native device shim, compiled into the package's build directory as a static archive. It is
