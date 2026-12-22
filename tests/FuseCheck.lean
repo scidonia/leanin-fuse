@@ -205,6 +205,8 @@ def sampleDirent : Fuse.Dirent :=
 def checkTruncated (label : String) (result : Except Fuse.DecodeError α) : CheckCase :=
   match result with
   | .error (.truncated _ _) => { label, passed := true, detail := "" }
+  | .error (.malformed _) =>
+    { label, passed := false, detail := "expected truncated, observed malformed" }
   | .ok _ => { label, passed := false, detail := "expected truncated, observed ok" }
 
 def sizeCheck (pairs : List (String × String)) (key : String) (expected : Nat) : CheckCase :=

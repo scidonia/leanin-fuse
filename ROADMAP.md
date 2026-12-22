@@ -1,10 +1,12 @@
 # A FUSE driver for Lean — protocol core, model, and LeanIn adapter
 
 Status: exploration and partial implementation. `Fuse.Wire` wire codecs and the C kernel-ABI
-fixture have landed; the session model, in-memory reference filesystem, adapter package, and
-mounted checks remain. This note records what the Linux FUSE kernel interface requires, the pure
-model and its verification, the LeanIn adapter shape that needs no generic fd support in LeanIn,
-and a proposed order of work.
+fixture have landed, along with the typed read-only operation and reply codecs (`Fuse.Op`) and the
+pure protocol session state machine (`Fuse.Session`) driven by the `fuse-session-check` fake-kernel
+executable. The in-memory reference filesystem (`Fuse.Mem`), adapter package, backend/mount
+support, and mounted checks remain. This note records what the Linux FUSE kernel interface
+requires, the pure model and its verification, the LeanIn adapter shape that needs no generic fd
+support in LeanIn, and a proposed order of work.
 
 References measured against:
 
@@ -39,6 +41,8 @@ The hard parts are not the task model:
 
 The pure model deliberately touches no backend and no device. `Fuse.Session` and the in-memory
 reference filesystem are tested through a fake kernel/transport that exchanges bytes.
+Landing and checked today: `Fuse.Wire`, `Fuse.Op`, and `Fuse.Session`; `Fuse.Mem` and the full
+model harness remain to be built. No backend, LeanIn adapter, mount, or passthrough path exists yet.
 
 ## 2. What Linux FUSE requires
 
@@ -94,19 +98,25 @@ operations. Proposed modules:
 
 - **`Fuse.Wire`** — explicit little-endian codecs for the supported kernel structures and
   headers, with fixed offsets and total checked decoders. A short or malformed buffer returns a
-  typed error rather than indexing unchecked.
+  typed error rather than indexing unchecked. (Landed; `DecodeError.malformed` covers structurally
+  invalid framing.)
 - **`Fuse.Op`** — typed requests and replies for the supported operation subset, plus the
   negative-errno representation. Wire codecs translate between these values and `ByteArray`.
+  (Landed; read-only typed requests/replies, total checked `decodeRequest`, canonical
+  `encodeRequest`, and `encodeReply`.)
 - **`Fuse.Session`** — pure protocol state machine. It starts uninitialized, negotiates `INIT`
   parameters once, tracks pending request ids for `INTERRUPT` and reply correlation, emits typed
   actions (dispatch an operation, encode a reply, close), handles `FORGET` with no reply, answers
-  unknown opcodes with `ENOSYS`, and moves to destroyed after `DESTROY`.
+  unknown opcodes with `ENOSYS`, and moves to destroyed after `DESTROY`. (Landed; `Fuse.Session`
+  exports `Config`, `Phase`, `State`, `Action`, `StepResult`, `init`, `onMessage`, `onReply`, and
+  read-only state observations.)
 - **`Fuse.Mem`** — pure in-memory reference filesystem over explicit state: inode table,
   directory entries, chunked file bytes, open handles, offsets, and lookup counts. It is the only
-  filesystem implementation in the model and performs no real filesystem access.
+  filesystem implementation in the model and performs no real filesystem access. (Planned.)
 - **Fake kernel harness** — a deterministic driver that sends encoded requests into the session
   and asserts on the captured reply bytes. It drives `Session` plus `Mem` without `/dev/fuse`
-  and without a mount.
+  and without a mount. (The session-only `fuse-session-check` executable has landed under `tests/`;
+  the combined `Session` plus `Mem` harness is planned.)
 
 ### ABI oracle
 
@@ -211,11 +221,11 @@ None of this is required for the first mounted driver.
 
 1. **Scaffold.** Package, flake, docs, empty `Fuse` root. (Landed.)
 1. **Wire codecs.** `Fuse.Wire` plus the independent C layout fixture for the read-only struct
-   subset; checked decode/encode checks and malformed-input checks. (Landed; typed operations and
-   session dispatch remain in the following steps.)
+   subset; checked decode/encode checks and malformed-input checks. (Landed, together with the
+   typed `Fuse.Op` codecs in step 3.)
 1. **Session core.** `Fuse.Session` with `INIT` negotiation, request/reply correlation,
    `FORGET`, unknown-opcode `ENOSYS`, `INTERRUPT`, and `DESTROY`, driven by a fake kernel
-   harness.
+   harness. (Landed; `fuse-session-check` runs 168 cases.)
 1. **In-memory model.** `Fuse.Mem` with lookup counts, attributes, directories, file data and
    offsets; read-only session checks over the fake kernel.
 1. **LeanIn adapter with fake device.** Per-request tasks, bounded queues, dispatcher, writer
@@ -227,6 +237,17 @@ None of this is required for the first mounted driver.
 1. **Hardening and measurement.** Interrupt/cancellation behavior, `READDIRPLUS`/`STATX`,
    capability updates, back-pressure behavior, per-operation latency and throughput compared
    against a libfuse baseline, then decide whether generic fd support in LeanIn is warranted.
+
+### Future direction (planned, not implemented)
+
+These are stated directions for later slices; nothing in the current tree implements them:
+
+- **Read-only cached user-scoped file projection.** A read-only filesystem projecting files scoped
+  to a user, with caching, and dynamic per-open permission enforcement evaluated when a handle is
+  opened rather than only at mount time.
+- **Kernel FUSE passthrough.** Once a mounted adapter exists, a passthrough slice using
+  `FOPEN_PASSTHROUGH`, `backing_id`, and `FUSE_DEV_IOC_BACKING_OPEN` so opened files can be backed
+  by kernel-side file descriptors. This is a future slice and is not implemented.
 
 ## 6. Risks and open questions
 

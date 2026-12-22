@@ -21,8 +21,10 @@ which of the two ran.
   Everything under `tests/` and `packages/` stays out of the default target.
 - `lake build` is compilation evidence only: it proves no kernel exchange, request handling, or
   mount behavior, and opens no device.
-- Status: `Fuse.Wire` wire codecs and `fuse-check` have landed. The session model, in-memory
-  reference filesystem, adapter package, and mounted checks remain.
+- Status: `Fuse.Wire` wire codecs (`fuse-check`), `Fuse.Op` typed read-only operation and reply
+  codecs, and `Fuse.Session` pure protocol state machine (`fuse-session-check`) have landed. The
+  in-memory reference filesystem, adapter package, backend/mount support, and mounted checks
+  remain.
 
 ## Verification and checks
 
@@ -38,6 +40,10 @@ which of the two ran.
   check is added with the adapter and is not a `lake build` dependency.
 - A check that mounts uses the negotiated kernel FUSE protocol version and the mount tool in its
   report, and unmounts on every exit path.
+- The runnable checks are `lake exe fuse-check` (wire codecs against the C ABI fixture, 63 cases)
+  and `lake exe fuse-session-check` (the pure session state machine driven through encoded request
+  bytes and captured actions/replies, 168 cases). Both are non-default `lean_exe` targets under
+  `tests/` and exit nonzero on any failing case.
 
 ## Proofs
 

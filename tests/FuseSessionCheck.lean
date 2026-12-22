@@ -1,0 +1,744 @@
+import Fuse
+import Std
+
+/-!
+# `fuse-session-check`
+
+Deterministic fake-kernel checks for the public `Fuse.Op` codecs and the pure `Fuse.Session`
+state machine. Each check group is named by its scenario ID; requests are supplied as encoded
+request bytes and replies are inspected as typed `Session.Action` values and, where the wire form
+is the contract, through `Fuse.Op.encodeReply` and `Fuse.Wire.decodeOutHeader`.
+-/
+
+namespace FuseSessionCheck
+
+open Fuse
+open Fuse.Session
+
+instance [BEq α] [BEq β] : BEq (Except α β) where
+  beq a b :=
+    match a, b with
+    | .ok x, .ok y => x == y
+    | .error x, .error y => x == y
+    | _, _ => false
+
+structure CheckCase where
+  label : String
+  passed : Bool
+  detail : String
+
+structure CheckGroup where
+  name : String
+  cases : List CheckCase
+
+def checkBool (label : String) (condition : Bool) : CheckCase :=
+  { label, passed := condition, detail := if condition then "" else "expected true, observed false" }
+
+def checkEq [BEq α] [Repr α] (label : String) (expected observed : α) : CheckCase :=
+  if expected == observed then
+    { label, passed := true, detail := "" }
+  else
+    { label, passed := false
+      detail := s!"expected {repr expected}, observed {repr observed}" }
+
+def failCase (label : String) (detail : String) : CheckCase :=
+  { label, passed := false, detail }
+
+def runGroups (groups : List CheckGroup) : IO Bool := do
+  let mut total := 0
+  let mut failures := 0
+  for group in groups do
+    let mut groupFailures := 0
+    for c in group.cases do
+      total := total + 1
+      if !c.passed then
+        failures := failures + 1
+        groupFailures := groupFailures + 1
+        IO.println s!"FAIL {group.name}/{c.label}: {c.detail}"
+    let count := group.cases.length
+    if groupFailures == 0 then
+      IO.println s!"ok   {group.name} ({count} cases)"
+    else
+      IO.println s!"FAIL {group.name} ({groupFailures}/{count} cases failed)"
+  if failures == 0 then
+    IO.println s!"all checks passed ({total} cases)"
+    pure true
+  else
+    IO.println s!"{failures} of {total} checks failed"
+    pure false
+
+def okReply (reply : Reply) : Except Errno Reply := .ok reply
+def errReply (errno : Errno) : Except Errno Reply := .error errno
+
+def bytesOf (xs : List Nat) : ByteArray :=
+  ByteArray.mk (xs.map (fun n => UInt8.ofNat n)).toArray
+
+def mkRequest (unique : UInt64) (nodeid : UInt64) (body : RequestBody) : Request :=
+  { header :=
+      { len := 0, opcode := 0, unique, nodeid, uid := 1000, gid := 1000, pid := 4321,
+        totalExtlen := 0, padding := 0 }
+    body }
+
+def canonRequest (unique nodeid : UInt64) (uid gid pid : UInt32)
+    (opcode : UInt32) (bodySize : Nat) (padding : UInt16) (body : RequestBody) : Request :=
+  { header :=
+      { len := UInt32.ofNat (inHeaderSize + bodySize), opcode, unique, nodeid,
+        uid, gid, pid, totalExtlen := 0, padding }
+    body }
+
+def decodedOf (bytes : ByteArray) : Request :=
+  match decodeRequest bytes with
+  | .ok request => request
+  | .error _ => mkRequest 0 0 (RequestBody.unknown 0)
+
+def frameOf (opcode : UInt32) (unique : UInt64) (body : ByteArray)
+    (declaredLen : Option Nat := none) : ByteArray :=
+  let total := inHeaderSize + body.size
+  let len := declaredLen.getD total
+  let header := encodeInHeader
+    { len := UInt32.ofNat len, opcode, unique, nodeid := 5, uid := 0, gid := 0, pid := 0,
+      totalExtlen := 0, padding := 0 }
+  header.append body
+
+def sampleInitIn : InitIn :=
+  { major := 7, minor := 50, maxReadahead := 262144, flags := 7, flags2 := 28 }
+
+def sampleGetattrIn : GetattrIn :=
+  { getattrFlags := 1, dummy := 2, fh := 3 }
+
+def sampleOpenIn : OpenIn := { flags := 4, openFlags := 5 }
+
+def sampleReadIn : ReadIn :=
+  { fh := 6, offset := 7, size := 8, readFlags := 9, lockOwner := 10, flags := 11, padding := 12 }
+
+def sampleReleaseIn : ReleaseIn :=
+  { fh := 13, flags := 14, releaseFlags := 15, lockOwner := 16 }
+
+def sampleForgetIn : ForgetIn := { nlookup := 17 }
+
+def sampleForgetOnes : List ForgetOne :=
+  [ { nodeid := 18, nlookup := 19 }, { nodeid := 20, nlookup := 21 } ]
+
+def sampleBatchIn : BatchForgetIn := { count := 2, dummy := 0 }
+
+def sampleInterruptIn : InterruptIn := { unique := 22 }
+
+def sampleAttr : Attr :=
+  { ino := 1, size := 2, blocks := 3, atime := 4, mtime := 5, ctime := 6,
+    atimensec := 7, mtimensec := 8, ctimensec := 9, mode := 10, nlink := 11,
+    uid := 12, gid := 13, rdev := 14, blksize := 15, flags := 16 }
+
+def sampleEntryOut : EntryOut :=
+  { nodeid := 31, generation := 32, entryValid := 33, attrValid := 34,
+    entryValidNsec := 35, attrValidNsec := 36, attr := sampleAttr }
+
+def sampleAttrOut : AttrOut :=
+  { attrValid := 41, attrValidNsec := 42, dummy := 43, attr := sampleAttr }
+
+def sampleOpenOut : OpenOut := { fh := 51, openFlags := 52, backingId := -7 }
+
+def sampleKStatfs : KStatfs :=
+  { blocks := 61, bfree := 62, bavail := 63, files := 64, ffree := 65,
+    bsize := 66, namelen := 67, frsize := 68, padding := 69 }
+
+def sampleStatfsOut : StatfsOut := { st := sampleKStatfs }
+
+def sampleInitOut : InitOut :=
+  { major := 7, minor := 45, maxReadahead := 65536, flags := 3,
+    maxBackground := 12, congestionThreshold := 9, maxWrite := 131072,
+    timeGran := 0, maxPages := 32, mapAlignment := 0, flags2 := 12,
+    maxStackDepth := 0, requestTimeout := 0 }
+
+def sampleDirents : List Dirent :=
+  [ { ino := 71, off := 72, direntType := 73, name := "a".toUTF8 }
+  , { ino := 74, off := 75, direntType := 76, name := "bc".toUTF8 } ]
+
+def defaultInitBytes (unique : UInt64) : ByteArray :=
+  encodeRequest (mkRequest unique 0 (RequestBody.init sampleInitIn))
+
+def initializedState (cfg : Config := {}) : State :=
+  (Session.onMessage (Session.init cfg) (defaultInitBytes 1)).state
+
+-- FS1 -------------------------------------------------------------------------------------------
+
+def fs1Group : CheckGroup :=
+  let name := "hello".toUTF8
+  let requests : List (String × Request) :=
+    [ ("init", canonRequest 101 11 1001 1002 1003 opcodeInit initInSize 1
+        (RequestBody.init sampleInitIn))
+    , ("lookup", canonRequest 102 12 1011 1012 1013 opcodeLookup (name.size + 1) 2
+        (RequestBody.lookup name))
+    , ("getattr", canonRequest 103 13 1021 1022 1023 opcodeGetattr getattrInSize 3
+        (RequestBody.getattr sampleGetattrIn))
+    , ("open", canonRequest 104 14 1031 1032 1033 opcodeOpen openInSize 4
+        (RequestBody.open sampleOpenIn))
+    , ("read", canonRequest 105 15 1041 1042 1043 opcodeRead readInSize 5
+        (RequestBody.read sampleReadIn))
+    , ("release", canonRequest 106 16 1051 1052 1053 opcodeRelease releaseInSize 6
+        (RequestBody.release sampleReleaseIn))
+    , ("opendir", canonRequest 107 17 1061 1062 1063 opcodeOpendir openInSize 7
+        (RequestBody.opendir sampleOpenIn))
+    , ("readdir", canonRequest 108 18 1071 1072 1073 opcodeReaddir readInSize 8
+        (RequestBody.readdir sampleReadIn))
+    , ("releasedir", canonRequest 109 19 1081 1082 1083 opcodeReleasedir releaseInSize 9
+        (RequestBody.releasedir sampleReleaseIn))
+    , ("statfs", canonRequest 110 20 1091 1092 1093 opcodeStatfs 0 10 RequestBody.statfs)
+    , ("forget", canonRequest 111 21 1101 1102 1103 opcodeForget forgetInSize 11
+        (RequestBody.forget sampleForgetIn))
+    , ("batchForget", canonRequest 112 22 1111 1112 1113 opcodeBatchForget
+        (batchForgetInSize + sampleForgetOnes.length * 16) 12
+        (RequestBody.batchForget sampleBatchIn sampleForgetOnes))
+    , ("interrupt", canonRequest 113 23 1121 1122 1123 opcodeInterrupt interruptInSize 13
+        (RequestBody.interrupt sampleInterruptIn))
+    , ("destroy", canonRequest 114 24 1131 1132 1133 opcodeDestroy 0 14 RequestBody.destroy)
+    , ("unknown", canonRequest 115 25 1141 1142 1143 99 0 15 (RequestBody.unknown 99))
+    ]
+  let roundtripCases := requests.foldl (fun acc (label, request) =>
+    let bytes := encodeRequest request
+    let decoded := decodeRequest bytes
+    let c1 : CheckCase :=
+      match decoded with
+      | .ok actual => checkEq s!"{label} round-trip" request actual
+      | .error err => failCase s!"{label} round-trip" s!"decode error {repr err}"
+    let c2 : CheckCase :=
+      match decodeInHeader bytes with
+      | .ok header => checkEq s!"{label} canonical header" request.header header
+      | .error err => failCase s!"{label} canonical header" s!"header decode error {repr err}"
+    acc ++ [c1, c2]) []
+  let lookupBytes := encodeRequest (canonRequest 102 12 1011 1012 1013 opcodeLookup
+    (name.size + 1) 2 (RequestBody.lookup name))
+  let lookupCase : CheckCase :=
+    match decodeRequest lookupBytes with
+    | .ok { body := .lookup decodedName, .. } =>
+      checkEq "lookup name excludes terminal NUL" name.toList decodedName.toList
+    | .ok _ => failCase "lookup name excludes terminal NUL" "decoded body was not lookup"
+    | .error err => failCase "lookup name excludes terminal NUL" s!"decode error {repr err}"
+  let unknownHeader : InHeader :=
+    { len := UInt32.ofNat inHeaderSize, opcode := 99, unique := 901, nodeid := 33,
+      uid := 1, gid := 2, pid := 3, totalExtlen := 0, padding := 0 }
+  let unknownFrame := encodeInHeader unknownHeader
+  let unknownFrameCase : CheckCase :=
+    match decodeRequest unknownFrame with
+    | .ok request =>
+      checkEq "header frame opcode 99 decodes unknown" (RequestBody.unknown 99) request.body
+    | .error err => failCase "header frame opcode 99 decodes unknown" s!"decode error {repr err}"
+  { name := "FS1", cases := roundtripCases ++ [lookupCase, unknownFrameCase] }
+
+-- FS2 -------------------------------------------------------------------------------------------
+
+def fs2Group : CheckGroup :=
+  let unique : UInt64 := 424242
+  let dataBytes := bytesOf [1, 2, 3, 250]
+  let directoryPayload :=
+    sampleDirents.foldl (fun acc d => acc.append (encodeDirent d)) (ByteArray.mk #[])
+  let successReplies : List (String × Reply × ByteArray) :=
+    [ ("empty", Reply.empty, ByteArray.mk #[])
+    , ("data", Reply.data dataBytes, dataBytes)
+    , ("init", Reply.init sampleInitOut, encodeInitOut sampleInitOut)
+    , ("statfs", Reply.statfs sampleStatfsOut, encodeStatfsOut sampleStatfsOut)
+    , ("attr", Reply.attr sampleAttrOut, encodeAttrOut sampleAttrOut)
+    , ("open", Reply.open sampleOpenOut, encodeOpenOut sampleOpenOut)
+    , ("entry", Reply.entry sampleEntryOut, encodeEntryOut sampleEntryOut)
+    , ("directory", Reply.directory sampleDirents, directoryPayload)
+    ]
+  let successCases := successReplies.foldl (fun acc (label, reply, expectedPayload) =>
+    let bytes := encodeReply unique (okReply reply)
+    let expectedLen := outHeaderSize + expectedPayload.size
+    let expectedHeader : OutHeader :=
+      { len := UInt32.ofNat expectedLen, error := 0, unique := unique }
+    let headerCase : CheckCase :=
+      match decodeOutHeader bytes 0 with
+      | .ok header => checkEq s!"{label} out-header" expectedHeader header
+      | .error err => failCase s!"{label} out-header" s!"decode error {repr err}"
+    let payloadCase : CheckCase :=
+      checkEq s!"{label} payload" expectedPayload.toList
+        (bytes.extract outHeaderSize bytes.size).toList
+    acc ++ [headerCase, payloadCase]) []
+  let errnos : List Errno := [.perm, .noent, .again, .inval, .nosys, .proto]
+  let errorCases := errnos.foldl (fun acc errno =>
+    let bytes := encodeReply unique (errReply errno)
+    let noPayloadCase := checkEq s!"{repr errno} no payload" outHeaderSize bytes.size
+    let headerCase : CheckCase :=
+      match decodeOutHeader bytes 0 with
+      | .ok header =>
+        let expected : OutHeader :=
+          { len := UInt32.ofNat outHeaderSize, error := errno.toInt32, unique := unique }
+        checkEq s!"{repr errno} out-header" expected header
+      | .error err => failCase s!"{repr errno} out-header" s!"decode error {repr err}"
+    acc ++ [noPayloadCase, headerCase]) []
+  let errnoCodeCases : List CheckCase :=
+    [ checkEq "errno noent" (-2 : Int32) Errno.noent.toInt32
+    , checkEq "errno again" (-11 : Int32) Errno.again.toInt32
+    , checkEq "errno inval" (-22 : Int32) Errno.inval.toInt32
+    , checkEq "errno nosys" (-38 : Int32) Errno.nosys.toInt32
+    , checkEq "errno proto" (-71 : Int32) Errno.proto.toInt32
+    ]
+  { name := "FS2", cases := successCases ++ errorCases ++ errnoCodeCases }
+
+-- FS3 -------------------------------------------------------------------------------------------
+
+def checkMalformed (label : String) (result : Except DecodeError α) : CheckCase :=
+  match result with
+  | .error (.malformed _) => { label, passed := true, detail := "" }
+  | .error (.truncated needed available) =>
+    failCase label s!"expected malformed, observed truncated needed={needed} available={available}"
+  | .ok _ => failCase label "expected malformed, observed ok"
+
+def checkTruncatedAt (label : String) (expectedNeeded expectedAvailable : Nat)
+    (result : Except DecodeError α) : CheckCase :=
+  match result with
+  | .error (.truncated needed available) =>
+    if needed == expectedNeeded && available == expectedAvailable then
+      { label, passed := true, detail := "" }
+    else
+      failCase label
+        (s!"expected truncated needed={expectedNeeded} available={expectedAvailable}, " ++
+         s!"observed needed={needed} available={available}")
+  | .error (.malformed reason) =>
+    failCase label s!"expected truncated, observed malformed ({reason})"
+  | .ok _ => failCase label "expected truncated, observed ok"
+
+def fs3Group : CheckGroup :=
+  let lenMismatch := frameOf opcodeGetattr 301 (encodeGetattrIn sampleGetattrIn)
+    (declaredLen := some (inHeaderSize + getattrInSize + 1))
+  let shortBodyFrame := frameOf opcodeGetattr 302 (bytesOf [1, 2, 3, 4])
+  let lookupNoNul := frameOf opcodeLookup 303 (bytesOf [97, 98, 99])
+  let lookupEmpty := frameOf opcodeLookup 304 (bytesOf [0])
+  let lookupTrailing := frameOf opcodeLookup 305 (bytesOf [97, 98, 0, 120])
+  let twoEntries :=
+    (encodeBatchForgetIn { count := 1, dummy := 0 }
+      |>.append (encodeForgetOne { nodeid := 1, nlookup := 2 })).append
+      (encodeForgetOne { nodeid := 3, nlookup := 4 })
+  let batchCountSmall := frameOf opcodeBatchForget 306 twoEntries
+  let threeEntriesBody :=
+    (encodeBatchForgetIn { count := 3, dummy := 0 }
+      |>.append (encodeForgetOne { nodeid := 1, nlookup := 2 })).append
+      (encodeForgetOne { nodeid := 3, nlookup := 4 })
+  let batchCountLarge := frameOf opcodeBatchForget 307 threeEntriesBody
+  let cases : List CheckCase :=
+    [ let result := decodeRequest lenMismatch
+      checkMalformed "header len mismatch" result
+    , let result := decodeRequest shortBodyFrame
+      checkTruncatedAt "short fixed body" (inHeaderSize + getattrInSize)
+        shortBodyFrame.size result
+    , let result := decodeRequest lookupNoNul
+      checkMalformed "lookup missing NUL" result
+    , let result := decodeRequest lookupEmpty
+      checkMalformed "lookup empty name" result
+    , let result := decodeRequest lookupTrailing
+      checkMalformed "lookup trailing bytes" result
+    , let result := decodeRequest batchCountSmall
+      checkMalformed "batchForget count smaller than entries" result
+    , let result := decodeRequest batchCountLarge
+      checkTruncatedAt "batchForget count larger than entries"
+        (inHeaderSize + batchForgetInSize + 3 * 16) batchCountLarge.size result
+    ]
+  { name := "FS3", cases }
+
+-- FS4 -------------------------------------------------------------------------------------------
+
+def fs4Config : Config :=
+  { maxWrite := 65536, maxReadahead := 4096, maxPages := 16, maxBackground := 6,
+    congestionThreshold := 5, timeGran := 1000000000, supportedFlags := 0x00000003,
+    supportedFlags2 := 0x0000000c }
+
+def fs4Group : CheckGroup :=
+  let unique : UInt64 := 401
+  let kernelInit : InitIn :=
+    { major := 7, minor := 50, maxReadahead := 8192, flags := 0x00000007, flags2 := 0x0000001c }
+  let cfg := fs4Config
+  let expectedOut : InitOut :=
+    { major := 7
+      minor := min kernelInit.minor kernelMinorVersion
+      maxReadahead := min kernelInit.maxReadahead cfg.maxReadahead
+      flags := kernelInit.flags &&& cfg.supportedFlags
+      maxBackground := cfg.maxBackground
+      congestionThreshold := cfg.congestionThreshold
+      maxWrite := cfg.maxWrite
+      timeGran := cfg.timeGran
+      maxPages := cfg.maxPages
+      mapAlignment := 0
+      flags2 := kernelInit.flags2 &&& cfg.supportedFlags2
+      maxStackDepth := 0
+      requestTimeout := 0 }
+  let state0 := Session.init cfg
+  let bytes := encodeRequest (mkRequest unique 0 (RequestBody.init kernelInit))
+  let result := Session.onMessage state0 bytes
+  let expectedActions : List Action :=
+    [ Action.reply unique (okReply (Reply.init expectedOut)) ]
+  let cases : List CheckCase :=
+    [ checkEq "INIT reply action" expectedActions result.actions
+    , checkEq "INIT major is 7" (7 : UInt32) expectedOut.major
+    , checkEq "INIT phase initialized" Phase.initialized (Session.phase result.state)
+    , checkEq "INIT no pending uniques" ([] : List UInt64)
+        (Session.pendingUniques result.state)
+    ]
+  { name := "FS4", cases }
+
+-- FS5 -------------------------------------------------------------------------------------------
+
+def fs5Group : CheckGroup :=
+  let unique : UInt64 := 501
+  let kernelInit : InitIn := { sampleInitIn with major := 6 }
+  let bytes := encodeRequest (mkRequest unique 0 (RequestBody.init kernelInit))
+  let result := Session.onMessage (Session.init {}) bytes
+  let expectedActions : List Action := [ Action.reply unique (errReply .proto) ]
+  { name := "FS5"
+    cases :=
+      [ checkEq "unsupported major reply" expectedActions result.actions
+      , checkEq "unsupported major phase uninitialized" Phase.uninitialized
+          (Session.phase result.state)
+      , checkEq "unsupported major pending empty" ([] : List UInt64)
+          (Session.pendingUniques result.state)
+      ] }
+
+-- FS6 -------------------------------------------------------------------------------------------
+
+def fs6Group : CheckGroup :=
+  let unique : UInt64 := 601
+  let bytes := encodeRequest (mkRequest unique 7 (RequestBody.getattr sampleGetattrIn))
+  let result := Session.onMessage (Session.init {}) bytes
+  let expectedActions : List Action := [ Action.reply unique (errReply .io) ]
+  { name := "FS6"
+    cases :=
+      [ checkEq "pre-INIT request reply" expectedActions result.actions
+      , checkEq "pre-INIT phase uninitialized" Phase.uninitialized
+          (Session.phase result.state)
+      , checkEq "pre-INIT pending empty" ([] : List UInt64)
+          (Session.pendingUniques result.state)
+      ] }
+
+-- FS7 -------------------------------------------------------------------------------------------
+
+def fs7Group : CheckGroup :=
+  let state0 := initializedState {}
+  let unique2 : UInt64 := 702
+  let secondInit : InitIn :=
+    { major := 7, minor := 40, maxReadahead := 1234, flags := 1, flags2 := 2 }
+  let bytes := encodeRequest (mkRequest unique2 0 (RequestBody.init secondInit))
+  let result := Session.onMessage state0 bytes
+  let expectedActions : List Action := [ Action.reply unique2 (errReply .io) ]
+  { name := "FS7"
+    cases :=
+      [ checkEq "second INIT reply" expectedActions result.actions
+      , checkEq "second INIT phase initialized" Phase.initialized
+          (Session.phase result.state)
+      , checkEq "second INIT pending unchanged"
+          (Session.pendingUniques state0) (Session.pendingUniques result.state)
+      , checkEq "second INIT configuration unchanged" state0.config result.state.config
+      ] }
+
+-- FS8 -------------------------------------------------------------------------------------------
+
+def stepDispatchCases (st : State) (pending : List UInt64)
+    (ops : List (String × UInt64 × UInt64 × RequestBody))
+    (acc : List CheckCase) : List CheckCase :=
+  match ops with
+  | [] => acc
+  | (label, unique, nodeid, body) :: rest =>
+    let bytes := encodeRequest (mkRequest unique nodeid body)
+    let expectedReq := decodedOf bytes
+    let result := Session.onMessage st bytes
+    let newPending := pending ++ [unique]
+    let c1 := checkEq s!"{label} dispatch" ([Action.dispatch expectedReq] : List Action)
+      result.actions
+    let c2 := checkEq s!"{label} pending" newPending (Session.pendingUniques result.state)
+    let c3 := checkEq s!"{label} phase" Phase.initialized (Session.phase result.state)
+    stepDispatchCases result.state newPending rest (acc ++ [c1, c2, c3])
+
+def fs8Group : CheckGroup :=
+  let ops : List (String × UInt64 × UInt64 × RequestBody) :=
+    [ ("lookup", 811, 11, RequestBody.lookup "entry".toUTF8)
+    , ("getattr", 812, 12, RequestBody.getattr sampleGetattrIn)
+    , ("open", 813, 13, RequestBody.open sampleOpenIn)
+    , ("read", 814, 14, RequestBody.read sampleReadIn)
+    , ("release", 815, 15, RequestBody.release sampleReleaseIn)
+    , ("opendir", 816, 16, RequestBody.opendir sampleOpenIn)
+    , ("readdir", 817, 17, RequestBody.readdir sampleReadIn)
+    , ("releasedir", 818, 18, RequestBody.releasedir sampleReleaseIn)
+    , ("statfs", 819, 19, RequestBody.statfs)
+    ]
+  { name := "FS8", cases := stepDispatchCases (initializedState {}) [] ops [] }
+
+-- FS9 -------------------------------------------------------------------------------------------
+
+def fs9Group : CheckGroup :=
+  let unique : UInt64 := 911
+  let st0 := initializedState {}
+  let firstBytes := encodeRequest (mkRequest unique 21 (RequestBody.getattr sampleGetattrIn))
+  let first := Session.onMessage st0 firstBytes
+  let secondBytes := encodeRequest (mkRequest unique 22 (RequestBody.lookup "x".toUTF8))
+  let second := Session.onMessage first.state secondBytes
+  let setupCase := checkEq "first request pending" [unique] (Session.pendingUniques first.state)
+  let cases : List CheckCase :=
+    [ setupCase
+    , checkEq "duplicate unique reply"
+        ([Action.reply unique (errReply .inval)] : List Action) second.actions
+    , checkEq "duplicate unique pending" [unique] (Session.pendingUniques second.state)
+    ]
+  { name := "FS9", cases }
+
+-- FS10 ------------------------------------------------------------------------------------------
+
+def fs10Group : CheckGroup :=
+  let unique : UInt64 := 1011
+  let settled : UInt64 := 9999
+  let st0 := initializedState {}
+  let dispatchBytes := encodeRequest (mkRequest unique 31 (RequestBody.getattr sampleGetattrIn))
+  let st1 := (Session.onMessage st0 dispatchBytes).state
+  let typedResult : Except Errno Reply := okReply (Reply.data (bytesOf [4, 5, 6]))
+  let first := Session.onReply st1 unique typedResult
+  let second := Session.onReply first.state unique (okReply Reply.empty)
+  let third := Session.onReply second.state settled (errReply .noent)
+  let cases : List CheckCase :=
+    [ checkEq "pending reply action" ([Action.reply unique typedResult] : List Action)
+        first.actions
+    , checkEq "pending reply removes unique" ([] : List UInt64)
+        (Session.pendingUniques first.state)
+    , checkEq "settled unique emits nothing" ([] : List Action) second.actions
+    , checkEq "settled unique phase unchanged" (Session.phase first.state)
+        (Session.phase second.state)
+    , checkEq "settled unique pending unchanged" (Session.pendingUniques first.state)
+        (Session.pendingUniques second.state)
+    , checkEq "unknown unique emits nothing" ([] : List Action) third.actions
+    , checkEq "unknown unique phase unchanged" (Session.phase second.state)
+        (Session.phase third.state)
+    , checkEq "unknown unique pending unchanged" (Session.pendingUniques second.state)
+        (Session.pendingUniques third.state)
+    ]
+  { name := "FS10", cases }
+
+-- FS11 ------------------------------------------------------------------------------------------
+
+def fs11Group : CheckGroup :=
+  let unique : UInt64 := 1111
+  let st0 := initializedState {}
+  let bytes := encodeRequest (mkRequest unique 41 (RequestBody.unknown 99))
+  let result := Session.onMessage st0 bytes
+  { name := "FS11"
+    cases :=
+      [ checkEq "unknown opcode reply"
+          ([Action.reply unique (errReply .nosys)] : List Action) result.actions
+      , checkEq "unknown opcode phase initialized" Phase.initialized
+          (Session.phase result.state)
+      , checkEq "unknown opcode pending unchanged" ([] : List UInt64)
+          (Session.pendingUniques result.state)
+      ] }
+
+-- FS12 ------------------------------------------------------------------------------------------
+
+def fs12Group : CheckGroup :=
+  let unique : UInt64 := 1211
+  let st0 := initializedState {}
+  let bytes := frameOf opcodeLookup unique (bytesOf [97, 98, 99])
+  let result := Session.onMessage st0 bytes
+  { name := "FS12"
+    cases :=
+      [ checkEq "malformed body reply"
+          ([Action.reply unique (errReply .inval)] : List Action) result.actions
+      , checkEq "malformed body phase initialized" Phase.initialized
+          (Session.phase result.state)
+      , checkEq "malformed body pending unchanged" ([] : List UInt64)
+          (Session.pendingUniques result.state)
+      ] }
+
+-- FS13 ------------------------------------------------------------------------------------------
+
+def fs13Group : CheckGroup :=
+  let st0 := initializedState {}
+  let shortBytes := ByteArray.mk (Array.replicate 20 (0 : UInt8))
+  let result := Session.onMessage st0 shortBytes
+  { name := "FS13"
+    cases :=
+      [ checkEq "short header actions empty" ([] : List Action) result.actions
+      , checkEq "short header phase unchanged" (Session.phase st0)
+          (Session.phase result.state)
+      , checkEq "short header pending unchanged" (Session.pendingUniques st0)
+          (Session.pendingUniques result.state)
+      ] }
+
+-- FS14 ------------------------------------------------------------------------------------------
+
+def fs14Group : CheckGroup :=
+  let unique : UInt64 := 1411
+  let nodeid : UInt64 := 4242
+  let nlookup : UInt64 := 7
+  let st0 := initializedState {}
+  let bytes := encodeRequest (mkRequest unique nodeid (RequestBody.forget { nlookup }))
+  let result := Session.onMessage st0 bytes
+  let derivedCases : List CheckCase :=
+    match decodeRequest bytes with
+    | .ok { header, body := .forget forget } =>
+      [ checkEq "forget nodeid fixture" nodeid header.nodeid
+      , checkEq "forget nlookup fixture" nlookup forget.nlookup
+      , checkEq "forget action" ([Action.forget header.nodeid forget.nlookup] : List Action)
+          result.actions
+      ]
+    | _ => [ failCase "forget frame decode" "frame did not decode to a forget request" ]
+  let cases : List CheckCase :=
+    derivedCases ++
+      [ checkEq "forget phase unchanged" Phase.initialized (Session.phase result.state)
+      , checkEq "forget pending unchanged" ([] : List UInt64)
+          (Session.pendingUniques result.state)
+      ]
+  { name := "FS14", cases }
+
+-- FS15 ------------------------------------------------------------------------------------------
+
+def fs15Group : CheckGroup :=
+  let unique : UInt64 := 1511
+  let st0 := initializedState {}
+  let bytes := encodeRequest (mkRequest unique 51
+    (RequestBody.batchForget sampleBatchIn sampleForgetOnes))
+  let result := Session.onMessage st0 bytes
+  let derivedCases : List CheckCase :=
+    match decodeRequest bytes with
+    | .ok { body := .batchForget _ items, .. } =>
+      [ checkEq "batchForget items fixture" sampleForgetOnes items
+      , checkEq "batchForget action" ([Action.batchForget items] : List Action)
+          result.actions
+      ]
+    | _ => [ failCase "batchForget frame decode" "frame did not decode to a batch forget" ]
+  let cases : List CheckCase :=
+    derivedCases ++
+      [ checkEq "batchForget phase unchanged" Phase.initialized
+          (Session.phase result.state)
+      , checkEq "batchForget pending unchanged" ([] : List UInt64)
+          (Session.pendingUniques result.state)
+      ]
+  { name := "FS15", cases }
+
+-- FS16 ------------------------------------------------------------------------------------------
+
+def fs16Group : CheckGroup :=
+  let target : UInt64 := 1611
+  let interruptUnique : UInt64 := 1612
+  let st0 := initializedState {}
+  let interceptReq := mkRequest target 61 (RequestBody.getattr sampleGetattrIn)
+  let st1 := (Session.onMessage st0 (encodeRequest interceptReq)).state
+  let bytes := encodeRequest
+    (mkRequest interruptUnique 61 (RequestBody.interrupt { unique := target }))
+  let result := Session.onMessage st1 bytes
+  let derivedCases : List CheckCase :=
+    match decodeRequest bytes with
+    | .ok { body := .interrupt interrupt, .. } =>
+      [ checkEq "interrupt target fixture" target interrupt.unique
+      , checkEq "interrupt action" ([Action.interrupt interrupt.unique] : List Action)
+          result.actions
+      ]
+    | _ => [ failCase "interrupt frame decode" "frame did not decode to an interrupt" ]
+  let cases : List CheckCase :=
+    [ checkEq "pending before interrupt" [target] (Session.pendingUniques st1) ] ++
+    derivedCases ++
+      [ checkEq "interrupt keeps target pending" [target]
+          (Session.pendingUniques result.state)
+      , checkEq "interrupt phase unchanged" Phase.initialized
+          (Session.phase result.state)
+      ]
+  { name := "FS16", cases }
+
+-- FS17 ------------------------------------------------------------------------------------------
+
+def interruptMissCases (label : String) (st : State) (interruptUnique target : UInt64) :
+    List CheckCase :=
+  let bytes := encodeRequest
+    (mkRequest interruptUnique 71 (RequestBody.interrupt { unique := target }))
+  let result := Session.onMessage st bytes
+  match decodeRequest bytes with
+  | .ok { header, body := .interrupt _ } =>
+    [ checkEq s!"{label} reply"
+        ([Action.reply header.unique (errReply .again)] : List Action) result.actions
+    , checkEq s!"{label} phase unchanged" (Session.phase st) (Session.phase result.state)
+    , checkEq s!"{label} pending unchanged" (Session.pendingUniques st)
+        (Session.pendingUniques result.state)
+    ]
+  | _ => [ failCase s!"{label} interrupt decode" "frame did not decode to an interrupt" ]
+
+def fs17Group : CheckGroup :=
+  let st0 := initializedState {}
+  let neverDispatchedCases := interruptMissCases "absent target" st0 1711 9876
+  let settledTarget : UInt64 := 1712
+  let settledSt1 :=
+    (Session.onMessage st0 (encodeRequest (mkRequest settledTarget 72
+      (RequestBody.getattr sampleGetattrIn)))).state
+  let settledResult := Session.onReply settledSt1 settledTarget (okReply Reply.empty)
+  let settledCases :=
+    [ checkEq "settled target pending empty" ([] : List UInt64)
+        (Session.pendingUniques settledResult.state) ] ++
+    interruptMissCases "settled target" settledResult.state 1713 settledTarget
+  { name := "FS17", cases := neverDispatchedCases ++ settledCases }
+
+-- FS18 ------------------------------------------------------------------------------------------
+
+def fs18Group : CheckGroup :=
+  let unique1 : UInt64 := 1811
+  let unique2 : UInt64 := 1812
+  let destroyUnique : UInt64 := 1813
+  let st0 := initializedState {}
+  let st1 := (Session.onMessage st0
+    (encodeRequest (mkRequest unique1 81 (RequestBody.getattr sampleGetattrIn)))).state
+  let st2 := (Session.onMessage st1
+    (encodeRequest (mkRequest unique2 82 (RequestBody.statfs)))).state
+  let bytes := encodeRequest (mkRequest destroyUnique 0 RequestBody.destroy)
+  let result := Session.onMessage st2 bytes
+  let expectedActions : List Action :=
+    [ Action.reply destroyUnique (okReply Reply.empty), Action.close ]
+  { name := "FS18"
+    cases :=
+      [ checkEq "destroy setup pending" [unique1, unique2] (Session.pendingUniques st2)
+      , checkEq "destroy actions" expectedActions result.actions
+      , checkEq "destroy clears pending" ([] : List UInt64)
+          (Session.pendingUniques result.state)
+      , checkEq "destroy phase destroyed" Phase.destroyed (Session.phase result.state)
+      ] }
+
+-- FS19 ------------------------------------------------------------------------------------------
+
+def fs19Group : CheckGroup :=
+  let pendingUnique : UInt64 := 1911
+  let destroyUnique : UInt64 := 1912
+  let msgUnique : UInt64 := 1913
+  let st0 := initializedState {}
+  let st1 := (Session.onMessage st0
+    (encodeRequest (mkRequest pendingUnique 91 (RequestBody.getattr sampleGetattrIn)))).state
+  let destroyResult := Session.onMessage st1
+    (encodeRequest (mkRequest destroyUnique 0 RequestBody.destroy))
+  let destroyed := destroyResult.state
+  let msgResult := Session.onMessage destroyed
+    (encodeRequest (mkRequest msgUnique 92 (RequestBody.getattr sampleGetattrIn)))
+  let replyResult := Session.onReply destroyed pendingUnique (okReply Reply.empty)
+  let arbitraryResult := Session.onReply destroyed 8888 (errReply .noent)
+  let setupCase := checkEq "destroyed setup phase" Phase.destroyed (Session.phase destroyed)
+  { name := "FS19"
+    cases :=
+      [ setupCase
+      , checkEq "destroyed message actions empty" ([] : List Action) msgResult.actions
+      , checkEq "destroyed message phase" Phase.destroyed (Session.phase msgResult.state)
+      , checkEq "destroyed message pending empty" ([] : List UInt64)
+          (Session.pendingUniques msgResult.state)
+      , checkEq "destroyed pending reply actions empty" ([] : List Action)
+          replyResult.actions
+      , checkEq "destroyed pending reply phase" Phase.destroyed
+          (Session.phase replyResult.state)
+      , checkEq "destroyed pending reply pending empty" ([] : List UInt64)
+          (Session.pendingUniques replyResult.state)
+      , checkEq "destroyed arbitrary reply actions empty" ([] : List Action)
+          arbitraryResult.actions
+      , checkEq "destroyed arbitrary reply phase" Phase.destroyed
+          (Session.phase arbitraryResult.state)
+      , checkEq "destroyed arbitrary reply pending empty" ([] : List UInt64)
+          (Session.pendingUniques arbitraryResult.state)
+      ] }
+
+def main : IO Unit := do
+  let groups :=
+    [ fs1Group, fs2Group, fs3Group, fs4Group, fs5Group, fs6Group, fs7Group
+    , fs8Group, fs9Group, fs10Group, fs11Group, fs12Group, fs13Group, fs14Group
+    , fs15Group, fs16Group, fs17Group, fs18Group, fs19Group
+    ]
+  let ok ← runGroups groups
+  if !ok then IO.Process.exit 1
+
+end FuseSessionCheck
+
+def main : IO Unit := FuseSessionCheck.main

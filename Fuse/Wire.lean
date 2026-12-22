@@ -12,9 +12,12 @@ kernel ABI is verified independently by the C fixture under `tests/abi`.
 namespace Fuse
 
 /-- A wire decode refusal. `truncated` names the absolute end offset needed and the buffer's total
-size available; a decoder returns it before reading any byte past the buffer. -/
+size available; a decoder returns it before reading any byte past the buffer. `malformed` names a
+structurally invalid message whose framing or field contents are not the shape the protocol
+requires. -/
 inductive DecodeError where
   | truncated (needed available : Nat)
+  | malformed (reason : String)
   deriving Repr, BEq, Inhabited
 
 /-- Protocol constants from `<linux/fuse.h>`. -/
