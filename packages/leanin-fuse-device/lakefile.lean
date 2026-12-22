@@ -5,10 +5,10 @@ open Lake DSL
 The `leanin-fuse-device` package: the native Linux FUSE mount and device shim for the
 `leanin-fuse` package. Its root module is `LeanInFuseDevice`.
 
-The package requires the repository root `fuse` library and `leanin-fuse` by relative path, and it
-pins LeanIn and its `leanin-core` subpackage to the same commit as `leanin-fuse` (the `IoSource`
-primitive). Declaring `leanin-core` directly keeps the package self-contained instead of inheriting
-`leanin-fuse`'s build-directory dependency path. The C shim is built as a Lake `extern_lib` from
+The package requires the repository root `fuse` library by relative path and pins LeanIn to
+commit `eb4b06527652b3e5cf20e3207638c6736fc5052c` (the `IoSource` primitive). LeanIn's own
+`leanin-core` subpackage is inherited under the LeanIn package directory, so LeanIn's compiled
+object paths and its nested core archives agree. The C shim is built as a Lake `extern_lib` from
 `c/fuse_device_shim.c` against the active `<linux/fuse.h>`; no header path or architecture constant
 is hardcoded in the build flags.
 -/
@@ -23,9 +23,7 @@ package «leanin-fuse-device» where
   precompileImports := true
 
 require leanin from git "https://github.com/scidonia/leanin" @ "eb4b06527652b3e5cf20e3207638c6736fc5052c"
-require «leanin-core» from git "https://github.com/scidonia/leanin" @ "eb4b06527652b3e5cf20e3207638c6736fc5052c" / "leanin-core"
 require fuse from "../.."
-require «leanin-fuse» from "../leanin-fuse"
 
 /-- The native device shim, compiled into the package's build directory as a static archive. It is
 compiled from the active `<linux/fuse.h>` and the Lean headers by the dev shell's C compiler. -/
@@ -50,7 +48,7 @@ lean_exe «leanin-fuse-device-check» where
   srcDir := "tests"
   moreLinkArgs := #[
     "-L", ".lake/packages/leanin/.lake/build/lib",
-    "-L", ".lake/packages/leanin-core/leanin-core/.lake/build/lib",
+    "-L", ".lake/packages/leanin/leanin-core/.lake/build/lib",
     "-lnetuv", "-luv"
   ]
 
@@ -61,6 +59,16 @@ lean_exe «leanin-fuse-shim-contract-check» where
   srcDir := "../../tests/device"
   moreLinkArgs := #[
     "-L", ".lake/packages/leanin/.lake/build/lib",
-    "-L", ".lake/packages/leanin-core/leanin-core/.lake/build/lib",
+    "-L", ".lake/packages/leanin/leanin-core/.lake/build/lib",
+    "-lnetuv", "-luv"
+  ]
+
+/-- The device pump behavior contract check executable under `tests/device/`. -/
+lean_exe «leanin-fuse-pump-contract-check» where
+  root := `PumpContractCheck
+  srcDir := "../../tests/device"
+  moreLinkArgs := #[
+    "-L", ".lake/packages/leanin/.lake/build/lib",
+    "-L", ".lake/packages/leanin/leanin-core/.lake/build/lib",
     "-lnetuv", "-luv"
   ]

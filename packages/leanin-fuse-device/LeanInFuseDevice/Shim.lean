@@ -105,6 +105,7 @@ def abi : IO Abi := do
   BaseIO UInt64
 @[extern "lf_shim_result_kind"] private opaque resultKind (ptr : UInt64) : BaseIO Int32
 @[extern "lf_shim_result_fd"] private opaque resultFd (ptr : UInt64) : BaseIO Int32
+@[extern "lf_shim_result_fd2"] private opaque resultFd2 (ptr : UInt64) : BaseIO Int32
 @[extern "lf_shim_result_errno"] private opaque resultErrno (ptr : UInt64) : BaseIO Int32
 @[extern "lf_shim_result_helper_exit"] private opaque resultHelperExit (ptr : UInt64) :
   BaseIO Int32
@@ -126,6 +127,8 @@ def abi : IO Abi := do
 @[extern "lf_shim_fd_is_nonblocking"] private opaque fdIsNonblockingRaw (fd : Int32) : BaseIO Int32
 @[extern "lf_shim_ioctl"] private opaque ioctlRaw (fd : Int32) (request : UInt64) (arg : UInt64) :
   BaseIO Int64
+@[extern "lf_shim_pipe_pair"] private opaque pipePairRaw : BaseIO UInt64
+@[extern "lf_shim_socket_pair"] private opaque socketPairRaw : BaseIO UInt64
 
 /-- The `fusermount3` version string retrieved from the installed helper. Fails loudly if the
 helper cannot be started, exits nonzero, or produces no parseable version. -/
@@ -134,6 +137,7 @@ def mountToolVersion : IO String := mountToolVersionRaw
 private structure NativeResult where
   kind : Int32
   fd : Int32
+  fd2 : Int32
   errNo : Int32
   helperExit : Int32
   helperSignal : Int32
@@ -142,12 +146,13 @@ private structure NativeResult where
 private def takeResult (ptr : UInt64) : BaseIO NativeResult := do
   let kind ← resultKind ptr
   let fd ← resultFd ptr
+  let fd2 ← resultFd2 ptr
   let errNo ← resultErrno ptr
   let helperExit ← resultHelperExit ptr
   let helperSignal ← resultHelperSignal ptr
   let message ← resultMessage ptr
   resultFree ptr
-  pure { kind, fd, errNo, helperExit, helperSignal, message }
+  pure { kind, fd, fd2, errNo, helperExit, helperSignal, message }
 
 private def resultError (r : NativeResult) : Error :=
   match r.kind with
@@ -160,6 +165,16 @@ private def resultError (r : NativeResult) : Error :=
     .helperFailed exitCode sig r.message
   | 5 => .protocol r.message
   | other => .protocol s!"unknown shim result kind {other}: {r.message}"
+
+/-- Issue `ioctl(fd, request, arg)` on a raw descriptor. Returns the nonnegative ioctl result or a
+typed `errno` on failure. -/
+def ioctlFd (rawFd : UInt32) (request : UInt64) (arg : UInt64 := 0) :
+    IO (Except Int32 Int32) := do
+  let rc ← ioctlRaw rawFd.toInt32 request arg
+  if rc >= 0 then
+    pure (.ok rc.toInt32)
+  else
+    pure (.error ((-rc).toInt32))
 
 /-- An owned Linux descriptor. Reads its raw descriptor through `rawFd?` while it is open; `close`
 clears that accessor and is idempotent. The ioctl hook reports a typed errno and refuses a closed
@@ -204,14 +219,32 @@ def ioctl (fd : OwnedFd) (request : UInt64) (arg : UInt64 := 0) :
     IO (Except Int32 Int32) := do
   match ← fd.rawFd? with
   | none => pure (.error 9)
-  | some raw =>
-    let rc ← ioctlRaw raw.toInt32 request arg
-    if rc >= 0 then
-      pure (.ok rc.toInt32)
-    else
-      pure (.error ((-rc).toInt32))
+  | some raw => ioctlFd raw request arg
 
 end OwnedFd
+
+private def pairResult (ptr : UInt64) : IO (Except Error (OwnedFd × OwnedFd)) := do
+  if ptr == 0 then
+    pure (.error (.system 12 "descriptor pair: allocating the shim result failed"))
+  else
+    let r ← takeResult ptr
+    if r.kind == 0 then
+      if r.fd < 0 || r.fd2 < 0 then
+        pure (.error (.protocol "descriptor pair succeeded without both descriptors"))
+      else do
+        let left ← OwnedFd.ofRaw r.fd.toUInt32
+        let right ← OwnedFd.ofRaw r.fd2.toUInt32
+        pure (.ok (left, right))
+    else
+      pure (.error (resultError r))
+
+/-- Create a connected nonblocking close-on-exec pipe pair `(readEnd, writeEnd)`. -/
+def pipePair : IO (Except Error (OwnedFd × OwnedFd)) := do
+  pairResult (← pipePairRaw)
+
+/-- Create a connected nonblocking close-on-exec `AF_UNIX` stream socket pair. -/
+def socketPair : IO (Except Error (OwnedFd × OwnedFd)) := do
+  pairResult (← socketPairRaw)
 
 /-- Whether the raw descriptor has `FD_CLOEXEC` set. Diagnostic for descriptor creation checks. -/
 def fdIsCloexec (rawFd : UInt32) : IO (Except Int32 Bool) := do

@@ -54,6 +54,7 @@ enum {
 typedef struct lf_shim_result {
     int32_t kind;
     int32_t fd;
+    int32_t fd2;
     int32_t err_no;
     int32_t helper_exit;
     int32_t helper_signal;
@@ -66,6 +67,7 @@ static lf_shim_result *result_new(void) {
         return NULL;
     r->kind = LF_KIND_OK;
     r->fd = -1;
+    r->fd2 = -1;
     r->err_no = 0;
     r->helper_exit = -1;
     r->helper_signal = 0;
@@ -804,6 +806,36 @@ LEAN_EXPORT int32_t lf_shim_fd_is_nonblocking(int32_t fd) {
 }
 
 /* Generic ioctl: a nonnegative return is ioctl's result; a negative return is -errno. */
+/* Create a pipe pair (both ends nonblocking and close-on-exec) with no threads. */
+LEAN_EXPORT uint64_t lf_shim_pipe_pair(void) {
+    lf_shim_result *res = result_new();
+    if (res == NULL)
+        return 0;
+    int fds[2];
+    if (pipe2(fds, O_NONBLOCK | O_CLOEXEC) != 0) {
+        set_system(res, errno, "creating pipe pair");
+        return (uint64_t)(uintptr_t)res;
+    }
+    res->fd = fds[0];
+    res->fd2 = fds[1];
+    return (uint64_t)(uintptr_t)res;
+}
+
+/* Create a connected AF_UNIX stream socketpair (both ends nonblocking and close-on-exec). */
+LEAN_EXPORT uint64_t lf_shim_socket_pair(void) {
+    lf_shim_result *res = result_new();
+    if (res == NULL)
+        return 0;
+    int fds[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0, fds) != 0) {
+        set_system(res, errno, "creating socketpair");
+        return (uint64_t)(uintptr_t)res;
+    }
+    res->fd = fds[0];
+    res->fd2 = fds[1];
+    return (uint64_t)(uintptr_t)res;
+}
+
 LEAN_EXPORT int64_t lf_shim_ioctl(int32_t fd, uint64_t request, uint64_t arg) {
     if (fd < 0)
         return -EBADF;
@@ -827,6 +859,11 @@ LEAN_EXPORT int32_t lf_shim_result_kind(uint64_t ptr) {
 LEAN_EXPORT int32_t lf_shim_result_fd(uint64_t ptr) {
     lf_shim_result *r = result_of(ptr);
     return r == NULL ? -1 : r->fd;
+}
+
+LEAN_EXPORT int32_t lf_shim_result_fd2(uint64_t ptr) {
+    lf_shim_result *r = result_of(ptr);
+    return r == NULL ? -1 : r->fd2;
 }
 
 LEAN_EXPORT int32_t lf_shim_result_errno(uint64_t ptr) {
