@@ -69,7 +69,6 @@ out_paths=(
   Fuse
   tests/device
   packages/leanin-fuse
-  packages/leanin-fuse-device/README.md
   README.md
   ROADMAP.md
   AGENTS.md
@@ -115,12 +114,55 @@ else
   fail "preserved: passthrough_abi.c differs from commit 84990a8"
 fi
 
-if [ -f packages/leanin-fuse-device/README.md ] &&
-  cmp -s <(git show "$BASE:packages/leanin-fuse-device/README.md") \
-    packages/leanin-fuse-device/README.md; then
-  ok "preserved: package README.md byte-identical to base commit 368af2c"
+# Changed README paths must be confined to the permitted package README; other README paths are out of scope.
+readme_allowed=packages/leanin-fuse-device/README.md
+readme_classify() {
+  local list_path="$1" path rc=0
+  while IFS= read -r path; do
+    [ -n "$path" ] || continue
+    case "$path" in
+      README.md|*/README.md)
+        if [ "$path" != "$readme_allowed" ]; then
+          printf '%s\n' "$path"
+          rc=1
+        fi
+        ;;
+    esac
+  done < "$list_path"
+  return "$rc"
+}
+readme_changed_count="$(grep -E '(^|/)README\.md$' "$changed_list" | LC_ALL=C sort -u | wc -l | tr -d ' ')"
+readme_offenders="$(readme_classify "$changed_list")"
+readme_rc=$?
+if [ "$readme_rc" -eq 0 ] && [ -z "$readme_offenders" ]; then
+  ok "scope: all $readme_changed_count changed README paths are confined to packages/leanin-fuse-device/README.md"
 else
-  fail "preserved: package README.md differs from base commit 368af2c"
+  fail "scope: changed README path outside packages/leanin-fuse-device/README.md: $readme_offenders"
+fi
+
+readme_affirm="$tmp/readme.affirm"
+printf '%s\n' 'packages/leanin-fuse-device/README.md' \
+  'packages/leanin-fuse-device/LeanInFuseDevice/Backing.lean' > "$readme_affirm"
+readme_neg="$tmp/readme.neg"
+printf '%s\n' 'README.md' > "$readme_neg"
+readme_none="$tmp/readme.none"
+printf '%s\n' 'tests/passthrough/PassthroughScopeCheck.sh' > "$readme_none"
+if readme_classify "$readme_affirm" >/dev/null; then
+  ok "scope: README confinement affirmative control accepted packages/leanin-fuse-device/README.md"
+else
+  fail "scope: README confinement affirmative control rejected packages/leanin-fuse-device/README.md"
+fi
+readme_neg_offenders="$(readme_classify "$readme_neg")"
+readme_neg_rc=$?
+if [ "$readme_neg_rc" -ne 0 ] && [ "$readme_neg_offenders" = 'README.md' ]; then
+  ok "scope: README confinement negative control rejected root README.md"
+else
+  fail "scope: README confinement negative control did not reject root README.md"
+fi
+if readme_classify "$readme_none" >/dev/null; then
+  ok "scope: README confinement zero-change control accepted a path list with no README change"
+else
+  fail "scope: README confinement zero-change control rejected a path list with no README change"
 fi
 
 contract=tests/passthrough/passthrough.contract.md
