@@ -314,3 +314,103 @@ prerequisite.
 - **Linux-only scope.** LeanIn targets Linux; macOS/Windows FUSE is out of scope.
 - **LeanIn version pin.** The adapter package will pin a released LeanIn tag (the repository has
   tags through `v0.29.2`; `leanin-quic` pins `v0.29.0`) rather than depending on `main`.
+
+## 7. Work-DAG manifest for the projection foundation
+
+This blocked manifest covers the pure model, in-memory provider, and transport-neutral adapter
+core up to the real-device pump fork. The JSON block is the plan of record for the conductor:
+
+```json
+{
+  "version": 2,
+  "collector": "dag/pure-projection",
+  "base": "main",
+  "merge": "merge",
+  "delivery": "branch",
+  "ci": "advisory",
+  "gate": "nix develop \"path:$PWD\" -c bash -c 'set -e; lake build; lake build fuse-check; lake exe fuse-check; lake build fuse-session-check; lake exe fuse-session-check; for f in tests/FuseProjectionCheck.lean tests/FuseMemCheck.lean; do if [ -f \"$f\" ]; then lake env lean --run \"$f\"; fi; done; if [ -d packages/leanin-fuse ]; then (cd packages/leanin-fuse && lake build && lake exe leanin-fuse-check); fi'",
+  "interfaces": [
+    {
+      "id": "PRJ",
+      "name": "pure projection and authorization model",
+      "owner": "P1",
+      "surface": [
+        "Fuse/Projection.lean",
+        "Fuse/Op.lean",
+        "Fuse/Session.lean"
+      ]
+    }
+  ],
+  "items": [
+    {
+      "id": "P1",
+      "title": "Pure projection and authorization model",
+      "outcome": "The pure core exposes a transport-neutral projection and authorization model: Directory, Backing, and Virtual node kinds with per-node attributes, credential and open-policy values, virtual content snapshot/version semantics, and OpenOutcome (passthrough, virtual, or denied); the wire, operation, and session layers dispatch ACCESS, negotiate FUSE_PASSTHROUGH in flags2, and carry OpenOut.backingId and InitOut.maxStackDepth without any backend, LeanIn, IO, or mount.",
+      "dependsOn": [],
+      "ownedPaths": [
+        "Fuse/Projection.lean",
+        "Fuse/Wire.lean",
+        "Fuse/Op.lean",
+        "Fuse/Session.lean",
+        "Fuse.lean",
+        "tests/FuseCheck.lean",
+        "tests/FuseSessionCheck.lean",
+        "tests/session.contract.md",
+        "tests/abi/fuse_abi.c",
+        "tests/FuseProjectionCheck.lean",
+        "tests/projection.contract.md"
+      ],
+      "profile": "Assurance",
+      "workflow": "build-first",
+      "delivery": "branch",
+      "evidence": [
+        "pure fake-kernel contract tests for mixed node kinds, open authorization outcomes, virtual content snapshots, ACCESS, and passthrough negotiation",
+        "existing wire and session checks pass and cover the extended opcode and flags",
+        "a pinned behavioral contract or a recorded new-surface/focused-alternative classification for each ledger outcome"
+      ],
+      "commit": "Add pure projection and authorization model"
+    },
+    {
+      "id": "P2",
+      "title": "In-memory provider, cache, and policy model",
+      "outcome": "A pure projection provider contract and in-memory reference provider exist: path resolution with remapping and shadowing, user-scoped metadata, synthetic virtual files such as .metadata.json generated from metadata with stable per-open content, cache-miss actions and invalidation rules, and per-open credential policy evaluated for every open; fake-kernel checks drive Session plus Mem without a backend or mount.",
+      "dependsOn": ["P1"],
+      "consumes": ["PRJ"],
+      "ownedPaths": [
+        "Fuse/Provider.lean",
+        "Fuse/Mem.lean",
+        "tests/FuseMemCheck.lean",
+        "tests/mem.contract.md"
+      ],
+      "profile": "Assurance",
+      "workflow": "build-first",
+      "delivery": "branch",
+      "evidence": [
+        "pure fake-kernel contract for projection resolution, shadowing, .metadata.json virtual files, cache-miss and invalidation behavior, and per-open authorization",
+        "the pure library still imports no LeanIn, Std.Async, or IO and opens no device",
+        "a pinned behavioral contract or a recorded new-surface/focused-alternative classification for each ledger outcome"
+      ],
+      "commit": "Add in-memory projection provider and policy model"
+    },
+    {
+      "id": "P3",
+      "title": "Transport-neutral LeanIn adapter core and fake device",
+      "outcome": "A separate packages/leanin-fuse package provides a transport-neutral message device boundary, deterministic fake device, per-request LeanIn task dispatch over Fuse.Session actions, pending/handle/reply correlation, bounded in-flight request and reply semantics, and shutdown drain, with no /dev/fuse, mount, or dedicated reader/writer threads; its fake-device check proves concurrent requests, interrupt handling, and clean drain.",
+      "dependsOn": ["P1"],
+      "consumes": ["PRJ"],
+      "ownedPaths": [
+        "packages/leanin-fuse/"
+      ],
+      "profile": "Assurance",
+      "workflow": "build-first",
+      "delivery": "branch",
+      "evidence": [
+        "fake-device check over LeanIn tasks covering concurrent requests, interrupt handling, bounded in-flight work, and shutdown drain",
+        "the nested adapter package builds against a pinned LeanIn release and links the native runtime libraries it uses",
+        "no /dev/fuse, mount, or dedicated reader/writer thread implementation is present in this item"
+      ],
+      "commit": "Add transport-neutral LeanIn adapter core and fake device"
+    }
+  ]
+}
+```
