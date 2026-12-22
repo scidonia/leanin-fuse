@@ -123,6 +123,7 @@ def abi : IO Abi := do
 @[extern "lf_shim_stop_uninstall_signals"] private opaque stopUninstallSignalsRaw :
   BaseIO Int32
 @[extern "lf_shim_fd_close"] private opaque fdCloseRaw (fd : Int32) : BaseIO Int32
+@[extern "lf_shim_dup_cloexec"] private opaque dupCloexecRaw (fd : Int32) : BaseIO Int32
 @[extern "lf_shim_fd_is_cloexec"] private opaque fdIsCloexecRaw (fd : Int32) : BaseIO Int32
 @[extern "lf_shim_fd_is_nonblocking"] private opaque fdIsNonblockingRaw (fd : Int32) : BaseIO Int32
 @[extern "lf_shim_ioctl"] private opaque ioctlRaw (fd : Int32) (request : UInt64) (arg : UInt64) :
@@ -245,6 +246,19 @@ def pipePair : IO (Except Error (OwnedFd × OwnedFd)) := do
 /-- Create a connected nonblocking close-on-exec `AF_UNIX` stream socket pair. -/
 def socketPair : IO (Except Error (OwnedFd × OwnedFd)) := do
   pairResult (← socketPairRaw)
+
+/-- Duplicate a raw descriptor with `FD_CLOEXEC`. Returns the new descriptor or a typed errno. -/
+def dupFd (rawFd : UInt32) : IO (Except Int32 UInt32) := do
+  let rc ← dupCloexecRaw rawFd.toInt32
+  if rc >= 0 then
+    pure (.ok rc.toUInt32)
+  else
+    pure (.error (-rc))
+
+/-- Close a raw descriptor once. Returns a typed errno on failure. -/
+def closeFd (rawFd : UInt32) : IO (Except Int32 Unit) := do
+  let rc ← fdCloseRaw rawFd.toInt32
+  if rc == 0 then pure (.ok ()) else pure (.error (-rc))
 
 /-- Whether the raw descriptor has `FD_CLOEXEC` set. Diagnostic for descriptor creation checks. -/
 def fdIsCloexec (rawFd : UInt32) : IO (Except Int32 Bool) := do

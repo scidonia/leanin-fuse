@@ -787,6 +787,21 @@ LEAN_EXPORT int32_t lf_shim_fd_close(int32_t fd) {
     return 0;
 }
 
+/* Duplicate a descriptor with FD_CLOEXEC. Returns the new descriptor (>= 0) or -errno. The
+ * duplicate shares the open file description, so a FUSE device source can give reads/readiness
+ * and writes separate IoSource registrations while naming the same device. */
+LEAN_EXPORT int32_t lf_shim_dup_cloexec(int32_t fd) {
+    if (fd < 0)
+        return -EBADF;
+    int newfd;
+    do {
+        newfd = fcntl((int)fd, F_DUPFD_CLOEXEC, 0);
+    } while (newfd < 0 && errno == EINTR);
+    if (newfd < 0)
+        return -errno;
+    return newfd;
+}
+
 LEAN_EXPORT int32_t lf_shim_fd_is_cloexec(int32_t fd) {
     if (fd < 0)
         return -EINVAL;

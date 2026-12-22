@@ -169,8 +169,35 @@ private def ofIoReady (ready : LeanIn.Runtime.Io.IoReady) : Ready :=
     disconnect := ready.disconnect
     prioritized := ready.prioritized }
 
-/-- View a LeanIn `IoSource` through the generic `Source` boundary. -/
-def sourceOfIoSource (io : LeanIn.Runtime.Io.IoSource) : Source :=
+private def closeIoSource (io : LeanIn.Runtime.Io.IoSource) :
+    LeanIn.Task.Async (Except SourceFailure Unit) := do
+  let result ← liftEAsync (LeanIn.Runtime.Io.IoSource.close io)
+  match result with
+  | .ok (.ok ()) => pure (.ok ())
+  | .ok (.error error) => pure (.error (SourceFailure.ofIOError error))
+  | .error impossible =>
+    pure (.error (SourceFailure.io
+      s!"IoSource.close: unreachable lifted failure: {SourceFailure.describe impossible}"))
+
+private def writeIoSource (io : LeanIn.Runtime.Io.IoSource) (bytes : ByteArray) :
+    LeanIn.Task.Async (Except SourceFailure Nat) := do
+  let result ← liftEAsync (LeanIn.Runtime.Io.IoSource.write io bytes)
+  match result with
+  | .ok (.ok accepted) => pure (.ok accepted)
+  | .ok (.error error) => pure (.error (SourceFailure.ofIOError error))
+  | .error impossible =>
+    pure (.error (SourceFailure.io
+      s!"IoSource.write: unreachable lifted failure: {SourceFailure.describe impossible}"))
+
+/-- View a LeanIn `IoSource` through the generic `Source` boundary. When a separate write source
+is supplied it must name the same open file description (for example a close-on-exec duplicate):
+the FUSE device source carries at most one outstanding wait, read or write per `IoSource`
+registration, so readiness/reads use the primary registration while ordered reply writes use the
+write registration. Both registrations are closed once and the primary registration provides
+`isClosed` and `rawFd?`. -/
+def sourceOfIoSource (io : LeanIn.Runtime.Io.IoSource)
+    (writeIo : Option LeanIn.Runtime.Io.IoSource := none) : Source :=
+  let writeTarget := writeIo.getD io
   { waitReadyWithdrawable := fun readable writable resume =>
       LeanIn.Runtime.Io.IoSource.waitReadyWithdrawable io readable writable fun result =>
         resume
@@ -185,46 +212,86 @@ def sourceOfIoSource (io : LeanIn.Runtime.Io.IoSource) : Source :=
       | .error impossible =>
         pure (.error (SourceFailure.io
           s!"IoSource.read: unreachable lifted failure: {SourceFailure.describe impossible}"))
-    write := fun bytes => do
-      let result ← liftEAsync (LeanIn.Runtime.Io.IoSource.write io bytes)
-      match result with
-      | .ok (.ok accepted) => pure (.ok accepted)
-      | .ok (.error error) => pure (.error (SourceFailure.ofIOError error))
-      | .error impossible =>
-        pure (.error (SourceFailure.io
-          s!"IoSource.write: unreachable lifted failure: {SourceFailure.describe impossible}"))
+    write := fun bytes => writeIoSource writeTarget bytes
     close := do
-      let result ← liftEAsync (LeanIn.Runtime.Io.IoSource.close io)
-      match result with
-      | .ok (.ok ()) => pure (.ok ())
-      | .ok (.error error) => pure (.error (SourceFailure.ofIOError error))
-      | .error impossible =>
-        pure (.error (SourceFailure.io
-          s!"IoSource.close: unreachable lifted failure: {SourceFailure.describe impossible}"))
+      let primary ← closeIoSource io
+      match writeIo with
+      | none => pure primary
+      | some other =>
+          let duplicate ← closeIoSource other
+          match primary with
+          | .error failure => pure (.error failure)
+          | .ok () => pure duplicate
     isClosed := LeanIn.Runtime.Io.IoSource.isClosed io
     rawFd? := LeanIn.Runtime.Io.IoSource.rawFd? io }
 
-/-- Adopt a real descriptor (transfer ownership to the runtime) on the calling computation's
-carrier loop and expose it as a `Source`. Must run on the carrier loop that will drive it. -/
-def adoptIoSource (fd : Nat) : LeanIn.Task.Async (Except SourceFailure Source) := do
+private def adoptIoSourceCore (fd : Nat) :
+    LeanIn.Task.Async (Except SourceFailure LeanIn.Runtime.Io.IoSource) := do
   let result ← liftEAsync (LeanIn.Runtime.Io.IoSource.adopt fd)
   match result with
-  | .ok (.ok io) => pure (.ok (sourceOfIoSource io))
+  | .ok (.ok io) => pure (.ok io)
   | .ok (.error error) => pure (.error (SourceFailure.ofIOError error))
   | .error impossible =>
     pure (.error (SourceFailure.io
       s!"IoSource.adopt: unreachable lifted failure: {SourceFailure.describe impossible}"))
 
-/-- Register a real descriptor without taking ownership on the calling computation's carrier
-loop and expose it as a `Source`. Must run on the carrier loop that will drive it. -/
-def registerIoSource (fd : Nat) : LeanIn.Task.Async (Except SourceFailure Source) := do
+private def registerIoSourceCore (fd : Nat) :
+    LeanIn.Task.Async (Except SourceFailure LeanIn.Runtime.Io.IoSource) := do
   let result ← liftEAsync (LeanIn.Runtime.Io.IoSource.register fd)
   match result with
-  | .ok (.ok io) => pure (.ok (sourceOfIoSource io))
+  | .ok (.ok io) => pure (.ok io)
   | .ok (.error error) => pure (.error (SourceFailure.ofIOError error))
   | .error impossible =>
     pure (.error (SourceFailure.io
       s!"IoSource.register: unreachable lifted failure: {SourceFailure.describe impossible}"))
+
+/-- Adopt a real descriptor (transfer ownership to the runtime) on the calling computation's
+carrier loop and expose it as a `Source`. Must run on the carrier loop that will drive it. -/
+def adoptIoSource (fd : Nat) : LeanIn.Task.Async (Except SourceFailure Source) := do
+  match ← adoptIoSourceCore fd with
+  | .error failure => pure (.error failure)
+  | .ok io => pure (.ok (sourceOfIoSource io))
+
+/-- Register a real descriptor without taking ownership on the calling computation's carrier
+loop and expose it as a `Source`. Must run on the carrier loop that will drive it. -/
+def registerIoSource (fd : Nat) : LeanIn.Task.Async (Except SourceFailure Source) := do
+  match ← registerIoSourceCore fd with
+  | .error failure => pure (.error failure)
+  | .ok io => pure (.ok (sourceOfIoSource io))
+
+private def pairWithFuseWriteDuplicate (primary : LeanIn.Runtime.Io.IoSource) (fd : Nat) :
+    LeanIn.Task.Async (Except SourceFailure Source) := do
+  let dupResult ← LeanIn.Task.Async.ofIO (Shim.dupFd fd.toUInt32)
+  match dupResult with
+  | .error errno =>
+    let _ ← closeIoSource primary
+    pure (.error (.io s!"duplicating fuse descriptor {fd} for writes: errno {errno}"))
+  | .ok dupFd =>
+    match ← adoptIoSourceCore dupFd.toNat with
+    | .error failure =>
+      let _ ← LeanIn.Task.Async.ofIO (Shim.closeFd dupFd)
+      let _ ← closeIoSource primary
+      pure (.error (.io
+        s!"adopting duplicate fuse write descriptor {dupFd.toNat}: {SourceFailure.describe failure}"))
+    | .ok writeIo => pure (.ok (sourceOfIoSource primary (some writeIo)))
+
+/-- Adopt a real FUSE device descriptor as an owned `Source` whose readiness/read operations use
+the primary registration and whose ordered writes use an owned close-on-exec duplicate
+registration, because one `IoSource` carries at most one outstanding wait, read or write. Both
+registrations are closed once by `Source.close`. -/
+def adoptFuseSource (fd : Nat) : LeanIn.Task.Async (Except SourceFailure Source) := do
+  match ← adoptIoSourceCore fd with
+  | .error failure => pure (.error failure)
+  | .ok primary => pairWithFuseWriteDuplicate primary fd
+
+/-- Register a real FUSE device descriptor as a borrowed `Source` whose readiness/read operations
+use the borrowed primary registration and whose ordered writes use an owned close-on-exec
+duplicate registration. The original descriptor stays with the caller; `Source.close` releases
+both registrations and closes the owned duplicate. -/
+def registerFuseSource (fd : Nat) : LeanIn.Task.Async (Except SourceFailure Source) := do
+  match ← registerIoSourceCore fd with
+  | .error failure => pure (.error failure)
+  | .ok primary => pairWithFuseWriteDuplicate primary fd
 
 namespace Source
 

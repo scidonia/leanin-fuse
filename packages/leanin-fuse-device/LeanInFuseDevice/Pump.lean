@@ -92,6 +92,14 @@ def describe : Error → String
 
 end Error
 
+/-- The FUSE protocol version negotiated by the kernel `INIT` exchange. -/
+structure ProtocolVersion where
+  /-- The negotiated protocol major version. -/
+  major : UInt32
+  /-- The negotiated protocol minor version, bounded by the session and kernel minor versions. -/
+  minor : UInt32
+  deriving Repr, BEq, Inhabited
+
 /-- The deterministic interruption signal for one pending request. The pump marks it when an
 `INTERRUPT` targets this request; the handler reads it cooperatively. -/
 structure InterruptContext where
@@ -126,7 +134,10 @@ structure Handler where
 structure Hooks where
   /-- Run once after drain and source close (for example, unmounting the fuse mount). A returned
   failure is recorded as `Error.cleanupFailed` when the run has no earlier failure. -/
-  onShutdown : IO (Except String Unit) := pure (.ok ())
+   onShutdown : IO (Except String Unit) := pure (.ok ())
+  /-- Run once when the session has negotiated a FUSE protocol version from the `INIT` exchange.
+  The pump has recorded the version before the hook runs. -/
+  onNegotiated : ProtocolVersion → IO Unit := fun _ => pure ()
 
 instance : Inhabited Hooks := ⟨{}⟩
 
@@ -146,6 +157,10 @@ structure Snapshot where
   stopClosed : Bool := false
   /-- Whether the writer has been asked to stop. -/
   writerStopped : Bool := false
+  /-- The kernel `INIT` request's minor protocol version, once an `INIT` request arrived. -/
+  kernelInitMinor : Option UInt32 := none
+  /-- The negotiated FUSE protocol version after the `INIT` exchange, exposed once negotiated. -/
+  negotiatedProtocol : Option ProtocolVersion := none
   /-- The recorded connection failure, if any. -/
   abort : Option Error := none
   deriving Repr, BEq, Inhabited
@@ -177,6 +192,8 @@ private structure CoreState where
   fuseClosed : Bool := false
   stopClosed : Bool := false
   abort : Option Error := none
+  kernelInitMinor : Option UInt32 := none
+  negotiatedProtocol : Option ProtocolVersion := none
   minReadBuffer : Nat := Fuse.minReadBuffer
   readBufferSize : Nat := Fuse.minReadBuffer
 
@@ -210,6 +227,8 @@ def new (config : Config) (fuse stop : Source) (handler : Handler)
        fuseClosed := false
        stopClosed := false
        abort := none
+       kernelInitMinor := none
+       negotiatedProtocol := none
        minReadBuffer := Fuse.minReadBuffer
        readBufferSize := Fuse.minReadBuffer } : CoreState)
   let replySignal ← LeanIn.Task.Sync.Semaphore.new 0
@@ -233,6 +252,8 @@ def snapshot (pump : Pump) : IO Snapshot :=
         fuseClosed := st.fuseClosed
         stopClosed := st.stopClosed
         writerStopped := st.writerStop
+        kernelInitMinor := st.kernelInitMinor
+        negotiatedProtocol := st.negotiatedProtocol
         abort := st.abort }
 
 private def modifyState {α : Type} (pump : Pump) (f : CoreState → α × CoreState) :
@@ -549,18 +570,52 @@ private def validateRequestFrame (bytes : ByteArray) : Except String Unit :=
       else
         .ok ()
 
+private def kernelInitMinorOf (bytes : ByteArray) : Option UInt32 :=
+  match Fuse.decodeInHeader bytes with
+  | .ok header =>
+    if header.opcode == Fuse.opcodeInit then
+      match Fuse.decodeRequest bytes with
+      | .ok request =>
+        match request.body with
+        | .init root => some root.minor
+        | _ => none
+      | .error _ => none
+    else
+      none
+  | .error _ => none
+
+private def negotiatedProtocolOf : List Fuse.Session.Action → Option ProtocolVersion
+  | [] => none
+  | .reply _ (.ok (.init out)) :: _ => some { major := out.major, minor := out.minor }
+  | _ :: rest => negotiatedProtocolOf rest
+
 private def advanceSession (pump : Pump) (bytes : ByteArray) :
-    LeanIn.Task.Async (List Fuse.Session.Action) :=
-  pump.modifyState fun st =>
+    LeanIn.Task.Async (List Fuse.Session.Action) := do
+  let initMinor? := kernelInitMinorOf bytes
+  let actions ← pump.modifyState fun st =>
     let step := Fuse.Session.onMessage st.session bytes
     let bufferSize :=
       match step.state.phase with
       | .initialized => readBufferSizeFor st.minReadBuffer (some step.state.config.maxWrite)
       | _ => st.readBufferSize
+    let kernelInitMinor :=
+      match initMinor? with
+      | some minor => some minor
+      | none => st.kernelInitMinor
+    let negotiatedProtocol :=
+      match negotiatedProtocolOf step.actions with
+      | some protocol => some protocol
+      | none => st.negotiatedProtocol
     (step.actions,
       { st with
         session := step.state
-        readBufferSize := bufferSize })
+        readBufferSize := bufferSize
+        kernelInitMinor := kernelInitMinor
+        negotiatedProtocol := negotiatedProtocol })
+  match negotiatedProtocolOf actions with
+  | some protocol => LeanIn.Task.Async.ofIO (pump.hooks.onNegotiated protocol)
+  | none => pure ()
+  pure actions
 
 /-- The single ordered reply writer. Waits for a queued frame, writes the complete frame in one
 `write` call, accepts only an exact accepted count, and removes the frame and returns its capacity

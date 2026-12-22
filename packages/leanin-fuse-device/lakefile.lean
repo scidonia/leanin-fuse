@@ -72,3 +72,13 @@ lean_exe «leanin-fuse-pump-contract-check» where
     "-L", ".lake/packages/leanin/leanin-core/.lake/build/lib",
     "-lnetuv", "-luv"
   ]
+
+/-- The mounted read-only smoke server over `Fuse.Mem` under `tests/device/`. -/
+lean_exe «leanin-fuse-mounted-smoke» where
+  root := `MountedSmoke
+  srcDir := "../../tests/device"
+  moreLinkArgs := #[
+    "-L", ".lake/packages/leanin/.lake/build/lib",
+    "-L", ".lake/packages/leanin/leanin-core/.lake/build/lib",
+    "-lnetuv", "-luv"
+  ]
