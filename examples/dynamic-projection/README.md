@@ -276,3 +276,22 @@ The check executable and runner use no network, socket, clock, sleep, timeout, m
 - **Per-projector locking.** The shared state mutex, layouts, open records, and counters belong
   to one `Projector`; separate projectors sharing a cache root rely on atomic file replacement
   and their own state rather than shared locks.
+- **Cross-channel refresh busy flag (consumer guidance, not implemented here).** This example
+  drives refresh only through `Refresher` (`Projector.refreshScope`). A service that also exposes
+  a synchronous `Service` refresh alongside an asynchronous `Refresher` has two separate channel
+  mutexes, so per-channel locking alone does not stop one channel's refresh from overlapping the
+  other's. Use one shared busy flag claimed before refresh on both channels, reject a second
+  refresh with a typed error instead of waiting or interleaving, and clear the flag only after
+  the snapshot install and invalidation handling finish; on the async exception path, release
+  both the busy flag and the channel mutex in a cleanup handler before propagating so a failed
+  refresh cannot leave either stuck. The example's checks do not cover a synchronous channel or
+  this flag; a service adding one should test its rejection and cleanup paths.
+- **Cache-root scope (consumer guidance).** Provider snapshots, node bindings, metadata records,
+  and generation-checked snapshot cache entries are per `UserScope` `(uid, gid)` (and consumer
+  page spans or buffered page caches derived from them inherit that scope), while this example's
+  content-cache files already live under `<cacheRoot>/users/<uid>/<gid>/content/...` via
+  `CacheKey.encode` (checked by DP3/DP4). A downstream consumer cache may be keyed more coarsely
+  (for example authorization scope plus resource) when the cached bytes are identical across
+  uids; if per-uid content can differ, give each `UserScope` a separate cache root or include
+  `(uid, gid)` in every cache key. A coarser key scheme is outside the example and is not
+  verified by its checks.

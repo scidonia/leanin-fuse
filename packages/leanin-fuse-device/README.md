@@ -72,7 +72,11 @@ All modules live under `LeanInFuseDevice`:
   carrier loop. `adoptFuseSource`/`registerFuseSource` pair the primary registration (readiness,
   reads, `isClosed`, `rawFd?`) with an owned close-on-exec duplicate registration used for the
   single ordered writer, because one `IoSource` carries at most one outstanding wait, read, or
-  write. `SourceFailure` distinguishes `closed`, `busy`, `invalidArgument`, and `io`.
+  write. `SourceFailure` distinguishes `closed`, `busy`, `invalidArgument`, `io (message)`, and
+  `ioErrno (errno : Int32) (message)`; `ofIOError` classifies the terminal libuv status report in
+  a LeanIn `IoSource` OS-failure message as `ioErrno` (leaving any other error as `io`),
+  `describe` renders the message, and `enoent?` is true only for `.ioErrno 2 _` (libuv `ENOENT`),
+  never by inspecting `.io` text.
 - **`ScriptedSource`** (module `LeanInFuseDevice.FakeSource`) — a deterministic in-memory
   `Source` with an injectable `rawFd`, set/unset readiness, scripted read and write outcomes,
   LeanIn `Join`-cell rendezvous, and a `ScriptedSnapshot` of wait/read/write/close counters. It
@@ -146,9 +150,18 @@ All modules live under `LeanInFuseDevice`:
   least `maxWrite + Fuse.inHeaderSize + 4096`, capped at `IoSource.maxReadSize` (4 MiB). Each
   dispatched request runs as its own LeanIn task, replies are correlated by the requesting
   `unique`, and each reply is written as one complete concatenated frame; a short accepted count
-  aborts with `Error.shortWrite` and no retry or remainder. A matched `INTERRUPT` marks the target
-  context with no extra reply, while an absent or settled target is answered `EAGAIN` by the
-  session. Stop, EOF, `DESTROY`, read/protocol error, or write failure drains pending work, flushes
+  aborts with `Error.shortWrite` and no retry or remainder. A write failure of a valid kernel
+  notification frame (unique `0`, accepted by `Fuse.decodeNotification`) that is classified as
+  libuv `ENOENT` (errno `2` through `SourceFailure.enoent?`) is a benign suppression: only that
+  head frame is dropped, its capacity permit is released, `Pump.Snapshot.abort` stays unset, and
+  the writer continues with later queued replies and notifications in FIFO order. Every other
+  write failure remains fatal and aborts the connection with later queued frames dropped: a
+  non-notification reply even with `ENOENT`, a notification failure with any other errno or an
+  unclassified `.io` failure, a short or over-accepted write, malformed or non-notification
+  framing, and protocol errors. `LeanInFuse.Adapter`'s ordered writer applies the same
+  notification-`ENOENT` suppression in its transport-neutral path. A matched `INTERRUPT` marks the
+  target context with no extra reply, while an absent or settled target is answered `EAGAIN` by
+  the session. Stop, EOF, `DESTROY`, read/protocol error, or write failure drains pending work, flushes
   the complete reply queue, runs `onBeforeClose`, closes both sources once, and runs the shutdown
   hook once; a hook failure is recorded as `Error.cleanupFailed` when no earlier failure exists.
 - **`Device`** — `LiveDevice` (`fuse`, `stop`, `rawFd?`, `ioctl`), `runSources`,
@@ -242,8 +255,9 @@ nix develop "path:$PWD" -c tests/device/run.sh --deterministic-only
 
 `run.sh` runs, in order: package build, `leanin-fuse-device-check` (78 cases), the shim contract
 check (`leanin-fuse-shim-contract-check`, 56 cases), the pump contract check
-(`leanin-fuse-pump-contract-check`, 208 cases), and the mounted smoke (`leanin-fuse-mounted-smoke`
-driven by `tests/device/mounted-smoke.sh`). Each step prints `ok <step>` or `FAIL <step>`, and the
+(`leanin-fuse-pump-contract-check`, 261 cases across groups PUMP1–PUMP11: PUMP10 has 14 cases
+and PUMP11 has 39), and the mounted smoke (`leanin-fuse-mounted-smoke` driven by
+`tests/device/mounted-smoke.sh`). Each step prints `ok <step>` or `FAIL <step>`, and the
 runner exits nonzero if any step fails. If `lake` is not on `PATH`, `run.sh` re-executes itself
 through `nix develop "path:<root>"`. `--deterministic-only` runs the four unmounted steps and
 prints an explicit skip line for the mounted smoke instead of reporting a mounted pass.
@@ -259,10 +273,10 @@ nix develop "path:$PWD" -c tests/passthrough/run.sh --mounted-only
 
 The default runs both steps and exits nonzero if either fails, including the exact mounted
 blocker on a host that refuses backing registration. `--deterministic-only` runs the contract
-check (599 cases: PASS1 92, PASS2 217, PASS3 67, PASS4 179, PASS8 44) and prints an explicit skip
-line for the mounted check; `--mounted-only` runs only the mounted step (building the server
-target and running `mounted-passthrough.sh`). Like the device runner, `run.sh` re-executes itself
-through `nix develop "path:<root>"` when `lake` is not on `PATH`.
+check (649 cases: PASS1 92, PASS2 217, PASS3 67, PASS4 179, PASS8 44, PASS9 18, PASS10 32) and
+prints an explicit skip line for the mounted check; `--mounted-only` runs only the mounted step
+(building the server target and running `mounted-passthrough.sh`). Like the device runner,
+`run.sh` re-executes itself through `nix develop "path:<root>"` when `lake` is not on `PATH`.
 
 `tests/passthrough/mounted-passthrough.sh` starts `leanin-fuse-mounted-passthrough` over a
 temporary mountpoint and host backing file, waits for the machine-readable `READY` report line,
@@ -321,14 +335,16 @@ The behavior contracts live with their checks:
 - `../../tests/device/pump.contract.md` — invalid-config refusal, one-request read sizing and
   `INIT` negotiation, complete reply per write and short-write abort, separate fuse/stop readiness
   with losing-wait withdrawal, bounded in-flight work, per-request tasks and reply correlation,
-  interrupt handling, shutdown drain, and the production `IoSource` bridge over real
-  pipe/socketpair/eventfd descriptors without a mount.
+  interrupt handling, shutdown drain, the production `IoSource` bridge over real
+  pipe/socketpair/eventfd descriptors without a mount, notification-`ENOENT` suppression
+  continuing later frames (PUMP10, 14 cases), and fatal write regressions dropping later queued
+  frames (PUMP11, 39 cases).
 - `../../tests/device/mounted-smoke.contract.md` — the live read-only mount through `/dev/fuse`,
   its `READY`/`DONE` report lines (mount tool `fusermount3`, its version, the negotiated FUSE
   protocol version, mountpoint, clean-unmount status), `ls` and exact-byte `cat` over the
   `Fuse.Mem` tree (`hello.txt`, `answer.txt`, `sub/nested.txt`), twelve concurrent readers,
   read-only write refusal, SIGTERM stop and clean unmount, and the runner integration.
-- `../../tests/passthrough/passthrough.contract.md` — scenarios PASS1–PASS8 over the passthrough
+- `../../tests/passthrough/passthrough.contract.md` — scenarios PASS1–PASS10 over the passthrough
   surfaces: header-derived passthrough constants and raw-fd ioctl wrappers against an independent
   `<linux/fuse.h>` fixture (`tests/passthrough/passthrough_abi.c`), passthrough session
   configuration and `INIT` negotiation propagation, backing-id open/reuse/release/reopen lifecycle,
@@ -336,10 +352,12 @@ The behavior contracts live with their checks:
   (backing `FOPEN_PASSTHROUGH` with kernel id, virtual plain open, metadata and virtual read
   pass-through, backing read `ENOSYS`, rollback, release failure, statistics), the mounted
   mixed-tree passthrough run with exact bytes and `readsBacking = 0`, the exact unprivileged-host
-  `BLOCKED phase=backing-open errno=1` path with deterministic checks green, and the scope audit.
-  `tests/passthrough/PassthroughContractCheck.lean` is the deterministic executable for PASS1–PASS4,
-  PASS3, and PASS8 (599 cases) with no mount, clock, sleep, timeout, or network dependence; the
-  mounted server and runners live beside it.
+  `BLOCKED phase=backing-open errno=1` path with deterministic checks green, the scope audit,
+  adapter notification-`ENOENT` suppression continuing later frames (PASS9, 18 cases), and fatal
+  adapter write regressions dropping later queued frames (PASS10, 32 cases).
+  `tests/passthrough/PassthroughContractCheck.lean` is the deterministic executable for
+  PASS1–PASS4, PASS3, PASS8, PASS9, and PASS10 (649 cases) with no mount, clock, sleep, timeout,
+  or network dependence; the mounted server and runners live beside it.
 - `../../tests/dynamic/adapter.contract.md` — DYNAD1–DYNAD10 behavioral scenarios for dynamic
   state-cell refresh, invalidation derivation, generation-checked fills, blocking-pool refresher,
   adapter/pump emission and suppressions, zero-validity replies, shutdown, and pinned directory

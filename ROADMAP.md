@@ -2,8 +2,11 @@
 
 Status: roadmap P1–P7 and dynamic-filesystem items N1–N4 landed and are tagged `v0.2.0` (the
 filesystem remains read-only with no write support). Follow-up release DAG `dag/dynamic-example`
-(items E1–E2, target v0.3.0) adds the dynamic cached-projection reference example (E1 landed)
-and its reader-facing integration guidance (E2). The pure `Fuse` library provides
+(items E1–E2) added the dynamic cached-projection reference example and its reader-facing
+integration guidance and shipped as `v0.3.0`. The follow-up release DAG `dag/notify-enoent`
+(F1 code and F2 documentation, target v0.3.1) adds benign libuv `ENOENT` suppression for valid
+FUSE notification writes in the ordered writers and documents the refresh-concurrency and
+per-`UserScope` cache-root guidance. The pure `Fuse` library provides
 wire/session codecs, the projection and provider model, immutable per-scope dynamic snapshots,
 stable/retired node lifecycle, pinned handles and directory streams, and the in-memory reference
 filesystem (`Fuse.Wire`, `Fuse.Op`, `Fuse.Session`, `Fuse.Projection`, `Fuse.Provider`,
@@ -66,8 +69,8 @@ dynamic snapshots, node lifecycle, and invalidation framing), LeanIn adapter wit
 `LeanInFuse.Dynamic`, native device shim and `IoSource` pump with invalidation emission and
 zero-validity staleness policy, kernel passthrough adapter, consumer reference composition,
 mounted host/VM verification, dynamic deterministic/mounted verification, and the dynamic
-reference example with its deterministic checks and audit. The v0.2.0 tag is cut; the follow-up
-`dag/dynamic-example` branch (E1–E2) targets v0.3.0 and includes no write-support path.
+reference example with its deterministic checks and audit. The v0.2.0 and v0.3.0 tags are cut;
+the follow-up `dag/notify-enoent` DAG (F1–F2) targets v0.3.1 and includes no write-support path.
 
 ## 2. What Linux FUSE requires
 
@@ -317,7 +320,18 @@ metadata files, and `Pump.Hooks.onPump`/`Pump.toSink` wiring) together with
 without adding any `Fuse` or adapter API. E2 documented the example and the three integration
 patterns (shared request-handler mutex, refresh-report mapping to external invalidation and
 open-handle retirement, and layout metadata versus synthetic `.metadata.json`) across the root
-and package/test READMEs, with exact build and check commands for the v0.3.0 target.
+and package/test READMEs, with exact build and check commands for the v0.3.0 release.
+
+Notification-ENOENT follow-on delivery: F1 made the ordered writers in `LeanInFuse.Adapter` and
+`LeanInFuseDevice.Pump` treat a write failure with libuv `ENOENT` (errno 2) for a valid unique-0
+FUSE notification frame as a benign suppression (frame dropped, capacity released, no abort,
+later queued frames continue in FIFO order), while non-notification replies (including `ENOENT`),
+non-`ENOENT` notification failures, short or over-accepted writes, malformed/non-notification
+framing, and protocol errors remain fatal; `SourceFailure` gained additive `ioErrno` and
+`enoent?`. The device pump contract is 261 cases (PUMP10 14, PUMP11 39) and the passthrough
+adapter contract is 649 cases (PASS9 18, PASS10 32). F2 documented the suppression, the shared
+busy-flag pattern for concurrent synchronous and asynchronous refresh across channels, and the
+per-`UserScope` provider-state versus coarser consumer cache-root guidance, targeting v0.3.1.
 
 ## 6. Risks and open questions
 
@@ -340,8 +354,9 @@ and package/test READMEs, with exact build and check commands for the v0.3.0 tar
 ## 7. Work-DAG manifest for the projection foundation
 
 This manifest covers the whole path from the pure model through the mounted user-scoped cached
-projection and dynamic-filesystem verification; all items P1–P7 and N1–N4 have landed, and its
-follow-up E1–E2 manifest below records the dynamic-example delivery. The real
+projection and dynamic-filesystem verification; all items P1–P7 and N1–N4 have landed, the
+dynamic-example E1–E2 delivery shipped as v0.3.0, and the JSON block below is the follow-up
+`dag/notify-enoent` manifest (F1–F2, target v0.3.1) whose F1 has landed. The real
 device pump uses LeanIn's generic `IoSource` support pinned at release/0.31.0 rather than a
 dedicated reader/writer-thread workaround. The JSON
 block is the plan of record:
