@@ -1,12 +1,14 @@
 # A FUSE driver for Lean — protocol core, model, and LeanIn adapter
 
-Status: exploration and partial implementation. `Fuse.Wire` wire codecs and the C kernel-ABI
-fixture have landed, along with the typed read-only operation and reply codecs (`Fuse.Op`) and the
-pure protocol session state machine (`Fuse.Session`) driven by the `fuse-session-check` fake-kernel
-executable. The in-memory reference filesystem (`Fuse.Mem`), adapter package, backend/mount
-support, and mounted checks remain. This note records what the Linux FUSE kernel interface
-requires, the pure model and its verification, the LeanIn adapter shape that needs no generic fd
-support in LeanIn, and the end-to-end roadmap.
+Status: roadmap P1–P7 landed. The pure `Fuse` library provides wire/session codecs, the projection
+and provider model, and the in-memory reference filesystem (`Fuse.Wire`, `Fuse.Op`, `Fuse.Session`,
+`Fuse.Projection`, `Fuse.Provider`, `Fuse.Mem`); `packages/leanin-fuse` provides the
+transport-neutral adapter and fake device; `packages/leanin-fuse-device` provides the native mount
+shim, LeanIn `IoSource` pump, and kernel passthrough backing adapter; `examples/cached-projection`
+is the consumer reference composition; and `tests/mounted/` verifies the unprivileged host blocker
+and the privileged NixOS QEMU guest-root path. This note records what the Linux FUSE kernel
+interface requires, the pure model and its verification, the LeanIn adapter shape, and the
+delivered roadmap.
 
 End goal: a read-only FUSE filesystem serving a user-scoped file cache, with dynamic permissions
 checked on every open. One mount mixes backing files (which can use kernel FUSE passthrough so
@@ -17,8 +19,8 @@ root package remains FFI-free and backend-free.
 
 References measured against:
 
-- LeanIn checkout `v0.20.0` (`b9ec88b`), with release tags through `v0.29.2`;
-  `leanin-quic` pins `v0.29.0`.
+- LeanIn releases measured during exploration through `v0.29.2`; the delivered packages pin
+  `v0.31.0` (upstream `v0.32.1` is available).
 - Linux kernel header `linux/fuse.h` from version 6.18: `FUSE_KERNEL_VERSION 7`,
   `FUSE_KERNEL_MINOR_VERSION 45`, opcodes 1–53, and `FUSE_MIN_READ_BUFFER 8192`.
 - A Linux 6.18.68 development host with `/dev/fuse` present and openable, `fusermount3` 3.18.2,
@@ -48,10 +50,10 @@ The hard parts are not the task model:
    A read-only in-memory slice is realistic first; a production-grade POSIX filesystem is much
    larger.
 
-The pure model deliberately touches no backend and no device. `Fuse.Session` and the in-memory
-reference filesystem are tested through a fake kernel/transport that exchanges bytes.
-Landing and checked today: `Fuse.Wire`, `Fuse.Op`, and `Fuse.Session`; `Fuse.Mem` and the full
-model harness remain to be built. No backend, LeanIn adapter, mount, or passthrough path exists yet.
+The pure model deliberately touches no backend and no device. `Fuse.Session`, the projection
+provider model, and `Fuse.Mem` are checked through a fake kernel/transport that exchanges bytes.
+All P1–P7 items have landed: the pure core, LeanIn adapter, native device shim and `IoSource` pump,
+kernel passthrough adapter, consumer reference composition, and mounted host/VM verification.
 
 ## 2. What Linux FUSE requires
 
@@ -124,14 +126,14 @@ operations. Proposed modules:
   eligible), and virtual file (served by userspace `READ`; for example generated `.metadata.json`).
   Each node carries `uid`, `gid`, `mode`, timestamps, and validity. `OPEN` is the authorization and
   routing decision point: allow as passthrough, allow as virtual handle, or deny. Virtual handles
-  snapshot or version generated content so `GETATTR` size and `READ` offsets agree. (Planned.)
+  snapshot or version generated content so `GETATTR` size and `READ` offsets agree. (Landed.)
 - **`Fuse.Mem`** — pure in-memory reference filesystem and provider over explicit state: inode
   table, directory entries, backing and virtual nodes, file bytes, open handles, offsets, policy
-  decisions, and lookup counts. It performs no real filesystem access. (Planned.)
+  decisions, and lookup counts. It performs no real filesystem access. (Landed.)
 - **Fake kernel harness** — a deterministic driver that sends encoded requests into the session
   and asserts on the captured reply bytes. It drives `Session` plus `Mem` and the projection
-  provider without `/dev/fuse` and without a mount. (The session-only `fuse-session-check` executable
-  has landed under `tests/`; the combined model harness is planned.)
+  provider without `/dev/fuse` and without a mount. (Landed: `fuse-session-check`,
+  `FuseProjectionCheck`, and `FuseMemCheck` under `tests/`.)
 
 ### ABI oracle
 
@@ -161,11 +163,11 @@ those are covered by conformance fixtures and mounted checks, not theorems about
 
 ## 4. LeanIn adapter with generic IoSource support
 
-The adapter package (`packages/leanin-fuse`, planned) turns dispatched operations into LeanIn
-tasks and moves bytes between the runtime and a message device. It stays transport-neutral and
-runs against a fake device in its contract checks. The real device package
-(`packages/leanin-fuse-device`, planned) mounts `/dev/fuse` and pumps it on the carrier loop over
-LeanIn's generic `IoSource` API.
+The adapter package (`packages/leanin-fuse`) turns dispatched operations into LeanIn tasks and
+moves bytes between the runtime and a message device. It stays transport-neutral and runs against
+a fake device in its contract checks. The real device package (`packages/leanin-fuse-device`)
+mounts `/dev/fuse`, pumps it on the carrier loop over LeanIn's generic `IoSource` API, and
+provides the kernel passthrough backing adapter.
 
 ### Device boundary
 
@@ -227,9 +229,11 @@ current permissions. Backing files may use kernel passthrough so reads bypass us
 files are served by userspace `READ`; both kinds coexist on one mount. All operations run as
 LeanIn tasks; the root package stays FFI-free and backend-free.
 
-Landed foundations: scaffold, `Fuse.Wire` with the C kernel-ABI fixture, `Fuse.Op` typed read-only
-codecs, and `Fuse.Session` (the `fuse-session-check` executable runs 168 cases). The remaining
-work is dependency-ordered below.
+Delivered foundations: the pure core (`Fuse.Wire`, `Fuse.Op`, `Fuse.Session`, `Fuse.Projection`,
+`Fuse.Provider`, `Fuse.Mem`), `packages/leanin-fuse` (adapter core and fake device),
+`packages/leanin-fuse-device` (mount shim, `IoSource` pump, passthrough), `examples/cached-projection`
+(reference composition), and `tests/mounted/` (host blocker and privileged VM verification). The
+dependency-ordered items below are the delivery record.
 
 1. **P1 — Pure projection and authorization model.** Add mixed `Directory`/`Backing`/`Virtual`
    nodes with per-node attributes; virtual content snapshots or versioned sizes; `OpenOutcome`
@@ -289,17 +293,15 @@ POSIX ACLs, and cache writeback are outside this goal unless they become a measu
   deterministic protocol and adapter checks must not depend on a mount, and the mounted check
   must report the mount tool and negotiated protocol version.
 - **Linux-only scope.** LeanIn targets Linux; macOS/Windows FUSE is out of scope.
-- **LeanIn version pin.** The adapter package pins a released LeanIn tag rather than depending on
-  `main`; the real-device pump needs the generic IoSource work merged on release/0.31.0 at commit
-  `eb4b065` until that release is tagged, so the pin records that commit explicitly until the tag
-  exists.
+- **LeanIn version pin.** The adapter packages pin released LeanIn tag `v0.31.0` rather than
+  depending on `main`; upstream `v0.32.1` is available for a later pin bump.
 
 ## 7. Work-DAG manifest for the projection foundation
 
-This blocked manifest now covers the whole path from the pure model through the mounted
-user-scoped cached projection. The real device pump uses LeanIn's merged generic IoSource support
-on release/0.31.0 (commit `eb4b065`) rather than a dedicated reader/writer-thread workaround. The
-JSON block is the plan of record for the conductor:
+This manifest covers the whole path from the pure model through the mounted user-scoped cached
+projection; all items P1–P7 have landed. The real device pump uses LeanIn's generic `IoSource`
+support pinned at release/0.31.0 rather than a dedicated reader/writer-thread workaround. The JSON
+block is the plan of record:
 
 ```json
 {

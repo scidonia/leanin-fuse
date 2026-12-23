@@ -178,10 +178,12 @@ and provides the kernel passthrough backing path:
   nonzero without faking mounted success, while the deterministic checks stay green. A privileged
   environment holding initial-namespace `CAP_SYS_ADMIN` mounts and serves the mixed tree with
   backing reads handled in the kernel (`readsBacking = 0`) and virtual files and metadata
-  dispatched through `Fuse.Mem`. Mounted passthrough verification uses a privileged container, but
-  no repository script invokes or depends on a container runtime.
+  dispatched through `Fuse.Mem`. The mounted end-to-end suite in `tests/mounted/` verifies the
+  privileged passthrough path in a NixOS QEMU VM running as guest root; the unprivileged host
+  reports the exact `EPERM` blocker without masking it.
 
-The persistent cache backend is not part of this package.
+The user-scoped cached-projection composition lives in `examples/cached-projection`; no cache
+backend is part of this package.
 
 ## Build and checks
 

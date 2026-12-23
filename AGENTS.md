@@ -17,14 +17,16 @@ which of the two ran.
 
 ## Build
 
-- `lake build` builds the `Fuse` library: root module `Fuse` plus every module under `Fuse/`.
-  Everything under `tests/` and `packages/` stays out of the default target.
+- `lake build` builds the root `Fuse` library: root module `Fuse` plus every module under `Fuse/`.
+  Packages under `packages/` and `examples/` build on demand from their own directories.
 - `lake build` is compilation evidence only: it proves no kernel exchange, request handling, or
   mount behavior, and opens no device.
-- Status: `Fuse.Wire` wire codecs (`fuse-check`), `Fuse.Op` typed read-only operation and reply
-  codecs, and `Fuse.Session` pure protocol state machine (`fuse-session-check`) have landed. The
-  in-memory reference filesystem, adapter package, backend/mount support, and mounted checks
-  remain.
+- Status: all roadmap items P1–P7 have landed. The pure core has `Fuse.Wire`, `Fuse.Op`,
+  `Fuse.Session`, `Fuse.Projection`, `Fuse.Provider`, and `Fuse.Mem`; `packages/leanin-fuse`
+  provides the transport-neutral adapter and fake device; `packages/leanin-fuse-device` provides
+  the native mount shim, LeanIn `IoSource` pump, and kernel passthrough backing adapter;
+  `examples/cached-projection` provides the consumer reference composition; and `tests/mounted/`
+  provides mounted host/VM verification.
 
 ## Verification and checks
 
@@ -35,15 +37,20 @@ which of the two ran.
   established against a C fixture compiled from that header: the check compares struct sizes
   and fixed sample bytes (which pin field offsets), and the fixture also prints field offsets
   for diagnosis. A Lean encoder/decoder round trip alone is not the layout authority.
-- No check reads or writes a real backend until a backend exists; protocol and session checks
-  drive a fake kernel/transport and the in-memory reference filesystem. A real `/dev/fuse` mount
-  check is added with the adapter and is not a `lake build` dependency.
+- Pure checks drive a fake kernel/transport and the in-memory reference filesystem. Adapter and
+  device checks drive deterministic fake devices/sources; `tests/mounted/run.sh` mounts the real
+  device through `/dev/fuse` and is not a `lake build` dependency.
 - A check that mounts uses the negotiated kernel FUSE protocol version and the mount tool in its
-  report, and unmounts on every exit path.
-- The runnable checks are `lake exe fuse-check` (wire codecs against the C ABI fixture, 63 cases)
-  and `lake exe fuse-session-check` (the pure session state machine driven through encoded request
-  bytes and captured actions/replies, 168 cases). Both are non-default `lean_exe` targets under
-  `tests/` and exit nonzero on any failing case.
+  report, and unmounts on every exit path. The unprivileged host records the exact
+  `FUSE_DEV_IOC_BACKING_OPEN` `EPERM` blocker; the privileged passthrough path runs in a NixOS
+  QEMU guest root.
+- The runnable root checks are `lake exe fuse-check` (wire codecs against the C ABI fixture,
+  75 cases) and `lake exe fuse-session-check` (the pure session state machine driven through
+  encoded request bytes and captured actions/replies, 211 cases), plus `tests/FuseProjectionCheck.lean`
+  and `tests/FuseMemCheck.lean`. Adapter checks are `packages/leanin-fuse` (`leanin-fuse-check`,
+  266 cases), device checks are `tests/device/run.sh` and `tests/passthrough/run.sh --deterministic-only`,
+  example composition checks are `tests/example/run.sh` (950 cases plus audit), and the mounted
+  end-to-end suite is `tests/mounted/run.sh`.
 
 ## Proofs
 
@@ -59,12 +66,15 @@ which of the two ran.
 
 ## Structure
 
-- `Fuse` is the root module; `Fuse/` holds the pure protocol core, session model, and in-memory
-  reference filesystem.
-- `packages/` will hold runtime adapters; the LeanIn adapter and its device shim are planned as
-  `packages/leanin-fuse`.
-- `tests/` will hold executable checks, kernel ABI fixtures, and behavior scenarios.
-- `ROADMAP.md` records the exploration, decisions, and sequencing.
+- `Fuse` is the root module; `Fuse/` holds the pure protocol core, projection/provider model,
+  session model, and in-memory reference filesystem.
+- `packages/` holds the LeanIn runtime adapter (`packages/leanin-fuse`) and native device shim
+  (`packages/leanin-fuse-device`).
+- `examples/cached-projection` is the consumer reference composition; it uses public library
+  primitives and does not add cache/download/metadata/permission APIs to the `Fuse` library.
+- `tests/` holds executable checks, kernel ABI fixtures, behavior contracts, example checks, and
+  the mounted host/VM verification suite.
+- `ROADMAP.md` records the exploration, decisions, delivery history, and sequencing.
 
 ## Commits
 

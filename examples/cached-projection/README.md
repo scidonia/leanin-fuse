@@ -19,8 +19,8 @@ shows that the public primitives suffice for:
   `Service` in LeanIn runtime carriers.
 
 Root `Fuse/`, root `tests/`, and `packages/` are unchanged by this example. The mounted device,
-kernel passthrough, and mounted verification belong to the device package and roadmap step P7
-(see `../../ROADMAP.md` and `../../packages/leanin-fuse-device/README.md`).
+kernel passthrough, and mounted verification live in `../../packages/leanin-fuse-device/` and
+`../../tests/mounted/` (see `../../ROADMAP.md` for the delivery record).
 
 ## Package layout and requirements
 
@@ -67,8 +67,7 @@ All modules live under the `CachedProjection` namespace.
 - **`Fetcher`** — `fetch : UserScope → Provider.Path → UInt64 → IO (Except Fuse.Errno ByteArray)`.
   Called with the exact request scope, storage path, and declared backing size, only after the
   open is authorized and no valid cache file/model cache marker is present.
-- **`MetadataSource`** — `load : UserScope → Provider.Path → IO (Except Fuse.Errno (Option
-  Provider.Metadata))`. Called for a metadata directory in a user scope; `none` leaves installed
+- **`MetadataSource`** — `load : UserScope → Provider.Path → IO (Except Fuse.Errno (Option Provider.Metadata))`. Called for a metadata directory in a user scope; `none` leaves installed
   metadata unchanged, and `some metadata` replaces it when different.
 - **`Stats`** — `fetches`, `cacheHits`, `fetchFailures`, `metadataLoads`, `metadataPersists`, and
   `readOnlyRefusals` counters maintained under the service state mutex:
@@ -124,8 +123,7 @@ All modules live under the `CachedProjection` namespace.
   `LeanIn.Task.Async (Except Fuse.Errno Unit)` and must be awaited on a LeanIn carrier runtime:
   `putBaseEntry`, `putShadowEntry`, `putRemap`, `putPolicy`, `putMetadata`, `invalidate`,
   `invalidateScope`.
-- **`Service.handleRequestAsync service request : LeanIn.Task.Async (Except Fuse.Errno
-  Fuse.Reply)`** — handles one decoded FUSE request on LeanIn tasks using the request header's
+- **`Service.handleRequestAsync service request : LeanIn.Task.Async (Except Fuse.Errno Fuse.Reply)`** — handles one decoded FUSE request on LeanIn tasks using the request header's
   `UserScope` for cache keys and fetcher/metadata calls and `Credential` for policy evaluation.
   The caller awaits it on a LeanIn carrier runtime (or submits through `Bridge`).
 
@@ -152,12 +150,12 @@ All modules live under the `CachedProjection` namespace.
 
 1. **Closed gate.** A closed service returns `.error .io` immediately without incrementing
    counters or touching state/files. This precedes the read-only gate.
-2. **Read-only write-intent gate.** For `.open` and `.opendir`, the flags are inspected for
+1. **Read-only write-intent gate.** For `.open` and `.opendir`, the flags are inspected for
    write intent: access mode `flags &&& 0x3 != 0` (`O_WRONLY`/`O_RDWR`), truncate
    `flags &&& 0x200 != 0` (`O_TRUNC`), or append `flags &&& 0x400 != 0` (`O_APPEND`). A
    write-intent request returns `.error .rofs` and increments `readOnlyRefusals` before any state
    resolution, metadata load, cache check, or fetch.
-3. **Metadata resolution.** For a metadata target — a `.lookup` of `.metadata.json` under an
+1. **Metadata resolution.** For a metadata target — a `.lookup` of `.metadata.json` under an
    existing directory, `.getattr`/`.open`/`.opendir` on a resolved metadata node, or `.access`
    whose mask has no write bit (`mask &&& 2 == 0`) — the logical path is remapped with
    `Provider.applyRemap` and the storage path is checked for an exact policy override; a stored
@@ -176,7 +174,7 @@ All modules live under the `CachedProjection` namespace.
    - The load runs under the keyed lock; installing the record and persisting the file run under
      the cache administration lock with the generation check, and an invalidation that bumped the
      generation during the load causes the attempt to retry.
-4. **Open.** For `.open`, the node id is mapped to its logical path (`Enoent` if unknown) and
+1. **Open.** For `.open`, the node id is mapped to its logical path (`Enoent` if unknown) and
    `Fuse.Mem.openPath` freshly resolves the provider state and evaluates the current open policy
    against the request credential (`uid`, `gid`, `pid`). A denied open returns the policy errno
    and consumes no handle and performs no miss work. An allowed open reports a miss action:
@@ -195,7 +193,7 @@ All modules live under the `CachedProjection` namespace.
    - `.generateMetadata` uses the same metadata persistence path.
    - If the miss fails, the allocated handle is released and the error is returned. A successful
      virtual open (including `.metadata.json`) pins its content snapshot in the handle.
-5. **Other read-only operations** (`lookup`, `getattr`, `read`, `release`, `opendir`, `readdir`,
+1. **Other read-only operations** (`lookup`, `getattr`, `read`, `release`, `opendir`, `readdir`,
    `releasedir`, `access`, `statfs`) are delegated to `Fuse.Mem.handleRequest` under the short
    state mutex and keep `Fuse.Mem` behavior: backing `READ` returns `ENOSYS` (backing data is a
    kernel-side passthrough concern); virtual `READ` is bounded by the pinned snapshot; `.access`
@@ -268,8 +266,8 @@ bump.
 
 - **Backing reads stay kernel-side.** A backing open downloads/persists the file and returns the
   passthrough open reply with the backing id; `Fuse.Mem` answers a passthrough `READ` with
-  `ENOSYS`. Kernel passthrough data paths, a mount, and the mounted multi-user verification belong
-  to the device package and roadmap step P7.
+  `ENOSYS`. Kernel passthrough data paths, a mount, and the mounted multi-user verification are
+  provided by `packages/leanin-fuse-device` and `tests/mounted/`.
 - **Metadata source loads on every metadata-target request.** The source is called for each
   metadata-target request (`metadataLoads` counts every attempt), even while the model cache
   marker is current; persistence is skipped when the marker is current, or when the persistent
