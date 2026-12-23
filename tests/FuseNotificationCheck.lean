@@ -269,6 +269,9 @@ def entryPayloadWith (namelen : UInt32) (nameBytes : ByteArray) : ByteArray :=
   (encodeInvalEntryOut
     { parent := 0x2122232425262728, namelen, flags := 0 }).append nameBytes
 
+def entryPayloadWithNul (namelen : UInt32) (nameBytes : ByteArray) : ByteArray :=
+  (entryPayloadWith namelen nameBytes).append (ByteArray.mk #[(0 : UInt8)])
+
 def framingGroup : CheckGroup :=
   let entryInvalidation : Invalidation := .entry 0x2122232425262728 "name".toUTF8
   let inodeInvalidation : Invalidation :=
@@ -298,14 +301,15 @@ def framingGroup : CheckGroup :=
       | .ok struct =>
         if struct == { parent := 0x2122232425262728, namelen := 4, flags := 0 } &&
             (bytes.extract (outHeaderSize + invalEntryOutSize) bytes.size).toList ==
-              "name".toUTF8.toList then
-          { label := "entry payload binds namelen and trailing name bytes", passed := true, detail := "" }
+              ((entryPayloadWithNul 4 "name".toUTF8).extract invalEntryOutSize
+                (invalEntryOutSize + 5)).toList then
+          { label := "entry payload binds namelen and trailing name bytes and NUL", passed := true, detail := "" }
         else
-          failCase "entry payload binds namelen and trailing name bytes"
+          failCase "entry payload binds namelen and trailing name bytes and NUL"
             s!"struct {repr struct}, bytes {repr bytes.toList}"
-      | .error err => failCase "entry payload binds namelen and trailing name bytes"
+      | .error err => failCase "entry payload binds namelen and trailing name bytes and NUL"
           s!"decode error {repr err}"
-    | .error err => failCase "entry payload binds namelen and trailing name bytes"
+    | .error err => failCase "entry payload binds namelen and trailing name bytes and NUL"
         s!"encode error {repr err}"
   let inodePayloadCase : CheckCase :=
     match inodeEncoded with
@@ -315,8 +319,8 @@ def framingGroup : CheckGroup :=
     | .error err => failCase "inode payload binds struct" s!"encode error {repr err}"
   { name := "framing and malformed"
     cases :=
-      [ headerCheck "entry frame header is unique-0 code 3 len 16+20" entryEncoded
-          notifyInvalEntry (entryPayloadWith 4 "name".toUTF8)
+      [ headerCheck "entry frame header is unique-0 code 3 len 16+21" entryEncoded
+          notifyInvalEntry (entryPayloadWithNul 4 "name".toUTF8)
       , headerCheck "inode frame header is unique-0 code 2 len 16+24" inodeEncoded
           notifyInvalInode inodePayload
       , entryPayloadCase
@@ -348,12 +352,15 @@ def framingGroup : CheckGroup :=
       , checkMalformed "inode payload extra byte refused"
           (decodeNotification (sampleFrame 41 (Int32.ofUInt32 notifyInvalInode) 0
             (inodePayload.append (ByteArray.mk #[0]))))
-      , truncatedAtCheck "entry namelen larger than supplied bytes" 36 35
+      , truncatedAtCheck "entry missing trailing NUL refused" 36 35
+          (decodeNotification (sampleFrame 35 (Int32.ofUInt32 notifyInvalEntry) 0
+            (entryPayloadWith 3 "abc".toUTF8)))
+      , truncatedAtCheck "entry namelen larger than supplied bytes" 37 35
           (decodeNotification (sampleFrame 35 (Int32.ofUInt32 notifyInvalEntry) 0
             (entryPayloadWith 4 "abc".toUTF8)))
-      , checkMalformed "entry namelen smaller than supplied bytes"
-          (decodeNotification (sampleFrame 35 (Int32.ofUInt32 notifyInvalEntry) 0
-            (entryPayloadWith 2 "abc".toUTF8)))
+      , checkMalformed "entry non-NUL trailing byte refused"
+          (decodeNotification (sampleFrame 36 (Int32.ofUInt32 notifyInvalEntry) 0
+            (entryPayloadWith 3 "abcx".toUTF8)))
       ] }
 
 -- validation and adapter-facing emission -------------------------------------------------------
@@ -436,9 +443,9 @@ def validationGroup : CheckGroup :=
           (decodeNotification bytes)
       ]
   let validCases :=
-    validChecks "valid entry name" entryRequest 20 notifyInvalEntry ++
-    validChecks "valid entry ab-less" (.entry 7 "ab-less".toUTF8) 23 notifyInvalEntry ++
-    validChecks "valid entry 255-byte name" (.entry 7 maxName) 271 notifyInvalEntry ++
+    validChecks "valid entry name" entryRequest 21 notifyInvalEntry ++
+    validChecks "valid entry ab-less" (.entry 7 "ab-less".toUTF8) 24 notifyInvalEntry ++
+    validChecks "valid entry 255-byte name" (.entry 7 maxName) 272 notifyInvalEntry ++
     validChecks "valid inode len 0" inodeRequest 24 notifyInvalInode ++
     validChecks "valid inode large range"
       (.inode 9 0x0011223344556677 0x0102030405060708) 24 notifyInvalInode
@@ -452,7 +459,7 @@ def validationGroup : CheckGroup :=
     rejected "negative off" (.inode 9 (-1) 0) (.negativeOffset (-1)) ++
     rejected "negative len" (.inode 9 0 (-1)) (.negativeLength (-1))
   let sessionCases :=
-    frameOfSession "session entry frame" entryRequest 20 notifyInvalEntry ++
+    frameOfSession "session entry frame" entryRequest 21 notifyInvalEntry ++
     frameOfSession "session inode frame" inodeRequest 24 notifyInvalInode ++
     [ checkEq "session emission keeps phase" Session.Phase.initialized
         (Session.phase st45)
@@ -620,9 +627,9 @@ def interleavedGroup : CheckGroup :=
     notifiedGetattr.actions ++ notifiedReply.actions ++ notifiedLookup.actions
   { name := "interleaved emission"
     cases :=
-      frameChecks "NN5 first entry frame" notifyEntry1 entryInv notifyInvalEntry 20 ++
+      frameChecks "NN5 first entry frame" notifyEntry1 entryInv notifyInvalEntry 21 ++
       frameChecks "NN5 inode frame" notifyInode1 inodeInv notifyInvalInode 24 ++
-      frameChecks "NN5 repeated entry frame" notifyEntry2 entryInv notifyInvalEntry 20 ++
+      frameChecks "NN5 repeated entry frame" notifyEntry2 entryInv notifyInvalEntry 21 ++
       [ checkEq "NN5 GETATTR dispatch action"
           ([Session.Action.dispatch getattrRequest] : List Session.Action)
           notifiedGetattr.actions

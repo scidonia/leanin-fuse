@@ -994,7 +994,7 @@ def notificationGroup : CheckGroup :=
       , checkEq "notification rejection keeps pending uniques"
           ([] : List UInt64) (Session.pendingUniques stInit)
       , frameHeaderCase "notification entry frame header" entryFrame
-          notifyInvalEntry (invalEntryOutSize + 4)
+          notifyInvalEntry (invalEntryOutSize + 5)
       , frameHeaderCase "notification inode frame header" inodeFrame
           notifyInvalInode invalInodeOutSize
       , decodedCase "notification entry frame round-trips" entryFrame entryInvalidation

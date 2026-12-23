@@ -2,6 +2,7 @@ import LeanIn
 import Fuse.Op
 import Fuse.Session
 import LeanInFuse.Device
+import LeanInFuse.Dynamic
 
 /-!
 # `LeanInFuse.Adapter`
@@ -108,6 +109,7 @@ private structure CoreState where
   replies : List ByteArray
   writerStop : Bool := false
   closed : Bool := false
+  emissionsClosed : Bool := false
   abort : Option Error := none
 
 end Adapter
@@ -122,6 +124,8 @@ structure Adapter where
   private replySignal : LeanIn.Task.Sync.Semaphore
   private replyCapacity : LeanIn.Task.Sync.Semaphore
   private inFlightCapacity : LeanIn.Task.Sync.Semaphore
+  private emitMutex : LeanIn.Task.Sync.Mutex
+  private emitterGroup : LeanIn.Task.Sync.WaitGroup
 
 namespace Adapter
 
@@ -134,11 +138,16 @@ def new (config : Config) (device : Device) (handler : Handler) : IO Adapter := 
       replies := []
       writerStop := false
       closed := false
+      emissionsClosed := false
       abort := none }
   let replySignal ← LeanIn.Task.Sync.Semaphore.new 0
   let replyCapacity ← LeanIn.Task.Sync.Semaphore.new config.maxQueuedReplies
   let inFlightCapacity ← LeanIn.Task.Sync.Semaphore.new config.maxInFlight
-  pure { config, device, handler, state, replySignal, replyCapacity, inFlightCapacity }
+  let emitMutex ← LeanIn.Task.Sync.Mutex.new
+  let emitterGroup ← LeanIn.Task.Sync.WaitGroup.new
+  pure
+    { config, device, handler, state, replySignal, replyCapacity, inFlightCapacity,
+      emitMutex, emitterGroup }
 
 /-- Read-only observation of in-flight requests, queued replies, and pending uniques. -/
 def snapshot (adapter : Adapter) : IO Snapshot :=
@@ -156,6 +165,19 @@ private def modifyState {α : Type} (adapter : Adapter) (f : CoreState → α ×
     let (out, st') := f st
     set st'
     pure out
+
+/-- Encode a reply frame with the zero-validity staleness policy applied to entry and attribute
+replies, preserving every other field. -/
+private def encodeReplyFrame (unique : UInt64) (result : Except Fuse.Errno Fuse.Reply) :
+    ByteArray :=
+  let bounded :=
+    match result with
+    | .ok (.entry entry) =>
+      .ok (.entry (Fuse.Session.applyEntryValidity Fuse.Session.zeroValidityPolicy entry))
+    | .ok (.attr attr) =>
+      .ok (.attr (Fuse.Session.applyAttrValidity Fuse.Session.zeroValidityPolicy attr))
+    | other => other
+  Fuse.encodeReply unique bounded
 
 /-- Release one semaphore permit per queued reply frame, waking the writer task. -/
 private def releasePermits (adapter : Adapter) (count : Nat) : LeanIn.Task.Async Unit := do
@@ -213,7 +235,7 @@ private def requestTask (adapter : Adapter) (request : Fuse.Request) (ctx : Requ
     let pending := st.pending.filter (fun handle => handle.unique != request.header.unique)
     let frames := step.actions.filterMap fun action =>
       match action with
-      | .reply unique reply => some (Fuse.encodeReply unique reply)
+      | .reply unique reply => some (encodeReplyFrame unique reply)
       | _ => none
     let frames := if st.abort.isSome then [] else frames
     (frames,
@@ -244,7 +266,7 @@ private def performAction (adapter : Adapter) (action : Fuse.Session.Action) :
     let task ← LeanIn.Task.Async.spawn (adapter.requestTask request ctx)
     pure { tasks := [task] }
   | .reply unique result =>
-    let frame := Fuse.encodeReply unique result
+    let frame := encodeReplyFrame unique result
     let _ ← LeanIn.Task.Sync.Semaphore.acquire adapter.replyCapacity
     let enqueued ← adapter.modifyState fun st =>
       if st.abort.isSome then
@@ -336,12 +358,14 @@ private def finish (adapter : Adapter)
     (tasks : List (LeanIn.Task.Task (Except Fuse.Errno Fuse.Reply)))
     (writer : LeanIn.Task.Task (Except Error Unit)) :
     LeanIn.Task.Async (Except Error Unit) := do
+  adapter.modifyState fun st => ((), { st with emissionsClosed := true })
   let abortBefore ← adapter.abortError
   match abortBefore with
   | some _ => adapter.signalPending
   | none => pure ()
   for task in tasks do
     let _ ← LeanIn.Task.Async.await task
+  let _ ← adapter.emitterGroup.wait
   adapter.modifyState fun st => ((), { st with pending := [], writerStop := true })
   adapter.releasePermits 1
   let writerResult ← LeanIn.Task.Async.await writer
@@ -395,6 +419,89 @@ private partial def pump (adapter : Adapter)
           adapter.finish tasks writer
         else
           adapter.pump tasks writer
+
+private structure EmitItem where
+  invalidation : Fuse.Invalidation
+  frame? : Option ByteArray
+  reason? : Option Dynamic.SuppressionReason
+
+private def unlockEmit (adapter : Adapter) : LeanIn.Task.Async Unit := do
+  let push ← LeanIn.Task.Async.push
+  LeanIn.Task.Sync.Mutex.unlock adapter.emitMutex push
+
+/-- Validate invalidations through the session, enqueue accepted complete unique-0 frames into the
+bounded ordered reply queue in input order, and report emitted and suppressed counts with typed
+reasons. Emissions are serialized so one list's frames stay contiguous. Admission is closed by
+`finish`; each admitted emission is counted in the active-emitter group so shutdown waits for it
+before stopping the writer. -/
+def emitInvalidations (adapter : Adapter) (invalidations : List Fuse.Invalidation) :
+    LeanIn.Task.Async Dynamic.EmissionSummary := do
+  if invalidations.isEmpty then
+    pure {}
+  else
+    let _ ← LeanIn.Task.Sync.Mutex.lock adapter.emitMutex
+    let admitted ← LeanIn.Task.Async.ofIO <| adapter.state.atomically do
+      let st ← get
+      if st.emissionsClosed then
+        pure false
+      else
+        adapter.emitterGroup.add 1
+        pure true
+    if !admitted then
+      unlockEmit adapter
+      pure
+        { emitted := 0
+          suppressed := invalidations.map fun invalidation =>
+            { invalidation := invalidation, reason := .unavailable } }
+    else
+      let items ← adapter.modifyState fun st =>
+        let items : List EmitItem :=
+          if st.abort.isSome then
+            invalidations.map fun invalidation =>
+              { invalidation := invalidation
+                frame? := none
+                reason? := some .unavailable }
+          else
+            invalidations.map fun invalidation =>
+              match Fuse.Session.notificationFrame st.session invalidation with
+              | .ok frame =>
+                { invalidation := invalidation, frame? := some frame, reason? := none }
+              | .error err =>
+                { invalidation := invalidation
+                  frame? := none
+                  reason? := some (Dynamic.SuppressionReason.ofNotificationError err) }
+        (items, st)
+      let mut emitted := 0
+      let mut suppressed : List Dynamic.Suppression := []
+      for item in items do
+        match item.frame? with
+        | none =>
+          match item.reason? with
+          | some reason =>
+            suppressed := suppressed ++
+              [{ invalidation := item.invalidation, reason := reason }]
+          | none => pure ()
+        | some frame =>
+          let _ ← LeanIn.Task.Sync.Semaphore.acquire adapter.replyCapacity
+          let enqueued ← adapter.modifyState fun st =>
+            if st.abort.isSome then
+              (false, st)
+            else
+              (true, { st with replies := st.replies ++ [frame] })
+          if enqueued then
+            adapter.releasePermits 1
+            emitted := emitted + 1
+          else
+            releaseCapacity adapter.replyCapacity
+            suppressed := suppressed ++
+              [{ invalidation := item.invalidation, reason := .unavailable }]
+      LeanIn.Task.Async.ofIO (adapter.emitterGroup.done)
+      unlockEmit adapter
+      pure { emitted := emitted, suppressed := suppressed }
+
+/-- View the adapter as a dynamic notification sink. -/
+def toSink (adapter : Adapter) : Dynamic.Sink :=
+  { emit := fun invalidations => adapter.emitInvalidations invalidations }
 
 /-- Run the adapter on the LeanIn runtime that drives this computation: the pump and writer are
 LeanIn tasks and every dispatched request is spawned as its own LeanIn task, so the computation is
