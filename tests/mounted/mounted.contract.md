@@ -561,3 +561,98 @@ actions, the relation that must hold, and the requirement intent.
   leave backing inode registrations balanced with no active handles/fd leaks, must report the
   negotiated mount/protocol/pump and fixture sizes, and final report counters must reconcile
   with the S4 checkpoint plus measurement deltas.
+
+### P7S6A
+
+- **Actor:** a worktree user invoking the standalone committed static scope/absence audit from
+  the worktree root inside the root dev shell.
+- **Boundary:** `bash tests/mounted/scope_audit.sh` stdout/stderr and exit status, and the
+  repository `git status --porcelain=v1 -uall` before/after the invocation (read-only
+  invariant).
+- **Given:** the S6 worktree contents; base revision `866e99cc` reachable in the worktree; all
+  changed/untracked paths confined to `tests/mounted/`; root/shared surfaces unchanged; nested
+  VM flake lock and root lock both pin nixpkgs `151fa4e8ddfdd8dd25d945ad94ed54a13de9f6e4`;
+  temporary files only outside the repository.
+- **When:** the contract script records `git status --porcelain=v1 -uall`, runs
+  `bash tests/mounted/scope_audit.sh` under a bounded watchdog, records exit/output, and records
+  `git status --porcelain=v1 -uall` again.
+- **Then:**
+  1. the audit exits 0 and prints no `FAIL SCOPE` line; its final line is
+     `ok SCOPE (34 checks)` and the count `34` equals the number of distinct `ok SCOPE/<label>`
+     lines printed;
+  2. each required static check label appears exactly once:
+     `base-reachable`, `scope-path-confinement`, `shared-surface-unstaged-unchanged`,
+     `shared-surface-staged-unchanged`, `shared-no-untracked-outside`,
+     `nixpkgs-lock-rev-equal`, `vm-flake-ref-equal-lock`, `root-flake-ref-equal-original`,
+     `thread-detector-positive-control`, `no-server-thread-mechanisms`,
+     `client-thread-allowlisted`, `no-package-thread-mechanisms`,
+     `handler-passthrough-anchors`, `openreadonly-platform-anchor`,
+     `openreadonly-no-outside-platform`, `fallback-detector-positive-control`,
+     `no-memhandler-or-fallback-handler`, `handler-read-branch-bridge-only`,
+     `packages-examples-no-p7-fallback`, `eperm-not-masked-blocked-emit`,
+     `external-lock-detector-positive-control`,
+     `no-external-lock-token-in-runner-scripts`, `skip-detector-positive-control`,
+     `runner-scripts-no-skip-commands`, `critical-mask-detector-positive-control`,
+     `run-sh-no-critical-mask`, `run-sh-nonzero-failure-exits`,
+     `eprintln-detector-positive-control`, `runner-scripts-no-eprintln`,
+     `sleep-devfuse-detector-positive-control`, `no-server-sleep-or-dev-fuse`,
+     `guest-runner-dev-fuse-allowlisted`, `server-composition-anchors`,
+     `readonly-git-status-unchanged`;
+  3. static mode prints no `ok SCOPE/runtime-*` label (runtime checks are gated on `--runtime`);
+  4. `git status --porcelain=v1 -uall` before and after is byte-identical (the audit is
+     read-only and leaves no tracked/untracked/ignored temp artifacts under the repository);
+  5. no `FAIL SCOPE` line and no `fatal`/git error line appears in stdout/stderr.
+- **Why:** the final verification evidence must prove P7 stayed inside `tests/mounted/`, left
+  all existing/root surface files and both flake pins intact, contains no dedicated
+  reader/writer/foreign-thread or userspace backing fallback or EPERM masking, carries
+  affirmative controls for each absence detector, and is itself read-only.
+
+### P7S6B
+
+- **Actor:** an unprivileged host user invoking the committed top-level gate from the worktree
+  root inside the flake dev shell.
+- **Boundary:** `bash tests/mounted/run.sh` stdout/stderr and exit status, including the final
+  `== scope audit` step's `ok SCOPE/...` runtime labels and final summary, raw `READY`/`STATS`/
+  `DONE`, `/proc/self/mountinfo`, and leftover-process state.
+- **Given:** S6 worktree; worktree root with root flake/lock; accessible `/dev/kvm`; `nix`,
+  `qemu-system-x86_64`, `python3`; unprivileged host; deterministic fixture sizes and scopes;
+  temporary trees under `${TMPDIR:-/tmp}` outside the repository.
+- **When:** the contract script runs `bash tests/mounted/run.sh` under a bounded watchdog.
+- **Then:**
+  1. gate exits 0; final stdout line is `ok tests/mounted/run.sh`; no `FAIL ` line and no
+     `FAIL SCOPE` line in stdout/stderr;
+  2. existing steps remain ordered and green before the audit: `== build cached-projection
+     example`, `== build leanin-fuse-device package`, `== build mounted projection server`,
+     `== host evidence`, `== privileged VM passthrough` with `ok host evidence` and
+     `ok privileged VM passthrough`; `== scope audit` appears after the VM step and prints
+     `ok scope audit` and the final `ok SCOPE (52 checks)` line (runtime mode count = 34 static
+     + 18 runtime checks, with 52 equal to the number of `ok SCOPE/` labels);
+  3. the runtime audit prints each required runtime label exactly once:
+     `runtime-host-log-present`, `runtime-host-outcome`, `runtime-guest-log-present`,
+     `runtime-guest-kernel-config`, `runtime-guest-device-module`,
+     `runtime-guest-ready-fields`, `runtime-guest-ready-flags2-passthrough-bit`,
+     `runtime-guest-stats-safety`, `runtime-metrics-control-delta-zero`,
+     `runtime-metrics-required-shapes`, `runtime-measurement-control-seq`,
+     `runtime-guest-done-clean-unmount`, `runtime-report-present`,
+     `runtime-report-ready-fields`, `runtime-report-ready-flags2-passthrough-bit`,
+     `runtime-report-stats-safety`, `runtime-report-stats-release-balance`,
+     `runtime-report-done-clean-unmount`; static labels including `scope-path-confinement`,
+     `shared-surface-unstaged-unchanged`, `shared-surface-staged-unchanged`,
+     `shared-no-untracked-outside`, `nixpkgs-lock-rev-equal`,
+     `no-server-thread-mechanisms`, `no-memhandler-or-fallback-handler`,
+     `no-external-lock-token-in-runner-scripts`, `run-sh-no-critical-mask`,
+     `server-composition-anchors`, and `readonly-git-status-unchanged` are also present from
+     the same runtime invocation;
+  4. raw report/guest evidence remains present in the gate output: exactly one raw
+     `READY`/`STATS`/`DONE`, `GUEST-PASS mounted-vm`, `GUEST-KERNEL-CONFIG
+     CONFIG_FUSE_FS=m|y`, `GUEST-KERNEL-CONFIG CONFIG_FUSE_PASSTHROUGH=y`,
+     `GUEST-DEVICE /dev/fuse char=1`, `GUEST-MODULE fuse loaded=1`, and runtime labels confirm
+     host blocker/privileged host evidence, guest safety, metrics control isolation, and report
+     safety/release balance;
+  5. clean host state: no gate mountinfo entry, no leftover gate/VM process, and `compare` of
+     `git status --porcelain=v1 -uall` before/after the gate is unchanged (the gate's audit is
+     read-only; temp trees cleaned).
+- **Why:** the root gate must run the scope/absence audit over the actual host log, guest log,
+  and report captured by the same run, after the host/VM steps, without losing any existing
+  step or success claim; the runtime labels prove the audit observed real evidence rather than
+  static tokens alone.

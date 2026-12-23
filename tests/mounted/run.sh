@@ -14,7 +14,9 @@
 #   3. privileged NixOS QEMU VM: require accessible `/dev/kvm`, build the nested VM flake under
 #      `tests/mounted/vm`, stage the host-built server/driver/libraries into `SHARED_DIR`, run the
 #      generated VM runner under a host watchdog with `LD_LIBRARY_PATH` unset, and require guest
-#      status 0, kernel-config/module/device markers, READY/STATS/DONE and clean-unmount evidence.
+#      status 0, kernel-config/module/device markers, READY/STATS/DONE and clean-unmount evidence;
+#   4. scope audit: run `tests/mounted/scope_audit.sh` read-only scope/absence checks, then verify
+#      the host evidence log, guest log, and server report captured by this run (`--runtime`).
 # Any missing tool, missing KVM, guest failure, timeout, or missing evidence is an explicit FAIL,
 # never a skip. Temporary trees live outside the repository and are removed by the cleanup trap.
 set -u
@@ -46,6 +48,9 @@ tmp="$(mktemp -d "${TMPDIR:-/tmp}/leanin-fuse-mounted-gate.XXXXXX")" || {
 }
 host_mnt=""
 vm_process=""
+host_evidence_log=""
+runtime_guest_log=""
+runtime_report=""
 
 is_mounted() {
   local path="$1"
@@ -124,6 +129,7 @@ host_evidence_privileged() {
   local libdir="$root/tests/mounted/.lake/packages/leanin/.lake/build/lib"
   local log="$work/host.log"
   mkdir -p "$work" || return 1
+  host_evidence_log="$log"
   if ! command -v python3 >/dev/null 2>&1; then
     echo "FAIL host evidence: python3 is required for the privileged host suite" >&2
     return 1
@@ -156,6 +162,7 @@ host_evidence_privileged() {
 
 host_evidence_unprivileged() {
   local log="$tmp/host_blocker.log"
+  host_evidence_log="$log"
   if ! LEANIN_FUSE_WORKTREE="$root" bash "$script_dir/host_blocker.sh" > "$log" 2>&1; then
     cat "$log"
     return 1
@@ -257,6 +264,8 @@ vm_suite() {
   local vm vm_runner runner_glob start_time end_time elapsed vm_rc status
   local guest_log="$share/guest.log"
   local report="$share/report"
+  runtime_guest_log="$guest_log"
+  runtime_report="$report"
 
   if [ ! -e /dev/kvm ]; then
     echo "FAIL vm: /dev/kvm is missing; privileged KVM is required (no TCG fallback)" >&2
@@ -389,11 +398,17 @@ vm_suite() {
   return 0
 }
 
+scope_audit_step() {
+  bash "$script_dir/scope_audit.sh" --runtime \
+    "$host_evidence_log" "$runtime_guest_log" "$runtime_report"
+}
+
 run_step "build cached-projection example" build_cached_projection
 run_step "build leanin-fuse-device package" build_device_package
 run_step "build mounted projection server" build_mounted_package
 run_step "host evidence" host_evidence
 run_step "privileged VM passthrough" vm_suite
+run_step "scope audit" scope_audit_step
 
 if [ "$failed" -ne 0 ]; then
   echo "FAIL tests/mounted/run.sh"
