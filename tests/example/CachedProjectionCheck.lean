@@ -574,6 +574,8 @@ private def replyPayloadSize : Fuse.Reply → Nat
   | .directory entries =>
     entries.foldl (fun acc d => acc + Fuse.direntSize d.name.size) 0
   | .statfs _ => Fuse.statfsOutSize
+  | .write _ => Fuse.writeOutSize
+  | .create _ _ => Fuse.entryOutSize + Fuse.openOutSize
   | .empty => 0
 
 private partial def decodeDirentList (bytes : ByteArray) (off : Nat) :
@@ -628,6 +630,21 @@ private def replyFrameChecks (unique : UInt64)
         match Fuse.decodeStatfsOut frame Fuse.outHeaderSize with
         | .ok decoded => [checkEq s!"reply {unique} statfs payload" out decoded]
         | .error e => [failCase s!"reply {unique} statfs payload decodes" s!"{repr e}"]
+      | .ok (.write out) =>
+        match Fuse.decodeWriteOut frame Fuse.outHeaderSize with
+        | .ok decoded => [checkEq s!"reply {unique} write payload" out decoded]
+        | .error e => [failCase s!"reply {unique} write payload decodes" s!"{repr e}"]
+      | .ok (.create entry open') =>
+        match Fuse.decodeEntryOut frame Fuse.outHeaderSize with
+        | .error e =>
+          [failCase s!"reply {unique} create entry payload decodes" s!"{repr e}"]
+        | .ok decodedEntry =>
+          match Fuse.decodeOpenOut frame (Fuse.outHeaderSize + Fuse.entryOutSize) with
+          | .error e =>
+            [failCase s!"reply {unique} create open payload decodes" s!"{repr e}"]
+          | .ok decodedOpen =>
+            [ checkEq s!"reply {unique} create entry payload" entry decodedEntry
+            , checkEq s!"reply {unique} create open payload" open' decodedOpen ]
       | .ok (.data bytes) =>
         [checkBytesEq s!"reply {unique} data payload"
           bytes (frame.extract Fuse.outHeaderSize frame.size)]
