@@ -2,6 +2,8 @@ import Fuse.Wire
 import Fuse.Op
 import Fuse.Session
 import Fuse.Projection
+import Fuse.Provider
+import Fuse.Mem
 
 /-!
 # `Fuse`
@@ -14,7 +16,8 @@ machine, and a transport-neutral projection and authorization model. It imports 
 LeanIn adapter and the native device shim are planned as a separate package under `packages/`.
 
 This module imports the wire codecs (`Fuse.Wire`), the typed operation and reply model
-(`Fuse.Op`), the pure session state machine (`Fuse.Session`), and the pure projection and
-authorization model (`Fuse.Projection`). The reference filesystem arrives in the order
-`ROADMAP.md` records.
+(`Fuse.Op`), the pure session state machine (`Fuse.Session`), the pure projection and
+authorization model (`Fuse.Projection`), the pure projection provider model with its immutable
+per-scope indexed snapshots (`Fuse.Provider`), and the pure in-memory reference filesystem and
+request handler (`Fuse.Mem`).
 -/

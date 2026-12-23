@@ -1,0 +1,1968 @@
+import Fuse
+import Fuse.Provider
+import Fuse.Mem
+import Std
+
+/-!
+# `fuse-dynamic-check`
+
+Deterministic in-process checks for the public immutable `Fuse.Provider` snapshot surface:
+indexed lookup, resolution, listing, and content-version queries against the static provider
+model, deterministic metadata shadowing, and bounded per-directory work on a large state. Each
+check group is named by its requirement ID; states, snapshots, scopes, entries, metadata, remaps,
+policies, and cache records are constructed as plain values, and every observed result is
+compared relationally against the constructed source values or the static operation.
+-/
+
+namespace FuseDynamicCheck
+
+open Fuse
+open Fuse.Projection
+open Fuse.Provider
+
+structure CheckCase where
+  label : String
+  passed : Bool
+  detail : String
+
+structure CheckGroup where
+  name : String
+  cases : List CheckCase
+
+def checkBool (label : String) (condition : Bool) : CheckCase :=
+  { label, passed := condition, detail := if condition then "" else "expected true, observed false" }
+
+def checkEq [BEq α] [Repr α] (label : String) (expected observed : α) : CheckCase :=
+  if expected == observed then
+    { label, passed := true, detail := "" }
+  else
+    { label, passed := false
+      detail := s!"expected {repr expected}, observed {repr observed}" }
+
+def failCase (label : String) (detail : String) : CheckCase :=
+  { label, passed := false, detail }
+
+def runGroups (groups : List CheckGroup) : IO Bool := do
+  let mut total := 0
+  let mut failures := 0
+  for group in groups do
+    let mut groupFailures := 0
+    for c in group.cases do
+      total := total + 1
+      if !c.passed then
+        failures := failures + 1
+        groupFailures := groupFailures + 1
+        IO.println s!"FAIL {group.name}/{c.label}: {c.detail}"
+    let count := group.cases.length
+    if groupFailures == 0 then
+      IO.println s!"ok   {group.name} ({count} cases)"
+    else
+      IO.println s!"FAIL {group.name} ({groupFailures}/{count} cases failed)"
+  if failures == 0 then
+    IO.println s!"all checks passed ({total} cases)"
+    pure true
+  else
+    IO.println s!"{failures} of {total} checks failed"
+    pure false
+
+def bytesOf (xs : List Nat) : ByteArray :=
+  ByteArray.mk (xs.map (fun n => UInt8.ofNat n)).toArray
+
+def dirAttr (ino mtime : UInt64) : NodeAttr :=
+  { ino := ino, size := 0, mode := 0x1ed, nlink := 2, uid := 0, gid := 0,
+    mtime := mtime, mtimeNsec := 0 }
+
+def backingAttr (ino size mtime : UInt64) : NodeAttr :=
+  { ino := ino, size := size, mode := 0x124, nlink := 1, uid := 1000, gid := 2000,
+    mtime := mtime, mtimeNsec := 0 }
+
+def strictlyAscending : List DirEntry → Bool
+  | [] => true
+  | [_] => true
+  | a :: b :: rest =>
+    match String.compare a.name b.name with
+    | .lt => strictlyAscending (b :: rest)
+    | _ => false
+
+def metadataEntry : DirEntry := { name := metadataFileName, kind := EntryKind.virtual }
+
+def metadataCount (entries : List DirEntry) : Nat :=
+  (entries.filter (fun entry => entry.name == metadataFileName)).length
+
+def checkListResultEq (label : String) (expected observed : Except Errno (List DirEntry)) :
+    CheckCase :=
+  match expected, observed with
+  | .ok expectedEntries, .ok observedEntries => checkEq label expectedEntries observedEntries
+  | .error expectedErrno, .error observedErrno => checkEq label expectedErrno observedErrno
+  | _, _ => failCase label s!"expected {repr expected}, observed {repr observed}"
+
+-- DYN3 ------------------------------------------------------------------------------------------
+
+def dyn3Group : CheckGroup :=
+  let scopeA : UserScope := { uid := 1000, gid := 2000 }
+  let scopeB : UserScope := { uid := 1001, gid := 2001 }
+  let rootEntry : Entry :=
+    { path := [], kind := .directory, attr := dirAttr 1 1 }
+  let storeEntry : Entry :=
+    { path := ["store"], kind := .directory, attr := dirAttr 10 2 }
+  let aBaseAttr := backingAttr 11 500 10
+  let aBaseEntry : Entry :=
+    { path := ["store", "a-base"], kind := .backing 7, attr := aBaseAttr,
+      contentVersion := 7 }
+  let bShadowBaseEntry : Entry :=
+    { path := ["store", "b-shadow"], kind := .backing 80, attr := backingAttr 12 100 11,
+      contentVersion := 8 }
+  let bShadowAttr := backingAttr 22 90 21
+  let bShadowEntry : Entry :=
+    { path := ["store", "b-shadow"], kind := .backing 88, attr := bShadowAttr,
+      contentVersion := 9 }
+  let subEntry : Entry :=
+    { path := ["store", "sub"], kind := .directory, attr := dirAttr 13 3 }
+  let deepAttr := backingAttr 14 200 12
+  let deepEntry : Entry :=
+    { path := ["store", "sub", "deep"], kind := .backing 9, attr := deepAttr,
+      contentVersion := 11 }
+  let virtualDefaultContent : VirtualContent := { version := 5, data := bytesOf [1, 2, 3] }
+  let virtualDefaultAttr := backingAttr 15 3 13
+  let virtualDefaultEntry : Entry :=
+    { path := ["store", "virtual-default"], kind := .virtual virtualDefaultContent,
+      attr := virtualDefaultAttr }
+  let virtualExplicitContent : VirtualContent := { version := 5, data := bytesOf [4, 5] }
+  let virtualExplicitAttr := backingAttr 16 2 14
+  let virtualExplicitEntry : Entry :=
+    { path := ["store", "virtual-explicit"], kind := .virtual virtualExplicitContent,
+      attr := virtualExplicitAttr, contentVersion := 13 }
+  let storedMetaEntry : Entry :=
+    { path := ["store", metadataFileName], kind := .backing 20, attr := backingAttr 17 60 15,
+      contentVersion := 20 }
+  let otherEntry : Entry :=
+    { path := ["other"], kind := .directory, attr := dirAttr 18 4 }
+  let otherChildEntry : Entry :=
+    { path := ["other", "x"], kind := .backing 21, attr := backingAttr 19 10 16,
+      contentVersion := 3 }
+  let metaA : Metadata :=
+    { version := 4, entries := [("alpha", "first"), ("zeta", "last")] }
+  let metaB : Metadata :=
+    { version := 9, entries := [("alpha", "second")] }
+  let s0 := putBaseEntry ({} : State) rootEntry
+  let s1 := putBaseEntry s0 storeEntry
+  let s2 := putBaseEntry s1 aBaseEntry
+  let s3 := putBaseEntry s2 bShadowBaseEntry
+  let s4 := putBaseEntry s3 subEntry
+  let s5 := putBaseEntry s4 deepEntry
+  let s6 := putBaseEntry s5 virtualDefaultEntry
+  let s7 := putBaseEntry s6 virtualExplicitEntry
+  let s8 := putBaseEntry s7 storedMetaEntry
+  let s9 := putBaseEntry s8 otherEntry
+  let s10 := putBaseEntry s9 otherChildEntry
+  let s11 := putShadowEntry s10 bShadowEntry
+  let s12 := addRemap s11 { source := ["view"], target := ["store"] }
+  let s13 := putMetadata s12 scopeA ["store"] metaA
+  let s14 := putMetadata s13 scopeB ["store"] metaB
+  let s15 := putPolicy s14 ["store", "a-base"] (.deny .perm)
+  let stateCore := markCached s15 scopeA ["store", "a-base"] 7
+  let stateCachedMeta := markCached stateCore scopeA ["store", metadataFileName] 4
+  let stateMismatchedMeta := markCached stateCore scopeA ["store", metadataFileName] 3
+  let snapA := Snapshot.ofState stateCore scopeA 5
+  let snapB := Snapshot.ofState stateCore scopeB 5
+  let snapACached := Snapshot.ofState stateCachedMeta scopeA 7
+  let snapAMismatch := Snapshot.ofState stateMismatchedMeta scopeA 7
+  let (lookupEntry?, lookupStats) := Snapshot.lookup snapA ["store", "a-base"]
+  let (lookupShadow?, _) := Snapshot.lookup snapA ["store", "b-shadow"]
+  let (lookupRemapped?, _) := Snapshot.lookup snapA ["view", "a-base"]
+  let (lookupStoredMeta?, _) := Snapshot.lookup snapA ["store", metadataFileName]
+  let (lookupMissing?, _) := Snapshot.lookup snapA ["store", "missing"]
+  let (lookupNonNormal?, _) := Snapshot.lookup snapA ["store", "..", "a-base"]
+  let (lookupDir?, _) := Snapshot.lookup snapA ["store"]
+  let resolveABaseStatic := resolve stateCore scopeA ["store", "a-base"]
+  let resolveABaseSnap := (Snapshot.resolve snapA ["store", "a-base"]).1
+  let resolveABaseExpected : Resolution :=
+    .found
+      { kind := .backing 7, attr := aBaseAttr, openPolicy := .deny .perm }
+      .none
+  let resolveShadowStatic := resolve stateCore scopeA ["store", "b-shadow"]
+  let resolveShadowSnap := (Snapshot.resolve snapA ["store", "b-shadow"]).1
+  let resolveRemappedStatic := resolve stateCore scopeA ["view", "a-base"]
+  let resolveRemappedSnap := (Snapshot.resolve snapA ["view", "a-base"]).1
+  let resolveDeepStatic := resolve stateCore scopeA ["store", "sub", "deep"]
+  let resolveDeepSnap := (Snapshot.resolve snapA ["store", "sub", "deep"]).1
+  let resolveDeepExpected : Resolution :=
+    .found
+      { kind := .backing 9, attr := deepAttr, openPolicy := .mode }
+      (.fetchBacking ["store", "sub", "deep"] 9 200)
+  let resolveMetaStatic := resolve stateCore scopeA ["store", metadataFileName]
+  let resolveMetaSnap := (Snapshot.resolve snapA ["store", metadataFileName]).1
+  let metaAContent : VirtualContent :=
+    { version := 4, data := Metadata.renderJson metaA }
+  let metaAAttr : NodeAttr :=
+    { ino := 0, size := metaAContent.size, mode := 0x124, nlink := 1,
+      uid := scopeA.uid, gid := scopeA.gid, mtime := 4, mtimeNsec := 0 }
+  let resolveMetaExpected : Resolution :=
+    .found
+      { kind := .virtual metaAContent, attr := metaAAttr, openPolicy := .mode }
+      (.generateMetadata scopeA ["store"])
+  let resolveMetaPendingStatic := resolve stateCore scopeA ["other", metadataFileName]
+  let resolveMetaPendingSnap := (Snapshot.resolve snapA ["other", metadataFileName]).1
+  let resolveMetaPendingExpected : Resolution :=
+    .pending (.generateMetadata scopeA ["other"])
+  let resolveVirtualDefaultStatic := resolve stateCore scopeA ["store", "virtual-default"]
+  let resolveVirtualDefaultSnap := (Snapshot.resolve snapA ["store", "virtual-default"]).1
+  let resolveVirtualExplicitStatic := resolve stateCore scopeA ["store", "virtual-explicit"]
+  let resolveVirtualExplicitSnap := (Snapshot.resolve snapA ["store", "virtual-explicit"]).1
+  let resolveStoreStatic := resolve stateCore scopeA ["store"]
+  let resolveStoreSnap := (Snapshot.resolve snapA ["store"]).1
+  let resolveOtherStatic := resolve stateCore scopeA ["other"]
+  let resolveOtherSnap := (Snapshot.resolve snapA ["other"]).1
+  let resolveNonNormalStatic := resolve stateCore scopeA ["store", "..", "a-base"]
+  let resolveNonNormalSnap := (Snapshot.resolve snapA ["store", "..", "a-base"]).1
+  let resolveDotStatic := resolve stateCore scopeA ["."]
+  let resolveDotSnap := (Snapshot.resolve snapA ["."]).1
+  let resolveEmptyCompStatic := resolve stateCore scopeA [""]
+  let resolveEmptyCompSnap := (Snapshot.resolve snapA [""]).1
+  let resolveMissingStatic := resolve stateCore scopeA ["store", "missing"]
+  let resolveMissingSnap := (Snapshot.resolve snapA ["store", "missing"]).1
+  let resolveCachedMetaStatic := resolve stateCachedMeta scopeA ["store", metadataFileName]
+  let resolveCachedMetaSnap := (Snapshot.resolve snapACached ["store", metadataFileName]).1
+  let resolveCachedMetaExpected : Resolution :=
+    .found
+      { kind := .virtual metaAContent, attr := metaAAttr, openPolicy := .mode }
+      .none
+  let resolveMismatchMetaStatic := resolve stateMismatchedMeta scopeA ["store", metadataFileName]
+  let resolveMismatchMetaSnap := (Snapshot.resolve snapAMismatch ["store", metadataFileName]).1
+  let resolveScopeBMetaStatic := resolve stateCore scopeB ["store", metadataFileName]
+  let resolveScopeBMetaSnap := (Snapshot.resolve snapB ["store", metadataFileName]).1
+  let metaBContent : VirtualContent :=
+    { version := 9, data := Metadata.renderJson metaB }
+  let metaBAttr : NodeAttr :=
+    { ino := 0, size := metaBContent.size, mode := 0x124, nlink := 1,
+      uid := scopeB.uid, gid := scopeB.gid, mtime := 9, mtimeNsec := 0 }
+  let resolveScopeBMetaExpected : Resolution :=
+    .found
+      { kind := .virtual metaBContent, attr := metaBAttr, openPolicy := .mode }
+      (.generateMetadata scopeB ["store"])
+  let listRootStatic := list stateCore []
+  let listRootSnap := (Snapshot.list snapA []).1
+  let listStoreStatic := list stateCore ["store"]
+  let listStoreSnap := (Snapshot.list snapA ["store"]).1
+  let storeEntries : List DirEntry :=
+    [ { name := metadataFileName, kind := .virtual }
+    , { name := "a-base", kind := .backing }
+    , { name := "b-shadow", kind := .backing }
+    , { name := "sub", kind := .directory }
+    , { name := "virtual-default", kind := .virtual }
+    , { name := "virtual-explicit", kind := .virtual } ]
+  let listSubStatic := list stateCore ["store", "sub"]
+  let listSubSnap := (Snapshot.list snapA ["store", "sub"]).1
+  let listViewStatic := list stateCore ["view"]
+  let listViewSnap := (Snapshot.list snapA ["view"]).1
+  let listMissingStatic := list stateCore ["missing"]
+  let listMissingSnap := (Snapshot.list snapA ["missing"]).1
+  let listNonDirStatic := list stateCore ["store", "a-base"]
+  let listNonDirSnap := (Snapshot.list snapA ["store", "a-base"]).1
+  let listNonNormalStatic := list stateCore ["store", ".."]
+  let listNonNormalSnap := (Snapshot.list snapA ["store", ".."]).1
+  let listEmptyCompStatic := list stateCore [""]
+  let listEmptyCompSnap := (Snapshot.list snapA [""]).1
+  let (cvBacking?, _) := Snapshot.contentVersion? snapA ["store", "a-base"]
+  let (cvVirtualDefault?, _) := Snapshot.contentVersion? snapA ["store", "virtual-default"]
+  let (cvVirtualExplicit?, _) := Snapshot.contentVersion? snapA ["store", "virtual-explicit"]
+  let (cvMeta?, _) := Snapshot.contentVersion? snapA ["store", metadataFileName]
+  let (cvRemappedMeta?, _) := Snapshot.contentVersion? snapA ["view", metadataFileName]
+  let (cvAbsentMeta?, _) := Snapshot.contentVersion? snapA ["other", metadataFileName]
+  let (cvMissing?, _) := Snapshot.contentVersion? snapA ["store", "missing"]
+  let (cvNonNormal?, _) := Snapshot.contentVersion? snapA ["store", "..", "a-base"]
+  let (cvScopeBMeta?, _) := Snapshot.contentVersion? snapB ["store", metadataFileName]
+  let cases : List CheckCase :=
+    [ checkEq "snapshot scope binds supplied scope" scopeA snapA.scope
+    , checkEq "snapshot generation binds supplied generation" (5 : UInt64) snapA.generation
+    , checkEq "scope B snapshot scope binds supplied scope" scopeB snapB.scope
+    , checkEq "cached snapshot generation binds supplied generation" (7 : UInt64)
+        snapACached.generation
+    , checkEq "lookup effective entry binds base entry" (some aBaseEntry) lookupEntry?
+    , checkEq "lookup shadow entry overrides base" (some bShadowEntry) lookupShadow?
+    , checkEq "lookup remapped path binds storage entry" (some aBaseEntry) lookupRemapped?
+    , checkEq "lookup stored metadata child binds stored entry" (some storedMetaEntry)
+        lookupStoredMeta?
+    , checkEq "lookup directory binds directory entry" (some storeEntry) lookupDir?
+    , checkEq "lookup missing path returns none" (none : Option Entry) lookupMissing?
+    , checkEq "lookup non-normal path returns none" (none : Option Entry) lookupNonNormal?
+    , checkEq "found lookup directoriesVisited binds component count" (2 : Nat)
+        lookupStats.directoriesVisited
+    , checkBool "found lookup entriesExamined observes at least one probe"
+        (lookupStats.entriesExamined >= 1)
+    , checkEq "resolve cached backing equals static resolve" resolveABaseStatic
+        resolveABaseSnap
+    , checkEq "resolve cached backing binds exact resolution" resolveABaseExpected
+        resolveABaseSnap
+    , checkEq "resolve shadow equals static resolve" resolveShadowStatic resolveShadowSnap
+    , checkEq "resolve remapped cached backing equals static resolve" resolveRemappedStatic
+        resolveRemappedSnap
+    , checkEq "resolve uncached backing equals static resolve" resolveDeepStatic
+        resolveDeepSnap
+    , checkEq "resolve uncached backing binds exact resolution" resolveDeepExpected
+        resolveDeepSnap
+    , checkEq "resolve metadata equals static resolve" resolveMetaStatic resolveMetaSnap
+    , checkEq "resolve metadata binds exact resolution" resolveMetaExpected resolveMetaSnap
+    , checkEq "resolve absent-directory metadata equals static resolve" resolveMetaPendingStatic
+        resolveMetaPendingSnap
+    , checkEq "resolve absent-directory metadata binds pending" resolveMetaPendingExpected
+        resolveMetaPendingSnap
+    , checkEq "resolve virtual default equals static resolve" resolveVirtualDefaultStatic
+        resolveVirtualDefaultSnap
+    , checkEq "resolve virtual explicit equals static resolve" resolveVirtualExplicitStatic
+        resolveVirtualExplicitSnap
+    , checkEq "resolve directory equals static resolve" resolveStoreStatic resolveStoreSnap
+    , checkEq "resolve other directory equals static resolve" resolveOtherStatic
+        resolveOtherSnap
+    , checkEq "resolve non-normal path equals static resolve" resolveNonNormalStatic
+        resolveNonNormalSnap
+    , checkEq "resolve dot path equals static resolve" resolveDotStatic resolveDotSnap
+    , checkEq "resolve empty-component path equals static resolve" resolveEmptyCompStatic
+        resolveEmptyCompSnap
+    , checkEq "resolve missing path equals static resolve" resolveMissingStatic
+        resolveMissingSnap
+    , checkEq "resolve cached metadata equals static resolve" resolveCachedMetaStatic
+        resolveCachedMetaSnap
+    , checkEq "resolve cached metadata binds none miss" resolveCachedMetaExpected
+        resolveCachedMetaSnap
+    , checkEq "resolve mismatched metadata cache equals static resolve" resolveMismatchMetaStatic
+        resolveMismatchMetaSnap
+    , checkEq "resolve scope B metadata equals static resolve" resolveScopeBMetaStatic
+        resolveScopeBMetaSnap
+    , checkEq "resolve scope B metadata binds scope B version" resolveScopeBMetaExpected
+        resolveScopeBMetaSnap
+    , checkListResultEq "list root equals static list" listRootStatic listRootSnap
+    , checkListResultEq "list store equals static list" listStoreStatic listStoreSnap
+    , checkListResultEq "list store binds exact sorted entries" (.ok storeEntries)
+        listStoreSnap
+    , checkListResultEq "list sub equals static list" listSubStatic listSubSnap
+    , checkListResultEq "list remapped view equals static list" listViewStatic listViewSnap
+    , checkListResultEq "list remapped view equals store listing" listStoreSnap listViewSnap
+    , checkListResultEq "list missing equals static list" listMissingStatic listMissingSnap
+    , checkListResultEq "list non-directory equals static list" listNonDirStatic listNonDirSnap
+    , checkListResultEq "list non-normal equals static list" listNonNormalStatic listNonNormalSnap
+    , checkListResultEq "list empty-component equals static list" listEmptyCompStatic
+        listEmptyCompSnap
+    , checkBool "store listing strictly ascending by name"
+        (match listStoreSnap with
+         | .ok entries => strictlyAscending entries
+         | .error _ => false)
+    , checkBool "store listing has exactly one metadata entry"
+        (match listStoreSnap with
+         | .ok entries => metadataCount entries == 1
+         | .error _ => false)
+    , checkBool "store listing metadata entry is virtual"
+        (match listStoreSnap with
+         | .ok entries =>
+           (entries.find? (fun entry => entry.name == metadataFileName)) == some metadataEntry
+         | .error _ => false)
+    , checkEq "contentVersion backing explicit" (some (7 : UInt64)) cvBacking?
+    , checkEq "contentVersion virtual default uses content version" (some (5 : UInt64))
+        cvVirtualDefault?
+    , checkEq "contentVersion virtual explicit uses entry version" (some (13 : UInt64))
+        cvVirtualExplicit?
+    , checkEq "contentVersion metadata reports metadata version" (some (4 : UInt64)) cvMeta?
+    , checkEq "contentVersion remapped metadata reports metadata version" (some (4 : UInt64))
+        cvRemappedMeta?
+    , checkEq "contentVersion absent metadata returns none" (none : Option UInt64)
+        cvAbsentMeta?
+    , checkEq "contentVersion missing returns none" (none : Option UInt64) cvMissing?
+    , checkEq "contentVersion non-normal returns none" (none : Option UInt64) cvNonNormal?
+    , checkEq "contentVersion scope B metadata reports scope B version"
+        (some (9 : UInt64)) cvScopeBMeta?
+    ]
+  { name := "DYN3", cases := cases }
+
+-- DYN4 ------------------------------------------------------------------------------------------
+
+def dyn4Scope : UserScope := { uid := 1000, gid := 2000 }
+
+def leafEntry (i j : Nat) : Entry :=
+  { path := [s!"d{i}", s!"e{j}"]
+    kind := .backing (Int32.ofNat (i * 64 + j + 1))
+    attr := backingAttr (UInt64.ofNat (1000 + i * 64 + j)) (UInt64.ofNat (j + 1))
+      (UInt64.ofNat (i + j))
+    contentVersion := UInt64.ofNat (j + 1) }
+
+def dirEntry (i : Nat) : Entry :=
+  { path := [s!"d{i}"], kind := .directory,
+    attr := dirAttr (UInt64.ofNat (100 + i)) (UInt64.ofNat i) }
+
+def dyn4State : State :=
+  let dirs := (List.range 16).map dirEntry
+  let leaves := (List.range 16).flatMap fun i =>
+    (List.range 64).map (fun j => leafEntry i j)
+  { baseEntries := dirs ++ leaves }
+
+def dyn4Group : CheckGroup :=
+  let state := dyn4State
+  let totalEntries := state.baseEntries.length
+  let expectedTotal := 16 * (1 + 64)
+  let snap := Snapshot.ofState state dyn4Scope 7
+  let existingPath : Path := ["d7", "e33"]
+  let missingPath : Path := ["d7", "missing"]
+  let expectedLeaf := leafEntry 7 33
+  let (existingLookup?, existingLookupStats) := Snapshot.lookup snap existingPath
+  let (missingLookup?, missingLookupStats) := Snapshot.lookup snap missingPath
+  let resolveExpected : Resolution :=
+    .found
+      { kind := .backing 482, attr := expectedLeaf.attr, openPolicy := .mode }
+      (.fetchBacking existingPath 482 34)
+  let (existingResolve, existingResolveStats) := Snapshot.resolve snap existingPath
+  let listStatic := list state ["d7"]
+  let (listSnap, listStats) := Snapshot.list snap ["d7"]
+  let listEntries :=
+    match listSnap with
+    | .ok entries => entries
+    | .error _ => []
+  let listMetaEntries := listEntries.filter (fun entry => entry.name == metadataFileName)
+  let listChildEntries := listEntries.filter (fun entry => entry.name != metadataFileName)
+  let cases : List CheckCase :=
+    [ checkEq "state entry count binds 16*(1+64)" expectedTotal totalEntries
+    , checkEq "existing lookup binds leaf entry" (some expectedLeaf) existingLookup?
+    , checkEq "existing lookup directoriesVisited binds path length" (2 : Nat)
+        existingLookupStats.directoriesVisited
+    , checkBool "existing lookup entriesExamined bounded by two searches"
+        (existingLookupStats.entriesExamined <= 16)
+    , checkBool "existing lookup work far below total entries"
+        (existingLookupStats.entriesExamined * 16 < totalEntries)
+    , checkEq "missing lookup returns none" (none : Option Entry) missingLookup?
+    , checkEq "missing lookup directoriesVisited binds path length" (2 : Nat)
+        missingLookupStats.directoriesVisited
+    , checkBool "missing lookup entriesExamined bounded by two searches"
+        (missingLookupStats.entriesExamined <= 16)
+    , checkBool "missing lookup work far below total entries"
+        (missingLookupStats.entriesExamined * 16 < totalEntries)
+    , checkEq "existing resolve binds exact resolution" resolveExpected existingResolve
+    , checkEq "existing resolve directoriesVisited binds path length" (2 : Nat)
+        existingResolveStats.directoriesVisited
+    , checkBool "existing resolve entriesExamined bounded by two searches"
+        (existingResolveStats.entriesExamined <= 16)
+    , checkBool "existing resolve work far below total entries"
+        (existingResolveStats.entriesExamined * 16 < totalEntries)
+    , checkListResultEq "list equals static list" listStatic listSnap
+    , checkEq "list returns 65 entries" (65 : Nat) listEntries.length
+    , checkBool "list listing strictly ascending by name" (strictlyAscending listEntries)
+    , checkEq "list contains one metadata entry" (1 : Nat) listMetaEntries.length
+    , checkEq "list metadata entry is virtual" (some metadataEntry) listMetaEntries.head?
+    , checkEq "list children count binds 64" (64 : Nat) listChildEntries.length
+    , checkBool "list children all backing"
+        (listChildEntries.all (fun entry => entry.kind == EntryKind.backing))
+    , checkBool "list children names bind expected directory set"
+        ((List.range 64).all fun j =>
+          listChildEntries.any (fun entry => entry.name == s!"e{j}"))
+    , checkEq "list directoriesVisited binds one directory" (1 : Nat)
+        listStats.directoriesVisited
+    , checkBool "list entriesExamined reads direct children"
+        (listStats.entriesExamined >= 64)
+    , checkBool "list entriesExamined bounded by directory probes"
+        (listStats.entriesExamined <= 70)
+    , checkBool "list work below total entries"
+        (listStats.entriesExamined < totalEntries)
+    ]
+  { name := "DYN4", cases := cases }
+
+-- DYN1 ------------------------------------------------------------------------------------------
+
+def dyn1Scope : UserScope := { uid := 1000, gid := 2000 }
+
+def dyn1Group : CheckGroup :=
+  let scopeA := dyn1Scope
+  let rootEntry : Entry := { path := [], kind := .directory, attr := dirAttr 1 1 }
+  let storeEntry : Entry := { path := ["store"], kind := .directory, attr := dirAttr 10 2 }
+  let aV1 : Entry :=
+    { path := ["store", "a"], kind := .backing 11, attr := backingAttr 11 100 10,
+      contentVersion := 1 }
+  let aV2 : Entry :=
+    { path := ["store", "a"], kind := .backing 11, attr := backingAttr 11 101 10,
+      contentVersion := 2 }
+  let bV2 : Entry :=
+    { path := ["store", "b"], kind := .backing 12, attr := backingAttr 12 200 11,
+      contentVersion := 2 }
+  let newEntry : Entry :=
+    { path := ["store", "new"], kind := .backing 13, attr := backingAttr 13 300 12,
+      contentVersion := 1 }
+  let state0 := putBaseEntry ({} : State) rootEntry
+  let state1 := putBaseEntry state0 storeEntry
+  let state2 := putBaseEntry state1 aV1
+  let state := putBaseEntry state2 bV2
+  let desired : State :=
+    { baseEntries := [rootEntry, storeEntry, aV2, newEntry] }
+  let snap := Snapshot.ofState state scopeA 10
+  let (snapUnchanged, reportUnchanged) := Snapshot.refresh snap state
+  let expectedUnchangedReport : RefreshReport :=
+    { generation := 10, changed := [], removed := [], rebuiltDirectories := 0,
+      copiedEntries := 0, invalidatedCache := [] }
+  let (snapNext, reportNext) := Snapshot.refresh snap desired
+  let (newA?, _) := Snapshot.lookup snapNext ["store", "a"]
+  let (newNew?, _) := Snapshot.lookup snapNext ["store", "new"]
+  let (newB?, _) := Snapshot.lookup snapNext ["store", "b"]
+  let (newCVa?, _) := Snapshot.contentVersion? snapNext ["store", "a"]
+  let (oldA?, _) := Snapshot.lookup snap ["store", "a"]
+  let (oldB?, _) := Snapshot.lookup snap ["store", "b"]
+  let cases : List CheckCase :=
+    [ checkBool "unchanged refresh returns input snapshot" (snapUnchanged == snap)
+    , checkEq "unchanged refresh generation remains 10" (10 : UInt64) snapUnchanged.generation
+    , checkEq "unchanged refresh report is empty at generation 10" expectedUnchangedReport
+        reportUnchanged
+    , checkEq "changed refresh generation advances to 11" (11 : UInt64) reportNext.generation
+    , checkEq "changed refresh lists added and changed paths in order"
+        ([["store", "a"], ["store", "new"]] : List Path) reportNext.changed
+    , checkEq "changed refresh lists removed path" ([["store", "b"]] : List Path)
+        reportNext.removed
+    , checkEq "changed refresh reports no invalidated cache" ([] : List Path)
+        reportNext.invalidatedCache
+    , checkBool "changed refresh rebuilds at least one directory"
+        (reportNext.rebuiltDirectories > 0)
+    , checkBool "changed refresh copies at least one child slot"
+        (reportNext.copiedEntries > 0)
+    , checkEq "new snapshot generation advances to 11" (11 : UInt64) snapNext.generation
+    , checkEq "new lookup binds changed entry content version 2" (some aV2) newA?
+    , checkEq "new lookup binds added entry" (some newEntry) newNew?
+    , checkEq "new lookup removed path is none" (none : Option Entry) newB?
+    , checkEq "new contentVersion reports 2" (some (2 : UInt64)) newCVa?
+    , checkEq "old snapshot retains changed entry version 1" (some aV1) oldA?
+    , checkEq "old snapshot retains removed entry version 2" (some bV2) oldB?
+    ]
+  { name := "DYN1", cases := cases }
+
+-- DYN5 ------------------------------------------------------------------------------------------
+
+def dyn5Group : CheckGroup :=
+  let state := dyn4State
+  let totalEntries := state.baseEntries.length
+  let originalLeaf := leafEntry 7 33
+  let changedLeaf : Entry := { originalLeaf with contentVersion := 99 }
+  let desiredLeaves : List Entry :=
+    (List.range 16).flatMap fun i =>
+      (List.range 64).map fun j =>
+        if i == 7 && j == 33 then changedLeaf else leafEntry i j
+  let desired : State :=
+    { baseEntries := (List.range 16).map dirEntry ++ desiredLeaves }
+  let snap := Snapshot.ofState state dyn4Scope 7
+  let (snapUnchanged, reportUnchanged) := Snapshot.refresh snap state
+  let expectedUnchangedReport : RefreshReport := { generation := 7 }
+  let (snapNext, reportNext) := Snapshot.refresh snap desired
+  let (newChanged?, _) := Snapshot.lookup snapNext ["d7", "e33"]
+  let (oldChanged?, _) := Snapshot.lookup snap ["d7", "e33"]
+  let (newUntouched?, _) := Snapshot.lookup snapNext ["d0", "e0"]
+  let cases : List CheckCase :=
+    [ checkEq "state entry count binds 16*(1+64)" (1040 : Nat) totalEntries
+    , checkBool "unchanged refresh returns input snapshot" (snapUnchanged == snap)
+    , checkEq "unchanged refresh generation remains 7" (7 : UInt64) snapUnchanged.generation
+    , checkEq "unchanged refresh report is empty at generation 7" expectedUnchangedReport
+        reportUnchanged
+    , checkEq "single-path refresh generation advances to 8" (8 : UInt64)
+        reportNext.generation
+    , checkEq "single-path refresh lists changed leaf" ([["d7", "e33"]] : List Path)
+        reportNext.changed
+    , checkEq "single-path refresh lists no removed path" ([] : List Path)
+        reportNext.removed
+    , checkEq "single-path refresh rebuilds only ancestors" (2 : Nat)
+        reportNext.rebuiltDirectories
+    , checkEq "single-path refresh copies ancestor child slots" (80 : Nat)
+        reportNext.copiedEntries
+    , checkBool "single-path refresh copies far below state size"
+        (reportNext.copiedEntries * 8 < totalEntries)
+    , checkEq "new lookup binds changed leaf version 99" (some changedLeaf) newChanged?
+    , checkEq "old lookup retains leaf version 34" (some originalLeaf) oldChanged?
+    , checkEq "new lookup still finds untouched leaf" (some (leafEntry 0 0)) newUntouched?
+    ]
+  { name := "DYN5", cases := cases }
+
+-- DYN8 ------------------------------------------------------------------------------------------
+
+def dyn8ScopeA : UserScope := { uid := 1000, gid := 2000 }
+def dyn8ScopeB : UserScope := { uid := 1001, gid := 2001 }
+
+def dyn8Group : CheckGroup :=
+  let scopeA := dyn8ScopeA
+  let scopeB := dyn8ScopeB
+  let rootEntry : Entry := { path := [], kind := .directory, attr := dirAttr 1 1 }
+  let storeEntry : Entry := { path := ["store"], kind := .directory, attr := dirAttr 10 2 }
+  let otherEntry : Entry := { path := ["other"], kind := .directory, attr := dirAttr 20 3 }
+  let aV1 : Entry :=
+    { path := ["store", "a"], kind := .backing 11, attr := backingAttr 11 100 10,
+      contentVersion := 1 }
+  let bV1 : Entry :=
+    { path := ["store", "b"], kind := .backing 12, attr := backingAttr 12 100 10,
+      contentVersion := 1 }
+  let cV1 : Entry :=
+    { path := ["store", "c"], kind := .backing 13, attr := backingAttr 13 100 10,
+      contentVersion := 1 }
+  let xV1 : Entry :=
+    { path := ["other", "x"], kind := .backing 21, attr := backingAttr 21 100 10,
+      contentVersion := 1 }
+  let aV2 : Entry := { aV1 with contentVersion := 2 }
+  let state0 := putBaseEntry ({} : State) rootEntry
+  let state1 := putBaseEntry state0 storeEntry
+  let state2 := putBaseEntry state1 otherEntry
+  let state3 := putBaseEntry state2 aV1
+  let state4 := putBaseEntry state3 bV1
+  let state5 := putBaseEntry state4 cV1
+  let stateCore := putBaseEntry state5 xV1
+  let cachedPaths : List Path :=
+    [["store", "a"], ["store", "b"], ["store", "c"], ["other", "x"]]
+  let stateCachedA :=
+    cachedPaths.foldl (fun s path => markCached s scopeA path 1) stateCore
+  let stateCached :=
+    cachedPaths.foldl (fun s path => markCached s scopeB path 1) stateCachedA
+  let desired : State :=
+    { baseEntries := [rootEntry, storeEntry, otherEntry, aV2, cV1, xV1] }
+  let snapA := Snapshot.ofState stateCached scopeA 5
+  let snapB := Snapshot.ofState stateCached scopeB 5
+  let (snapA1, reportA) := Snapshot.refresh snapA desired
+  let (snapB1, _) := Snapshot.refresh snapB desired
+  let cases : List CheckCase :=
+    [ checkEq "refresh A generation advances to 6" (6 : UInt64) reportA.generation
+    , checkEq "refresh A lists changed path" ([["store", "a"]] : List Path) reportA.changed
+    , checkEq "refresh A lists removed path" ([["store", "b"]] : List Path) reportA.removed
+    , checkEq "refresh A invalidates cache for changed and removed paths"
+        ([["store", "a"], ["store", "b"]] : List Path) reportA.invalidatedCache
+    , checkEq "refreshed A drops changed path cache" (none : Option CacheEntry)
+        (Snapshot.cacheEntry? snapA1 ["store", "a"])
+    , checkEq "refreshed A drops removed path cache" (none : Option CacheEntry)
+        (Snapshot.cacheEntry? snapA1 ["store", "b"])
+    , checkEq "refreshed A retains unrelated store cache"
+        (some ({ scope := scopeA, path := ["store", "c"], version := 1 } : CacheEntry))
+        (Snapshot.cacheEntry? snapA1 ["store", "c"])
+    , checkEq "refreshed A retains other directory path cache"
+        (some ({ scope := scopeA, path := ["other", "x"], version := 1 } : CacheEntry))
+        (Snapshot.cacheEntry? snapA1 ["other", "x"])
+    , checkBool "refreshing A leaves snapshot B equal to pre-refresh value"
+        (snapB == Snapshot.ofState stateCached scopeB 5)
+    , checkEq "snapshot B caches store a"
+        (some ({ scope := scopeB, path := ["store", "a"], version := 1 } : CacheEntry))
+        (Snapshot.cacheEntry? snapB ["store", "a"])
+    , checkEq "snapshot B caches store b"
+        (some ({ scope := scopeB, path := ["store", "b"], version := 1 } : CacheEntry))
+        (Snapshot.cacheEntry? snapB ["store", "b"])
+    , checkEq "snapshot B caches store c"
+        (some ({ scope := scopeB, path := ["store", "c"], version := 1 } : CacheEntry))
+        (Snapshot.cacheEntry? snapB ["store", "c"])
+    , checkEq "snapshot B caches other x"
+        (some ({ scope := scopeB, path := ["other", "x"], version := 1 } : CacheEntry))
+        (Snapshot.cacheEntry? snapB ["other", "x"])
+    , checkEq "refreshed B drops changed path cache" (none : Option CacheEntry)
+        (Snapshot.cacheEntry? snapB1 ["store", "a"])
+    , checkEq "refreshed B drops removed path cache" (none : Option CacheEntry)
+        (Snapshot.cacheEntry? snapB1 ["store", "b"])
+    , checkEq "refreshed B retains unrelated store cache"
+        (some ({ scope := scopeB, path := ["store", "c"], version := 1 } : CacheEntry))
+        (Snapshot.cacheEntry? snapB1 ["store", "c"])
+    , checkEq "refreshed B retains other path cache"
+        (some ({ scope := scopeB, path := ["other", "x"], version := 1 } : CacheEntry))
+        (Snapshot.cacheEntry? snapB1 ["other", "x"])
+    , checkEq "refreshing B leaves refreshed A cache unchanged"
+        (some ({ scope := scopeA, path := ["store", "c"], version := 1 } : CacheEntry))
+        (Snapshot.cacheEntry? snapA1 ["store", "c"])
+    , checkEq "refreshing B leaves refreshed A other path cache unchanged"
+        (some ({ scope := scopeA, path := ["other", "x"], version := 1 } : CacheEntry))
+        (Snapshot.cacheEntry? snapA1 ["other", "x"])
+    ]
+  { name := "DYN8", cases := cases }
+
+-- DYN9 ------------------------------------------------------------------------------------------
+
+def dyn9Scope : UserScope := { uid := 1000, gid := 2000 }
+
+def dyn9Group : CheckGroup :=
+  let scopeA := dyn9Scope
+  let rootEntry : Entry := { path := [], kind := .directory, attr := dirAttr 1 1 }
+  let storeEntry : Entry := { path := ["store"], kind := .directory, attr := dirAttr 10 2 }
+  let aAttr := backingAttr 11 100 10
+  let aV7 : Entry :=
+    { path := ["store", "a"], kind := .backing 11, attr := aAttr, contentVersion := 7 }
+  let aV8 : Entry := { aV7 with contentVersion := 8 }
+  let bAttr := backingAttr 12 50 11
+  let bV3 : Entry :=
+    { path := ["store", "b"], kind := .backing 12, attr := bAttr, contentVersion := 3 }
+  let state0 := putBaseEntry ({} : State) rootEntry
+  let state1 := putBaseEntry state0 storeEntry
+  let state2 := putBaseEntry state1 aV7
+  let state := putBaseEntry state2 bV3
+  let desired : State :=
+    { baseEntries := [rootEntry, storeEntry, aV8, bV3] }
+  let snap0 := Snapshot.ofState state scopeA 5
+  let (snapStale, acceptedStale) := Snapshot.fillCache snap0 4 ["store", "a"] 7
+  let (snapA, acceptedA) := Snapshot.fillCache snapStale 5 ["store", "a"] 7
+  let (snapAB, acceptedB) := Snapshot.fillCache snapA 5 ["store", "b"] 99
+  let (resolveA, _) := Snapshot.resolve snapAB ["store", "a"]
+  let (resolveB, _) := Snapshot.resolve snapAB ["store", "b"]
+  let resolveAExpected : Resolution :=
+    .found
+      { kind := .backing 11, attr := aAttr, openPolicy := .mode }
+      .none
+  let resolveBExpected : Resolution :=
+    .found
+      { kind := .backing 12, attr := bAttr, openPolicy := .mode }
+      (.fetchBacking ["store", "b"] 12 50)
+  let (snapR, _) := Snapshot.refresh snapAB desired
+  let (snapRStale, acceptedRStale) := Snapshot.fillCache snapR 5 ["store", "a"] 8
+  let (snapR2, acceptedR2) := Snapshot.fillCache snapRStale 6 ["store", "a"] 8
+  let (resolveR2, _) := Snapshot.resolve snapR2 ["store", "a"]
+  let resolveR2Expected : Resolution :=
+    .found
+      { kind := .backing 11, attr := aAttr, openPolicy := .mode }
+      .none
+  let cases : List CheckCase :=
+    [ checkEq "stale generation 4 fill rejected" false acceptedStale
+    , checkBool "stale generation 4 fill returns input snapshot" (snapStale == snap0)
+    , checkEq "stale generation 4 fill leaves cache empty" (none : Option CacheEntry)
+        (Snapshot.cacheEntry? snapStale ["store", "a"])
+    , checkEq "current generation 5 fill accepted" true acceptedA
+    , checkEq "accepted fill binds scope path version and generation"
+        (some ({ scope := scopeA, path := ["store", "a"], version := 7,
+                 generation := 5 } : CacheEntry))
+        (Snapshot.cacheEntry? snapA ["store", "a"])
+    , checkEq "matching version cache resolves with hit miss" resolveAExpected resolveA
+    , checkEq "version 99 fill accepted" true acceptedB
+    , checkEq "mismatched version cache resolves as backing miss" resolveBExpected resolveB
+    , checkEq "refresh advances to generation 6" (6 : UInt64) snapR.generation
+    , checkEq "refresh drops changed path cache" (none : Option CacheEntry)
+        (Snapshot.cacheEntry? snapR ["store", "a"])
+    , checkEq "stale generation 5 fill rejected after refresh" false acceptedRStale
+    , checkBool "stale generation 5 fill returns generation 6 snapshot unchanged"
+        (snapRStale == snapR)
+    , checkEq "stale fill does not resurrect cache" (none : Option CacheEntry)
+        (Snapshot.cacheEntry? snapRStale ["store", "a"])
+    , checkEq "generation 6 fill accepted" true acceptedR2
+    , checkEq "generation 6 fill binds refreshed version and generation"
+        (some ({ scope := scopeA, path := ["store", "a"], version := 8,
+                 generation := 6 } : CacheEntry))
+        (Snapshot.cacheEntry? snapR2 ["store", "a"])
+    , checkEq "refreshed content version cache resolves with hit miss" resolveR2Expected
+        resolveR2
+    ]
+  { name := "DYN9", cases := cases }
+
+-- DYN10 -----------------------------------------------------------------------------------------
+
+def dyn10ScopeA : UserScope := { uid := 1000, gid := 2000 }
+def dyn10ScopeB : UserScope := { uid := 1001, gid := 2001 }
+
+def dyn10Group : CheckGroup :=
+  let scopeA := dyn10ScopeA
+  let scopeB := dyn10ScopeB
+  let rootEntry : Entry := { path := [], kind := .directory, attr := dirAttr 1 1 }
+  let storeEntry : Entry := { path := ["store"], kind := .directory, attr := dirAttr 10 2 }
+  let fEntry : Entry :=
+    { path := ["store", "f"], kind := .backing 21, attr := backingAttr 21 100 10,
+      contentVersion := 1 }
+  let meta4 : Metadata := { version := 4, entries := [("zeta", "z"), ("alpha", "a")] }
+  let meta4Reordered : Metadata :=
+    { version := 4, entries := [("alpha", "a"), ("zeta", "z")] }
+  let meta5 : Metadata := { version := 5, entries := [("alpha", "a2"), ("zeta", "z")] }
+  let meta5Reordered : Metadata :=
+    { version := 5, entries := [("zeta", "z"), ("alpha", "a2")] }
+  let metaB : Metadata := { version := 9, entries := [("beta", "b")] }
+  let state0 := putBaseEntry ({} : State) rootEntry
+  let state1 := putBaseEntry state0 storeEntry
+  let state2 := putBaseEntry state1 fEntry
+  let state3 := putMetadata state2 scopeA ["store"] meta4
+  let state4 := putMetadata state3 scopeB ["store"] metaB
+  let state5 := markCached state4 scopeA ["store", metadataFileName] 4
+  let stateCached := markCached state5 scopeB ["store", metadataFileName] 9
+  let desired := putMetadata stateCached scopeA ["store"] meta5
+  let snapA := Snapshot.ofState stateCached scopeA 5
+  let snapB := Snapshot.ofState stateCached scopeB 5
+  let render4 := Metadata.renderJson meta4
+  let render4Reordered := Metadata.renderJson meta4Reordered
+  let render5 := Metadata.renderJson meta5
+  let render5Reordered := Metadata.renderJson meta5Reordered
+  let renderB := Metadata.renderJson metaB
+  let metaPath : Path := ["store", metadataFileName]
+  let metaContent4 : VirtualContent := { version := 4, data := render4 }
+  let metaAttrA4 : NodeAttr :=
+    { ino := 0, size := metaContent4.size, mode := 0x124, nlink := 1,
+      uid := scopeA.uid, gid := scopeA.gid, mtime := 4, mtimeNsec := 0 }
+  let resolveA4Expected : Resolution :=
+    .found
+      { kind := .virtual metaContent4, attr := metaAttrA4, openPolicy := .mode }
+      .none
+  let metaContentB : VirtualContent := { version := 9, data := renderB }
+  let metaAttrB : NodeAttr :=
+    { ino := 0, size := metaContentB.size, mode := 0x124, nlink := 1,
+      uid := scopeB.uid, gid := scopeB.gid, mtime := 9, mtimeNsec := 0 }
+  let resolveBExpected : Resolution :=
+    .found
+      { kind := .virtual metaContentB, attr := metaAttrB, openPolicy := .mode }
+      .none
+  let (resolveA0, _) := Snapshot.resolve snapA metaPath
+  let (resolveB0, _) := Snapshot.resolve snapB metaPath
+  let (cvA0?, _) := Snapshot.contentVersion? snapA metaPath
+  let (cvB0?, _) := Snapshot.contentVersion? snapB metaPath
+  let (snapA1, reportA) := Snapshot.refresh snapA desired
+  let expectedReportA : RefreshReport :=
+    { generation := 6, changed := [metaPath], removed := [], rebuiltDirectories := 0,
+      copiedEntries := 0, invalidatedCache := [metaPath] }
+  let metaContent5 : VirtualContent := { version := 5, data := render5 }
+  let metaAttrA5 : NodeAttr :=
+    { ino := 0, size := metaContent5.size, mode := 0x124, nlink := 1,
+      uid := scopeA.uid, gid := scopeA.gid, mtime := 5, mtimeNsec := 0 }
+  let resolveA5Expected : Resolution :=
+    .found
+      { kind := .virtual metaContent5, attr := metaAttrA5, openPolicy := .mode }
+      (.generateMetadata scopeA ["store"])
+  let (resolveA1, _) := Snapshot.resolve snapA1 metaPath
+  let (resolveAOld, _) := Snapshot.resolve snapA metaPath
+  let (cvA1?, _) := Snapshot.contentVersion? snapA1 metaPath
+  let (cvAOld?, _) := Snapshot.contentVersion? snapA metaPath
+  let (resolveBAfter, _) := Snapshot.resolve snapB metaPath
+  let (cvBAfter?, _) := Snapshot.contentVersion? snapB metaPath
+  let cases : List CheckCase :=
+    [ checkBool "render version 4 is independent of entry order"
+        (render4 == render4Reordered)
+    , checkBool "render version 5 is independent of entry order"
+        (render5 == render5Reordered)
+    , checkBool "render differs between metadata versions" (render4 != render5)
+    , checkEq "initial A metadata resolves version 4 exact resolution" resolveA4Expected
+        resolveA0
+    , checkEq "initial A metadata content version is 4" (some (4 : UInt64)) cvA0?
+    , checkEq "initial B metadata resolves version 9 exact resolution" resolveBExpected
+        resolveB0
+    , checkEq "initial B metadata content version is 9" (some (9 : UInt64)) cvB0?
+    , checkEq "refresh A report binds generation changed and invalidation"
+        expectedReportA reportA
+    , checkEq "refreshed A drops metadata cache entry" (none : Option CacheEntry)
+        (Snapshot.cacheEntry? snapA1 metaPath)
+    , checkEq "refreshed A metadata content version is 5" (some (5 : UInt64)) cvA1?
+    , checkEq "refreshed A metadata resolves version 5 and requires regeneration"
+        resolveA5Expected resolveA1
+    , checkEq "old A metadata content version remains 4" (some (4 : UInt64)) cvAOld?
+    , checkEq "old A metadata still resolves version 4 content" resolveA4Expected resolveAOld
+    , checkEq "snapshot B metadata content version remains 9" (some (9 : UInt64)) cvBAfter?
+    , checkEq "snapshot B metadata resolves version 9 exact resolution" resolveBExpected
+        resolveBAfter
+    , checkEq "snapshot B metadata cache entry intact"
+        (some ({ scope := scopeB, path := metaPath, version := 9 } : CacheEntry))
+        (Snapshot.cacheEntry? snapB metaPath)
+    ]
+  { name := "DYN10", cases := cases }
+
+-- DYN2–DYN11 Mem/session helpers -----------------------------------------------------------------
+
+def checkBytesEq (label : String) (expected observed : ByteArray) : CheckCase :=
+  if expected == observed then
+    { label, passed := true, detail := "" }
+  else
+    { label, passed := false
+      detail := s!"expected {repr expected.toList}, observed {repr observed.toList}" }
+
+def memHeader (unique nodeid : UInt64) (uid gid : UInt32) : InHeader :=
+  { len := 0, opcode := 0, unique := unique, nodeid := nodeid, uid := uid, gid := gid,
+    pid := 1234, totalExtlen := 0, padding := 0 }
+
+def initRequest (unique : UInt64) : Request :=
+  { header := memHeader unique 0 0 0,
+    body := .init { major := 7, minor := 50, maxReadahead := 0, flags := 0, flags2 := 0 } }
+
+def lookupRequest (unique nodeid : UInt64) (uid gid : UInt32) (name : String) : Request :=
+  { header := memHeader unique nodeid uid gid, body := .lookup name.toUTF8 }
+
+def getattrRequest (unique nodeid : UInt64) (uid gid : UInt32) : Request :=
+  { header := memHeader unique nodeid uid gid,
+    body := .getattr { getattrFlags := 0, dummy := 0, fh := 0 } }
+
+def openRequest (unique nodeid : UInt64) (uid gid : UInt32) : Request :=
+  { header := memHeader unique nodeid uid gid,
+    body := .open { flags := 0, openFlags := 0 } }
+
+def readRequest (unique fh offset : UInt64) (size : UInt32) (uid gid : UInt32) : Request :=
+  { header := memHeader unique 0 uid gid,
+    body := RequestBody.read
+      { fh := fh, offset := offset, size := size, readFlags := 0, lockOwner := 0,
+        flags := 0, padding := 0 } }
+
+def releaseRequest (unique fh : UInt64) (uid gid : UInt32) : Request :=
+  { header := memHeader unique 0 uid gid,
+    body := .release { fh := fh, flags := 0, releaseFlags := 0, lockOwner := 0 } }
+
+def opendirRequest (unique nodeid : UInt64) (uid gid : UInt32) : Request :=
+  { header := memHeader unique nodeid uid gid,
+    body := .opendir { flags := 0, openFlags := 0 } }
+
+def readdirRequest (unique fh offset : UInt64) (size : UInt32) (uid gid : UInt32) : Request :=
+  { header := memHeader unique 0 uid gid,
+    body := RequestBody.readdir
+      { fh := fh, offset := offset, size := size, readFlags := 0, lockOwner := 0,
+        flags := 0, padding := 0 } }
+
+def accessRequest (unique nodeid : UInt64) (uid gid mask : UInt32) : Request :=
+  { header := memHeader unique nodeid uid gid,
+    body := .access { mask := mask, padding := 0 } }
+
+def outHeaderChecks (label : String) (unique : UInt64) (expectedLen : Nat)
+    (result : Except Errno Reply) : List CheckCase :=
+  let bytes := Fuse.encodeReply unique result
+  match Fuse.decodeOutHeader bytes with
+  | .ok header =>
+    let expectedError : Int32 :=
+      match result with
+      | .ok _ => 0
+      | .error errno => errno.toInt32
+    [ checkEq s!"{label} out header unique" unique header.unique
+    , checkEq s!"{label} out header error" expectedError header.error
+    , checkEq s!"{label} out header len" (UInt32.ofNat expectedLen) header.len
+    , checkEq s!"{label} encoded reply size binds header len" expectedLen bytes.size
+    ]
+  | .error err =>
+    [ failCase s!"{label} out header"
+        s!"expected decodable out header, observed {repr err}" ]
+
+structure InitRun where
+  session : Fuse.Session.State
+  result : Except Errno Reply
+  checks : List CheckCase
+
+def driveInit (request : Request) : InitRun :=
+  let step := Fuse.Session.onMessage (Fuse.Session.init {})
+    (Fuse.encodeRequest request)
+  match step.actions with
+  | [Fuse.Session.Action.reply unique result] =>
+    let actionChecks : List CheckCase :=
+      [ checkEq "INIT reply action binds unique and result"
+          [Fuse.Session.Action.reply request.header.unique result] step.actions
+      , checkEq "INIT phase initialized" Fuse.Session.Phase.initialized
+          (Fuse.Session.phase step.state)
+      , checkEq "INIT pending uniques empty" ([] : List UInt64)
+          (Fuse.Session.pendingUniques step.state)
+      , checkEq "INIT reply unique binds request unique" request.header.unique unique
+      ]
+    let payloadChecks : List CheckCase :=
+      match result with
+      | .ok (.init out) =>
+        [ checkEq "INIT negotiated major binds kernel version" Fuse.kernelVersion out.major
+        , checkEq "INIT negotiated minor binds requested minor"
+            (min (50 : UInt32) Fuse.kernelMinorVersion) out.minor
+        ]
+      | .ok other =>
+        [ failCase "INIT reply payload" s!"expected init reply, observed {repr other}" ]
+      | .error errno =>
+        [ failCase "INIT reply payload" s!"expected init reply, observed error {repr errno}" ]
+    { session := step.state
+      result := result
+      checks := actionChecks ++ payloadChecks
+        ++ outHeaderChecks "INIT" unique (Fuse.outHeaderSize + Fuse.initOutSize) result }
+  | other =>
+    { session := step.state
+      result := .error .inval
+      checks := [ failCase "INIT reply action"
+          s!"expected one reply action, observed {repr other}" ] }
+
+structure KernelRun where
+  session : Fuse.Session.State
+  mem : Fuse.Mem.State
+  result : Except Errno Reply
+  checks : List CheckCase
+
+def decodedRequestOf (request : Request) : Request :=
+  match Fuse.decodeRequest (Fuse.encodeRequest request) with
+  | .ok parsed => parsed
+  | .error _ => request
+
+def driveRequest (sess : Fuse.Session.State) (mem : Fuse.Mem.State)
+    (request : Request) : KernelRun :=
+  let expectedRequest := decodedRequestOf request
+  let dispatchStep := Fuse.Session.onMessage sess (Fuse.encodeRequest request)
+  let (mem', result) := Fuse.Mem.handleRequest mem expectedRequest
+  let replyStep := Fuse.Session.onReply dispatchStep.state
+    expectedRequest.header.unique result
+  let dispatchChecks : List CheckCase :=
+    [ checkEq s!"request {request.header.unique} dispatches decoded request"
+        [Fuse.Session.Action.dispatch expectedRequest] dispatchStep.actions
+    ]
+  let replyChecks : List CheckCase :=
+    [ checkEq s!"reply {request.header.unique} binds unique and result"
+        [Fuse.Session.Action.reply expectedRequest.header.unique result] replyStep.actions
+    ]
+  { session := replyStep.state
+    mem := mem'
+    result := result
+    checks := dispatchChecks ++ replyChecks }
+
+def replyEntry? (result : Except Errno Reply) : Option EntryOut :=
+  match result with
+  | .ok (.entry entry) => some entry
+  | _ => none
+
+def replyAttr? (result : Except Errno Reply) : Option AttrOut :=
+  match result with
+  | .ok (.attr attr) => some attr
+  | _ => none
+
+def replyOpen? (result : Except Errno Reply) : Option OpenOut :=
+  match result with
+  | .ok (.open openOut) => some openOut
+  | _ => none
+
+def replyData? (result : Except Errno Reply) : Option ByteArray :=
+  match result with
+  | .ok (.data bytes) => some bytes
+  | _ => none
+
+def replyDirectory? (result : Except Errno Reply) : Option (List Dirent) :=
+  match result with
+  | .ok (.directory entries) => some entries
+  | _ => none
+
+def entryNodeIdOf (result : Except Errno Reply) : UInt64 :=
+  match replyEntry? result with
+  | some entry => entry.nodeid
+  | none => 0
+
+def openFhOf (result : Except Errno Reply) : UInt64 :=
+  match replyOpen? result with
+  | some openOut => openOut.fh
+  | none => 0
+
+def dataBytesOf (result : Except Errno Reply) : ByteArray :=
+  (replyData? result).getD (ByteArray.mk #[])
+
+def okEntryChecks (label : String) (result : Except Errno Reply)
+    (f : EntryOut → List CheckCase) : List CheckCase :=
+  match result with
+  | .ok (.entry entry) => f entry
+  | other =>
+    [ failCase s!"{label} entry reply"
+        s!"expected ok entry reply, observed {repr other}" ]
+
+def okAttrChecks (label : String) (result : Except Errno Reply)
+    (f : AttrOut → List CheckCase) : List CheckCase :=
+  match result with
+  | .ok (.attr attr) => f attr
+  | other =>
+    [ failCase s!"{label} attr reply"
+        s!"expected ok attr reply, observed {repr other}" ]
+
+def okOpenChecks (label : String) (result : Except Errno Reply)
+    (f : OpenOut → List CheckCase) : List CheckCase :=
+  match result with
+  | .ok (.open openOut) => f openOut
+  | other =>
+    [ failCase s!"{label} open reply"
+        s!"expected ok open reply, observed {repr other}" ]
+
+def okDataChecks (label : String) (result : Except Errno Reply)
+    (f : ByteArray → List CheckCase) : List CheckCase :=
+  match result with
+  | .ok (.data bytes) => f bytes
+  | other =>
+    [ failCase s!"{label} data reply"
+        s!"expected ok data reply, observed {repr other}" ]
+
+def okDirectoryChecks (label : String) (result : Except Errno Reply)
+    (f : List Dirent → List CheckCase) : List CheckCase :=
+  match result with
+  | .ok (.directory entries) => f entries
+  | other =>
+    [ failCase s!"{label} directory reply"
+        s!"expected ok directory reply, observed {repr other}" ]
+
+def okEmptyChecks (label : String) (result : Except Errno Reply) : List CheckCase :=
+  match result with
+  | .ok reply => [ checkEq s!"{label} reply binds empty" Reply.empty reply ]
+  | .error errno =>
+    [ failCase s!"{label} reply" s!"expected ok empty reply, observed error {repr errno}" ]
+
+def errorReplyChecks (label : String) (expected : Errno)
+    (result : Except Errno Reply) : List CheckCase :=
+  match result with
+  | .error errno => [ checkEq s!"{label} error binds errno" expected errno ]
+  | .ok reply =>
+    [ failCase s!"{label} error reply"
+        s!"expected error {repr expected}, observed ok {repr reply}" ]
+
+def direntNames (entries : List Dirent) : List String :=
+  entries.map (fun entry => (String.fromUTF8? entry.name).getD "")
+
+def isErrorResult (result : Except Errno Reply) (expected : Errno) : Bool :=
+  match result with
+  | .error errno => errno == expected
+  | _ => false
+
+def isOkEmpty (result : Except Errno Reply) : Bool :=
+  match result with
+  | .ok .empty => true
+  | _ => false
+
+def checkDataEq (label : String) (expected : ByteArray)
+    (result : Except Errno Reply) : CheckCase :=
+  match replyData? result with
+  | some bytes => checkBytesEq label expected bytes
+  | none => failCase label "expected data reply, observed non-data reply"
+
+def memFoundNode? : Fuse.Mem.ResolveResult → Option Node
+  | .found node _ => some node
+  | _ => none
+
+def memResultMiss? : Fuse.Mem.ResolveResult → Option CacheMissAction
+  | .found _ miss => some miss
+  | _ => none
+
+def memRootEntry : Entry :=
+  { path := [], kind := .directory, openPolicy := .mode,
+    attr := { ino := 1, size := 0, mode := 0x1ed, nlink := 2, uid := 0, gid := 0,
+              mtime := 0, mtimeNsec := 0 } }
+
+-- DYN2 ------------------------------------------------------------------------------------------
+
+def dyn2ScopeA : UserScope := { uid := 1000, gid := 2000 }
+def dyn2ScopeB : UserScope := { uid := 1001, gid := 2001 }
+
+def dyn2Group : CheckGroup :=
+  let scopeA := dyn2ScopeA
+  let scopeB := dyn2ScopeB
+  let storeEntry : Entry :=
+    { path := ["store"], kind := .directory, attr := dirAttr 10 2 }
+  let noteV1Content : VirtualContent := { version := 1, data := bytesOf [1, 2, 3] }
+  let noteV1Attr := backingAttr 11 3 13
+  let noteV1 : Entry :=
+    { path := ["store", "note"], kind := .virtual noteV1Content, attr := noteV1Attr }
+  let noteV2Content : VirtualContent := { version := 2, data := bytesOf [4, 5] }
+  let noteV2Attr := backingAttr 12 2 14
+  let noteV2 : Entry :=
+    { path := ["store", "note"], kind := .virtual noteV2Content, attr := noteV2Attr }
+  let newTxtEntry : Entry :=
+    { path := ["store", "new.txt"], kind := .backing 30, attr := backingAttr 30 0 15,
+      contentVersion := 1 }
+  let noteV3Content : VirtualContent := { version := 3, data := bytesOf [6] }
+  let noteV3Attr := backingAttr 13 1 15
+  let noteV3 : Entry :=
+    { path := ["store", "note"], kind := .virtual noteV3Content, attr := noteV3Attr }
+  let stateV1 := Fuse.Mem.putBaseEntry
+    (Fuse.Mem.putBaseEntry Fuse.Mem.empty storeEntry) noteV1
+  let providerV2 : Fuse.Provider.State :=
+    let s0 := putBaseEntry ({} : Fuse.Provider.State) memRootEntry
+    let s1 := putBaseEntry s0 storeEntry
+    let s2 := putBaseEntry s1 noteV2
+    putBaseEntry s2 newTxtEntry
+  let providerV3 : Fuse.Provider.State :=
+    let s0 := putBaseEntry ({} : Fuse.Provider.State) memRootEntry
+    let s1 := putBaseEntry s0 storeEntry
+    let s2 := putBaseEntry s1 noteV3
+    putBaseEntry s2 newTxtEntry
+  let snapV2 := Snapshot.ofState providerV2 scopeA 3
+  let stateInstalled := Fuse.Mem.installSnapshot stateV1 snapV2
+  let snapScopeA? := Fuse.Mem.snapshotFor? stateInstalled scopeA
+  let snapScopeB? := Fuse.Mem.snapshotFor? stateInstalled scopeB
+  let resolverA := Fuse.Mem.resolveNode stateInstalled scopeA ["store", "note"]
+  let resolvedNodeA? := memFoundNode? resolverA.2
+  let reqLookupStore := lookupRequest 1 1 1000 2000 "store"
+  let (state1, resLookupStore) := Fuse.Mem.handleRequest stateInstalled reqLookupStore
+  let storeNode := entryNodeIdOf resLookupStore
+  let (state2, resLookupNote) :=
+    Fuse.Mem.handleRequest state1 (lookupRequest 2 storeNode 1000 2000 "note")
+  let noteNode := entryNodeIdOf resLookupNote
+  let (state3, resLookupStoreB) :=
+    Fuse.Mem.handleRequest state2 (lookupRequest 3 1 1001 2001 "store")
+  let storeNodeB := entryNodeIdOf resLookupStoreB
+  let (state4, resLookupNoteB) :=
+    Fuse.Mem.handleRequest state3 (lookupRequest 4 storeNodeB 1001 2001 "note")
+  let noteNodeB := entryNodeIdOf resLookupNoteB
+  let (state5, resOpenA) :=
+    Fuse.Mem.handleRequest state4 (openRequest 5 noteNode 1000 2000)
+  let fhNoteA := openFhOf resOpenA
+  let (state6, resReadA) :=
+    Fuse.Mem.handleRequest state5 (readRequest 6 fhNoteA 0 16 1000 2000)
+  let (state7, resOpendirA) :=
+    Fuse.Mem.handleRequest state6 (opendirRequest 7 storeNode 1000 2000)
+  let dirFhA := openFhOf resOpendirA
+  let (state8, resReaddirA) :=
+    Fuse.Mem.handleRequest state7 (readdirRequest 8 dirFhA 0 4096 1000 2000)
+  let (state9, resGetattrNoteA) :=
+    Fuse.Mem.handleRequest state8 (getattrRequest 9 noteNode 1000 2000)
+  let (state10, resGetattrStoreA) :=
+    Fuse.Mem.handleRequest state9 (getattrRequest 10 storeNode 1000 2000)
+  let (state11, resAccessA) :=
+    Fuse.Mem.handleRequest state10 (accessRequest 11 noteNode 1000 2000 4)
+  let (state12, resOpenB) :=
+    Fuse.Mem.handleRequest state11 (openRequest 12 noteNodeB 1001 2001)
+  let fhNoteB := openFhOf resOpenB
+  let (state13, resReadB) :=
+    Fuse.Mem.handleRequest state12 (readRequest 13 fhNoteB 0 16 1001 2001)
+  let (state14, resOpendirB) :=
+    Fuse.Mem.handleRequest state13 (opendirRequest 14 storeNodeB 1001 2001)
+  let dirFhB := openFhOf resOpendirB
+  let (state15, resReaddirB) :=
+    Fuse.Mem.handleRequest state14 (readdirRequest 15 dirFhB 0 4096 1001 2001)
+  let snapA1List := (Snapshot.list snapV2 ["store"]).1
+  let snapA1Names : List String :=
+    match snapA1List with
+    | .ok entries => entries.map (fun entry => entry.name)
+    | .error _ => []
+  let expectedV1Names : List String := [metadataFileName, "note"]
+  let (stateRefreshed, report) :=
+    Fuse.Mem.refreshSnapshot state15 scopeA providerV3
+  let snapInstalledA? := Fuse.Mem.snapshotFor? stateInstalled scopeA
+  let snapRefreshedA? := Fuse.Mem.snapshotFor? stateRefreshed scopeA
+  let snapshotGen3 :=
+    match snapRefreshedA? with
+    | some _ => match snapInstalledA? with
+      | some s => s.generation
+      | none => 0
+    | none => 0
+  let (stateReadOld, resReadOld) :=
+    Fuse.Mem.handleRequest stateRefreshed (readRequest 20 fhNoteA 0 8 1000 2000)
+  let (stateNewLookup, resNewLookup) :=
+    Fuse.Mem.handleRequest stateReadOld (lookupRequest 21 storeNode 1000 2000 "note")
+  let newNoteNode := entryNodeIdOf resNewLookup
+  let (stateNewOpen, resNewOpen) :=
+    Fuse.Mem.handleRequest stateNewLookup (openRequest 22 newNoteNode 1000 2000)
+  let fhNewNote := openFhOf resNewOpen
+  let (_, resNewRead) :=
+    Fuse.Mem.handleRequest stateNewOpen (readRequest 23 fhNewNote 0 8 1000 2000)
+  let refreshedResolve := Fuse.Mem.resolveNode stateRefreshed scopeA ["store", "note"]
+  let refreshedResolvedNode? := memFoundNode? refreshedResolve.2
+  let cases : List CheckCase :=
+    [ checkEq "scope A installed snapshot equals v2 snapshot at generation 3"
+        (some snapV2) snapScopeA?
+    , checkEq "installed scope A snapshot binds scope A" scopeA
+        (match snapScopeA? with | some s => s.scope | none => scopeB)
+    , checkEq "installed scope A snapshot generation binds 3" (3 : UInt64)
+        (match snapScopeA? with | some s => s.generation | none => 0)
+    , checkEq "scope B has no installed snapshot" (none : Option Snapshot) snapScopeB?
+    , checkBool "single request leaves snapshots unchanged"
+        (state1.snapshots == stateInstalled.snapshots)
+    , checkEq "scope A lookup store returns directory node id" true
+        (storeNode != 0 &&
+          match replyEntry? resLookupStore with
+          | some entry =>
+            entry.nodeid == storeNode && entry.attr.ino == storeNode &&
+              entry.attr.mode == 0x41ed && entry.attr.nlink == 2 &&
+              entry.attr.mtime == 2
+          | none => false)
+    , checkEq "scope A lookup note wire attr size binds v2 size 2"
+        (some (2 : UInt64)) ((replyEntry? resLookupNote).map (fun entry => entry.attr.size))
+    , checkEq "scope A lookup note wire attr ino binds node id"
+        (some noteNode) ((replyEntry? resLookupNote).map (fun entry => entry.attr.ino))
+    , checkEq "resolveNode of v2 note binds provider attr ino 12 size 2"
+        (some (12, 2)) (resolvedNodeA?.map (fun node => (node.attr.ino, node.attr.size)))
+    , checkEq "scope A open note grants handle" true (fhNoteA != 0)
+    , checkEq "scope A open note pins v2 virtual content"
+        (some { fh := fhNoteA, nodeId := noteNode, payload := .virtual noteV2Content })
+        (state5.handles.findHandle? fhNoteA)
+    , checkDataEq "scope A read note returns v2 bytes"
+        (bytesOf [4, 5]) resReadA
+    , checkBool "scope A open note reply binds virtual backing zero"
+        (match replyOpen? resOpenA with
+         | some out => out.fh == fhNoteA && out.backingId == 0
+         | none => false)
+    , checkEq "scope A getattr note binds v2 size 2"
+        (some (2 : UInt64)) ((replyAttr? resGetattrNoteA).map (fun out => out.attr.size))
+    , checkEq "scope A getattr store binds directory mode bits"
+        (some (0x41ed : UInt32)) ((replyAttr? resGetattrStoreA).map (fun out => out.attr.mode))
+    , checkEq "scope A access R_OK succeeds" true (isOkEmpty resAccessA)
+    , checkEq "scope A readdir listing matches v2 snapshot list including new.txt"
+        (snapA1Names)
+        (direntNames ((replyDirectory? resReaddirA).getD ([] : List Dirent)))
+    , checkBool "scope A readdir contains new.txt"
+        ((direntNames
+          ((replyDirectory? resReaddirA).getD ([] : List Dirent))).contains "new.txt")
+    , checkEq "scope B lookup note wire attr size binds v1 size 3"
+        (some (3 : UInt64)) ((replyEntry? resLookupNoteB).map (fun entry => entry.attr.size))
+    , checkEq "scope B open note pins v1 virtual content"
+        (some { fh := fhNoteB, nodeId := noteNodeB, payload := .virtual noteV1Content })
+        (state12.handles.findHandle? fhNoteB)
+    , checkDataEq "scope B read note returns v1 bytes"
+        (bytesOf [1, 2, 3]) resReadB
+    , checkEq "scope B readdir listing binds v1 entries without new.txt"
+        (expectedV1Names)
+        (direntNames ((replyDirectory? resReaddirB).getD ([] : List Dirent)))
+    , checkEq "scope A refresh advances generation to 4" (4 : UInt64) report.generation
+    , checkEq "scope A refresh changed path binds note"
+        ([["store", "note"]] : List Path) report.changed
+    , checkEq "scope A refresh removes nothing" ([] : List Path) report.removed
+    , checkEq "prior state retains generation 3 snapshot" (3 : UInt64) snapshotGen3
+    , checkEq "refreshed state snapshot generation binds 4" (some (4 : UInt64))
+        (snapRefreshedA?.map (fun s => s.generation))
+    , checkDataEq "old open handle still reads pinned v2 bytes on refreshed state"
+        (bytesOf [4, 5]) resReadOld
+    , checkEq "new lookup on refreshed state binds v3 size 1"
+        (some (1 : UInt64)) ((replyEntry? resNewLookup).map (fun entry => entry.attr.size))
+    , checkBool "new lookup allocates fresh id distinct from retired note id"
+        (newNoteNode != noteNode && newNoteNode != 0 &&
+          !Fuse.Mem.isRetiredNodeId stateNewLookup newNoteNode)
+    , checkDataEq "new read on refreshed state returns v3 bytes"
+        (bytesOf [6]) resNewRead
+    , checkEq "refresh state resolveNode note binds provider attr ino 13 size 1"
+        (some (13, 1)) (refreshedResolvedNode?.map (fun node => (node.attr.ino, node.attr.size)))
+    ]
+  { name := "DYN2", cases := cases }
+
+-- DYN6 ------------------------------------------------------------------------------------------
+
+def dyn6ScopeA : UserScope := { uid := 1000, gid := 2000 }
+
+def dyn6Group : CheckGroup :=
+  let scopeA := dyn6ScopeA
+  let storeEntry : Entry :=
+    { path := ["store"], kind := .directory, attr := dirAttr 10 2 }
+  let keepPath : Path := ["store", "keep"]
+  let changePath : Path := ["store", "change"]
+  let removePath : Path := ["store", "remove"]
+  let newPath : Path := ["store", "new"]
+  let added2Path : Path := ["store", "added2"]
+  let keepEntry : Entry :=
+    { path := keepPath, kind := .backing 31, attr := backingAttr 31 100 10,
+      contentVersion := 1 }
+  let changeEntry : Entry :=
+    { path := changePath, kind := .backing 32, attr := backingAttr 32 200 11,
+      contentVersion := 1 }
+  let removeEntry : Entry :=
+    { path := removePath, kind := .backing 33, attr := backingAttr 33 300 12,
+      contentVersion := 1 }
+  let newEntry : Entry :=
+    { path := newPath, kind := .backing 34, attr := backingAttr 34 400 13,
+      contentVersion := 1 }
+  let changeV2 : Entry :=
+    { changeEntry with contentVersion := 2, attr := backingAttr 32 222 21 }
+  let keepV2 : Entry :=
+    { keepEntry with contentVersion := 2, attr := backingAttr 31 111 22 }
+  let added2Entry : Entry :=
+    { path := added2Path, kind := .backing 35, attr := backingAttr 35 500 23,
+      contentVersion := 1 }
+  let providerV1 : Fuse.Provider.State :=
+    let s0 := putBaseEntry ({} : Fuse.Provider.State) memRootEntry
+    let s1 := putBaseEntry s0 storeEntry
+    let s2 := putBaseEntry s1 keepEntry
+    let s3 := putBaseEntry s2 changeEntry
+    putBaseEntry s3 removeEntry
+  let state0 :=
+    let s0 := Fuse.Mem.putBaseEntry Fuse.Mem.empty storeEntry
+    let s1 := Fuse.Mem.putBaseEntry s0 keepEntry
+    let s2 := Fuse.Mem.putBaseEntry s1 changeEntry
+    Fuse.Mem.putBaseEntry s2 removeEntry
+  let snap1 := Snapshot.ofState providerV1 scopeA 1
+  let stateInstalled := Fuse.Mem.installSnapshot state0 snap1
+  let (sStore, rStore) := Fuse.Mem.resolveNode stateInstalled scopeA ["store"]
+  let storeId := (Fuse.Mem.nodeId? sStore ["store"]).getD 0
+  let (sKeep, rKeep) := Fuse.Mem.resolveNode sStore scopeA keepPath
+  let keepId := (Fuse.Mem.nodeId? sKeep keepPath).getD 0
+  let (sChange, rChange) := Fuse.Mem.resolveNode sKeep scopeA changePath
+  let changeId := (Fuse.Mem.nodeId? sChange changePath).getD 0
+  let (sRemove, rRemove) := Fuse.Mem.resolveNode sChange scopeA removePath
+  let removeId := (Fuse.Mem.nodeId? sRemove removePath).getD 0
+  let nextBefore := sRemove.nextNodeId
+  let providerV2 : Fuse.Provider.State :=
+    { baseEntries := [memRootEntry, storeEntry, keepEntry, changeV2, newEntry] }
+  let (stateRefreshed, report) :=
+    Fuse.Mem.refreshSnapshot sRemove scopeA providerV2
+  let keepResolve := Fuse.Mem.resolveNode stateRefreshed scopeA keepPath
+  let keepResolvedId? := Fuse.Mem.nodeId? keepResolve.1 keepPath
+  let changeResolve := Fuse.Mem.resolveNode keepResolve.1 scopeA changePath
+  let newChangeId := (Fuse.Mem.nodeId? changeResolve.1 changePath).getD 0
+  let newResolve := Fuse.Mem.resolveNode changeResolve.1 scopeA newPath
+  let newNewId := (Fuse.Mem.nodeId? newResolve.1 newPath).getD 0
+  let providerV3 : Fuse.Provider.State :=
+    { baseEntries :=
+        [memRootEntry, storeEntry, keepV2, changeV2, newEntry, added2Entry] }
+  let (stateRef2, report2) :=
+    Fuse.Mem.refreshSnapshot newResolve.1 scopeA providerV3
+  let keepResolve2 := Fuse.Mem.resolveNode stateRef2 scopeA keepPath
+  let keep2Id := (Fuse.Mem.nodeId? keepResolve2.1 keepPath).getD 0
+  let addedResolve2 := Fuse.Mem.resolveNode keepResolve2.1 scopeA added2Path
+  let added2Id := (Fuse.Mem.nodeId? addedResolve2.1 added2Path).getD 0
+  let allPreviousIds : List NodeId := [storeId, keepId, changeId, removeId,
+    newChangeId, newNewId, keep2Id]
+  let cases : List CheckCase :=
+    [ checkEq "initial resolves are found" true
+        ((memFoundNode? rStore).isSome && (memFoundNode? rKeep).isSome &&
+          (memFoundNode? rChange).isSome && (memFoundNode? rRemove).isSome)
+    , checkEq "first refresh generation advances to 2" (2 : UInt64) report.generation
+    , checkEq "first refresh changed paths bind change and new"
+        ([changePath, newPath] : List Path) report.changed
+    , checkEq "first refresh removed path binds remove" ([removePath] : List Path)
+        report.removed
+    , checkEq "root id remains 1" (some (1 : NodeId)) (Fuse.Mem.nodeId? stateRefreshed [])
+    , checkEq "store directory id unchanged" (some storeId)
+        (Fuse.Mem.nodeId? stateRefreshed ["store"])
+    , checkEq "keep survivor id unchanged" (some keepId)
+        (Fuse.Mem.nodeId? stateRefreshed keepPath)
+    , checkEq "nodePath maps keep id to keep path" (some keepPath)
+        (Fuse.Mem.nodePath? stateRefreshed keepId)
+    , checkEq "changed path binding dropped" (none : Option NodeId)
+        (Fuse.Mem.nodeId? stateRefreshed changePath)
+    , checkEq "removed path binding dropped" (none : Option NodeId)
+        (Fuse.Mem.nodeId? stateRefreshed removePath)
+    , checkEq "old change id retired" true
+        (Fuse.Mem.isRetiredNodeId stateRefreshed changeId)
+    , checkEq "old remove id retired" true
+        (Fuse.Mem.isRetiredNodeId stateRefreshed removeId)
+    , checkEq "keep id not retired" false
+        (Fuse.Mem.isRetiredNodeId stateRefreshed keepId)
+    , checkEq "resolving keep returns same node id" (some keepId) keepResolvedId?
+    , checkBool "resolving changed path is found" (memFoundNode? changeResolve.2).isSome
+    , checkEq "resolving changed path binds new node id" (some newChangeId)
+        (Fuse.Mem.nodeId? changeResolve.1 changePath)
+    , checkEq "fresh changed id is not the old change id" true
+        (newChangeId != changeId && newChangeId != 0)
+    , checkEq "fresh changed id distinct from old ids" true
+        (newChangeId != keepId && newChangeId != removeId && newChangeId != storeId)
+    , checkEq "fresh changed id not retired" false
+        (Fuse.Mem.isRetiredNodeId changeResolve.1 newChangeId)
+    , checkEq "nodePath maps fresh changed id to path" (some changePath)
+        (Fuse.Mem.nodePath? changeResolve.1 newChangeId)
+    , checkBool "nextNodeId after changed allocation exceeds allocated id"
+        (changeResolve.1.nextNodeId > newChangeId &&
+          changeResolve.1.nextNodeId >= nextBefore)
+    , checkBool "resolving added path allocates fresh id" (memFoundNode? newResolve.2).isSome
+    , checkEq "added path binds new node id" (some newNewId)
+        (Fuse.Mem.nodeId? newResolve.1 newPath)
+    , checkEq "nodePath maps added id to added path" (some newPath)
+        (Fuse.Mem.nodePath? newResolve.1 newNewId)
+    , checkEq "added id distinct from all earlier ids" true
+        (newNewId != 0 && newNewId != newChangeId && newNewId != changeId &&
+          newNewId != keepId && newNewId != removeId && newNewId != storeId)
+    , checkEq "added id not retired" false
+        (Fuse.Mem.isRetiredNodeId newResolve.1 newNewId)
+    , checkBool "nextNodeId after added allocation exceeds allocated id"
+        (newResolve.1.nextNodeId > newNewId &&
+          newResolve.1.nextNodeId >= changeResolve.1.nextNodeId)
+    , checkEq "second refresh generation advances to 3" (3 : UInt64) report2.generation
+    , checkEq "second refresh retires old keep id" true
+        (Fuse.Mem.isRetiredNodeId stateRef2 keepId)
+    , checkEq "second refresh drops keep path binding" (none : Option NodeId)
+        (Fuse.Mem.nodeId? stateRef2 keepPath)
+    , checkEq "second refresh preserves change id" (some newChangeId)
+        (Fuse.Mem.nodeId? stateRef2 changePath)
+    , checkEq "second refresh preserves new id" (some newNewId)
+        (Fuse.Mem.nodeId? stateRef2 newPath)
+    , checkEq "old change id still retired after second refresh" true
+        (Fuse.Mem.isRetiredNodeId stateRef2 changeId)
+    , checkEq "old remove id still retired after second refresh" true
+        (Fuse.Mem.isRetiredNodeId stateRef2 removeId)
+    , checkBool "resolving keep after second refresh allocates fresh non-retired id"
+        ((memFoundNode? keepResolve2.2).isSome && keep2Id != 0 &&
+          keep2Id != keepId && keep2Id != changeId && keep2Id != removeId &&
+          keep2Id != newChangeId && keep2Id != newNewId &&
+          !Fuse.Mem.isRetiredNodeId keepResolve2.1 keep2Id)
+    , checkBool "resolving added2 allocates fresh non-retired distinct id"
+        ((memFoundNode? addedResolve2.2).isSome && added2Id != 0 &&
+          allPreviousIds.all (fun id => id != added2Id) &&
+          !Fuse.Mem.isRetiredNodeId addedResolve2.1 added2Id)
+    , checkBool "nextNodeId monotone after second refresh"
+        (addedResolve2.1.nextNodeId > added2Id &&
+          addedResolve2.1.nextNodeId >= keepResolve2.1.nextNodeId &&
+          keepResolve2.1.nextNodeId >= newResolve.1.nextNodeId)
+    , checkEq "no retired id is bound to a path on final state" true
+        (stateRef2.nodes.all (fun binding =>
+          !Fuse.Mem.isRetiredNodeId stateRef2 binding.2))
+    ]
+  { name := "DYN6", cases := cases }
+
+-- DYN7 ------------------------------------------------------------------------------------------
+
+def dyn7ScopeA : UserScope := { uid := 1000, gid := 2000 }
+
+def dyn7Group : CheckGroup :=
+  let scopeA := dyn7ScopeA
+  let credA : Credential := { uid := 1000, gid := 2000, pid := 1234 }
+  let storeEntry : Entry :=
+    { path := ["store"], kind := .directory, attr := dirAttr 10 2 }
+  let noteContent : VirtualContent := { version := 1, data := bytesOf [10, 20, 30, 40] }
+  let noteEntry : Entry :=
+    { path := ["store", "note"], kind := .virtual noteContent,
+      attr := backingAttr 11 4 10 }
+  let state0 :=
+    Fuse.Mem.putBaseEntry (Fuse.Mem.putBaseEntry Fuse.Mem.empty storeEntry) noteEntry
+  let snap1 := Snapshot.ofState state0.provider scopeA 1
+  let stateInstalled := Fuse.Mem.installSnapshot state0 snap1
+  let (state1, resLookupStore) :=
+    Fuse.Mem.handleRequest stateInstalled (lookupRequest 1 1 1000 2000 "store")
+  let storeNode := entryNodeIdOf resLookupStore
+  let (state2, resLookupNote) :=
+    Fuse.Mem.handleRequest state1 (lookupRequest 2 storeNode 1000 2000 "note")
+  let noteNode := entryNodeIdOf resLookupNote
+  let (state3, resOpen) :=
+    Fuse.Mem.handleRequest state2 (openRequest 3 noteNode 1000 2000)
+  let fh1 := openFhOf resOpen
+  let (state4, resRead0) :=
+    Fuse.Mem.handleRequest state3 (readRequest 4 fh1 0 16 1000 2000)
+  let desiredProvider : Fuse.Provider.State :=
+    { stateInstalled.provider with
+      baseEntries :=
+        stateInstalled.provider.baseEntries.filter
+          (fun entry => entry.path != ["store", "note"]) }
+  let (stateRefreshed, report) :=
+    Fuse.Mem.refreshSnapshot state4 scopeA desiredProvider
+  let nextAfterRefresh := stateRefreshed.nextNodeId
+  let (stateAfterLookup, resLookupRemoved) :=
+    Fuse.Mem.handleRequest stateRefreshed (lookupRequest 5 storeNode 1000 2000 "note")
+  let nextFhBeforeOldOpen := stateAfterLookup.handles.nextFh
+  let handlesBeforeOldOpen := stateAfterLookup.handles.handles
+  let (stateAfterOldOpen, resOldOpen) :=
+    Fuse.Mem.handleRequest stateAfterLookup (openRequest 6 noteNode 1000 2000)
+  let openPathResult := Fuse.Mem.openPath stateRefreshed scopeA credA ["store", "note"]
+  let payloadAfterRefresh := stateRefreshed.handles.findHandle? fh1
+  let (_, resReadFull) :=
+    Fuse.Mem.handleRequest stateRefreshed (readRequest 7 fh1 0 16 1000 2000)
+  let (_, resReadWindow) :=
+    Fuse.Mem.handleRequest stateRefreshed (readRequest 8 fh1 1 2 1000 2000)
+  let (stateReleased, resRelease) :=
+    Fuse.Mem.handleRequest stateRefreshed (releaseRequest 9 fh1 1000 2000)
+  let (stateAfterBad, resReadBad) :=
+    Fuse.Mem.handleRequest stateReleased (readRequest 10 fh1 0 16 1000 2000)
+  let (stateAfterRelookup, resRelookup) :=
+    Fuse.Mem.handleRequest stateAfterBad (lookupRequest 11 storeNode 1000 2000 "note")
+  let (stateAfterReopen, resReopen) :=
+    Fuse.Mem.handleRequest stateAfterRelookup (openRequest 12 noteNode 1000 2000)
+  let cases : List CheckCase :=
+    [ checkEq "initial lookup note binds size 4"
+        (some (4 : UInt64)) ((replyEntry? resLookupNote).map (fun entry => entry.attr.size))
+    , checkEq "initial open note grants fh1" true (fh1 != 0)
+    , checkDataEq "initial read returns v1 bytes"
+        (bytesOf [10, 20, 30, 40]) resRead0
+    , checkEq "refresh advances generation to 2" (2 : UInt64) report.generation
+    , checkEq "refresh reports removed note" ([["store", "note"]] : List Path)
+        report.removed
+    , checkEq "refresh changes nothing else" ([] : List Path) report.changed
+    , checkEq "old note id retired" true (Fuse.Mem.isRetiredNodeId stateRefreshed noteNode)
+    , checkEq "removed path stays unbound" (none : Option NodeId)
+        (Fuse.Mem.nodeId? stateRefreshed ["store", "note"])
+    , checkEq "old note id has no path binding" (none : Option Path)
+        (Fuse.Mem.nodePath? stateRefreshed noteNode)
+    , checkEq "new lookup of removed note returns noent" true
+        (isErrorResult resLookupRemoved .noent)
+    , checkEq "failed lookup leaves path unbound" (none : Option NodeId)
+        (Fuse.Mem.nodeId? stateAfterLookup ["store", "note"])
+    , checkEq "failed lookup leaves nextNodeId unchanged"
+        nextAfterRefresh stateAfterLookup.nextNodeId
+    , checkEq "open of old retired id returns noent" true
+        (isErrorResult resOldOpen .noent)
+    , checkEq "failed open leaves nextFh unchanged" nextFhBeforeOldOpen
+        stateAfterOldOpen.handles.nextFh
+    , checkEq "failed open leaves handles unchanged" handlesBeforeOldOpen
+        stateAfterOldOpen.handles.handles
+    , checkEq "openPath of removed path denies noent" (OpenOutcome.denied .noent)
+        openPathResult.outcome
+    , checkEq "openPath of removed path grants no handle" (none : Option UInt64)
+        openPathResult.fh
+    , checkEq "openPath of removed path leaves nextFh unchanged"
+        stateRefreshed.handles.nextFh openPathResult.state.handles.nextFh
+    , checkEq "existing handle remains after refresh"
+        (some { fh := fh1, nodeId := noteNode, payload := .virtual noteContent })
+        payloadAfterRefresh
+    , checkDataEq "existing handle reads pinned v1 full bytes"
+        (bytesOf [10, 20, 30, 40]) resReadFull
+    , checkDataEq "existing handle reads pinned v1 offset window"
+        (bytesOf [20, 30]) resReadWindow
+    , checkEq "release returns ok empty" true (isOkEmpty resRelease)
+    , checkEq "release removes handle" (none : Option Handle)
+        (stateReleased.handles.findHandle? fh1)
+    , checkEq "read after release returns badf" true
+        (isErrorResult resReadBad .badf)
+    , checkEq "relookup after release returns noent" true
+        (isErrorResult resRelookup .noent)
+    , checkEq "reopen after release returns noent" true
+        (isErrorResult resReopen .noent)
+    , checkEq "path still unbound after failed reopen" (none : Option NodeId)
+        (Fuse.Mem.nodeId? stateAfterReopen ["store", "note"])
+    , checkEq "old note id still retired after release" true
+        (Fuse.Mem.isRetiredNodeId stateAfterReopen noteNode)
+    , checkEq "nextNodeId never reused note id" true
+        (stateAfterReopen.nextNodeId == nextAfterRefresh &&
+          stateAfterReopen.nextNodeId > noteNode)
+    , checkEq "note path never rebound in final state" (none : Option NodeId)
+        (Fuse.Mem.nodeId? stateAfterReopen ["store", "note"])
+    ]
+  { name := "DYN7", cases := cases }
+
+-- DYN11 -----------------------------------------------------------------------------------------
+
+def dyn11ScopeA : UserScope := { uid := 1000, gid := 2000 }
+def dyn11ScopeB : UserScope := { uid := 1001, gid := 2001 }
+
+def dyn11Group : CheckGroup :=
+  let scopeA := dyn11ScopeA
+  let scopeB := dyn11ScopeB
+  let credA : Credential := { uid := 1000, gid := 2000, pid := 1234 }
+  let dataPath : Path := ["data"]
+  let blobPath : Path := ["data", "blob.bin"]
+  let notePath : Path := ["data", "note.txt"]
+  let keepPath : Path := ["data", "keep.bin"]
+  let addedPath : Path := ["data", "added.bin"]
+  let metaPath : Path := ["data", metadataFileName]
+  let dataEntry : Entry :=
+    { path := dataPath, kind := .directory, attr := dirAttr 5 1 }
+  let blobV1Attr := backingAttr 11 100 10
+  let blobV1 : Entry :=
+    { path := blobPath, kind := .backing 7, attr := blobV1Attr, contentVersion := 1 }
+  let noteContent : VirtualContent := { version := 1, data := bytesOf [1, 2, 3] }
+  let noteEntry : Entry :=
+    { path := notePath, kind := .virtual noteContent, attr := backingAttr 12 3 11 }
+  let keepEntry : Entry :=
+    { path := keepPath, kind := .backing 8, attr := backingAttr 13 50 12,
+      contentVersion := 1 }
+  let blobV2Attr := backingAttr 11 120 20
+  let blobV2 : Entry :=
+    { path := blobPath, kind := .backing 7, attr := blobV2Attr, contentVersion := 2 }
+  let addedEntry : Entry :=
+    { path := addedPath, kind := .backing 9, attr := backingAttr 14 70 21,
+      contentVersion := 1 }
+  let metaA4 : Metadata := { version := 4, entries := [("k", "v1")] }
+  let metaB9 : Metadata := { version := 9, entries := [("b", "x")] }
+  let metaA5 : Metadata := { version := 5, entries := [("k", "v2")] }
+  let renderedA4 := Metadata.renderJson metaA4
+  let renderedB9 := Metadata.renderJson metaB9
+  let renderedA5 := Metadata.renderJson metaA5
+  let baseState :=
+    let s0 := Fuse.Mem.putBaseEntry Fuse.Mem.empty dataEntry
+    let s1 := Fuse.Mem.putBaseEntry s0 blobV1
+    let s2 := Fuse.Mem.putBaseEntry s1 noteEntry
+    Fuse.Mem.putBaseEntry s2 keepEntry
+  let stateWithMeta :=
+    let s1 := Fuse.Mem.putMetadata baseState scopeA dataPath metaA4
+    Fuse.Mem.putMetadata s1 scopeB dataPath metaB9
+  let stateCached :=
+    let s1 := Fuse.Mem.markCached stateWithMeta scopeA blobPath 1
+    let s2 := Fuse.Mem.markCached s1 scopeA notePath 1
+    let s3 := Fuse.Mem.markCached s2 scopeA keepPath 1
+    let s4 := Fuse.Mem.markCached s3 scopeA metaPath 4
+    let s5 := Fuse.Mem.markCached s4 scopeB blobPath 1
+    Fuse.Mem.markCached s5 scopeB metaPath 9
+  let snapA0 := Snapshot.ofState stateCached.provider scopeA 1
+  let snapB0 := Snapshot.ofState stateCached.provider scopeB 1
+  let stateAB :=
+    Fuse.Mem.installSnapshot (Fuse.Mem.installSnapshot stateCached snapA0) snapB0
+  let desiredProvider : Fuse.Provider.State :=
+    let s0 := putBaseEntry ({} : Fuse.Provider.State) memRootEntry
+    let s1 := putBaseEntry s0 dataEntry
+    let s2 := putBaseEntry s1 blobV2
+    let s3 := putBaseEntry s2 keepEntry
+    let s4 := putBaseEntry s3 addedEntry
+    let s5 := putMetadata s4 scopeA dataPath metaA5
+    putMetadata s5 scopeB dataPath metaB9
+  let initRun := driveInit (initRequest 1)
+  let r2 := driveRequest initRun.session stateAB
+    (lookupRequest 2 1 1000 2000 "data")
+  let dataNode := entryNodeIdOf r2.result
+  let r3 := driveRequest r2.session r2.mem
+    (lookupRequest 3 dataNode 1000 2000 "note.txt")
+  let noteNode := entryNodeIdOf r3.result
+  let r4 := driveRequest r3.session r3.mem
+    (lookupRequest 4 dataNode 1000 2000 "blob.bin")
+  let blobNode := entryNodeIdOf r4.result
+  let r5 := driveRequest r4.session r4.mem
+    (lookupRequest 5 dataNode 1000 2000 "keep.bin")
+  let keepNode := entryNodeIdOf r5.result
+  let r6 := driveRequest r5.session r5.mem
+    (getattrRequest 6 dataNode 1000 2000)
+  let r7 := driveRequest r6.session r6.mem
+    (openRequest 7 noteNode 1000 2000)
+  let fhNote := openFhOf r7.result
+  let r8 := driveRequest r7.session r7.mem
+    (readRequest 8 fhNote 0 16 1000 2000)
+  let r9 := driveRequest r8.session r8.mem
+    (lookupRequest 9 dataNode 1000 2000 metadataFileName)
+  let metaNode := entryNodeIdOf r9.result
+  let r10 := driveRequest r9.session r9.mem
+    (openRequest 10 metaNode 1000 2000)
+  let fhMetaA4 := openFhOf r10.result
+  let r11 := driveRequest r10.session r10.mem
+    (readRequest 11 fhMetaA4 0 1000 1000 2000)
+  let r12 := driveRequest r11.session r11.mem
+    (lookupRequest 12 1 1001 2001 "data")
+  let dataNodeB := entryNodeIdOf r12.result
+  let r13 := driveRequest r12.session r12.mem
+    (lookupRequest 13 dataNodeB 1001 2001 metadataFileName)
+  let metaNodeB := entryNodeIdOf r13.result
+  let r14 := driveRequest r13.session r13.mem
+    (openRequest 14 metaNodeB 1001 2001)
+  let fhMetaB := openFhOf r14.result
+  let r15 := driveRequest r14.session r14.mem
+    (readRequest 15 fhMetaB 0 1000 1001 2001)
+  let snapBeforeA? := Fuse.Mem.snapshotFor? r15.mem scopeA
+  let snapBeforeB? := Fuse.Mem.snapshotFor? r15.mem scopeB
+  let (stateA1, report) :=
+    Fuse.Mem.refreshSnapshot r15.mem scopeA desiredProvider
+  let snapA1? := Fuse.Mem.snapshotFor? stateA1 scopeA
+  let snapA1 :=
+    match snapA1? with
+    | some snapshot => snapshot
+    | none => snapA0
+  let snapB1? := Fuse.Mem.snapshotFor? stateA1 scopeB
+  let blobFetchExpected : Resolution :=
+    .found
+      { kind := .backing 7, attr := blobV2Attr, openPolicy := .mode }
+      (.fetchBacking blobPath 7 blobV2Attr.size)
+  let metaContent5 : VirtualContent := { version := 5, data := renderedA5 }
+  let metaAttr5 : NodeAttr :=
+    { ino := 0, size := metaContent5.size, mode := 0x124, nlink := 1,
+      uid := scopeA.uid, gid := scopeA.gid, mtime := 5, mtimeNsec := 0 }
+  let metaResolveExpected : Resolution :=
+    .found
+      { kind := .virtual metaContent5, attr := metaAttr5, openPolicy := .mode }
+      (.generateMetadata scopeA dataPath)
+  let blobResolveMem := Fuse.Mem.resolveNode stateA1 scopeA blobPath
+  let freshBlobId := (Fuse.Mem.nodeId? blobResolveMem.1 blobPath).getD 0
+  let r16 := driveRequest r15.session blobResolveMem.1
+    (lookupRequest 16 dataNode 1000 2000 "note.txt")
+  let r17 := driveRequest r16.session r16.mem
+    (lookupRequest 17 dataNode 1000 2000 "added.bin")
+  let addedNode := entryNodeIdOf r17.result
+  let r18 := driveRequest r17.session r17.mem
+    (openRequest 18 addedNode 1000 2000)
+  let fhAdded := openFhOf r18.result
+  let r19 := driveRequest r18.session r18.mem
+    (lookupRequest 19 dataNode 1000 2000 metadataFileName)
+  let metaNode5 := entryNodeIdOf r19.result
+  let r20 := driveRequest r19.session r19.mem
+    (openRequest 20 metaNode5 1000 2000)
+  let fhMetaA5 := openFhOf r20.result
+  let r21 := driveRequest r20.session r20.mem
+    (readRequest 21 fhMetaA5 0 1000 1000 2000)
+  let r22 := driveRequest r21.session r21.mem
+    (readRequest 22 fhMetaA4 0 1000 1000 2000)
+  let r23 := driveRequest r22.session r22.mem
+    (readRequest 23 fhNote 0 16 1000 2000)
+  let r24 := driveRequest r23.session r23.mem
+    (readRequest 24 fhMetaB 0 1000 1001 2001)
+  let nextFhBeforeRemovedOpen := r24.mem.handles.nextFh
+  let handlesBeforeRemovedOpen := r24.mem.handles.handles
+  let r25 := driveRequest r24.session r24.mem
+    (openRequest 25 noteNode 1000 2000)
+  let r26 := driveRequest r25.session r25.mem
+    (lookupRequest 26 dataNode 1001 2001 metadataFileName)
+  let r27 := driveRequest r26.session r26.mem
+    (lookupRequest 27 dataNode 1001 2001 "note.txt")
+  let noteNodeB := entryNodeIdOf r27.result
+  let r28 := driveRequest r27.session r27.mem
+    (openRequest 28 noteNodeB 1001 2001)
+  let fhNoteB := openFhOf r28.result
+  let r29 := driveRequest r28.session r28.mem
+    (readRequest 29 fhNoteB 0 16 1001 2001)
+  let (snapAStale, staleAccepted) := Snapshot.fillCache snapA1 1 blobPath 2
+  let (snapAFilled, filledAccepted) := Snapshot.fillCache snapA1 2 blobPath 2
+  let blobHitExpected : Resolution :=
+    .found
+      { kind := .backing 7, attr := blobV2Attr, openPolicy := .mode }
+      .none
+  let filledResolve := (Snapshot.resolve snapAFilled blobPath).1
+  let stateFilled := Fuse.Mem.installSnapshot r29.mem snapAFilled
+  let installedSnapA? := Fuse.Mem.snapshotFor? stateFilled scopeA
+  let openBlob := Fuse.Mem.openPath stateFilled scopeA credA blobPath
+  let filledBlobResolve := Fuse.Mem.resolveNode stateFilled scopeA blobPath
+  let r30 := driveRequest r29.session stateFilled
+    (releaseRequest 30 fhNote 1000 2000)
+  let r31 := driveRequest r30.session r30.mem
+    (readRequest 31 fhNote 0 16 1000 2000)
+  let replyChecks :=
+    initRun.checks
+      ++ r2.checks ++ outHeaderChecks "lookup data A" 2
+          (Fuse.outHeaderSize + Fuse.entryOutSize) r2.result
+      ++ r3.checks ++ outHeaderChecks "lookup note A" 3
+          (Fuse.outHeaderSize + Fuse.entryOutSize) r3.result
+      ++ r4.checks ++ outHeaderChecks "lookup blob A" 4
+          (Fuse.outHeaderSize + Fuse.entryOutSize) r4.result
+      ++ r5.checks ++ outHeaderChecks "lookup keep A" 5
+          (Fuse.outHeaderSize + Fuse.entryOutSize) r5.result
+      ++ r6.checks ++ outHeaderChecks "getattr data A" 6
+          (Fuse.outHeaderSize + Fuse.attrOutSize) r6.result
+      ++ r7.checks ++ outHeaderChecks "open note A" 7
+          (Fuse.outHeaderSize + Fuse.openOutSize) r7.result
+      ++ r8.checks ++ outHeaderChecks "read note A" 8
+          (Fuse.outHeaderSize + 3) r8.result
+      ++ r9.checks ++ outHeaderChecks "lookup metadata A" 9
+          (Fuse.outHeaderSize + Fuse.entryOutSize) r9.result
+      ++ r10.checks ++ outHeaderChecks "open metadata A" 10
+          (Fuse.outHeaderSize + Fuse.openOutSize) r10.result
+      ++ r11.checks ++ outHeaderChecks "read metadata A" 11
+          (Fuse.outHeaderSize + renderedA4.size) r11.result
+      ++ r12.checks ++ outHeaderChecks "lookup data B" 12
+          (Fuse.outHeaderSize + Fuse.entryOutSize) r12.result
+      ++ r13.checks ++ outHeaderChecks "lookup metadata B" 13
+          (Fuse.outHeaderSize + Fuse.entryOutSize) r13.result
+      ++ r14.checks ++ outHeaderChecks "open metadata B" 14
+          (Fuse.outHeaderSize + Fuse.openOutSize) r14.result
+      ++ r15.checks ++ outHeaderChecks "read metadata B" 15
+          (Fuse.outHeaderSize + renderedB9.size) r15.result
+      ++ r16.checks ++ outHeaderChecks "lookup removed note A" 16
+          Fuse.outHeaderSize r16.result
+      ++ r17.checks ++ outHeaderChecks "lookup added A" 17
+          (Fuse.outHeaderSize + Fuse.entryOutSize) r17.result
+      ++ r18.checks ++ outHeaderChecks "open added A" 18
+          (Fuse.outHeaderSize + Fuse.openOutSize) r18.result
+      ++ r19.checks ++ outHeaderChecks "lookup metadata A5" 19
+          (Fuse.outHeaderSize + Fuse.entryOutSize) r19.result
+      ++ r20.checks ++ outHeaderChecks "open metadata A5" 20
+          (Fuse.outHeaderSize + Fuse.openOutSize) r20.result
+      ++ r21.checks ++ outHeaderChecks "read metadata A5" 21
+          (Fuse.outHeaderSize + renderedA5.size) r21.result
+      ++ r22.checks ++ outHeaderChecks "read old metadata A4" 22
+          (Fuse.outHeaderSize + renderedA4.size) r22.result
+      ++ r23.checks ++ outHeaderChecks "read old note handle" 23
+          (Fuse.outHeaderSize + 3) r23.result
+      ++ r24.checks ++ outHeaderChecks "read old metadata B handle" 24
+          (Fuse.outHeaderSize + renderedB9.size) r24.result
+      ++ r25.checks ++ outHeaderChecks "open removed note A" 25
+          Fuse.outHeaderSize r25.result
+      ++ r26.checks ++ outHeaderChecks "lookup metadata B after refresh" 26
+          (Fuse.outHeaderSize + Fuse.entryOutSize) r26.result
+      ++ r27.checks ++ outHeaderChecks "lookup note B after refresh" 27
+          (Fuse.outHeaderSize + Fuse.entryOutSize) r27.result
+      ++ r28.checks ++ outHeaderChecks "open note B after refresh" 28
+          (Fuse.outHeaderSize + Fuse.openOutSize) r28.result
+      ++ r29.checks ++ outHeaderChecks "read note B after refresh" 29
+          (Fuse.outHeaderSize + 3) r29.result
+      ++ r30.checks ++ outHeaderChecks "release old note handle" 30
+          Fuse.outHeaderSize r30.result
+      ++ r31.checks ++ outHeaderChecks "read released note handle" 31
+          Fuse.outHeaderSize r31.result
+  let cases : List CheckCase := replyChecks ++
+    [ checkEq "initial scope A snapshot binds generation 1" (some snapA0) snapBeforeA?
+    , checkEq "initial scope B snapshot binds generation 1" (some snapB0) snapBeforeB?
+    , checkEq "refresh report generation advances to 2" (2 : UInt64) report.generation
+    , checkEq "refresh report changed paths bind metadata added blob"
+        ([metaPath, addedPath, blobPath] : List Path) report.changed
+    , checkEq "refresh report removed paths bind note" ([notePath] : List Path)
+        report.removed
+    , checkEq "refresh report invalidated cache binds cached changed and removed paths"
+        ([metaPath, blobPath, notePath] : List Path) report.invalidatedCache
+    , checkEq "refreshed scope A snapshot binds generation 2" (some (2 : UInt64))
+        (snapA1?.map (fun snapshot => snapshot.generation))
+    , checkEq "refreshed scope A snapshot binds scope A" (some scopeA)
+        (snapA1?.map (fun snapshot => snapshot.scope))
+    , checkBool "scope B snapshot remains unchanged at generation 1"
+        (snapB1? == some snapB0)
+    , checkEq "refreshed scope A retains keep cache"
+        (some ({ scope := scopeA, path := keepPath, version := 1 } : CacheEntry))
+        (Snapshot.cacheEntry? snapA1 keepPath)
+    , checkEq "refreshed scope A drops blob cache" (none : Option CacheEntry)
+        (Snapshot.cacheEntry? snapA1 blobPath)
+    , checkEq "refreshed scope A drops note cache" (none : Option CacheEntry)
+        (Snapshot.cacheEntry? snapA1 notePath)
+    , checkEq "refreshed scope A drops metadata cache" (none : Option CacheEntry)
+        (Snapshot.cacheEntry? snapA1 metaPath)
+    , checkEq "refreshed state keeps keep node id stable" (some keepNode)
+        (Fuse.Mem.nodeId? stateA1 keepPath)
+    , checkEq "refreshed state drops old blob node binding" (none : Option NodeId)
+        (Fuse.Mem.nodeId? stateA1 blobPath)
+    , checkEq "refreshed state drops old note node binding" (none : Option NodeId)
+        (Fuse.Mem.nodeId? stateA1 notePath)
+    , checkEq "refreshed state drops old metadata node binding" (none : Option NodeId)
+        (Fuse.Mem.nodeId? stateA1 metaPath)
+    , checkEq "old blob node id retired" true
+        (Fuse.Mem.isRetiredNodeId stateA1 blobNode)
+    , checkEq "old note node id retired" true
+        (Fuse.Mem.isRetiredNodeId stateA1 noteNode)
+    , checkEq "old metadata node id retired" true
+        (Fuse.Mem.isRetiredNodeId stateA1 metaNode)
+    , checkEq "keep node id not retired" false
+        (Fuse.Mem.isRetiredNodeId stateA1 keepNode)
+    , checkEq "data directory node id stable" (some dataNode)
+        (Fuse.Mem.nodeId? stateA1 dataPath)
+    , checkEq "refreshed snapshot blob resolves version 2 with fetch miss"
+        blobFetchExpected (Snapshot.resolve snapA1 blobPath).1
+    , checkEq "refreshed snapshot metadata resolves version 5 with generate miss"
+        metaResolveExpected (Snapshot.resolve snapA1 metaPath).1
+    , checkBool "Mem.resolveNode on refreshed blob returns fetch miss"
+        (match blobResolveMem.2 with
+         | .found node miss =>
+           node.kind == .backing 7 && node.attr == blobV2Attr &&
+             miss == .fetchBacking blobPath 7 blobV2Attr.size
+         | _ => false)
+    , checkBool "fresh blob node id is distinct and non-retired"
+        (freshBlobId != 0 && freshBlobId != blobNode && freshBlobId != noteNode &&
+          freshBlobId != metaNode && freshBlobId != keepNode &&
+          !Fuse.Mem.isRetiredNodeId blobResolveMem.1 freshBlobId)
+    , checkEq "new lookup removed note A returns noent" true
+        (isErrorResult r16.result .noent)
+    , checkEq "new lookup removed note A binds no path" (none : Option NodeId)
+        (Fuse.Mem.nodeId? r16.mem notePath)
+    , checkEq "lookup added A binds entry size 70" (some (70 : UInt64))
+        ((replyEntry? r17.result).map (fun entry => entry.attr.size))
+    , checkEq "added node id is fresh and non-retired" true
+        (addedNode != 0 && addedNode != blobNode && addedNode != noteNode &&
+          addedNode != metaNode && addedNode != freshBlobId &&
+          !Fuse.Mem.isRetiredNodeId r17.mem addedNode)
+    , checkEq "open added A succeeds passthrough backing 9"
+        (some (9 : Int32)) ((replyOpen? r18.result).map (fun out => out.backingId))
+    , checkEq "open added A grants fresh handle" true (fhAdded != 0)
+    , checkEq "new metadata lookup A binds version 5 size"
+        (some (UInt64.ofNat renderedA5.size))
+        ((replyEntry? r19.result).map (fun entry => entry.attr.size))
+    , checkEq "new metadata node id is fresh and non-retired" true
+        (metaNode5 != 0 && metaNode5 != metaNode &&
+          !Fuse.Mem.isRetiredNodeId r19.mem metaNode5)
+    , checkEq "open metadata A5 grants fresh handle" true (fhMetaA5 != 0)
+    , checkDataEq "new metadata A5 read returns version 5 rendered bytes"
+        renderedA5 r21.result
+    , checkDataEq "old metadata A4 handle still reads version 4 bytes"
+        renderedA4 r22.result
+    , checkDataEq "old note handle still reads pinned v1 bytes"
+        (bytesOf [1, 2, 3]) r23.result
+    , checkDataEq "old metadata B handle still reads version 9 bytes"
+        renderedB9 r24.result
+    , checkEq "open removed note by old id returns noent" true
+        (isErrorResult r25.result .noent)
+    , checkEq "failed open of removed note leaves nextFh unchanged"
+        nextFhBeforeRemovedOpen r25.mem.handles.nextFh
+    , checkEq "failed open of removed note leaves handles unchanged"
+        handlesBeforeRemovedOpen r25.mem.handles.handles
+    , checkEq "scope B metadata lookup after refresh binds rendered size"
+        (some (UInt64.ofNat renderedB9.size))
+        ((replyEntry? r26.result).map (fun entry => entry.attr.size))
+    , checkEq "scope B metadata lookup after refresh binds scope UID"
+        (some scopeB.uid) ((replyEntry? r26.result).map (fun entry => entry.attr.uid))
+    , checkEq "scope B metadata lookup after refresh binds scope GID"
+        (some scopeB.gid) ((replyEntry? r26.result).map (fun entry => entry.attr.gid))
+    , checkEq "scope B metadata lookup after refresh binds version 9 mtime"
+        (some (9 : UInt64)) ((replyEntry? r26.result).map (fun entry => entry.attr.mtime))
+    , checkEq "scope B note lookup after refresh binds size 3"
+        (some (3 : UInt64))
+        ((replyEntry? r27.result).map (fun entry => entry.attr.size))
+    , checkBool "scope B note lookup allocates non-retired fresh id distinct from old"
+        (noteNodeB != 0 && noteNodeB != noteNode &&
+          !Fuse.Mem.isRetiredNodeId r27.mem noteNodeB)
+    , checkEq "scope B note open after refresh grants handle" true (fhNoteB != 0)
+    , checkDataEq "scope B note read after refresh returns v1 bytes"
+        (bytesOf [1, 2, 3]) r29.result
+    , checkEq "stale generation 1 fill rejected" false staleAccepted
+    , checkBool "stale generation 1 fill returns snapshot unchanged"
+        (snapAStale == snapA1)
+    , checkEq "stale generation 1 fill leaves blob cache none"
+        (none : Option CacheEntry) (Snapshot.cacheEntry? snapAStale blobPath)
+    , checkEq "generation 2 fill accepted" true filledAccepted
+    , checkEq "accepted fill binds scope path version generation"
+        (some ({ scope := scopeA, path := blobPath, version := 2, generation := 2 } :
+          CacheEntry))
+        (Snapshot.cacheEntry? snapAFilled blobPath)
+    , checkEq "filled snapshot blob resolves with hit miss"
+        blobHitExpected filledResolve
+    , checkEq "installed filled snapshot binds generation 2" (some (2 : UInt64))
+        (installedSnapA?.map (fun snapshot => snapshot.generation))
+    , checkEq "installed filled snapshot retains blob cache entry"
+        (some ({ scope := scopeA, path := blobPath, version := 2, generation := 2 } :
+          CacheEntry))
+        (match installedSnapA? with
+         | some snapshot => Snapshot.cacheEntry? snapshot blobPath
+         | none => none)
+    , checkEq "openPath on installed filled snapshot succeeds passthrough backing 7"
+        (OpenOutcome.passthrough 7) openBlob.outcome
+    , checkEq "openPath on installed filled snapshot reports hit miss"
+        CacheMissAction.none openBlob.miss
+    , checkBool "openPath on installed filled snapshot grants handle"
+        (match openBlob.fh with | some _ => true | none => false)
+    , checkBool "Mem.resolveNode on installed filled snapshot reports hit miss"
+        (match filledBlobResolve.2 with
+         | .found node miss => node.kind == .backing 7 && miss == .none
+         | _ => false)
+    , checkEq "release old note handle returns ok empty" true
+        (isOkEmpty r30.result)
+    , checkEq "old note handle removed after release" (none : Option Handle)
+        (r30.mem.handles.findHandle? fhNote)
+    , checkEq "read released note handle returns badf" true
+        (isErrorResult r31.result .badf)
+    ]
+  { name := "DYN11", cases := cases }
+
+def main : IO Unit := do
+  let groups := [dyn3Group, dyn4Group, dyn1Group, dyn5Group, dyn8Group, dyn9Group,
+    dyn10Group, dyn2Group, dyn6Group, dyn7Group, dyn11Group]
+  let ok ← runGroups groups
+  if !ok then IO.Process.exit 1
+
+end FuseDynamicCheck
+
+def main : IO Unit := FuseDynamicCheck.main

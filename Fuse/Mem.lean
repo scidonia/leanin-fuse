@@ -6,11 +6,22 @@ open Fuse.Projection
 # `Fuse.Mem`
 
 The in-memory reference provider and request handler over the pure projection model. State threads
-the provider model (`Fuse.Provider.State`) together with the open handle table, directory handles,
-and the stable binding from logical paths to kernel node identifiers. Node identifiers start at
-`rootId` for the root path and at 2 for every other logical path, are allocated on the first
-successful resolution of a logical path, and are never reused; remapping changes the storage
-target without changing the logical path's node identifier.
+the provider model (`Fuse.Provider.State`) and any installed per-scope immutable
+`Fuse.Provider.Snapshot` values together with the open handle table, directory handles, and the
+binding from logical paths to kernel node identifiers. Node identifiers start at `rootId` for the
+root path and at 2 for every other logical path, are allocated on the first successful resolution
+of a logical path, and are never reused; remapping changes the storage target without changing the
+logical path's node identifier.
+
+Installing or refreshing a scope snapshot reconciles the logical-path bindings with the new
+snapshot: unchanged surviving paths keep their node identifiers, changed or removed paths drop
+their binding and permanently retire the old identifier, and a changed path allocates a fresh
+identifier on its next found resolution without ever reusing a retired one. When a snapshot is
+installed for a request's scope, one request-handler call captures that snapshot once at entry and
+uses it for every resolution and listing in that request (lookup, getattr, open, opendir, readdir,
+and access); when no snapshot is installed for the scope, the static provider state is used as
+before. A removed path fails new lookup and open with `.noent`, while an already-open handle keeps
+reading its pinned virtual content snapshot until release.
 
 Setup operations delegate to the provider model and preserve handles, node bindings, and
 directory handles. Resolution reports the resolved node and cache-miss action, and opening
@@ -37,9 +48,13 @@ structure DirHandle where
   nodeId : NodeId
   deriving Repr, BEq, Inhabited
 
-/-- In-memory provider state: the provider model, open handles, directory handles, and the stable
-logical-path to node-identifier bindings. The root path is bound to `rootId` (1); other node
-identifiers start at 2 and never decrease or get reused. -/
+/-- In-memory provider state: the provider model, open handles, directory handles, the stable
+logical-path to node-identifier bindings, and the installed per-scope dynamic snapshots. The root
+path is bound to `rootId` (1); other node identifiers start at 2 and never decrease or get reused.
+When no snapshot is installed for a request's scope the static provider path is used, and a
+snapshot installed for a scope is reconciled with the existing logical-path bindings so unchanged
+survivors keep their identifiers while changed or removed paths retire the old identifier forever.
+-/
 structure State where
   provider : Provider.State := {}
   handles : HandleTable := {}
@@ -47,6 +62,8 @@ structure State where
   nextDirFh : UInt64 := 1
   nodes : List (Provider.Path × NodeId) := []
   nextNodeId : NodeId := 2
+  snapshots : List Provider.Snapshot := []
+  retiredNodeIds : List NodeId := []
   deriving Repr, BEq, Inhabited
 
 /-- The initial in-memory state: the provider has one directory base entry at the root path with
@@ -121,13 +138,31 @@ def nodePath? (state : State) (nodeId : NodeId) : Option Provider.Path :=
 def nodeId? (state : State) (path : Provider.Path) : Option NodeId :=
   (state.nodes.find? (fun binding => binding.1 == path)).map (fun binding => binding.2)
 
+/-- Observe whether `nodeId` has been retired: retired identifiers are never bound again and are
+never allocated to another logical path. -/
+def isRetiredNodeId (state : State) (nodeId : NodeId) : Bool :=
+  state.retiredNodeIds.any (fun retired => retired == nodeId)
+
+/-- Observe the installed snapshot for `scope`, if one is present. -/
+def snapshotFor? (state : State) (scope : Provider.UserScope) : Option Provider.Snapshot :=
+  state.snapshots.find? (fun snapshot => snapshot.scope == scope)
+
+private def nextFreeNodeId : List NodeId → NodeId → NodeId
+  | [], candidate => candidate
+  | retired :: rest, candidate =>
+    if retired == candidate then
+      nextFreeNodeId rest (candidate + 1)
+    else
+      nextFreeNodeId rest candidate
+
 /-- Bind a logical path to a stable node identifier, allocating the next identifier if the path
-is not yet bound. Existing bindings are unchanged. -/
+is not yet bound. Existing bindings are unchanged, and retired identifiers are skipped so they are
+never allocated again. -/
 def ensureNodeId (state : State) (path : Provider.Path) : State × NodeId :=
   match nodeId? state path with
   | some nodeId => (state, nodeId)
   | none =>
-    let nodeId := state.nextNodeId
+    let nodeId := nextFreeNodeId state.retiredNodeIds state.nextNodeId
     ({ state with
        nodes := state.nodes ++ [(path, nodeId)]
        nextNodeId := nodeId + 1 }, nodeId)
@@ -140,11 +175,87 @@ inductive ResolveResult where
   | notFound
   deriving Repr, BEq, Inhabited
 
-/-- Resolve a logical path for a user scope, allocating or reusing the stable node identifier on
-a found target. Pending and not-found resolutions allocate no node identifier. -/
-def resolveNode (state : State) (scope : Provider.UserScope) (path : Provider.Path) :
-    State × ResolveResult :=
-  match Provider.resolve state.provider scope path with
+private def metadataParent? (storagePath : Provider.Path) : Option Provider.Path :=
+  match storagePath.reverse with
+  | [] => none
+  | name :: revRest =>
+    if name == Provider.metadataFileName then
+      some revRest.reverse
+    else
+      none
+
+/-- A comparable fingerprint of what a snapshot resolves for one logical path: either the
+resolved target of a synthetic `.metadata.json` path (whose kind carries the versioned content) or
+the stored entry's kind, attributes, policy, and effective content version. A path with no
+resolvable target has fingerprint `none`. -/
+private def pathFingerprint (snap : Provider.Snapshot) (logicalPath : Provider.Path) :
+    Option (NodeKind × NodeAttr × Option UInt64) :=
+  if !Provider.Path.isNormal logicalPath then
+    none
+  else
+    let storagePath := Provider.applyRemap snap.remaps logicalPath
+    match metadataParent? storagePath with
+    | some _ =>
+      match (Provider.Snapshot.resolve snap logicalPath).1 with
+      | .found target _ => some (target.kind, target.attr, none)
+      | _ => none
+    | none =>
+      match (Provider.Snapshot.lookup snap logicalPath).1 with
+      | some entry => some (entry.kind, entry.attr, some entry.effectiveVersion)
+      | none => none
+
+private def baselineSnapshot (state : State) (scope : Provider.UserScope)
+    (generation : UInt64) : Provider.Snapshot :=
+  match snapshotFor? state scope with
+  | some existing => existing
+  | none => Provider.Snapshot.ofState state.provider scope generation
+
+private def reconcileBindings (oldSnap newSnap : Provider.Snapshot) :
+    List (Provider.Path × NodeId) → List (Provider.Path × NodeId) × List NodeId
+  | [] => ([], [])
+  | (path, nodeId) :: rest =>
+    let (kept, retired) := reconcileBindings oldSnap newSnap rest
+    if path.isEmpty || pathFingerprint oldSnap path == pathFingerprint newSnap path then
+      ((path, nodeId) :: kept, retired)
+    else
+      (kept, nodeId :: retired)
+
+private def addUniqueBindings (existing : List NodeId) (added : List NodeId) : List NodeId :=
+  added.foldl (fun acc nodeId =>
+    if acc.any (fun present => present == nodeId) then acc else acc ++ [nodeId]) existing
+
+/-- Atomically install `snapshot` for its scope. Bindings for unchanged surviving logical paths
+keep their node identifiers; bindings for changed or removed paths are dropped and their old node
+identifiers are recorded permanently retired, so they are never reused and a changed path
+allocates a fresh identifier on its next found resolution. The root path's binding is preserved.
+-/
+def installSnapshot (state : State) (snapshot : Provider.Snapshot) : State :=
+  let scope := snapshot.scope
+  let oldSnap := baselineSnapshot state scope snapshot.generation
+  let (nodes, retired) := reconcileBindings oldSnap snapshot state.nodes
+  { state with
+    nodes := nodes
+    retiredNodeIds := addUniqueBindings state.retiredNodeIds retired
+    snapshots :=
+      snapshot :: state.snapshots.filter (fun existing => existing.scope != scope) }
+
+/-- Atomically refresh the installed snapshot for `scope` against `desired` and install it. When
+no snapshot is installed for `scope`, the desired state is installed as a generation-zero
+snapshot. Reconciliation with the existing logical-path bindings follows `installSnapshot`.
+Returns the next state and the provider refresh report. -/
+def refreshSnapshot (state : State) (scope : Provider.UserScope)
+    (desired : Provider.State) : State × Provider.RefreshReport :=
+  match snapshotFor? state scope with
+  | some current =>
+    let (next, report) := Provider.Snapshot.refresh current desired
+    (installSnapshot state next, report)
+  | none =>
+    let snapshot := Provider.Snapshot.ofState desired scope 0
+    (installSnapshot state snapshot, { generation := snapshot.generation })
+
+private def resolveSnapshotResult (state : State) (path : Provider.Path)
+    (result : Provider.Resolution) : State × ResolveResult :=
+  match result with
   | .found target miss =>
     let (state', nodeId) := ensureNodeId state path
     let node : Node :=
@@ -156,6 +267,21 @@ def resolveNode (state : State) (scope : Provider.UserScope) (path : Provider.Pa
   | .pending miss => (state, .pending miss)
   | .notFound => (state, .notFound)
 
+private def resolveNodeWithSnapshot (state : State) (snapshot? : Option Provider.Snapshot)
+    (scope : Provider.UserScope) (path : Provider.Path) : State × ResolveResult :=
+  match snapshot? with
+  | some snapshot =>
+    resolveSnapshotResult state path (Provider.Snapshot.resolve snapshot path).1
+  | none =>
+    resolveSnapshotResult state path (Provider.resolve state.provider scope path)
+
+/-- Resolve a logical path for a user scope using the installed snapshot for that scope when one
+is present, else the static provider state, allocating or reusing the stable node identifier on a
+found target. Pending and not-found resolutions allocate no node identifier. -/
+def resolveNode (state : State) (scope : Provider.UserScope) (path : Provider.Path) :
+    State × ResolveResult :=
+  resolveNodeWithSnapshot state (snapshotFor? state scope) scope path
+
 /-- The result of opening a logical path: the next state, the authorization outcome, the
 cache-miss action, and the granted file handle value when the open succeeded. -/
 structure OpenResult where
@@ -165,13 +291,12 @@ structure OpenResult where
   fh : Option UInt64
   deriving Repr, BEq, Inhabited
 
-/-- Open a logical path with a credential. The path is resolved freshly on every call and the
-resolved node's current open policy is evaluated against the supplied credential through the
-projection handle table. A denied, pending, or missing path grants no file handle and leaves the
-next handle value unchanged. -/
-def openPath (state : State) (scope : Provider.UserScope) (cred : Credential)
-    (path : Provider.Path) : OpenResult :=
-  match resolveNode state scope path with
+/-- Open a logical path for a scope against an already captured snapshot (or the static provider
+state when none is installed), pinning the resulting handle through the projection handle table.
+-/
+private def openPathWithSnapshot (state : State) (snapshot? : Option Provider.Snapshot)
+    (scope : Provider.UserScope) (cred : Credential) (path : Provider.Path) : OpenResult :=
+  match resolveNodeWithSnapshot state snapshot? scope path with
   | (state', .found node miss) =>
     let priorNextFh := state'.handles.nextFh
     let (handles', outcome) := HandleTable.openNode state'.handles node cred
@@ -195,6 +320,15 @@ def openPath (state : State) (scope : Provider.UserScope) (cred : Credential)
       outcome := .denied .noent
       miss := .none
       fh := none }
+
+/-- Open a logical path with a credential. The path is resolved freshly on every call through the
+scope's installed snapshot when present, else the static provider state, and the resolved node's
+current open policy is evaluated against the supplied credential through the projection handle
+table. A denied, pending, or missing path grants no file handle and leaves the next handle value
+unchanged. -/
+def openPath (state : State) (scope : Provider.UserScope) (cred : Credential)
+    (path : Provider.Path) : OpenResult :=
+  openPathWithSnapshot state (snapshotFor? state scope) scope cred path
 
 private def kindTypeBits : NodeKind → UInt32
   | .directory => 0x4000
@@ -296,12 +430,13 @@ def handleRequest (state : State) (request : Request) :
     State × Except Errno Reply :=
   let scope := Provider.UserScope.ofHeader request.header
   let cred := Credential.ofHeader request.header
+  let snapshot? := snapshotFor? state scope
   match request.body with
   | .lookup name =>
     match nodePath? state request.header.nodeid with
     | none => (state, .error .noent)
     | some parentPath =>
-      match resolveNode state scope parentPath with
+      match resolveNodeWithSnapshot state snapshot? scope parentPath with
       | (state', .found parent _) =>
         match parent.kind with
         | .directory =>
@@ -309,7 +444,7 @@ def handleRequest (state : State) (request : Request) :
           | .error errno => (state', .error errno)
           | .ok childName =>
             let childPath := parentPath ++ [childName]
-            match resolveNode state' scope childPath with
+            match resolveNodeWithSnapshot state' snapshot? scope childPath with
             | (state'', .found node _) =>
               (state'', .ok (.entry
                 { nodeid := node.id
@@ -328,7 +463,7 @@ def handleRequest (state : State) (request : Request) :
     match nodePath? state request.header.nodeid with
     | none => (state, .error .noent)
     | some path =>
-      match resolveNode state scope path with
+      match resolveNodeWithSnapshot state snapshot? scope path with
       | (state', .found node _) =>
         (state', .ok (.attr
           { attrValid := 0
@@ -341,7 +476,7 @@ def handleRequest (state : State) (request : Request) :
     match nodePath? state request.header.nodeid with
     | none => (state, .error .noent)
     | some path =>
-      let result := openPath state scope cred path
+      let result := openPathWithSnapshot state snapshot? scope cred path
       match result.outcome with
       | .denied errno => (result.state, .error errno)
       | .passthrough backingId =>
@@ -373,7 +508,7 @@ def handleRequest (state : State) (request : Request) :
     match nodePath? state request.header.nodeid with
     | none => (state, .error .noent)
     | some path =>
-      match resolveNode state scope path with
+      match resolveNodeWithSnapshot state snapshot? scope path with
       | (state', .found node _) =>
         match node.kind with
         | .directory =>
@@ -396,7 +531,11 @@ def handleRequest (state : State) (request : Request) :
       match nodePath? state dirHandle.nodeId with
       | none => (state, .error .badf)
       | some dirPath =>
-        match Provider.list state.provider dirPath with
+        let listResult :=
+          match snapshot? with
+          | some snapshot => (Provider.Snapshot.list snapshot dirPath).1
+          | none => Provider.list state.provider dirPath
+        match listResult with
         | .error errno => (state, .error errno)
         | .ok entries =>
           let (state', indexed) := buildDirents dirPath entries state
@@ -411,7 +550,7 @@ def handleRequest (state : State) (request : Request) :
     match nodePath? state request.header.nodeid with
     | none => (state, .error .noent)
     | some path =>
-      match resolveNode state scope path with
+      match resolveNodeWithSnapshot state snapshot? scope path with
       | (state', .found node _) =>
         let mask := accessIn.mask
         if (mask &&& 2) != 0 then
