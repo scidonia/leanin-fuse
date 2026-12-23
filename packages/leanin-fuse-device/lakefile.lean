@@ -126,6 +126,17 @@ lean_exe «leanin-fuse-dynamic-slice2-zerovalidity-check» where
     "-lnetuv", "-luv"
   ]
 
+/-- The slice-3 end-to-end refresh, concurrent listing, and in-flight shutdown contract check
+executable under `tests/dynamic/`. -/
+lean_exe «leanin-fuse-dynamic-slice3-contract-check» where
+  root := `Slice3ContractCheck
+  srcDir := "../../tests/dynamic"
+  moreLinkArgs := #[
+    "-L", ".lake/packages/leanin/.lake/build/lib",
+    "-L", ".lake/packages/leanin/leanin-core/.lake/build/lib",
+    "-lnetuv", "-luv"
+  ]
+
 /-- The passthrough behavior contract check executable under `tests/passthrough/`. -/
 lean_exe «leanin-fuse-passthrough-contract-check» where
   root := `PassthroughContractCheck

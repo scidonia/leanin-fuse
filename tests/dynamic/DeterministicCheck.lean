@@ -445,7 +445,7 @@ private def mkRequest (unique nodeid : UInt64) (body : Fuse.RequestBody) : Fuse.
         unique := unique
         nodeid := nodeid
         uid := 1000
-        gid := 1000
+        gid := 2000
         pid := 4321
         totalExtlen := 0
         padding := 0 }
@@ -864,6 +864,505 @@ private def dyns9Group : IO CheckGroup := do
     pure { name := "DYNS9 Pump minor-11 suppression"
            cases := [ failCase "pump minor-11 program completes" detail ] }
 
+-- Slice 3 helpers ------------------------------------------------------------------------------
+
+private def readFrame (unique fh offset : UInt64) (size : UInt32) : ByteArray :=
+  Fuse.encodeRequest (mkRequest unique 0
+    (.read { fh := fh, offset := offset, size := size, readFlags := 0, lockOwner := 0,
+             flags := 0, padding := 0 }))
+
+private def readdirFrame (unique fh offset : UInt64) (size : UInt32) : ByteArray :=
+  Fuse.encodeRequest (mkRequest unique 0
+    (.readdir { fh := fh, offset := offset, size := size, readFlags := 0, lockOwner := 0,
+                flags := 0, padding := 0 }))
+
+private def stagedDevice (fake : LeanInFuse.FakeDevice)
+    (readGates : List (Option (LeanIn.Task.Join Unit))) : IO LeanInFuse.Device := do
+  let reads ← IO.mkRef (0 : Nat)
+  let base := fake.toDevice
+  pure
+    { readMessage := do
+        let n ← reads.modifyGet fun n => (n, n + 1)
+        match readGates[n]? with
+        | some (some gate) =>
+          joinWaitIO gate
+          base.readMessage
+        | some none => base.readMessage
+        | none => pure none
+      writeReady := base.writeReady
+      writeReply := base.writeReply
+      close := base.close }
+
+private def adapterMemoryHandler (mutex : Std.Mutex Fuse.Mem.State) :
+    LeanInFuse.Adapter.Handler :=
+  { handle := fun request _ => do
+      mutex.atomically do
+        let current ← get
+        let (next, result) := Fuse.Mem.handleRequest current request
+        set next
+        pure result }
+
+private def decodeDataFrame? (frame : ByteArray) : Option ByteArray :=
+  match frameHeader? frame with
+  | some header =>
+    if header.error == 0 then
+      some (frame.extract Fuse.outHeaderSize frame.size)
+    else
+      none
+  | none => none
+
+private def decodeDirentNames (frame : ByteArray) : Option (List String) :=
+  match frameHeader? frame with
+  | some header =>
+    if header.error != 0 then none
+    else
+      let payload := frame.extract Fuse.outHeaderSize frame.size
+      let rec go (fuel : Nat) (offset : Nat) (acc : List String) : Option (List String) :=
+        match fuel with
+        | 0 => none
+        | fuel + 1 =>
+          if offset >= payload.size then
+            some acc.reverse
+          else
+            match Fuse.decodeDirent payload offset with
+            | .error _ => none
+            | .ok (dirent, consumed) =>
+              match String.fromUTF8? dirent.name with
+              | some name =>
+                if consumed == 0 then none
+                else go fuel (offset + consumed) (name :: acc)
+              | none => none
+      go (payload.size + 1) 0 []
+  | none => none
+
+private def slice3ListingInitialState : Fuse.Mem.State :=
+  let request := mkRequest 900 2 (.opendir { flags := 0, openFlags := 0 })
+  (Fuse.Mem.handleRequest initialBoundState request).1
+
+private def oldDirListing : List String :=
+  [".metadata.json", "change", "keep", "remove", "sub"]
+
+private def newDirListing : List String :=
+  [".metadata.json", "change", "keep", "sub"]
+
+-- DYNS10: Adapter end-to-end refresh through Refresher and Adapter.toSink ---------------
+
+private def dyns10Program (sharedRoute : LeanIn.Task.Item → BaseIO Unit) :
+    LeanIn.Task.Async (List CheckCase) := do
+  let u0 : UInt64 := 0x5401
+  let u1 : UInt64 := 0x5402
+  let u2 : UInt64 := 0x5403
+  let u3 : UInt64 := 0x5404
+  let fake ← LeanIn.Task.Async.ofIO
+    (LeanInFuse.FakeDevice.new
+      [initFrame u0 50, readFrame u1 initialHandleFh 0 4096,
+        readFrame u2 initialHandleFh 0 4096, lookupFrame u3 2 "change"])
+  let gate1 ← LeanIn.Task.Async.ofIO newJoinUnit
+  let gate2 ← LeanIn.Task.Async.ofIO newJoinUnit
+  let gate3 ← LeanIn.Task.Async.ofIO newJoinUnit
+  let readGates : List (Option (LeanIn.Task.Join Unit)) :=
+    [none, none, some gate1, some gate2, some gate3]
+  let device ← LeanIn.Task.Async.ofIO (stagedDevice fake readGates)
+  let memMutex ← LeanIn.Task.Async.ofIO (Std.Mutex.new initialCellState)
+  let cell := StateCell.ofMutex memMutex
+  let handledCount ← LeanIn.Task.Async.ofIO (IO.mkRef (0 : Nat))
+  let firstDone ← LeanIn.Task.Async.ofIO newJoinUnit
+  let secondDone ← LeanIn.Task.Async.ofIO newJoinUnit
+  let lookupDone ← LeanIn.Task.Async.ofIO newJoinUnit
+  let handler : LeanInFuse.Adapter.Handler :=
+    { handle := fun request _ => do
+        let result ← memMutex.atomically do
+          let current ← get
+          let (next, result) := Fuse.Mem.handleRequest current request
+          set next
+          pure result
+        let n ← handledCount.modifyGet fun n => (n, n + 1)
+        if n == 0 then
+          let _ ← LeanIn.Task.Join.resolveFirst? firstDone sharedRoute ()
+          pure ()
+        else if n == 1 then
+          let _ ← LeanIn.Task.Join.resolveFirst? secondDone sharedRoute ()
+          pure ()
+        else if n == 2 then
+          let _ ← LeanIn.Task.Join.resolveFirst? lookupDone sharedRoute ()
+          pure ()
+        pure result }
+  let adapter ← LeanIn.Task.Async.ofIO
+    (LeanInFuse.Adapter.new { maxInFlight := 16, maxQueuedReplies := 16 } device handler)
+  let refresher ← LeanIn.Task.Async.ofIO
+    (Refresher.new cell (LeanInFuse.Adapter.toSink adapter) 1)
+  let adapterTask ← LeanIn.Task.Async.spawn (sharedSpawnRoute sharedRoute adapter.runAsync)
+  let _ ← awaitJoin firstDone
+  let fillKeep0 ← LeanIn.Task.Async.ofIO
+    (StateCell.fillCache cell scopeA 0 ["dir", "keep"] 1)
+  let fillChange0 ← LeanIn.Task.Async.ofIO
+    (StateCell.fillCache cell scopeA 0 ["dir", "change"] 1)
+  let refreshResult ← Refresher.refresh refresher scopeA changedProvider
+  let snapAfter? ← LeanIn.Task.Async.ofIO (StateCell.snapshotFor? cell scopeA)
+  let staleFill ← LeanIn.Task.Async.ofIO
+    (StateCell.fillCache cell scopeA 0 ["dir", "change"] 2)
+  let currentFill ← LeanIn.Task.Async.ofIO
+    (StateCell.fillCache cell scopeA 1 ["dir", "change"] 2)
+  let snapFilled? ← LeanIn.Task.Async.ofIO (StateCell.snapshotFor? cell scopeA)
+  let _ ← LeanIn.Task.Async.ofIO (LeanIn.Task.Join.resolveFirst? gate1 sharedRoute ())
+  let _ ← awaitJoin secondDone
+  let _ ← LeanIn.Task.Async.ofIO (LeanIn.Task.Join.resolveFirst? gate2 sharedRoute ())
+  let _ ← awaitJoin lookupDone
+  let _ ← LeanIn.Task.Async.ofIO (LeanIn.Task.Join.resolveFirst? gate3 sharedRoute ())
+  let runResult ← LeanIn.Task.Async.await adapterTask
+  let fakeSnap ← LeanIn.Task.Async.ofIO fake.snapshot
+  let stateAfter ← LeanIn.Task.Async.ofIO (StateCell.state cell)
+  LeanIn.Task.Async.ofIO (Refresher.close refresher)
+  let frames := fakeSnap.replies
+  let read1 := (frameWithUnique? frames u1).bind decodeDataFrame?
+  let read2 := (frameWithUnique? frames u2).bind decodeDataFrame?
+  let lookupReply? := (frameWithUnique? frames u3).bind decodeEntryFrame?
+  let notifValues := (notificationFrames frames).filterMap notificationOfFrame?
+  let cacheKeep? := snapAfter?.bind fun snap =>
+    Fuse.Provider.Snapshot.cacheEntry? snap ["dir", "keep"]
+  let cacheChangeAfter? := snapAfter?.bind fun snap =>
+    Fuse.Provider.Snapshot.cacheEntry? snap ["dir", "change"]
+  let cacheFilled? := snapFilled?.bind fun snap =>
+    Fuse.Provider.Snapshot.cacheEntry? snap ["dir", "change"]
+  let summaryCases :=
+    match refreshResult with
+    | .error err =>
+      [ failCase "adapter refresh succeeds" s!"observed error {repr err}" ]
+    | .ok outcome =>
+      [ checkEq "adapter refresh advances generation to 1" (1 : UInt64)
+          outcome.report.generation
+      , checkEq "adapter refresh derives expected invalidations"
+          expectedInvalidations outcome.invalidations
+      , checkEq "adapter refresh sink emits every derived frame"
+          expectedInvalidations.length outcome.emission.emitted
+      , checkEq "adapter refresh sink reports no suppressions"
+          ([] : List Suppression) outcome.emission.suppressed
+      ]
+  pure
+    (summaryCases ++
+      [ checkEq "adapter run completes ok" true
+          (match runResult with | .ok () => true | .error _ => false)
+      , checkEq "adapter first read before refresh returns pinned v1 bytes"
+          true (read1 == some bytesChangeV1)
+      , checkEq "adapter read after refresh keeps pinned v1 bytes"
+          true (read2 == some bytesChangeV1)
+      , checkEq "adapter lookup after refresh binds fresh node id and new content size"
+          (some (8 : UInt64), some (4 : Nat))
+          (lookupReply?.map (fun entry => entry.nodeid),
+            lookupReply?.map (fun entry => entry.attr.size.toNat))
+      , checkCond "adapter lookup reply keeps zero validity"
+          (match lookupReply? with
+           | some entry =>
+             entry.nodeid == 8 && entry.generation == 0 &&
+               entry.entryValid == 0 && entry.attrValid == 0 &&
+               entry.entryValidNsec == 0 && entry.attrValidNsec == 0
+           | none => false)
+          "expected lookup reply with zero validity fields and preserved identity"
+      , checkEq "adapter refresh notifications equal derived invalidations"
+          expectedInvalidations notifValues
+      , checkEq "adapter live state retires old changed node id"
+          true (Fuse.Mem.isRetiredNodeId stateAfter 4)
+      , checkEq "adapter live state binds new node id 8 after lookup"
+          (some (8 : NodeId)) (Fuse.Mem.nodeId? stateAfter ["dir", "change"])
+      , checkEq "cache fill at generation 0 accepted for unchanged and changed paths"
+          true (fillKeep0.accepted && fillChange0.accepted)
+      , checkEq "refresh snapshot carries generation 1" (some (1 : UInt64))
+          (snapAfter?.map (fun snapshot => snapshot.generation))
+      , checkEq "refresh retains unrelated cache entry"
+          (some { scope := scopeA, path := ["dir", "keep"], version := 1, generation := 0 :
+            Fuse.Provider.CacheEntry })
+          cacheKeep?
+      , checkEq "refresh invalidates changed path cache entry"
+          (none : Option Fuse.Provider.CacheEntry) cacheChangeAfter?
+      , checkEq "stale generation-0 fill after refresh rejected"
+          true (!staleFill.accepted && staleFill.generation == 1)
+      , checkEq "current generation-1 fill accepted after refresh"
+          true (currentFill.accepted && currentFill.generation == 1)
+      , checkEq "accepted generation-1 fill records new cache entry"
+          (some { scope := scopeA, path := ["dir", "change"], version := 2, generation := 1 :
+            Fuse.Provider.CacheEntry })
+          cacheFilled?
+      ])
+
+private def dyns10Group : IO CheckGroup := do
+  match ← withCarriers dyns10Program with
+  | .ok cases =>
+    pure { name := "DYNS10 Adapter end-to-end refresh, sink, pinned handles, cache", cases }
+  | .error detail =>
+    pure { name := "DYNS10 Adapter end-to-end refresh, sink, pinned handles, cache"
+           cases := [ failCase "adapter slice-3 program completes" detail ] }
+
+-- DYNS11: Pump end-to-end refresh through Refresher and Pump.toSink ----------------------
+
+private def dyns11Program (sharedRoute : LeanIn.Task.Item → BaseIO Unit) :
+    LeanIn.Task.Async (List CheckCase) := do
+  let u0 : UInt64 := 0x5501
+  let u1 : UInt64 := 0x5502
+  let u2 : UInt64 := 0x5503
+  let u3 : UInt64 := 0x5504
+  let fuseS ← LeanIn.Task.Async.ofIO (LeanInFuseDevice.ScriptedSource.new)
+  let stopS ← LeanIn.Task.Async.ofIO (LeanInFuseDevice.ScriptedSource.new)
+  let (handler, memMutex) ← LeanIn.Task.Async.ofIO
+    (LeanInFuseDevice.Pump.newMemHandler initialCellState)
+  let cell := StateCell.ofMutex memMutex
+  let pump ← LeanIn.Task.Async.ofIO
+    (LeanInFuseDevice.Pump.new { maxInFlight := 16, maxQueuedReplies := 16 }
+      fuseS.source stopS.source handler)
+  let refresher ← LeanIn.Task.Async.ofIO
+    (Refresher.new cell (LeanInFuseDevice.Pump.toSink pump) 1)
+  let _ ← LeanIn.Task.Async.ofIO (fuseS.pushRead (initFrame u0 50))
+  let _ ← LeanIn.Task.Async.ofIO (fuseS.pushRead (readFrame u1 initialHandleFh 0 4096))
+  LeanIn.Task.Async.ofIO fuseS.signalReadable
+  let pumpTask ← LeanIn.Task.Async.spawn (sharedSpawnRoute sharedRoute pump.runAsync)
+  let _ ← fuseS.awaitReadPending
+  let fillKeep0 ← LeanIn.Task.Async.ofIO
+    (StateCell.fillCache cell scopeA 0 ["dir", "keep"] 1)
+  let fillChange0 ← LeanIn.Task.Async.ofIO
+    (StateCell.fillCache cell scopeA 0 ["dir", "change"] 1)
+  let refreshResult ← Refresher.refresh refresher scopeA changedProvider
+  let snapAfter? ← LeanIn.Task.Async.ofIO (StateCell.snapshotFor? cell scopeA)
+  let staleFill ← LeanIn.Task.Async.ofIO
+    (StateCell.fillCache cell scopeA 0 ["dir", "change"] 2)
+  let currentFill ← LeanIn.Task.Async.ofIO
+    (StateCell.fillCache cell scopeA 1 ["dir", "change"] 2)
+  let _ ← LeanIn.Task.Async.ofIO (fuseS.pushRead (readFrame u2 initialHandleFh 0 4096))
+  let _ ← LeanIn.Task.Async.ofIO (fuseS.pushRead (lookupFrame u3 2 "change"))
+  let _ ← fuseS.awaitReadPending
+  LeanIn.Task.Async.ofIO stopS.signalReadable
+  let _ ← LeanIn.Task.Async.ofIO fuseS.pushEof
+  let pumpResult ← LeanIn.Task.Async.await pumpTask
+  let fuseSnap ← LeanIn.Task.Async.ofIO fuseS.snapshot
+  let stopSnap ← LeanIn.Task.Async.ofIO stopS.snapshot
+  let stateAfter ← LeanIn.Task.Async.ofIO (StateCell.state cell)
+  LeanIn.Task.Async.ofIO (Refresher.close refresher)
+  let frames := fuseSnap.writes
+  let read1 := (frameWithUnique? frames u1).bind decodeDataFrame?
+  let read2 := (frameWithUnique? frames u2).bind decodeDataFrame?
+  let lookupReply? := (frameWithUnique? frames u3).bind decodeEntryFrame?
+  let notifValues := (notificationFrames frames).filterMap notificationOfFrame?
+  let cacheKeep? := snapAfter?.bind fun snap =>
+    Fuse.Provider.Snapshot.cacheEntry? snap ["dir", "keep"]
+  let cacheChangeAfter? := snapAfter?.bind fun snap =>
+    Fuse.Provider.Snapshot.cacheEntry? snap ["dir", "change"]
+  let summaryCases :=
+    match refreshResult with
+    | .error err =>
+      [ failCase "pump refresh succeeds" s!"observed error {repr err}" ]
+    | .ok outcome =>
+      [ checkEq "pump refresh advances generation to 1" (1 : UInt64)
+          outcome.report.generation
+      , checkEq "pump refresh derives expected invalidations"
+          expectedInvalidations outcome.invalidations
+      , checkEq "pump refresh sink emits every derived frame"
+          expectedInvalidations.length outcome.emission.emitted
+      ]
+  pure
+    (summaryCases ++
+      [ checkEq "pump run completes ok" true
+          (match pumpResult with | .ok () => true | .error _ => false)
+      , checkEq "all pump writes are complete frames" true (framesComplete frames)
+      , checkEq "pump read before refresh returns pinned v1 bytes"
+          true (read1 == some bytesChangeV1)
+      , checkEq "pump read after refresh keeps pinned v1 bytes"
+          true (read2 == some bytesChangeV1)
+      , checkEq "pump lookup after refresh binds fresh node id and new content size"
+          (some (8 : UInt64), some (4 : Nat))
+          (lookupReply?.map (fun entry => entry.nodeid),
+            lookupReply?.map (fun entry => entry.attr.size.toNat))
+      , checkEq "pump refresh notifications equal derived invalidations"
+          expectedInvalidations notifValues
+      , checkEq "pump live state retires old changed node id"
+          true (Fuse.Mem.isRetiredNodeId stateAfter 4)
+      , checkEq "pump live state binds new node id 8 after lookup"
+          (some (8 : NodeId)) (Fuse.Mem.nodeId? stateAfter ["dir", "change"])
+      , checkEq "pump cache fill at generation 0 accepted"
+          true (fillKeep0.accepted && fillChange0.accepted)
+      , checkEq "pump refresh snapshot carries generation 1" (some (1 : UInt64))
+          (snapAfter?.map (fun snapshot => snapshot.generation))
+      , checkEq "pump refresh retains unrelated cache entry"
+          (some { scope := scopeA, path := ["dir", "keep"], version := 1, generation := 0 :
+            Fuse.Provider.CacheEntry })
+          cacheKeep?
+      , checkEq "pump refresh invalidates changed path cache entry"
+          (none : Option Fuse.Provider.CacheEntry) cacheChangeAfter?
+      , checkEq "pump stale generation-0 fill rejected after refresh"
+          true (!staleFill.accepted && staleFill.generation == 1)
+      , checkEq "pump current generation-1 fill accepted after refresh"
+          true (currentFill.accepted && currentFill.generation == 1)
+      , checkEq "pump closes both sources once"
+          true (fuseSnap.closeCalls == 1 && stopSnap.closeCalls == 1)
+      ])
+
+private def dyns11Group : IO CheckGroup := do
+  match ← withCarriers dyns11Program with
+  | .ok cases =>
+    pure { name := "DYNS11 Pump end-to-end refresh, sink, pinned handles, cache", cases }
+  | .error detail =>
+    pure { name := "DYNS11 Pump end-to-end refresh, sink, pinned handles, cache"
+           cases := [ failCase "pump slice-3 program completes" detail ] }
+
+-- DYNS12: concurrent listings during refresh stay whole and bounded ----------------------
+
+private def dyns12Program (sharedRoute : LeanIn.Task.Item → BaseIO Unit) :
+    LeanIn.Task.Async (List CheckCase) := do
+  let u0 : UInt64 := 0x5601
+  let u1 : UInt64 := 0x5602
+  let u2 : UInt64 := 0x5603
+  let u3 : UInt64 := 0x5604
+  let fake ← LeanIn.Task.Async.ofIO
+    (LeanInFuse.FakeDevice.new
+      [initFrame u0 50, readdirFrame u1 1 0 4096, readdirFrame u2 1 0 4096,
+        readdirFrame u3 1 0 4096])
+  let readGate ← LeanIn.Task.Async.ofIO newJoinUnit
+  let device ← LeanIn.Task.Async.ofIO (gatedDevice fake 4 readGate)
+  let memMutex ← LeanIn.Task.Async.ofIO (Std.Mutex.new slice3ListingInitialState)
+  let cell := StateCell.ofMutex memMutex
+  let enteredCount ← LeanIn.Task.Async.ofIO (IO.mkRef (0 : Nat))
+  let allEntered ← LeanIn.Task.Async.ofIO newJoinUnit
+  let go ← LeanIn.Task.Async.ofIO newJoinUnit
+  let handler : LeanInFuse.Adapter.Handler :=
+    { handle := fun request _ => do
+        let n ← enteredCount.modifyGet fun n => (n, n + 1)
+        if n + 1 == 3 then
+          let _ ← LeanIn.Task.Join.resolveFirst? allEntered sharedRoute ()
+          pure ()
+        joinWaitIO go
+        memMutex.atomically do
+          let current ← get
+          let (next, result) := Fuse.Mem.handleRequest current request
+          set next
+          pure result }
+  let adapter ← LeanIn.Task.Async.ofIO
+    (LeanInFuse.Adapter.new { maxInFlight := 3, maxQueuedReplies := 16 } device handler)
+  let refresher ← LeanIn.Task.Async.ofIO
+    (Refresher.new cell (LeanInFuse.Adapter.toSink adapter) 1)
+  let adapterTask ← LeanIn.Task.Async.spawn (sharedSpawnRoute sharedRoute adapter.runAsync)
+  let _ ← awaitJoin allEntered
+  let midSnapshot ← LeanIn.Task.Async.ofIO adapter.snapshot
+  let refreshTask ← LeanIn.Task.Async.spawn (Refresher.refresh refresher scopeA changedProvider)
+  let _ ← LeanIn.Task.Async.ofIO (LeanIn.Task.Join.resolveFirst? go sharedRoute ())
+  let refreshResult ← LeanIn.Task.Async.await refreshTask
+  let _ ← LeanIn.Task.Async.ofIO (LeanIn.Task.Join.resolveFirst? readGate sharedRoute ())
+  let runResult ← LeanIn.Task.Async.await adapterTask
+  let fakeSnap ← LeanIn.Task.Async.ofIO fake.snapshot
+  let snapAfter? ← LeanIn.Task.Async.ofIO (StateCell.snapshotFor? cell scopeA)
+  LeanIn.Task.Async.ofIO (Refresher.close refresher)
+  let frames := fakeSnap.replies
+  let listings :=
+    [u1, u2, u3].map fun unique =>
+      (frameWithUnique? frames unique).bind decodeDirentNames
+  let listingsWhole :=
+    listings.all fun listing? =>
+      match listing? with
+      | some names => names == oldDirListing || names == newDirListing
+      | none => false
+  let notifValues := (notificationFrames frames).filterMap notificationOfFrame?
+  let summaryCases :=
+    match refreshResult with
+    | .error err =>
+      [ failCase "concurrent refresh succeeds" s!"observed error {repr err}" ]
+    | .ok outcome =>
+      [ checkEq "concurrent refresh advances generation to 1" (1 : UInt64)
+          outcome.report.generation
+      , checkEq "concurrent refresh emits derived notifications"
+          expectedInvalidations.length outcome.emission.emitted
+      ]
+  pure
+    (summaryCases ++
+      [ checkEq "all three requests admitted concurrently at the configured bound"
+          true (midSnapshot.inFlight == 3)
+      , checkEq "adapter run completes ok after concurrent listings"
+          true (match runResult with | .ok () => true | .error _ => false)
+      , checkEq "every listing is the complete old or complete new snapshot"
+          true listingsWhole
+      , checkEq "notification frames match derived invalidations"
+          expectedInvalidations notifValues
+      , checkEq "live snapshot generation is 1 after concurrent refresh"
+          (some (1 : UInt64)) (snapAfter?.map (fun snapshot => snapshot.generation))
+      ])
+
+private def dyns12Group : IO CheckGroup := do
+  match ← withCarriers dyns12Program with
+  | .ok cases =>
+    pure { name := "DYNS12 concurrent requests and bounded in-flight during refresh", cases }
+  | .error detail =>
+    pure { name := "DYNS12 concurrent requests and bounded in-flight during refresh"
+           cases := [ failCase "concurrent slice-3 program completes" detail ] }
+
+-- DYNS13: shutdown while refresh is in flight drains and closes once ----------------------
+
+private def dyns13Program (sharedRoute : LeanIn.Task.Item → BaseIO Unit) :
+    LeanIn.Task.Async (List CheckCase) := do
+  -- Pump path: the blocking pool worker is held so the refresh job cannot run until after
+  -- pump shutdown completes.
+  let u0 : UInt64 := 0x5701
+  let fuseS ← LeanIn.Task.Async.ofIO (LeanInFuseDevice.ScriptedSource.new)
+  let stopS ← LeanIn.Task.Async.ofIO (LeanInFuseDevice.ScriptedSource.new)
+  let (handler, memMutex) ← LeanIn.Task.Async.ofIO
+    (LeanInFuseDevice.Pump.newMemHandler initialBoundState)
+  let cell := StateCell.ofMutex memMutex
+  let pump ← LeanIn.Task.Async.ofIO
+    (LeanInFuseDevice.Pump.new { maxInFlight := 16, maxQueuedReplies := 16 }
+      fuseS.source stopS.source handler)
+  let pool ← LeanIn.Task.Async.ofIO (LeanIn.Runtime.BlockingPool.new 1)
+  let hooks ← LeanIn.Task.Async.ofIO LeanIn.Runtime.Hooks.new
+  let refresher ← LeanIn.Task.Async.ofIO
+    (Refresher.ofPool cell pool hooks (LeanInFuseDevice.Pump.toSink pump))
+  let _ ← LeanIn.Task.Async.ofIO (fuseS.pushRead (initFrame u0 50))
+  LeanIn.Task.Async.ofIO fuseS.signalReadable
+  let pumpTask ← LeanIn.Task.Async.spawn (sharedSpawnRoute sharedRoute pump.runAsync)
+  let _ ← fuseS.awaitReadPending
+  let workerGate ← LeanIn.Task.Async.ofIO newJoinUnit
+  let _ ← LeanIn.Task.Async.ofIO (LeanIn.Runtime.BlockingPool.submit pool (joinWaitIO workerGate))
+  let refreshTask ← LeanIn.Task.Async.spawn (Refresher.refresh refresher scopeA changedProvider)
+  LeanIn.Task.Async.ofIO stopS.signalReadable
+  let _ ← LeanIn.Task.Async.ofIO fuseS.pushEof
+  let pumpResult ← LeanIn.Task.Async.await pumpTask
+  let fuseSnap ← LeanIn.Task.Async.ofIO fuseS.snapshot
+  let stopSnap ← LeanIn.Task.Async.ofIO stopS.snapshot
+  let _ ← LeanIn.Task.Async.ofIO (LeanIn.Task.Join.resolveFirst? workerGate sharedRoute ())
+  let refreshResult ← LeanIn.Task.Async.await refreshTask
+  let snapAfter? ← LeanIn.Task.Async.ofIO (StateCell.snapshotFor? cell scopeA)
+  LeanIn.Task.Async.ofIO (LeanIn.Runtime.BlockingPool.shutdownAndWait pool)
+  let pumpFrames := fuseSnap.writes
+  let outcomeCases :=
+    match refreshResult with
+    | .error err =>
+      [ failCase "in-flight refresh succeeds after shutdown" s!"observed error {repr err}" ]
+    | .ok outcome =>
+      [ checkEq "in-flight refresh still advances generation to 1" (1 : UInt64)
+          outcome.report.generation
+      , checkEq "in-flight refresh derives expected invalidations"
+          expectedInvalidations outcome.invalidations
+      , checkEq "emission after pump shutdown is suppressed as unavailable"
+          true
+          (outcome.emission.emitted == 0 &&
+            outcome.emission.suppressed.length == expectedInvalidations.length &&
+            outcome.emission.suppressed.all (fun entry =>
+              entry.reason == SuppressionReason.unavailable))
+      ]
+  pure
+    (outcomeCases ++
+      [ checkEq "pump shutdown during refresh completes ok" true
+          (match pumpResult with | .ok () => true | .error _ => false)
+      , checkEq "pump closes both sources once during in-flight refresh"
+          true (fuseSnap.closeCalls == 1 && stopSnap.closeCalls == 1)
+      , checkEq "pump writes no notification frame after shutdown"
+          true (notificationFrames pumpFrames).isEmpty
+      , checkEq "pump still wrote the init reply before closing"
+          true (pumpFrames.length == 1 && (frameWithUnique? pumpFrames u0).isSome)
+      , checkEq "final snapshot generation is 1 after in-flight refresh"
+          (some (1 : UInt64)) (snapAfter?.map (fun snapshot => snapshot.generation))
+      ])
+
+private def dyns13Group : IO CheckGroup := do
+  match ← withCarriers dyns13Program with
+  | .ok cases =>
+    pure { name := "DYNS13 shutdown while refresh is in flight", cases }
+  | .error detail =>
+    pure { name := "DYNS13 shutdown while refresh is in flight"
+           cases := [ failCase "shutdown slice-3 program completes" detail ] }
+
 def main : IO UInt32 := do
   let g1 ← dyns1Group
   let g2 ← dyns2Group
@@ -874,7 +1373,11 @@ def main : IO UInt32 := do
   let g7 ← dyns7Group
   let g8 ← dyns8Group
   let g9 ← dyns9Group
-  let ok ← runGroups [g1, g2, g3, g4, g5, g6, g7, g8, g9]
+  let g10 ← dyns10Group
+  let g11 ← dyns11Group
+  let g12 ← dyns12Group
+  let g13 ← dyns13Group
+  let ok ← runGroups [g1, g2, g3, g4, g5, g6, g7, g8, g9, g10, g11, g12, g13]
   pure (if ok then 0 else 1)
 
 end DeterministicCheck
