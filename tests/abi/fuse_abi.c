@@ -316,5 +316,63 @@ int main(void) {
     printf("const.FUSE_ACCESS=%" PRIu32 "\n", (uint32_t)FUSE_ACCESS);
     printf("const.FUSE_PASSTHROUGH_FLAGS2=%" PRIu32 "\n", (uint32_t)(FUSE_PASSTHROUGH >> 32));
 
+    S(fuse_notify_inval_inode_out);
+    O(fuse_notify_inval_inode_out, ino);
+    O(fuse_notify_inval_inode_out, off);
+    O(fuse_notify_inval_inode_out, len);
+    struct fuse_notify_inval_inode_out inval_inode_out = {
+        .ino = UINT64_C(0x0102030405060708),
+        .off = -2,
+        .len = INT64_C(0x1122334455667788),
+    };
+    print_hex("fuse_notify_inval_inode_out", &inval_inode_out, sizeof(inval_inode_out));
+
+    S(fuse_notify_inval_entry_out);
+    O(fuse_notify_inval_entry_out, parent);
+    O(fuse_notify_inval_entry_out, namelen);
+    O(fuse_notify_inval_entry_out, flags);
+    struct fuse_notify_inval_entry_out inval_entry_out = {
+        .parent = UINT64_C(0x2122232425262728),
+        .namelen = 3u,
+        .flags = 0x31323334u,
+    };
+    print_hex("fuse_notify_inval_entry_out", &inval_entry_out, sizeof(inval_entry_out));
+
+    printf("const.FUSE_NOTIFY_INVAL_INODE=%" PRIu32 "\n", (uint32_t)FUSE_NOTIFY_INVAL_INODE);
+    printf("const.FUSE_NOTIFY_INVAL_ENTRY=%" PRIu32 "\n", (uint32_t)FUSE_NOTIFY_INVAL_ENTRY);
+
+    struct fuse_notify_inval_inode_out frame_inode_payload = {
+        .ino = UINT64_C(0x0102030405060708),
+        .off = INT64_C(0x1112131415161718),
+        .len = INT64_C(0x1122334455667788),
+    };
+    struct fuse_out_header frame_inode_header = {
+        .len = (uint32_t)(sizeof(struct fuse_out_header) + sizeof(frame_inode_payload)),
+        .error = FUSE_NOTIFY_INVAL_INODE,
+        .unique = 0,
+    };
+    unsigned char inode_frame[sizeof(struct fuse_out_header) + sizeof(frame_inode_payload)];
+    memcpy(inode_frame, &frame_inode_header, sizeof(frame_inode_header));
+    memcpy(inode_frame + sizeof(frame_inode_header), &frame_inode_payload,
+           sizeof(frame_inode_payload));
+    print_hex("fuse_notify_inval_inode_frame", inode_frame, sizeof(inode_frame));
+
+    struct fuse_notify_inval_entry_out frame_entry_payload = {
+        .parent = UINT64_C(0x2122232425262728),
+        .namelen = 3u,
+        .flags = 0u,
+    };
+    struct fuse_out_header frame_entry_header = {
+        .len = (uint32_t)(sizeof(struct fuse_out_header) + sizeof(frame_entry_payload) + 3),
+        .error = FUSE_NOTIFY_INVAL_ENTRY,
+        .unique = 0,
+    };
+    unsigned char entry_frame[sizeof(struct fuse_out_header) + sizeof(frame_entry_payload) + 3];
+    memcpy(entry_frame, &frame_entry_header, sizeof(frame_entry_header));
+    memcpy(entry_frame + sizeof(frame_entry_header), &frame_entry_payload,
+           sizeof(frame_entry_payload));
+    memcpy(entry_frame + sizeof(frame_entry_header) + sizeof(frame_entry_payload), "abc", 3);
+    print_hex("fuse_notify_inval_entry_frame", entry_frame, sizeof(entry_frame));
+
     return 0;
 }

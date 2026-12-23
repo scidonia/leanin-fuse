@@ -26,6 +26,11 @@ def kernelMinorVersion : UInt32 := 45
 def rootId : UInt64 := 1
 def minReadBuffer : Nat := 8192
 
+/-- Notification codes from `<linux/fuse.h>`, carried as the positive `error` word of an
+out-header with `unique = 0`. -/
+def notifyInvalInode : UInt32 := 2
+def notifyInvalEntry : UInt32 := 3
+
 /-- `FUSE_PASSTHROUGH` as carried in the `flags2` word of `fuse_init_out`. The kernel header
 defines `FUSE_PASSTHROUGH = 1ULL << 37` and comments that bits 32..63 of the 64-bit init flags
 are shifted down 32 bits into the 32-bit `flags2` field, placing it at bit `37 - 32 = 5`. -/
@@ -52,6 +57,8 @@ def initOutSize : Nat := 64
 def kstatfsSize : Nat := 80
 def statfsOutSize : Nat := 80
 def direntHeaderSize : Nat := 24
+def invalInodeOutSize : Nat := 24
+def invalEntryOutSize : Nat := 16
 
 private def align8 (n : Nat) : Nat := ((n + 7) / 8) * 8
 
@@ -640,5 +647,50 @@ def decodeDirent (b : ByteArray) (off : Nat := 0) :
   requireSize b off consumed
   let name := b.extract (off + direntHeaderSize) (off + direntHeaderSize + namelen)
   pure ({ ino, off := doff, direntType, name }, consumed)
+
+
+/-- `struct fuse_notify_inval_inode_out`: an inode invalidation range. `off` and `len` are signed
+64-bit values; `len = 0` denotes the range from `off` through the end of the file. -/
+structure InvalInodeOut where
+  ino : UInt64
+  off : Int64
+  len : Int64
+  deriving Repr, BEq, Inhabited
+
+def encodeInvalInodeOut (i : InvalInodeOut) : ByteArray :=
+  let b := emptyBytes invalInodeOutSize
+  let b := putU64 b 0 i.ino
+  let b := putU64 b 8 i.off.toUInt64
+  putU64 b 16 i.len.toUInt64
+
+def decodeInvalInodeOut (b : ByteArray) (off : Nat := 0) :
+    Except DecodeError InvalInodeOut := do
+  requireSize b off invalInodeOutSize
+  let ino ← getU64 b off
+  let rangeOff ← getU64 b (off + 8)
+  let rangeLen ← getU64 b (off + 16)
+  pure { ino, off := Int64.ofUInt64 rangeOff, len := Int64.ofUInt64 rangeLen }
+
+/-- `struct fuse_notify_inval_entry_out`: a parent inode, the name length in bytes, and flags
+(encoded as zero for the notification frames this module builds). -/
+structure InvalEntryOut where
+  parent : UInt64
+  namelen : UInt32
+  flags : UInt32
+  deriving Repr, BEq, Inhabited
+
+def encodeInvalEntryOut (e : InvalEntryOut) : ByteArray :=
+  let b := emptyBytes invalEntryOutSize
+  let b := putU64 b 0 e.parent
+  let b := putU32 b 8 e.namelen
+  putU32 b 12 e.flags
+
+def decodeInvalEntryOut (b : ByteArray) (off : Nat := 0) :
+    Except DecodeError InvalEntryOut := do
+  requireSize b off invalEntryOutSize
+  let parent ← getU64 b off
+  let namelen ← getU32 b (off + 8)
+  let flags ← getU32 b (off + 12)
+  pure { parent, namelen, flags }
 
 end Fuse

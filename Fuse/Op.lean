@@ -344,4 +344,143 @@ def encodeReply (unique : UInt64) (result : Except Errno Reply) : ByteArray :=
     encodeOutHeader
       { len := UInt32.ofNat outHeaderSize, error := errno.toInt32, unique := unique }
 
+/-- A kernel cache-invalidation request: either an entry invalidation naming a parent inode and a
+single name, or an inode invalidation naming an inode and a byte range. -/
+inductive Invalidation where
+  | entry (parent : UInt64) (name : ByteArray)
+  | inode (ino : UInt64) (off : Int64) (len : Int64)
+  deriving BEq, Inhabited
+
+instance : Repr Invalidation where
+  reprPrec invalidation _ :=
+    match invalidation with
+    | .entry parent name =>
+      "Invalidation.entry " ++ repr parent ++ " " ++ reprBytes name
+    | .inode ino off len =>
+      "Invalidation.inode " ++ repr ino ++ " " ++ repr off ++ " " ++ repr len
+
+/-- A typed refusal for an invalidation request that cannot be encoded. -/
+inductive InvalidationError where
+  | zeroParent
+  | emptyName
+  | nameTooLong (size : Nat)
+  | nameContainsNul
+  | nameContainsSlash
+  | zeroIno
+  | negativeOffset (off : Int64)
+  | negativeLength (len : Int64)
+  deriving Repr, BEq, Inhabited
+
+/-- An invalidation that has passed `validateInvalidation`; encoding accepts only this form. -/
+structure ValidatedInvalidation where
+  invalidation : Invalidation
+  deriving Repr, BEq, Inhabited
+
+/-- Validate an invalidation request. Entry invalidations require a nonzero parent and a non-empty
+name of at most 255 bytes containing no NUL or `/` byte; inode invalidations require a nonzero inode
+and non-negative offset and length (`len = 0` is the kernel's range through end of file). -/
+def validateInvalidation (invalidation : Invalidation) :
+    Except InvalidationError ValidatedInvalidation :=
+  match invalidation with
+  | .entry parent name =>
+    if parent == 0 then
+      .error .zeroParent
+    else if name.size == 0 then
+      .error .emptyName
+    else if name.size > 255 then
+      .error (.nameTooLong name.size)
+    else if name.toList.any (fun b => b == 0) then
+      .error .nameContainsNul
+    else if name.toList.any (fun b => b == 47) then
+      .error .nameContainsSlash
+    else
+      .ok { invalidation }
+  | .inode ino off len =>
+    if ino == 0 then
+      .error .zeroIno
+    else if off < 0 then
+      .error (.negativeOffset off)
+    else if len < 0 then
+      .error (.negativeLength len)
+    else
+      .ok { invalidation }
+
+private def notificationCode (invalidation : Invalidation) : UInt32 :=
+  match invalidation with
+  | .inode _ _ _ => notifyInvalInode
+  | .entry _ _ => notifyInvalEntry
+
+private def notificationPayload (invalidation : Invalidation) : ByteArray :=
+  match invalidation with
+  | .inode ino off len =>
+    encodeInvalInodeOut { ino, off, len }
+  | .entry parent name =>
+    let header := encodeInvalEntryOut
+      { parent, namelen := UInt32.ofNat name.size, flags := 0 }
+    header.append name
+
+/-- Encode a validated invalidation as one unique-0 notification frame: the out-header carries
+`len = 16 + payload size`, the positive notification code in `error`, and `unique = 0`. -/
+def encodeValidatedNotification (validated : ValidatedInvalidation) : ByteArray :=
+  let invalidation := validated.invalidation
+  let payload := notificationPayload invalidation
+  let header := encodeOutHeader
+    { len := UInt32.ofNat (outHeaderSize + payload.size)
+      error := Int32.ofUInt32 (notificationCode invalidation)
+      unique := 0 }
+  header.append payload
+
+/-- Validate then encode an invalidation request. Invalid requests produce no bytes and return the
+typed `InvalidationError` from `validateInvalidation`. -/
+def encodeNotification (invalidation : Invalidation) :
+    Except InvalidationError ByteArray :=
+  match validateInvalidation invalidation with
+  | .error err => .error err
+  | .ok validated => .ok (encodeValidatedNotification validated)
+
+private def decodeInodeNotification (bytes : ByteArray) : Except DecodeError Invalidation :=
+  let payloadSize := bytes.size - outHeaderSize
+  if payloadSize < invalInodeOutSize then
+    .error (.truncated (outHeaderSize + invalInodeOutSize) bytes.size)
+  else if payloadSize > invalInodeOutSize then
+    .error (.malformed s!"inval_inode payload size {payloadSize} exceeds {invalInodeOutSize}")
+  else
+    match decodeInvalInodeOut bytes outHeaderSize with
+    | .error err => .error err
+    | .ok payload => .ok (.inode payload.ino payload.off payload.len)
+
+private def decodeEntryNotification (bytes : ByteArray) : Except DecodeError Invalidation :=
+  match decodeInvalEntryOut bytes outHeaderSize with
+  | .error err => .error err
+  | .ok payload =>
+    let nameLen := payload.namelen.toNat
+    let expected := outHeaderSize + invalEntryOutSize + nameLen
+    if bytes.size < expected then
+      .error (.truncated expected bytes.size)
+    else if bytes.size > expected then
+      .error (.malformed
+        s!"inval_entry namelen {nameLen} does not match payload size {bytes.size - outHeaderSize - invalEntryOutSize}")
+    else
+      let name := bytes.extract (outHeaderSize + invalEntryOutSize) expected
+      .ok (.entry payload.parent name)
+
+/-- Decode one notification frame. The out-header must declare exactly the buffer length, carry
+`unique = 0`, and name a known notification code; the payload must fill the remainder exactly,
+with an entry's name length bound to the bytes after the fixed header. -/
+def decodeNotification (bytes : ByteArray) : Except DecodeError Invalidation :=
+  match decodeOutHeader bytes 0 with
+  | .error err => .error err
+  | .ok header =>
+    if header.len.toNat != bytes.size then
+      .error (.malformed
+        s!"notification len {header.len} does not match buffer size {bytes.size}")
+    else if header.unique != 0 then
+      .error (.malformed s!"notification unique {header.unique} is not 0")
+    else if header.error == Int32.ofUInt32 notifyInvalInode then
+      decodeInodeNotification bytes
+    else if header.error == Int32.ofUInt32 notifyInvalEntry then
+      decodeEntryNotification bytes
+    else
+      .error (.malformed s!"unknown notify code {header.error}")
+
 end Fuse

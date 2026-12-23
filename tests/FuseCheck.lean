@@ -202,6 +202,18 @@ def sampleKStatfs : Fuse.KStatfs :=
 
 def sampleStatfsOut : Fuse.StatfsOut := { st := sampleKStatfs }
 
+def sampleInvalInodeOut : Fuse.InvalInodeOut :=
+  { ino := 0x0102030405060708, off := -2, len := 0x1122334455667788 }
+
+def sampleInvalEntryOut : Fuse.InvalEntryOut :=
+  { parent := 0x2122232425262728, namelen := 3, flags := 0x31323334 }
+
+def sampleInodeInvalidation : Fuse.Invalidation :=
+  .inode 0x0102030405060708 0x1112131415161718 0x1122334455667788
+
+def sampleEntryInvalidation : Fuse.Invalidation :=
+  .entry 0x2122232425262728 "abc".toUTF8
+
 def sampleDirent : Fuse.Dirent :=
   { ino := 0x0102030405060708, off := 0x1112131415161718,
     direntType := 0x21222324, name := "abc".toUTF8 }
@@ -212,6 +224,18 @@ def checkTruncated (label : String) (result : Except Fuse.DecodeError α) : Chec
   | .error (.malformed _) =>
     { label, passed := false, detail := "expected truncated, observed malformed" }
   | .ok _ => { label, passed := false, detail := "expected truncated, observed ok" }
+
+def encodeNotificationCheck (pairs : List (String × String)) (key : String)
+    (invalidation : Fuse.Invalidation) : CheckCase :=
+  match fixtureBytes pairs key with
+  | none =>
+    { label := s!"encode {key}", passed := false,
+      detail := s!"fixture {key} missing or malformed" }
+  | some bytes =>
+    match Fuse.encodeNotification invalidation with
+    | .ok encoded => checkEq s!"encode {key}" bytes.toList encoded.toList
+    | .error err =>
+      { label := s!"encode {key}", passed := false, detail := s!"encode error {repr err}" }
 
 def sizeCheck (pairs : List (String × String)) (key : String) (expected : Nat) : CheckCase :=
   match lookup? pairs s!"size.{key}" with
@@ -326,6 +350,51 @@ def abiSizeGroup (pairs : List (String × String)) : CheckGroup :=
       , sizeCheck pairs "fuse_dirent" direntHeaderSize
       ] }
 
+def notificationGroup (pairs : List (String × String)) : CheckGroup :=
+  { name := "notifications"
+    cases :=
+      [ sizeCheck pairs "fuse_notify_inval_inode_out" invalInodeOutSize
+      , sizeCheck pairs "fuse_notify_inval_entry_out" invalEntryOutSize
+      , natFixtureCheck pairs "offset inval_inode_out ino"
+          "offset.fuse_notify_inval_inode_out.ino" 0
+      , natFixtureCheck pairs "offset inval_inode_out off"
+          "offset.fuse_notify_inval_inode_out.off" 8
+      , natFixtureCheck pairs "offset inval_inode_out len"
+          "offset.fuse_notify_inval_inode_out.len" 16
+      , natFixtureCheck pairs "offset inval_entry_out parent"
+          "offset.fuse_notify_inval_entry_out.parent" 0
+      , natFixtureCheck pairs "offset inval_entry_out namelen"
+          "offset.fuse_notify_inval_entry_out.namelen" 8
+      , natFixtureCheck pairs "offset inval_entry_out flags"
+          "offset.fuse_notify_inval_entry_out.flags" 12
+      , constCheck pairs "const.FUSE_NOTIFY_INVAL_INODE" "notifyInvalInode.toNat"
+          notifyInvalInode.toNat
+      , constCheck pairs "const.FUSE_NOTIFY_INVAL_ENTRY" "notifyInvalEntry.toNat"
+          notifyInvalEntry.toNat
+      , decodeCheck pairs "hex.fuse_notify_inval_inode_out"
+          (decodeInvalInodeOut · 0) sampleInvalInodeOut
+      , encodeCheck pairs "hex.fuse_notify_inval_inode_out"
+          encodeInvalInodeOut sampleInvalInodeOut
+      , decodeCheck pairs "hex.fuse_notify_inval_entry_out"
+          (decodeInvalEntryOut · 0) sampleInvalEntryOut
+      , encodeCheck pairs "hex.fuse_notify_inval_entry_out"
+          encodeInvalEntryOut sampleInvalEntryOut
+      , decodeCheck pairs "hex.fuse_notify_inval_inode_frame" decodeNotification
+          sampleInodeInvalidation
+      , encodeNotificationCheck pairs "hex.fuse_notify_inval_inode_frame"
+          sampleInodeInvalidation
+      , decodeCheck pairs "hex.fuse_notify_inval_entry_frame" decodeNotification
+          sampleEntryInvalidation
+      , encodeNotificationCheck pairs "hex.fuse_notify_inval_entry_frame"
+          sampleEntryInvalidation
+      , checkTruncated "inval_inode_out shorter than 24"
+          (decodeInvalInodeOut (ByteArray.mk (Array.replicate 23 (0 : UInt8))) 0)
+      , checkTruncated "inval_entry_out shorter than 16"
+          (decodeInvalEntryOut (ByteArray.mk (Array.replicate 15 (0 : UInt8))) 0)
+      , checkTruncated "notification frame shorter than header"
+          (decodeNotification (ByteArray.mk (Array.replicate 15 (0 : UInt8))))
+      ] }
+
 def malformedGroup : CheckGroup :=
   let shortAccess := ByteArray.mk (Array.replicate 7 (0 : UInt8))
   { name := "malformed inputs"
@@ -384,6 +453,7 @@ def main : IO Unit := do
   let groups :=
     [ sampleGroup pairs
     , abiSizeGroup pairs
+    , notificationGroup pairs
     , direntGroup pairs
     , { name := "compat and malformed"
         cases :=
