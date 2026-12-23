@@ -44,6 +44,18 @@ def checkEq [BEq α] [Repr α] (label : String) (expected observed : α) : Check
 def failCase (label : String) (detail : String) : CheckCase :=
   { label, passed := false, detail }
 
+def checkExceptByteEq [BEq α] [Repr α] [BEq β] (label : String)
+    (expected observed : Except α β) : CheckCase :=
+  match expected, observed with
+  | .ok x, .ok y =>
+    if x == y then { label, passed := true, detail := "" }
+    else failCase label "expected ok values differ"
+  | .error x, .error y =>
+    if x == y then { label, passed := true, detail := "" }
+    else failCase label s!"expected error {repr x}, observed {repr y}"
+  | .ok _, .error y => failCase label s!"expected ok, observed error {repr y}"
+  | .error x, .ok _ => failCase label s!"expected error {repr x}, observed ok"
+
 def runGroups (groups : List CheckGroup) : IO Bool := do
   let mut total := 0
   let mut failures := 0
@@ -912,12 +924,111 @@ def fs22Group : CheckGroup :=
           (Session.pendingUniques longResult.state)
       ] }
 
+-- NN notifications ------------------------------------------------------------------------------
+
+def notificationGroup : CheckGroup :=
+  let stInit := initializedState {}
+  let initMinor (kernelMinor : UInt32) : State :=
+    let root : InitIn := { sampleInitIn with minor := kernelMinor }
+    (Session.onMessage (Session.init {})
+      (encodeRequest (mkRequest 1 0 (RequestBody.init root)))).state
+  let st11 := initMinor 11
+  let stUninit := Session.init {}
+  let stDestroyed :=
+    (Session.onMessage stInit
+      (encodeRequest (mkRequest 2 0 RequestBody.destroy))).state
+  let entryInvalidation : Invalidation := .entry 7 "name".toUTF8
+  let inodeInvalidation : Invalidation := .inode 9 4 16
+  let entryFrame := Session.notificationFrame stInit entryInvalidation
+  let inodeFrame := Session.notificationFrame stInit inodeInvalidation
+  let frameHeaderCase (label : String) (frame : Except NotificationError ByteArray)
+      (code : UInt32) (payloadSize : Nat) : CheckCase :=
+    match frame with
+    | .ok bytes =>
+      match decodeOutHeader bytes 0 with
+      | .ok header =>
+        checkEq label
+          ({ len := UInt32.ofNat (outHeaderSize + payloadSize)
+             error := Int32.ofUInt32 code, unique := 0 } : OutHeader)
+          header
+      | .error err => failCase label s!"header decode error {repr err}"
+    | .error err => failCase label s!"notification error {repr err}"
+  let decodedCase (label : String) (frame : Except NotificationError ByteArray)
+      (expected : Invalidation) : CheckCase :=
+    match frame with
+    | .ok bytes => checkEq label (Except.ok expected) (decodeNotification bytes)
+    | .error err => failCase label s!"notification error {repr err}"
+  let getattrBytes := encodeRequest (mkRequest 5 6 (RequestBody.getattr sampleGetattrIn))
+  let controlStep := Session.onMessage stInit getattrBytes
+  let notifiedStep :=
+    let _ := Session.notificationFrame stInit entryInvalidation
+    Session.onMessage stInit getattrBytes
+  { name := "NN"
+    cases :=
+      [ checkBool "notificationsNegotiated initialized minor 45"
+          (Session.notificationsNegotiated stInit)
+      , checkBool "notificationsNegotiated uninitialized"
+          (!Session.notificationsNegotiated stUninit)
+      , checkBool "notificationsNegotiated minor 11"
+          (!Session.notificationsNegotiated st11)
+      , checkBool "notificationsNegotiated destroyed"
+          (!Session.notificationsNegotiated stDestroyed)
+      , checkExceptByteEq "notification uninitialized unavailable"
+          (Except.error NotificationError.unavailable : Except NotificationError ByteArray)
+          (Session.notificationFrame stUninit entryInvalidation)
+      , checkExceptByteEq "notification destroyed unavailable"
+          (Except.error NotificationError.unavailable : Except NotificationError ByteArray)
+          (Session.notificationFrame stDestroyed entryInvalidation)
+      , checkExceptByteEq "notification minor 11 protocolUnsupported"
+          (Except.error NotificationError.protocolUnsupported :
+            Except NotificationError ByteArray)
+          (Session.notificationFrame st11 entryInvalidation)
+      , checkEq "notification rejection keeps uninitialized phase" Phase.uninitialized
+          (Session.phase stUninit)
+      , checkEq "notification rejection keeps initialized phase" Phase.initialized
+          (Session.phase stInit)
+      , checkEq "notification rejection keeps minor-11 phase" Phase.initialized
+          (Session.phase st11)
+      , checkEq "notification rejection keeps destroyed phase" Phase.destroyed
+          (Session.phase stDestroyed)
+      , checkEq "notification rejection keeps pending uniques"
+          ([] : List UInt64) (Session.pendingUniques stInit)
+      , frameHeaderCase "notification entry frame header" entryFrame
+          notifyInvalEntry (invalEntryOutSize + 4)
+      , frameHeaderCase "notification inode frame header" inodeFrame
+          notifyInvalInode invalInodeOutSize
+      , decodedCase "notification entry frame round-trips" entryFrame entryInvalidation
+      , decodedCase "notification inode frame round-trips" inodeFrame inodeInvalidation
+      , checkExceptByteEq "notification repeated entry frame identical" entryFrame
+          (Session.notificationFrame stInit entryInvalidation)
+      , checkEq "notification emission keeps phase" Phase.initialized
+          (Session.phase stInit)
+      , checkEq "notification emission keeps pending uniques"
+          ([] : List UInt64) (Session.pendingUniques stInit)
+      , checkExceptByteEq "notification invalid parent refused"
+          (Except.error (NotificationError.invalid .zeroParent) :
+            Except NotificationError ByteArray)
+          (Session.notificationFrame stInit (.entry 0 "name".toUTF8))
+      , checkExceptByteEq "notification invalid empty name refused"
+          (Except.error (NotificationError.invalid .emptyName) :
+            Except NotificationError ByteArray)
+          (Session.notificationFrame stInit (.entry 7 (ByteArray.mk #[])))
+      , checkExceptByteEq "notification invalid ino refused"
+          (Except.error (NotificationError.invalid .zeroIno) :
+            Except NotificationError ByteArray)
+          (Session.notificationFrame stInit (.inode 0 0 0))
+      , checkEq "notification emission leaves request dispatch unchanged"
+          controlStep.actions notifiedStep.actions
+      , checkEq "notification emission leaves request pending unchanged"
+          controlStep.state.pending notifiedStep.state.pending
+      ] }
+
 def main : IO Unit := do
   let groups :=
     [ fs1Group, fs2Group, fs3Group, fs4Group, fs5Group, fs6Group, fs7Group
     , fs8Group, fs9Group, fs10Group, fs11Group, fs12Group, fs13Group, fs14Group
     , fs15Group, fs16Group, fs17Group, fs18Group, fs19Group
-    , fs20Group, fs21Group, fs22Group
+    , fs20Group, fs21Group, fs22Group, notificationGroup
     ]
   let ok ← runGroups groups
   if !ok then IO.Process.exit 1

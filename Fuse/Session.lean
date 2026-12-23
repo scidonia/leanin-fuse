@@ -34,18 +34,30 @@ inductive Phase where
   | destroyed
   deriving Repr, BEq, Inhabited
 
-/-- A pure session value: configuration, phase, and pending request uniques. -/
+/-- A pure session value: configuration, phase, pending request uniques, and the protocol minor
+negotiated by `INIT` (`none` until a successful `INIT` replies). -/
 structure State where
   config : Config
   phase : Phase
   pending : List UInt64
+  negotiatedMinor : Option UInt32 := none
   deriving Repr, BEq, Inhabited
+
+/-- The oldest protocol minor whose header defines kernel invalidation notifications. -/
+def notificationMinMinor : UInt32 := 12
 
 /-- The observable session phase. -/
 def phase (state : State) : Phase := state.phase
 
 /-- The uniques of requests still awaiting an adapter reply, in dispatch order. -/
 def pendingUniques (state : State) : List UInt64 := state.pending
+
+/-- Whether this session is initialized and negotiated a protocol minor that supports kernel
+invalidation notifications. -/
+def notificationsNegotiated (state : State) : Bool :=
+  match state.phase, state.negotiatedMinor with
+  | .initialized, some minor => minor ≥ notificationMinMinor
+  | _, _ => false
 
 /-- The typed actions a session step emits for the adapter. -/
 inductive Action where
@@ -124,7 +136,7 @@ private def onInitMessage (state : State) (bytes : ByteArray) (header : InHeader
         step state [.reply header.unique (.error .proto)]
       else
         let negotiated := negotiate state.config root
-        step { state with phase := .initialized }
+        step { state with phase := .initialized, negotiatedMinor := some negotiated.minor }
           [.reply header.unique (.ok (.init negotiated))]
     | _ =>
       step state [.reply header.unique (.error .inval)]
@@ -192,6 +204,62 @@ def onReply (state : State) (unique : UInt64) (result : Except Errno Reply) : St
     else
       step state []
   | _ => step state []
+
+/-- A typed refusal when an adapter asks to emit a notification frame. `unavailable` means the
+session is not initialized (or has been destroyed); `protocolUnsupported` means the negotiated minor
+predates notification support; `invalid` carries the request validation failure. -/
+inductive NotificationError where
+  | unavailable
+  | protocolUnsupported
+  | invalid (error : InvalidationError)
+  deriving Repr, BEq, Inhabited
+
+/-- Encode one notification frame for this session without mutating it and without emitting an
+`Action`. Only an initialized session whose `INIT` negotiated minor ≥ 12 accepts the request; an
+invalid request is refused with `NotificationError.invalid`. -/
+def notificationFrame (state : State) (invalidation : Invalidation) :
+    Except NotificationError ByteArray :=
+  match state.phase with
+  | .uninitialized => .error .unavailable
+  | .destroyed => .error .unavailable
+  | .initialized =>
+    match state.negotiatedMinor with
+    | none => .error .protocolUnsupported
+    | some minor =>
+      if minor < notificationMinMinor then
+        .error .protocolUnsupported
+      else
+        match encodeNotification invalidation with
+        | .error err => .error (.invalid err)
+        | .ok bytes => .ok bytes
+
+/-- The kernel-visible staleness policy expressed as reply validity intervals. Zero entry and
+attribute validity (seconds and nanoseconds) is the fallback bound: even when a notification is
+unsupported, rejected, or lost, kernel caching is bounded by the reply's zero validity, and
+notifications can only shorten how long a cached entry or attribute remains visible. -/
+structure StalenessPolicy where
+  entryValid : UInt64 := 0
+  entryValidNsec : UInt32 := 0
+  attrValid : UInt64 := 0
+  attrValidNsec : UInt32 := 0
+  deriving Repr, BEq, Inhabited
+
+/-- The default staleness policy: zero entry and attribute validity seconds and nanoseconds. -/
+def zeroValidityPolicy : StalenessPolicy := {}
+
+/-- Overwrite the validity fields of an `EntryOut` reply with the policy values, leaving every
+other field unchanged. -/
+def applyEntryValidity (policy : StalenessPolicy) (entry : EntryOut) : EntryOut :=
+  { entry with
+      entryValid := policy.entryValid
+      attrValid := policy.attrValid
+      entryValidNsec := policy.entryValidNsec
+      attrValidNsec := policy.attrValidNsec }
+
+/-- Overwrite the validity fields of an `AttrOut` reply with the policy values, leaving every
+other field unchanged. -/
+def applyAttrValidity (policy : StalenessPolicy) (attr : AttrOut) : AttrOut :=
+  { attr with attrValid := policy.attrValid, attrValidNsec := policy.attrValidNsec }
 
 end Session
 
