@@ -600,10 +600,14 @@ for Slice 1 (DP1 through DP6). Slice 2 adds DP7 and DP8.
     `ok DP8/A1` … `ok DP8/A7` line per check and final `ok DP8 (7 checks)` with exit `0`
     on the final bytes (each failing check prints `FAIL DP8/<label>: <detail>` and exits
     `1`). A1 proves owned-path confinement and that `Fuse/`, `packages/leanin-fuse/`,
-    `packages/leanin-fuse-device/`, `examples/cached-projection/`, `tests/example/`,
-    `tests/dynamic/`, `tests/mounted/`, and root files are byte-identical to base
-    `d6e45d3423d017d9f86b6a6580c0ad90642b5b61` (direct diff exit 0), and that example
-    declarations stay in `DynamicProjection`; A2 proves the exact four requirements and
+    `packages/leanin-fuse-device/` code, `examples/cached-projection/` code, `tests/example/`,
+    `tests/dynamic/` other than `tests/dynamic/README.md`, `tests/mounted/`, and all other
+    non-owned paths are byte-identical to base `d6e45d3423d017d9f86b6a6580c0ad90642b5b61`
+    (direct diff exit 0); the six documentation paths `README.md`, `AGENTS.md`, `ROADMAP.md`,
+    `tests/dynamic/README.md`, `examples/cached-projection/README.md`, and
+    `packages/leanin-fuse-device/README.md` may differ from that base for the release
+    documentation, and example declarations stay in `DynamicProjection`; A2 proves the exact
+    four requirements and
     manifest/toolchain pins; A3 proves allowed imports and the five root-module imports
     (`DynamicProjection.Server` included); A4 proves no forbidden Lean/shell mechanism and
     that `IO.Ref`/`IO.mkRef` occur only in the allowlisted `Server.lean` `sinkSlot`/`pumpCell`

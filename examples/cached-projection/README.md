@@ -20,7 +20,11 @@ shows that the public primitives suffice for:
 
 Root `Fuse/`, root `tests/`, and `packages/` are unchanged by this example. The mounted device,
 kernel passthrough, and mounted verification live in `../../packages/leanin-fuse-device/` and
-`../../tests/mounted/` (see `../../ROADMAP.md` for the delivery record).
+`../../tests/mounted/` (see `../../ROADMAP.md` for the delivery record). This example is the
+static per-user composition; the dynamically refreshed reference composition, with
+`StateCell.ofMutex`, `RefreshReport` mapping, and layout-generated `.metadata.json`, lives in
+`../dynamic-projection/`, and the integration guidance for the three dynamic patterns lives in
+`../../tests/dynamic/README.md`.
 
 ## Package layout and requirements
 
@@ -357,6 +361,10 @@ not build the package.
 
 The behavior contract for groups CP1–CP16 lives at
 `../../tests/example/cached-projection.contract.md`.
+
+The dynamic refresh example and its checks live in `../dynamic-projection/` and
+`../../tests/dynamic-example/`; run its deterministic check and audit with
+`nix develop "path:$PWD" -c bash tests/dynamic-example/run.sh` (577 cases plus 7 audit checks).
 
 See `../../README.md` for the repository overview, `../../ROADMAP.md` for the roadmap steps, and
 `../../AGENTS.md` for repository-wide build and verification conventions.

@@ -198,7 +198,11 @@ and provides the kernel passthrough backing path:
   per-scope retention, generation-checked cache fills, concurrent readers, notification emission,
   and clean shutdown/unmount. `tests/dynamic/README.md` is the reference for the dynamic snapshot
   provider, per-mount scope model, invalidation/staleness policy, node-id/open-handle semantics,
-  and exact check commands/counts.
+  the integration patterns for a dynamic cached projection, and exact check commands/counts. The
+  application-shaped composition over `Pump.Hooks.onPump`/`Pump.toSink` and
+  `LeanInFuse.Dynamic.StateCell.ofMutex` lives in `../../examples/dynamic-projection/`, with its
+  deterministic check and audit in `../../tests/dynamic-example/`
+  (`tests/dynamic-example/run.sh`, 577 cases plus 7 audit checks).
 
 - **Host blocker semantics.** `FUSE_DEV_IOC_BACKING_OPEN` and `FUSE_DEV_IOC_BACKING_CLOSE`
   require `CAP_SYS_ADMIN` in the initial user namespace. An unprivileged host or user namespace
@@ -210,8 +214,9 @@ and provides the kernel passthrough backing path:
   privileged passthrough path in a NixOS QEMU VM running as guest root; the unprivileged host
   reports the exact `EPERM` blocker without masking it.
 
-The user-scoped cached-projection composition lives in `examples/cached-projection`; no cache
-backend is part of this package.
+The user-scoped static cached-projection composition lives in `examples/cached-projection`, and
+the dynamic refresh composition lives in `examples/dynamic-projection`; no cache backend is part
+of this package.
 
 ## Build and checks
 
@@ -290,6 +295,7 @@ driver:
 ```sh
 nix develop "path:$PWD" -c bash tests/dynamic/run.sh
 nix develop "path:$PWD" -c bash tests/dynamic/BlockerCheck.sh   # after run.sh built the server
+nix develop "path:$PWD" -c bash tests/dynamic-example/run.sh    # dynamic example: 577 cases + 7 audit checks
 ```
 
 `tests/dynamic/run.sh` runs, in order: the three package builds, the deterministic
@@ -301,6 +307,10 @@ for 265 total) are documented in `tests/dynamic/README.md`, along with the deter
 split and blocker semantics. Like the other runners, `run.sh` re-executes itself through
 `nix develop` when `lake` is absent and self-wraps in `unshare -Urm` for unprivileged callers;
 a refusal prints an exact `BLOCKED` line and exits nonzero rather than masking a mount failure.
+`tests/dynamic-example/run.sh` builds `examples/dynamic-projection`, runs its deterministic but
+unmounted `dynamic-projection-check` (groups DP1–DP8, 577 cases) with a temporary
+`DYNAMIC_PROJECTION_CACHE_ROOT`, runs the read-only audit (A1–A7), and cleans up on every exit
+path.
 
 The behavior contracts live with their checks:
 

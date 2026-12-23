@@ -4,9 +4,10 @@ A Lean 4 FUSE protocol core, pure projection model, and LeanIn adapter for read-
 filesystems. The root `fuse` package remains pure and FFI-free; runtime adapters live in separate
 packages, and a consumer example demonstrates a user-scoped cached projection.
 
-Status: roadmap items P1–P7 and dynamic-filesystem items N1–N4 are landed, ready for the
-v0.2.0 tag. This remains a read-only filesystem; no write-support path is included. The
-repository contains:
+Status: roadmap items P1–P7 and dynamic-filesystem items N1–N4 are landed and tagged `v0.2.0`.
+The follow-up `dag/dynamic-example` branch adds the dynamic cached-projection reference example
+and integration documentation; it targets `v0.3.0`. This remains a read-only filesystem; no
+write-support path is included. The repository contains:
 
 - the pure `Fuse` library (`Fuse.Wire`, `Fuse.Op`, `Fuse.Session`, `Fuse.Projection`,
   `Fuse.Provider`, and `Fuse.Mem`), with C kernel-ABI fixtures and deterministic fake-kernel
@@ -19,14 +20,19 @@ repository contains:
 - the `examples/cached-projection` reference composition showing how to build download-on-miss,
   per-user caching, virtual `.metadata.json` files, and per-open permission enforcement from the
   public `Fuse` and LeanIn primitives without adding cache/download APIs to the library;
+- the `examples/dynamic-projection` reference composition showing per-scope installation and
+  refresh over one shared request-handler mutex, external cache/backing invalidation and
+  open-handle retirement mapped from `RefreshReport`, and versioned synthetic `.metadata.json`
+  files generated from layout metadata paths without adding any `Fuse` or adapter API;
 - mounted end-to-end verification under `tests/mounted/`, including unprivileged-host fallback
-  evidence and a privileged NixOS QEMU guest-root passthrough run, and dynamic projection
-  verification under `tests/dynamic/` (deterministic contracts plus a live mounted refresh run).
+  evidence and a privileged NixOS QEMU guest-root passthrough run, dynamic projection
+  verification under `tests/dynamic/` (deterministic contracts plus a live mounted refresh run),
+  and deterministic verification and audit of the dynamic example under `tests/dynamic-example/`.
 
 The runtime packages pin LeanIn at released tag `v0.34.0` (commit
 `49e73fd50da0d53ab2f9dbf07b659b24ef84397d`, which provides the `IoSource` primitive).
-`ROADMAP.md` records the exploration, design decisions, and the P1–P7 and N1–N4 delivery
-history.
+`ROADMAP.md` records the exploration, design decisions, and the P1–P7, N1–N4, and dynamic-example
+E1–E2 delivery history.
 
 ## Repository shape
 
@@ -36,7 +42,8 @@ history.
 | `packages/leanin-fuse` | LeanIn | transport-neutral message device boundary, fake device, per-request LeanIn tasks, bounded request/reply handling, correlation, shutdown drain, `LeanInFuse.Dynamic` state cell/refresher/emission sink |
 | `packages/leanin-fuse-device` | LeanIn + C shim | `/dev/fuse` mount/unmount (`fusermount3`/`SCM_RIGHTS`), LeanIn `IoSource` pump, stop descriptor, raw-fd ioctl hook, kernel passthrough backing adapter, dynamic invalidation emission and zero-validity reply policy |
 | `examples/cached-projection` | LeanIn | consumer reference composition over public `Fuse` and LeanIn primitives: per-user cache store, download-on-miss through `BlockingPool`, virtual `.metadata.json`, per-open policy evaluation — not library API |
-| `tests/` | varies | wire/session/projection/memory/dynamic/notification checks, adapter and device contracts, example composition checks, mounted host/VM suite, dynamic deterministic and mounted suite, and C fixtures compiled against `<linux/fuse.h>` |
+| `examples/dynamic-projection` | LeanIn | dynamic consumer reference composition: per-scope layout install/refresh over one shared `Std.Mutex Fuse.Mem.State` with `StateCell.ofMutex`, `RefreshReport` mapping to content-cache/backing invalidation and open-handle/resource retirement, layout-generated `.metadata.json`, and `Pump.Hooks.onPump`/`Pump.toSink` notification wiring — not library API |
+| `tests/` | varies | wire/session/projection/memory/dynamic/notification checks, adapter and device contracts, example composition checks, mounted host/VM suite, dynamic deterministic and mounted suite, dynamic-example check and audit, and C fixtures compiled against `<linux/fuse.h>` |
 
 The core keeps the same split `sc-http-lean` and `leanin-quic` use: the library defines values and
 decisions and performs no I/O; adapters own the device, executor, and tasks.
@@ -77,6 +84,47 @@ The read-only dynamic path is documented in `tests/dynamic/README.md`. In summar
   validity (`zeroValidityPolicy`), so kernel caching is bounded even when notifications are
   unsupported, rejected, or lost; notifications only shorten visibility.
 
+## Dynamic cached-projection example and integration patterns
+
+`examples/dynamic-projection` is the application-shaped dynamic reference composition, with
+deterministic checks and a read-only audit under `tests/dynamic-example/`. It uses the public
+dynamic primitives without adding any `Fuse` or adapter API. The three integration patterns it
+demonstrates, with concrete references to the public API and the shipped example, are:
+
+- **One shared request-handler mutex with `StateCell.ofMutex`.** Create a single
+  `Std.Mutex Fuse.Mem.State`, wrap that exact mutex with `LeanInFuse.Dynamic.StateCell.ofMutex`,
+  and pass the same mutex to the request handler (`LeanInFuseDevice.Pump.memHandler` or an
+  application handler). Refreshes, generation-checked fills, and request handling then operate
+  on one atomic state instead of two views that can diverge. See
+  `examples/dynamic-projection/DynamicProjection/Projector.lean` (`Projector.mutex`,
+  `Projector.cell`) and `Server.lean` (`Server.handlerOf`); checked by example groups DP2, DP7,
+  and DP8.
+- **`RefreshReport` and `deriveInvalidations` mapped to external cache, backing, and
+  open-handle retirement.** `StateCell.refresh` returns a `RefreshOutcome` carrying the provider
+  `RefreshReport` and the deterministic `deriveInvalidations` list (entries sorted before
+  inodes; added paths produce no invalidation). A service maps changed/removed paths to delete
+  only the old snapshot's invalidated content-cache keys, to pending versioned fill targets
+  (refresh itself does not fetch), and to service-side open-handle retirement:
+  affected open records are marked retired and each acquired external backing resource is
+  retired exactly once, while already-open virtual handles keep their pinned content and new
+  opens of changed paths allocate fresh non-reused node ids (removed paths return `NOENT`).
+  The shipped mapping is `Projector.applyRefreshEffects` and `RefreshEffects` in
+  `DynamicProjection/Types.lean`; checked by groups DP3–DP5 and DP7–DP8, with the mounted
+  kernel-notification path in `tests/dynamic/`.
+- **Layout-generated metadata paths versus synthetic `.metadata.json` across refresh.**
+  `Layout.metadataPaths` derives `dir ++ [".metadata.json"]` for every directory, and
+  `ProviderPlan.ofLayout` never emits a stored `.metadata.json` base entry: metadata is a
+  scope-keyed record rendered by the provider as a read-only virtual file. A refresh that
+  changes, removes, or reloads a directory's metadata reports `dir ++ [".metadata.json"]` in the
+  report; the example classifies that path as metadata (`metadataChanged`, `metadataUpdated`,
+  `metadataRemoved`) rather than a backing, so it never acquires a backing resource or
+  content-cache file; old metadata handles keep their pinned rendered bytes and version, while
+  new opens see the new version and fresh node id. See `Layout.metadataPaths`,
+  `Projector.reloadMetadata`, `Projector.refreshScope`, and groups DP5, DP6, and DP8.
+
+The full guidance lives in `tests/dynamic/README.md`; the example's own reference is
+`examples/dynamic-projection/README.md`.
+
 ## Privilege note for kernel passthrough
 
 `FUSE_DEV_IOC_BACKING_OPEN` and `FUSE_DEV_IOC_BACKING_CLOSE` require `CAP_SYS_ADMIN` in the
@@ -115,11 +163,14 @@ nix develop "path:$PWD" -c bash tests/example/run.sh            # 950 cases + au
 nix develop "path:$PWD" -c bash tests/mounted/run.sh            # host evidence + privileged NixOS VM
 nix develop "path:$PWD" -c bash tests/dynamic/run.sh            # 150 deterministic cases + live mounted dynamic driver
 nix develop "path:$PWD" -c bash tests/dynamic/BlockerCheck.sh   # 5 blocker-line probes after run.sh builds the server
+nix develop "path:$PWD" -c bash tests/dynamic-example/run.sh    # 577 deterministic example cases + 7 audit checks
 ```
 
 The dynamic slice contract executables and their exact counts are listed in
-`tests/dynamic/README.md`. Heavy build/check series on a shared host should be wrapped in
-`flock` per the local machine policy.
+`tests/dynamic/README.md`; the dynamic example's DP1–DP8 groups (577 cases) and DP8 audit checks
+(A1–A7) are listed in `examples/dynamic-projection/README.md`, with the integration guidance in
+`tests/dynamic/README.md`. Heavy build/check series on a shared host should be wrapped in `flock`
+per the local machine policy.
 
 See `ROADMAP.md` for the design record and `AGENTS.md` for repository build, proof, and check
 instructions.

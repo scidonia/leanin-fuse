@@ -1,19 +1,21 @@
 # A FUSE driver for Lean — protocol core, model, and LeanIn adapter
 
-Status: roadmap P1–P7 and dynamic-filesystem items N1–N4 landed (v0.2.0 documentation cut; the
+Status: roadmap P1–P7 and dynamic-filesystem items N1–N4 landed and are tagged `v0.2.0` (the
 filesystem remains read-only with no write support). Follow-up release DAG `dag/dynamic-example`
-(items E1–E2, target v0.3.0) adds the dynamic cached-projection reference example and integration
-guidance requested by the downstream projector. The pure `Fuse` library provides
+(items E1–E2, target v0.3.0) adds the dynamic cached-projection reference example (E1 landed)
+and its reader-facing integration guidance (E2). The pure `Fuse` library provides
 wire/session codecs, the projection and provider model, immutable per-scope dynamic snapshots,
 stable/retired node lifecycle, pinned handles and directory streams, and the in-memory reference
 filesystem (`Fuse.Wire`, `Fuse.Op`, `Fuse.Session`, `Fuse.Projection`, `Fuse.Provider`,
 `Fuse.Mem`); `packages/leanin-fuse` provides the transport-neutral adapter, fake device, and
 `LeanInFuse.Dynamic` state cell/refresher/sink integration; `packages/leanin-fuse-device` provides
 the native mount shim, LeanIn `IoSource` pump with dynamic invalidation emission and zero-validity
-replies, and kernel passthrough backing adapter; `examples/cached-projection` is the consumer
-reference composition; `tests/mounted/` verifies the unprivileged host blocker and the privileged
-NixOS QEMU guest-root path; and `tests/dynamic/` verifies deterministic dynamic contracts and the
-live mounted refresh path (see `tests/dynamic/README.md`). This note records what the Linux FUSE
+replies, and kernel passthrough backing adapter; `examples/cached-projection` is the static
+consumer reference composition; `examples/dynamic-projection` is the dynamic refresh reference
+composition; `tests/mounted/` verifies the unprivileged host blocker and the privileged NixOS QEMU
+guest-root path; `tests/dynamic/` verifies deterministic dynamic contracts and the live mounted
+refresh path (see `tests/dynamic/README.md`); and `tests/dynamic-example/` verifies the dynamic
+example with 577 deterministic cases and 7 audit checks. This note records what the Linux FUSE
 kernel interface requires, the pure model and its verification, the LeanIn adapter shape, and the
 delivered roadmap.
 
@@ -63,8 +65,9 @@ All P1–P7 items and the dynamic-filesystem items N1–N4 have landed: the pure
 dynamic snapshots, node lifecycle, and invalidation framing), LeanIn adapter with
 `LeanInFuse.Dynamic`, native device shim and `IoSource` pump with invalidation emission and
 zero-validity staleness policy, kernel passthrough adapter, consumer reference composition,
-mounted host/VM verification, and dynamic deterministic/mounted verification. The repository is
-ready for the v0.2.0 documentation tag and includes no write-support path.
+mounted host/VM verification, dynamic deterministic/mounted verification, and the dynamic
+reference example with its deterministic checks and audit. The v0.2.0 tag is cut; the follow-up
+`dag/dynamic-example` branch (E1–E2) targets v0.3.0 and includes no write-support path.
 
 ## 2. What Linux FUSE requires
 
@@ -244,9 +247,11 @@ Delivered foundations: the pure core (`Fuse.Wire`, `Fuse.Op`, `Fuse.Session`, `F
 `Fuse.Provider`, `Fuse.Mem`), `packages/leanin-fuse` (adapter core, fake device, and
 `LeanInFuse.Dynamic` state cell/refresher/sink), `packages/leanin-fuse-device` (mount shim,
 `IoSource` pump, passthrough, dynamic invalidation emission, zero-validity replies),
-`examples/cached-projection` (reference composition), `tests/mounted/` (host blocker and
-privileged VM verification), and `tests/dynamic/` (deterministic contracts and live mounted
-dynamic refresh verification). The dependency-ordered items below are the delivery record.
+`examples/cached-projection` (static reference composition), `examples/dynamic-projection`
+(dynamic refresh reference composition with `tests/dynamic-example/` checks and audit),
+`tests/mounted/` (host blocker and privileged VM verification), and `tests/dynamic/`
+(deterministic contracts and live mounted dynamic refresh verification). The
+dependency-ordered items below are the delivery record.
 
 1. **P1 — Pure projection and authorization model.** Add mixed `Directory`/`Backing`/`Virtual`
    nodes with per-node attributes; virtual content snapshots or versioned sizes; `OpenOutcome`
@@ -302,6 +307,18 @@ live mounted tests/dynamic verification suite; N4 documents the dynamic snapshot
 per-mount scope model, invalidation and staleness policy, node-id/open-handle semantics, and
 check commands/counts for the v0.2.0 cut without adding write support.
 
+Dynamic-example follow-on delivery: E1 added `examples/dynamic-projection/` (one shared
+`Std.Mutex Fuse.Mem.State` wrapped by `LeanInFuse.Dynamic.StateCell.ofMutex`, per-scope layout
+install/refresh, `RefreshReport` mapping onto external backing specs, metadata specs,
+content-cache keys, pending fill targets, open-handle retirement, and exactly-once backing
+resource retirement, layout-generated `.metadata.json` paths rendered as versioned synthetic
+metadata files, and `Pump.Hooks.onPump`/`Pump.toSink` wiring) together with
+`tests/dynamic-example/` (deterministic groups DP1–DP8, 577 cases, and read-only audit A1–A7)
+without adding any `Fuse` or adapter API. E2 documented the example and the three integration
+patterns (shared request-handler mutex, refresh-report mapping to external invalidation and
+open-handle retirement, and layout metadata versus synthetic `.metadata.json`) across the root
+and package/test READMEs, with exact build and check commands for the v0.3.0 target.
+
 ## 6. Risks and open questions
 
 - **ABI drift and layout errors.** Mitigated by building the header fixture into checks and
@@ -323,7 +340,8 @@ check commands/counts for the v0.2.0 cut without adding write support.
 ## 7. Work-DAG manifest for the projection foundation
 
 This manifest covers the whole path from the pure model through the mounted user-scoped cached
-projection and dynamic-filesystem verification; all items P1–P7 and N1–N4 have landed. The real
+projection and dynamic-filesystem verification; all items P1–P7 and N1–N4 have landed, and its
+follow-up E1–E2 manifest below records the dynamic-example delivery. The real
 device pump uses LeanIn's generic `IoSource` support pinned at release/0.31.0 rather than a
 dedicated reader/writer-thread workaround. The JSON
 block is the plan of record:
