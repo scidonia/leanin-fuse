@@ -4,11 +4,11 @@ open Lake DSL
 /-!
 The nested `mounted-projection` package: the mounted cached-projection verification server
 composed from the public repository `fuse` library, the `cached-projection` example, the
-`leanin-fuse-device` package, and LeanIn v0.31.0.
+`leanin-fuse-device` package, and LeanIn v0.32.1.
 
 The package requires the repository root `fuse` library by relative path, the `cached-projection`
 example by relative path, the `leanin-fuse-device` package by relative path, and pins LeanIn to
-tag `v0.31.0`. `precompileImports := true` is needed because Lean 4.35 elaborates non-module files
+tag `v0.32.1`. `precompileImports := true` is needed because Lean 4.35 elaborates non-module files
 whose imported LeanIn modules carry `@[extern]`-backed initializers.
 -/
 
@@ -21,7 +21,7 @@ package «mounted-projection» where
   fixedToolchain := true
   precompileImports := true
 
-require leanin from git "https://github.com/scidonia/leanin" @ "v0.31.0"
+require leanin from git "https://github.com/scidonia/leanin" @ "v0.32.1"
 require fuse from "../.."
 require «cached-projection» from "../../examples/cached-projection"
 require «leanin-fuse-device» from "../../packages/leanin-fuse-device"
