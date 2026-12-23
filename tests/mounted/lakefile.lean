@@ -23,6 +23,7 @@ package «mounted-projection» where
 
 require leanin from git "https://github.com/scidonia/leanin" @ "v0.31.0"
 require fuse from "../.."
+require «leanin-fuse» from "../../packages/leanin-fuse"
 require «cached-projection» from "../../examples/cached-projection"
 require «leanin-fuse-device» from "../../packages/leanin-fuse-device"
 

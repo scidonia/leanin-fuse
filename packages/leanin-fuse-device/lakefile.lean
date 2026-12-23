@@ -24,6 +24,7 @@ package «leanin-fuse-device» where
 
 require leanin from git "https://github.com/scidonia/leanin" @ "v0.31.0"
 require fuse from "../.."
+require «leanin-fuse» from "../leanin-fuse"
 
 /-- The native device shim, compiled into the package's build directory as a static archive. It is
 compiled from the active `<linux/fuse.h>` and the Lean headers by the dev shell's C compiler. -/
@@ -77,6 +78,70 @@ lean_exe «leanin-fuse-pump-contract-check» where
 lean_exe «leanin-fuse-mounted-smoke» where
   root := `MountedSmoke
   srcDir := "../../tests/device"
+  moreLinkArgs := #[
+    "-L", ".lake/packages/leanin/.lake/build/lib",
+    "-L", ".lake/packages/leanin/leanin-core/.lake/build/lib",
+    "-lnetuv", "-luv"
+  ]
+
+/-- The deterministic dynamic behavior contract check executable under `tests/dynamic/`. -/
+lean_exe «leanin-fuse-dynamic-contract-check» where
+  root := `DeterministicCheck
+  srcDir := "../../tests/dynamic"
+  moreLinkArgs := #[
+    "-L", ".lake/packages/leanin/.lake/build/lib",
+    "-L", ".lake/packages/leanin/leanin-core/.lake/build/lib",
+    "-lnetuv", "-luv"
+  ]
+
+/-- The dynamic state cell, invalidation derivation, and blocking-pool refresher contract check
+executable under `tests/dynamic/`. -/
+lean_exe «leanin-fuse-dynamic-slice1-contract-check» where
+  root := `Slice1ContractCheck
+  srcDir := "../../tests/dynamic"
+  moreLinkArgs := #[
+    "-L", ".lake/packages/leanin/.lake/build/lib",
+    "-L", ".lake/packages/leanin/leanin-core/.lake/build/lib",
+    "-lnetuv", "-luv"
+  ]
+
+/-- The slice-2 dynamic emission, pump hook, and active-emitter shutdown contract check executable
+under `tests/dynamic/`. -/
+lean_exe «leanin-fuse-dynamic-slice2-contract-check» where
+  root := `Slice2ContractCheck
+  srcDir := "../../tests/dynamic"
+  moreLinkArgs := #[
+    "-L", ".lake/packages/leanin/.lake/build/lib",
+    "-L", ".lake/packages/leanin/leanin-core/.lake/build/lib",
+    "-lnetuv", "-luv"
+  ]
+
+/-- The slice-2 zero-validity reply staleness contract check executable under `tests/dynamic/`. -/
+lean_exe «leanin-fuse-dynamic-slice2-zerovalidity-check» where
+  root := `Slice2ZeroValidityCheck
+  srcDir := "../../tests/dynamic"
+  moreLinkArgs := #[
+    "-L", ".lake/packages/leanin/.lake/build/lib",
+    "-L", ".lake/packages/leanin/leanin-core/.lake/build/lib",
+    "-lnetuv", "-luv"
+  ]
+
+/-- The slice-3 end-to-end refresh, concurrent listing, and in-flight shutdown contract check
+executable under `tests/dynamic/`. -/
+lean_exe «leanin-fuse-dynamic-slice3-contract-check» where
+  root := `Slice3ContractCheck
+  srcDir := "../../tests/dynamic"
+  moreLinkArgs := #[
+    "-L", ".lake/packages/leanin/.lake/build/lib",
+    "-L", ".lake/packages/leanin/leanin-core/.lake/build/lib",
+    "-lnetuv", "-luv"
+  ]
+
+/-- The dynamic directory-handle snapshot consistency contract check executable under
+`tests/dynamic/`. -/
+lean_exe «leanin-fuse-dynamic-delta-contract-check» where
+  root := `DeltaDirectoryCheck
+  srcDir := "../../tests/dynamic"
   moreLinkArgs := #[
     "-L", ".lake/packages/leanin/.lake/build/lib",
     "-L", ".lake/packages/leanin/leanin-core/.lake/build/lib",
