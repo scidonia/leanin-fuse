@@ -304,7 +304,11 @@ A1 (async pump handler and single-runtime bridge removal), W1–W5 (core write p
 pure model, adapter/device write path, reference writable cached-projection composition, and
 mounted verification), and D1 (reader-facing documentation).
 The real device pump uses LeanIn's generic `IoSource` support rather than a dedicated
-reader/writer-thread workaround. The JSON block is the plan of record for the active work:
+reader/writer-thread workaround. During W1, the conductor authorized a temporary shared surface
+on `Fuse/Mem.lean`: W1 may append the new `RequestBody` variants explicitly to the existing
+non-dispatched EINVAL fallback arm (no wildcard, no other changes) so its exhaustive match
+compiles; G1's write-intent refusal remains the primary owner of the file. The JSON block is
+the plan of record for the active work:
 
 ```json
 {
