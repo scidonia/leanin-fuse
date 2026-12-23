@@ -300,8 +300,9 @@ POSIX ACLs, and cache writeback are outside this goal unless they become a measu
 
 The projection foundation items P1–P7 have landed and the collector was fast-forwarded to `main`.
 The follow-on write-support DAG adds U1 (LeanIn v0.32.1 pin), G1 (easy library/adapter gaps),
-W1–W5 (core write protocol, writable pure model, adapter/device write path, reference writable
-cached-projection composition, and mounted verification), and D1 (reader-facing documentation).
+A1 (async pump handler and single-runtime bridge removal), W1–W5 (core write protocol, writable
+pure model, adapter/device write path, reference writable cached-projection composition, and
+mounted verification), and D1 (reader-facing documentation).
 The real device pump uses LeanIn's generic `IoSource` support rather than a dedicated
 reader/writer-thread workaround. The JSON block is the plan of record for the active work:
 
@@ -627,6 +628,39 @@ reader/writer-thread workaround. The JSON block is the plan of record for the ac
       "commit": "Close easy FUSE library and adapter gaps"
     },
     {
+      "id": "A1",
+      "title": "Async pump handler and single-runtime execution",
+      "outcome": "Pump.Handler is asynchronous over LeanIn Task.Async: the IoSource pump awaits handlers directly on its own carrier loop instead of calling synchronous IO on a carrier, Mem and Passthrough expose async handlers (with explicit sync/blocking adapters such as Handler.ofIO and Handler.ofBlockingIO for handlers that need them), CachedProjection.Bridge and its second executor and carrier set are removed, the cached-projection example and mounted server compose the async Service handler directly, interrupt and stop propagation reaches in-flight handlers, and true blocking file, network, and ioctl work remains on BlockingPool; existing read-only mounted behavior and checks pass with no dedicated reader/writer thread, foreign-thread workaround, or nested bridge runtime.",
+      "dependsOn": [
+        "P3",
+        "P4",
+        "P5",
+        "P6",
+        "P7",
+        "U1",
+        "G1"
+      ],
+      "ownedPaths": [
+        "packages/leanin-fuse-device/LeanInFuseDevice/",
+        "packages/leanin-fuse-device/README.md",
+        "packages/leanin-fuse-device/tests/",
+        "examples/cached-projection/",
+        "tests/example/",
+        "tests/device/",
+        "tests/passthrough/",
+        "tests/mounted/"
+      ],
+      "profile": "Assurance",
+      "workflow": "build-first",
+      "delivery": "branch",
+      "evidence": [
+        "deterministic pump and device contracts showing async handlers awaited on the pump runtime with bounded in-flight work, interrupts, and clean shutdown",
+        "no CachedProjection.Bridge, second executor/carrier set, or synchronous handler blocked on a pump carrier remains in the example, mounted server, or adapter",
+        "blocking filesystem, network, and ioctl work is confined to BlockingPool or explicit blocking handler adapters, and read-only mounted host and VM checks pass unchanged in behavior"
+      ],
+      "commit": "Make the pump handler asynchronous and remove the bridge"
+    },
+    {
       "id": "W1",
       "title": "Write protocol and session core",
       "outcome": "The pure Fuse wire, operation, and session layers support the core write surface: WRITE, SETATTR (size/truncate and timestamps), CREATE, MKDIR, UNLINK, RMDIR, RENAME, RENAME2, FLUSH, FSYNC, write-intent OPEN flags, and the corresponding replies and error values; the kernel ABI fixture binds every added struct layout, session dispatch handles the new operations, and the pure library still performs no IO and imports no LeanIn or Std.Async; extended POSIX operations remain out of scope.",
@@ -692,6 +726,7 @@ reader/writer-thread workaround. The JSON block is the plan of record for the ac
       "dependsOn": [
         "W1",
         "W2",
+        "A1",
         "U1",
         "G1",
         "P3",
@@ -725,6 +760,7 @@ reader/writer-thread workaround. The JSON block is the plan of record for the ac
       "outcome": "A consumer example under examples/writable-projection composes the public Fuse and LeanIn primitives into a user-scoped writable cached projection without adding cache, download, metadata, or permission backend APIs to the library: virtual .metadata.json records, per-open permission policy, a fake remote-storage download-on-miss and write-through cache flow, and the core write operations are demonstrated; deterministic composition checks run with fake storage and metadata sources and no network, clock, sleep, or mount.",
       "dependsOn": [
         "W2",
+        "A1",
         "U1"
       ],
       "ownedPaths": [
