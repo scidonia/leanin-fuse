@@ -3,10 +3,10 @@ open Lake DSL
 
 /-!
 The `cached-projection` example package: a user-scoped read-only projection with a persistent
-per-user cache, composed from the public repository `fuse` library and LeanIn v0.31.0.
+per-user cache, composed from the public repository `fuse` library and LeanIn v0.34.0.
 
 The package requires the repository root `fuse` library by relative path and pins LeanIn to tag
-`v0.31.0` (commit `3eac1a15a77ece901ddb66cbfc07e9f195114cba`). `precompileImports := true` is
+`v0.34.0` (commit `49e73fd50da0d53ab2f9dbf07b659b24ef84397d`). `precompileImports := true` is
 needed because Lean 4.35 elaborates non-module files whose imported LeanIn modules carry
 `@[extern]`-backed initializers.
 -/
@@ -20,7 +20,7 @@ package «cached-projection» where
   fixedToolchain := true
   precompileImports := true
 
-require leanin from git "https://github.com/scidonia/leanin" @ "v0.31.0"
+require leanin from git "https://github.com/scidonia/leanin" @ "v0.34.0"
 require fuse from "../.."
 
 /-- The cached-projection library. Its root module is `CachedProjection`; the submodule glob

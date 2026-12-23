@@ -17,8 +17,8 @@ the cached-projection service.
 
 | path | role |
 | --- | --- |
-| `lakefile.lean` | nested package `mounted-projection` requiring root `fuse`, `cached-projection`, and `leanin-fuse-device` by relative path and LeanIn `v0.31.0`; builds `MountedProjection` and the default `leanin-fuse-mounted-projection` executable |
-| `lean-toolchain`, `lake-manifest.json` | pinned Lean `v4.35.0` and manifest with LeanIn `v0.31.0` |
+| `lakefile.lean` | nested package `mounted-projection` requiring root `fuse`, `cached-projection`, and `leanin-fuse-device` by relative path and LeanIn `v0.34.0`; builds `MountedProjection` and the default `leanin-fuse-mounted-projection` executable |
+| `lean-toolchain`, `lake-manifest.json` | pinned Lean `v4.35.0` and manifest with LeanIn `v0.34.0` |
 | `MountedProjection.lean` | root module importing the submodules below |
 | `MountedProjection/Fixture.lean` | deterministic fixture tree, backing id bindings, fetcher, and metadata source |
 | `MountedProjection/Platform.lean` | per-user-scope `Backing.Adapter` registry, backing file open, ioctl transport, negotiation propagation, close-all, and aggregated counters |

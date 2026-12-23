@@ -11,7 +11,7 @@ Lean from a foreign thread, and every concurrency step of the pump is a LeanIn t
 loop.
 
 The package requires the repository root `fuse` library by relative path and pins LeanIn to tag
-`v0.31.0` (commit `3eac1a15a77ece901ddb66cbfc07e9f195114cba`, which contains the `IoSource`
+`v0.34.0` (commit `49e73fd50da0d53ab2f9dbf07b659b24ef84397d`, which contains the `IoSource`
 primitive). The C shim is built by Lake as the `extern_lib fuse_device_shim` from
 `c/fuse_device_shim.c` against the active `<linux/fuse.h>`, so its ioctl numbers, passthrough
 flags, and ABI sizes — including `struct fuse_backing_map` and the `uint32_t` backing-close

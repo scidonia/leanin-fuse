@@ -6,7 +6,7 @@ The `leanin-fuse-device` package: the native Linux FUSE mount and device shim fo
 `leanin-fuse` package. Its root module is `LeanInFuseDevice`.
 
 The package requires the repository root `fuse` library by relative path and pins LeanIn to tag
-`v0.31.0` (commit `3eac1a15a77ece901ddb66cbfc07e9f195114cba`, containing the `IoSource` primitive).
+`v0.34.0` (commit `49e73fd50da0d53ab2f9dbf07b659b24ef84397d`, containing the `IoSource` primitive).
 LeanIn's own `leanin-core` subpackage is inherited under the LeanIn package directory, so LeanIn's
 compiled object paths and its nested core archives agree. The C shim is built as a Lake
 `extern_lib` from `c/fuse_device_shim.c` against the active `<linux/fuse.h>`; no header path or
@@ -22,7 +22,7 @@ package «leanin-fuse-device» where
   fixedToolchain := true
   precompileImports := true
 
-require leanin from git "https://github.com/scidonia/leanin" @ "v0.31.0"
+require leanin from git "https://github.com/scidonia/leanin" @ "v0.34.0"
 require fuse from "../.."
 require «leanin-fuse» from "../leanin-fuse"
 

@@ -4,10 +4,10 @@ open Lake DSL
 /-!
 The nested `dynamic-mounted` package: the mounted dynamic projection verification server composed
 from the public repository `fuse` library, `LeanInFuse.Dynamic`, `LeanInFuseDevice`, and LeanIn
-v0.31.0.
+v0.34.0.
 
 The package requires the repository root `fuse` library, `packages/leanin-fuse`,
-`packages/leanin-fuse-device` by relative path, and pins LeanIn to tag `v0.31.0`.
+`packages/leanin-fuse-device` by relative path, and pins LeanIn to tag `v0.34.0`.
 `precompileImports := true` is needed because Lean 4.35 elaborates non-module files whose imported
 LeanIn modules carry `@[extern]`-backed initializers.
 -/
@@ -21,7 +21,7 @@ package «dynamic-mounted» where
   fixedToolchain := true
   precompileImports := true
 
-require leanin from git "https://github.com/scidonia/leanin" @ "v0.31.0"
+require leanin from git "https://github.com/scidonia/leanin" @ "v0.34.0"
 require fuse from "../.."
 require «leanin-fuse» from "../../packages/leanin-fuse"
 require «leanin-fuse-device» from "../../packages/leanin-fuse-device"

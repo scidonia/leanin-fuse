@@ -107,14 +107,14 @@ require_count="$(grep -c '^require ' "$LAKE" || true)"
 if [ "$require_count" != "2" ]; then
   detail_add "lakefile require count $require_count expected 2"
 fi
-grep -qxF 'require leanin from git "https://github.com/scidonia/leanin" @ "v0.31.0"' "$LAKE" \
+grep -qxF 'require leanin from git "https://github.com/scidonia/leanin" @ "v0.34.0"' "$LAKE" \
   || detail_add "lakefile missing exact leanin require"
 grep -qxF 'require fuse from "../.."' "$LAKE" \
   || detail_add "lakefile missing exact fuse require"
 while IFS= read -r line; do
   [ -z "$line" ] && continue
   case "$line" in
-    'require leanin from git "https://github.com/scidonia/leanin" @ "v0.31.0"'|\
+    'require leanin from git "https://github.com/scidonia/leanin" @ "v0.34.0"'|\
     'require fuse from "../.."') ;;
     *) detail_add "lakefile unexpected require: $line" ;;
   esac
@@ -146,9 +146,9 @@ grep -qF '"dir": ".lake/packages/leanin/leanin-core"' "$MANIFEST" \
   || detail_add "manifest missing leanin-core dir"
 grep -qF '"url": "https://github.com/scidonia/leanin"' "$MANIFEST" \
   || detail_add "manifest missing leanin url"
-grep -qF '"rev": "3eac1a15a77ece901ddb66cbfc07e9f195114cba"' "$MANIFEST" \
+grep -qF '"rev": "49e73fd50da0d53ab2f9dbf07b659b24ef84397d"' "$MANIFEST" \
   || detail_add "manifest missing leanin rev"
-grep -qF '"inputRev": "v0.31.0"' "$MANIFEST" \
+grep -qF '"inputRev": "v0.34.0"' "$MANIFEST" \
   || detail_add "manifest missing leanin inputRev"
 if grep -qE 'leanin-fuse|LeanInFuseDevice|LeanInFuse' "$LAKE" "$MANIFEST"; then
   detail_add "forbidden package reference in lakefile or manifest"

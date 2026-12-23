@@ -20,7 +20,7 @@ root package remains FFI-free and backend-free.
 References measured against:
 
 - LeanIn releases measured during exploration through `v0.29.2`; the delivered packages pin
-  `v0.31.0` (upstream `v0.32.1` is available).
+  `v0.34.0` (upstream `v0.32.1` is available).
 - Linux kernel header `linux/fuse.h` from version 6.18: `FUSE_KERNEL_VERSION 7`,
   `FUSE_KERNEL_MINOR_VERSION 45`, opcodes 1–53, and `FUSE_MIN_READ_BUFFER 8192`.
 - A Linux 6.18.68 development host with `/dev/fuse` present and openable, `fusermount3` 3.18.2,
@@ -293,7 +293,7 @@ POSIX ACLs, and cache writeback are outside this goal unless they become a measu
   deterministic protocol and adapter checks must not depend on a mount, and the mounted check
   must report the mount tool and negotiated protocol version.
 - **Linux-only scope.** LeanIn targets Linux; macOS/Windows FUSE is out of scope.
-- **LeanIn version pin.** The adapter packages pin released LeanIn tag `v0.31.0` rather than
+- **LeanIn version pin.** The adapter packages pin released LeanIn tag `v0.34.0` rather than
   depending on `main`; upstream `v0.32.1` is available for a later pin bump.
 
 ## 7. Work-DAG manifest for the projection foundation

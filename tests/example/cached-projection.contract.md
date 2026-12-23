@@ -47,7 +47,7 @@ the outcome that must hold, and the requirement intent. Check groups use the sam
   creates `root/users` or any cache file and neither calls the fetcher or metadata source;
   `Service.new` with the valid config succeeds; `Service.stats` is all zero; `Service.close`
   succeeds twice without error; the package builds `CachedProjection` and the
-  `cached-projection-check` executable using only `fuse` and LeanIn v0.31.0, with no additional
+  `cached-projection-check` executable using only `fuse` and LeanIn v0.34.0, with no additional
   module import.
 - **Why:** the example's configuration, cache path layout, and lifecycle entry points are the
   public surface every other composition behavior depends on.
@@ -795,10 +795,10 @@ final coverage and module set.
     1ed21d2` and non-ignored untracked files matches `^(examples/cached-projection/|tests/example/)`.
   - **A2 package requirements:** `examples/cached-projection/lakefile.lean` has exactly two
     `^require ` lines matching `require leanin from git "https://github.com/scidonia/leanin" @
-    "v0.31.0"` and `require fuse from "../.."` (no other `require`); `lake-manifest.json` has
+    "v0.34.0"` and `require fuse from "../.."` (no other `require`); `lake-manifest.json` has
     exactly packages `fuse` (type `path`, dir `../..`), `leanin` (type `git`, url
-    `https://github.com/scidonia/leanin`, rev `3eac1a15a77ece901ddb66cbfc07e9f195114cba`, inputRev
-    `v0.31.0`), and inherited `«leanin-core»` (dir `.lake/packages/leanin/leanin-core`); no other
+    `https://github.com/scidonia/leanin`, rev `49e73fd50da0d53ab2f9dbf07b659b24ef84397d`, inputRev
+    `v0.34.0`), and inherited `«leanin-core»` (dir `.lake/packages/leanin/leanin-core`); no other
     package url/rev/path and no `leanin-fuse`/`LeanInFuseDevice`/`LeanInFuse` reference.
   - **A3 imports:** every `^import ` line in `examples/cached-projection/**/*.lean` (excluding
     `.lake` and `examples/cached-projection/lakefile.lean`) and `tests/example/*.lean` is one of
