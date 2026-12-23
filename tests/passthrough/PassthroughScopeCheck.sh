@@ -78,20 +78,20 @@ done < "$changed_list"
 if [ "$changed_count" -eq 0 ]; then
   fail "scope: git diff/status detector found no changed paths"
 elif [ "$scope_clean" -eq 1 ]; then
-  ok "scope: all $changed_count changed/untracked paths stay inside the A1 owned prefixes"
+  ok "scope: all $changed_count changed/untracked paths stay inside the permitted change prefixes"
 fi
 
 out_diff="$(git diff --name-only "$BASE" -- . "${owned_excludes[@]}")"
 if [ -n "$out_diff" ]; then
-  fail "scope: paths outside the owned prefixes differ from base: $out_diff"
+  fail "scope: paths outside the permitted change prefixes differ from base: $out_diff"
 else
-  ok "scope: no path outside the owned prefixes differs from base"
+  ok "scope: no path outside the permitted change prefixes differs from base"
 fi
 out_status="$(git status --porcelain=v1 -uall -- . "${owned_excludes[@]}")"
 if [ -n "$out_status" ]; then
-  fail "scope: paths outside the owned prefixes appear in status: $out_status"
+  fail "scope: paths outside the permitted change prefixes appear in status: $out_status"
 else
-  ok "scope: no path outside the owned prefixes appears in status"
+  ok "scope: no path outside the permitted change prefixes appears in status"
 fi
 
 control_path=packages/leanin-fuse-device/LeanInFuseDevice/Pump.lean
@@ -147,9 +147,9 @@ readme_changed_count="$(grep -E '(^|/)README\.md$' "$changed_list" | LC_ALL=C so
 readme_offenders="$(readme_classify "$changed_list")"
 readme_rc=$?
 if [ "$readme_rc" -eq 0 ] && [ -z "$readme_offenders" ]; then
-  ok "scope: all $readme_changed_count changed README paths are confined to A1 owned prefixes"
+  ok "scope: all $readme_changed_count changed README paths are confined to permitted change prefixes"
 else
-  fail "scope: changed README path outside A1 owned prefixes: $readme_offenders"
+  fail "scope: changed README path outside permitted change prefixes: $readme_offenders"
 fi
 
 readme_affirm="$tmp/readme.affirm"

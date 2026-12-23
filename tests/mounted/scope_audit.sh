@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Read-only scope and absence audit for the mounted cached-projection verification slice.
+# Read-only scope and absence audit for the mounted cached-projection verification suite.
 #
 # Usage:
 #   bash tests/mounted/scope_audit.sh
@@ -92,7 +92,7 @@ is_owned_path() {
 
 status_before="$(git -C "$root" status --porcelain=v1 -uall 2>&1 || true)"
 
-# --- 1. base revision and owned-path confinement ---------------------------------------
+# --- 1. base revision and changed-path confinement ------------------------------------
 base_ok=0
 if git -C "$root" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
   if git -C "$root" cat-file -e "$base_spec" 2>/dev/null; then
@@ -122,7 +122,7 @@ if [ "$base_ok" -eq 1 ]; then
   if [ -z "$outside" ]; then
     ok "scope-path-confinement"
   else
-    bad "scope-path-confinement" "changed/untracked paths outside the A1 owned prefixes: $outside"
+    bad "scope-path-confinement" "changed/untracked paths outside the permitted change prefixes: $outside"
   fi
 else
   bad "scope-path-confinement" "base revision unavailable"

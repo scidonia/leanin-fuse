@@ -5,7 +5,7 @@ import LeanInFuseDevice.Shim
 # `LeanInFuseDevice.Source`
 
 The generic pollable-descriptor boundary the device pump is written against, and its production
-adapter over LeanIn's `IoSource` at commit `eb4b065`.
+adapter over LeanIn's `IoSource` from the pinned LeanIn `v0.32.1`.
 
 A `Source` exposes exactly the `IoSource` capabilities the pump uses: one-shot withdrawable
 readiness waits in continuation-passing form, one read, one write, an idempotent close, a closed

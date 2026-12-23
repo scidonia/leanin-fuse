@@ -39,7 +39,7 @@
 ### SHIM5 — Absence of threads/foreign-thread mechanism in the shim source
 
 - **Actor:** a source auditor scanning the native device shim source with a grep detector.
-- **Boundary:** the two S2 shim source files `packages/leanin-fuse-device/c/fuse_device_shim.c` and `packages/leanin-fuse-device/LeanInFuseDevice/Shim.lean`.
+- **Boundary:** the two shim source files `packages/leanin-fuse-device/c/fuse_device_shim.c` and `packages/leanin-fuse-device/LeanInFuseDevice/Shim.lean`.
 - **Given:** the compiled shim source files as they stand, and an affirmative control token known present in the same files (`LEAN_EXPORT` in the C shim, `extern_lib` in the package lakefile or `@[extern` in `Shim.lean`) run on the same detector.
 - **When:** scan the two shim source files with a grep detector for thread or foreign-thread entry mechanisms (`pthread_create`, `Thread.create`, `IO.asTask`, `std::thread`, `clone(`, foreign-thread Lean entry), and separately run the same detector for the affirmative control token; inspect the signal handler body for only async-signal-safe operations.
 - **Then:** the detector finds no match for any thread-creation or foreign-thread Lean entry pattern in either file; the same detector run on the same base with the affirmative control finds the control token and prints its anchor, showing the detector finds present tokens; the C shim's stop signal handler performs only a nonblocking `write(2)` to the stop eventfd and runs no Lean code. This outcome is a focused absence audit recorded with its exact command and output, not a runtime scenario `Then` in the executable check.

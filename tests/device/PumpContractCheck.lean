@@ -11,7 +11,7 @@ import LeanInFuseDevice
 # `leanin-fuse-pump-contract-check`
 
 Executable behavior contract for the device pump, its generic `Source` boundary, the deterministic
-`ScriptedSource`, and the real LeanIn `IoSource` bridge. Groups PUMP1 through PUMP9 exercise the
+`ScriptedSource`, and the real LeanIn `IoSource` bridge. Groups PUMP1 through PUMP16 exercise the
 public `LeanInFuseDevice` API:
 
 - PUMP1: invalid configuration refused before source or handler contact;

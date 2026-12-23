@@ -9,7 +9,7 @@ import LeanInFuseDevice
 /-!
 # `leanin-fuse-passthrough-contract-check`
 
-Executable behavior contract for the passthrough device boundary. Five groups exercise the
+Executable behavior contract for the passthrough device boundary. Six groups exercise the
 public package surface over deterministic fakes:
 
 - PASS3: header-derived passthrough ABI agreement against an independent C fixture compiled from
@@ -23,9 +23,12 @@ public package surface over deterministic fakes:
   reference-counted release, reopen, per-node independence, and signed logical-id keys;
 - PASS2: adapter errors, rollback, close failure, duplicate/conflict refusals, idempotent
   release and `closeAll`, negotiation gating, and `Error.toErrno`/`describe` mapping;
-- PASS4: mixed request replies over `Fuse.Mem` through `Passthrough.handlerWithStats`/`handler`,
+- PASS4: mixed request replies over `Fuse.Mem` through async `Passthrough.handlerWithStats`/`handler`,
   including backing open rewrite, virtual files, metadata pass-through, backing-read `ENOSYS`,
-  denied opens, rollback, release failure replies, statistics, and `errnoToFuse`.
+  denied opens, rollback, release failure replies, statistics, and `errnoToFuse`;
+- PASS9: optional `Pump.BlockingRunner` offload of adapter registration and release through
+  `Passthrough.handlerWithStats`/`handler`, with inline behavior when absent and preserved replies
+  and statistics under blocking failures.
 
 Each failing case prints `FAIL` and each group prints `ok` or `FAIL`; the process exits nonzero on
 any failure. No case is skipped silently.

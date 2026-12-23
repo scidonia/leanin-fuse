@@ -10,9 +10,13 @@ import LeanInFuseDevice.Source
 # `LeanInFuseDevice.Pump`
 
 The FUSE device pump over a pair of `Source`s: the fuse descriptor source and the separate stop
-descriptor source. It owns its own `Fuse.Session.State`, handler callback, interrupt context,
-pending table, and bounded reply queue, and runs every concurrency step as a LeanIn task on the
-carrier loop — no dedicated reader or writer thread and no foreign-thread push.
+descriptor source. It owns its own `Fuse.Session.State`, async handler, interrupt context, pending
+table, and bounded reply queue, and runs every concurrency step as a LeanIn task on the carrier
+loop — no dedicated reader or writer thread and no foreign-thread push. `Handler.handle` and
+`Handler.forget` run over `LeanIn.Task.Async` and are awaited directly by the pump; `Handler.ofIO`
+adapts fast synchronous IO handlers, `Handler.ofBlockingIO` and `runBlocking` offload genuinely
+blocking work to a LeanIn blocking pool held by a `BlockingRunner`, and
+`InterruptContext.awaitSignal` lets a pending handler observe interruption or stop cooperatively.
 
 Per cycle, one in-flight slot is admitted (bounded by `maxInFlight`; when the bound is reached the
 pump parks on the slot or the stop readiness, whichever comes first), then fuse readiness and stop
@@ -30,10 +34,13 @@ concatenated frame per `write` call. A short accepted count aborts the connectio
 error and no retry or remainder. Interrupts signal the matching pending context with no extra
 reply; the session answers a missing/settled target with `EAGAIN`.
 
-On stop, EOF, `DESTROY`/close, read/protocol error, or a write failure, the pump stops admission
-and reading, signals every pending context, awaits all request tasks, flushes the complete reply
-queue (`DESTROY`'s reply included once), closes both sources once, runs the one-shot shutdown hook
-(unmount) once, and returns a typed result.
+Startup validates the configuration, runs `Hooks.onFuseSource`, then awaits the `Hooks.onStart`
+startup hook before the pump loop and reply writer start; a startup failure is recorded as
+`Error.startupFailed` and follows the normal cleanup path. On stop, EOF, `DESTROY`/close,
+read/protocol error, or a write failure, the pump stops admission and reading, signals every
+pending context, awaits all request tasks, flushes the complete reply queue (`DESTROY`'s reply
+included once), closes both sources once, runs the one-shot shutdown hook (unmount) once, and
+returns a typed result.
 -/
 
 namespace LeanInFuseDevice

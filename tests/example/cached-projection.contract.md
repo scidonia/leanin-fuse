@@ -601,48 +601,6 @@ final coverage and module set.
 - **Why:** the example must compose its service directly and asynchronously without a separate
   bridge/executor while preserving every request/reply/stat/file behavior of the direct service
   entry point.
-- **Reachability:** `red` (changed existing composition-shape boundary).
-- **Base observation at `a4d164bd0813801ad49b166dcc1ce298289a488d`:**
-  - Base `examples/cached-projection/CachedProjection/Bridge.lean` exists (sha256
-    `c59cba880ba9ca143652c3938b86c0289ce1f095334e5b3e7d3b7ab2996ad036`), has
-    `import LeanIn.Sched.Executor` (`:3`), `LeanIn.Sched.Executor.new` (`:45`), and
-    `LeanIn.Runtime.Handle.submit` (`:73`); base `CachedProjection.lean` imports
-    `CachedProjection.Bridge` (`:5`) and documents the Bridge handler shape.
-  - Base `tests/example/CachedProjectionCheck.lean:3249-3251` defines
-    `mountedHandlerShape (bridge : Bridge) : Fuse.Request → IO (Except Fuse.Errno Fuse.Reply) :=
-    Bridge.handle bridge` and the CP13 group creates two Bridges and asserts Bridge/direct parity.
-    The base source scan of the example `.lean` files and `tests/example/CachedProjectionCheck.lean`
-    with `ABSENT_EXAMPLE`/`ABSENT_CHECK` returns matches (Bridge.lean, root import, `Bridge.handle`,
-    `Sched.Executor`, `Runtime.Handle.submit`, check `Bridge` tokens), so the revised CP13
-    composition-shape/absence assertion fails at base.
-  - **Detector-validity control (same detector, same base run):** seed a control file with
-    `CachedProjection.Bridge`, `Runtime.Handle.submit`, `Sched.Executor`, `startCarriers` and
-    confirm `grep -E "$ABSENT_EXAMPLE"` matches it; also the base positive tokens above are matched
-    by that same grep (the detector sees real present tokens).
-  - **Equivalent exposure under another name / preserved-behavior control:** base already offers
-    `Service.handleRequestAsync` (`Service.lean:674`) and base check's direct side calls it
-    (`:3385`), so the direct request sequence behavior itself is base-green (preserved); the base
-    composition boundary is named `CachedProjection.Bridge`, not an equivalent direct-handler
-    example surface, so this is a changed existing boundary and not `new surface`. Base
-    `tests/example/run.sh` / base CP1–CP15 are the base-behavior control (runner may run the base
-    check or record the base-source anchors if a build is unavailable).
-- **Expected failure for `red`:** at base the probe's own assertion “the example package and check
-  expose the direct handler composition shape and contain zero Bridge/second-executor tokens”
-  fails: the scan returns nonzero matches (`CachedProjection.Bridge` in root module and
-  `Bridge.lean`, `Bridge.handle`/`mountedHandlerShape` in the base check,
-  `Runtime.Handle.submit`/`Sched.Executor` in Bridge.lean), and the base check's handler shape is
-  `Bridge → Fuse.Request → IO (Except Fuse.Errno Fuse.Reply)` instead of
-  `Service → Fuse.Request → LeanIn.Task.Async (Except Fuse.Errno Fuse.Reply)`. No staged cut is
-  used. On the worktree the CP13 check group and CP16 A5 run green.
-- **Mock shape:** existing `FakeFetcher`/`FakeMetadataSource` from
-  `tests/example/CachedProjectionCheck.lean`; temporary cache root from
-  `CACHED_PROJECTION_CACHE_ROOT`; LeanIn executor owned by the check `main`; deterministic
-  source-scan probe with seeded control; no network, clock, sleep, timeout, or real mount.
-- **Repository path:** `/home/maren/scidonia/infra/leanin-fuse-wt/a1`.
-- **Planned scenario/fixture paths:** `tests/example/cached-projection.contract.md` (`### CP13`);
-  executable realization `tests/example/CachedProjectionCheck.lean` CP13 and
-  `tests/example/audit.sh` A5; no new fixture files.
-- **Focused command:** `tests/example/run.sh`; `tests/example/audit.sh`; base probe below.
 
 ### CP14
 
@@ -690,24 +648,6 @@ final coverage and module set.
 - **Why:** Service close must be idempotent and must stop all further request, cache, fetcher, and
   metadata work, and removing the example's bridge must leave Service lifecycle and shared-cache
   behavior intact.
-- **Reachability:** preserved-behavior regression guard (revised existing row; base-green; not a
-  new red or new surface). The old CP14 asserted `Bridge.new` zero-worker validation and
-  `Bridge.close`/`Bridge.handle` lifecycle; that boundary is removed with Bridge and its absence is
-  asserted by CP13/CP16. The revised CP14 asserts preserved `Service` behavior guarded downstream.
-- **Base observation at `a4d164bd0813801ad49b166dcc1ce298289a488d`:** base `Service.lean` is
-  byte-identical to the worktree and already has `Service.close` idempotency, the closed gate, and
-  setup/invalidation closed checks; base contract CP3 pins close/post-close requests and setup
-  operations; base CP4/CP5 pin shared-cache and two-service behavior. The revised CP14 cases use
-  only those unchanged `Service`/`Fuse` APIs, so the behavior is base-green as a preserved-behavior
-  guard; it is not claimed as a red for S2's removal.
-- **Expected failure for `red`:** n/a (preserved-behavior guard; base-green). Green required on
-  final worktree bytes.
-- **Mock shape:** existing `FakeFetcher`/`FakeMetadataSource` and temporary cache subdirectories;
-  LeanIn tasks on the check executor; no network/clock/sleep/mount.
-- **Repository path:** `/home/maren/scidonia/infra/leanin-fuse-wt/a1`.
-- **Planned scenario/fixture paths:** `tests/example/cached-projection.contract.md` (`### CP14`);
-  executable realization `tests/example/CachedProjectionCheck.lean` CP14; no new fixture files.
-- **Focused command:** `tests/example/run.sh`; `tests/example/audit.sh`.
 
 ### CP15
 
@@ -745,31 +685,13 @@ final coverage and module set.
   group reports `ok   CP15 (57 cases)`.
 - **Why:** repeated and concurrent direct-service work must preserve request correlation, handle
   allocation, stats, cache persistence, and clean close without any bridge carrier lifecycle.
-- **Reachability:** preserved-behavior regression guard (revised existing row; base-green; not a
-  new red or new surface). The old CP15 asserted repeated `Bridge.new`/`Bridge.handle`/`Bridge.close`
-  cycles with worker counts `[2, 1, 3, 2]`; that boundary is removed with Bridge. The revised CP15
-  asserts preserved direct-service repeated/concurrent behavior.
-- **Base observation at `a4d164bd0813801ad49b166dcc1ce298289a488d`:** base `Service.lean` is
-  byte-identical to the worktree; base CP5 already pins concurrent direct
-  `Service.handleRequestAsync` opens on the check executor and base CP13 direct side runs direct
-  Service requests; the revised CP15 cases use only those unchanged `Service`/`Fuse` APIs, so the
-  behavior is base-green. Not a red for S2's removal; regression guard only.
-- **Expected failure for `red`:** n/a (preserved-behavior guard; base-green). Green required on
-  final worktree bytes.
-- **Mock shape:** existing `FakeFetcher`/`FakeMetadataSource`; check executor from `main`;
-  `Task.Async.spawn`/`await` for concurrency; temporary cache root; no clock/sleep/timeout/foreign
-  thread.
-- **Repository path:** `/home/maren/scidonia/infra/leanin-fuse-wt/a1`.
-- **Planned scenario/fixture paths:** `tests/example/cached-projection.contract.md` (`### CP15`);
-  executable realization `tests/example/CachedProjectionCheck.lean` CP15; no new fixture files.
-- **Focused command:** `tests/example/run.sh`; `tests/example/audit.sh`.
 
 ### CP16
 
 - **Actor:** a caller invoking `tests/example/audit.sh` from the worktree inside the flake dev
   shell (or with git/grep/coreutils available).
 - **Boundary:** worktree Git state relative to base
-  `a4d164bd0813801ad49b166dcc1ce298289a488d`; A1 owned prefixes (`examples/cached-projection/`,
+  `a4d164bd0813801ad49b166dcc1ce298289a488d`; permitted change prefixes (`examples/cached-projection/`,
   `tests/example/`, `tests/device/`, `tests/passthrough/`, `tests/mounted/`,
   `packages/leanin-fuse-device/`); unchanged non-owned surfaces; example `lakefile.lean` and
   `lake-manifest.json`; owned Lean import/module set; forbidden mechanisms; absence of
@@ -777,17 +699,17 @@ final coverage and module set.
   example and check Lean sources with affirmative controls; direct `Service.handleRequestAsync`
   composition presence; read-only invariant anchors; `tests/example/run.sh` base byte equality;
   audit self-behavior.
-- **Given:** the worktree with S2 changes present (Bridge.lean deleted, root module import/doc
-  updated, CP13–CP15 rewritten, audit rewritten) while S1's changes may be uncommitted in disjoint
-  A1 owned paths; base `a4d164bd0813801ad49b166dcc1ce298289a488d`; no fixture files. The audit
+- **Given:** the worktree with the example changes present (Bridge.lean deleted, root module
+  import/doc updated, CP13–CP15 rewritten, audit rewritten); base
+  `a4d164bd0813801ad49b166dcc1ce298289a488d`; no fixture files. The audit
   scans `*.lean` files under `examples/cached-projection/` (excluding `.lake`) and
-  `tests/example/*.lean`; README.md is not scanned (its update is deferred to S4).
+  `tests/example/*.lean`; README.md is not scanned.
 - **When:** run `bash tests/example/audit.sh` (no files written inside the worktree; temporary
   comparison/control files under `mktemp -d` with an EXIT trap cleanup). The script performs and
   reports these checks:
-  - **A1 owned paths and unchanged surfaces:** `git diff --name-only BASE`,
+  - **A1 permitted change paths and unchanged surfaces:** `git diff --name-only BASE`,
     `git diff --cached --name-only BASE`, and `git ls-files --others --exclude-standard -- .`
-    paths all match the A1 owned prefixes (`examples/cached-projection/*`, `tests/example/*`,
+    paths all match the permitted change prefixes (`examples/cached-projection/*`, `tests/example/*`,
     `tests/device/*`, `tests/passthrough/*`, `tests/mounted/*`,
     `packages/leanin-fuse-device/*`); `git diff --exit-code BASE` and `--cached` over non-owned
     surfaces (root `Fuse`, `Fuse.lean`, `LICENSE`, `NOTICE`, `README.md`, `ROADMAP.md`, `AGENTS.md`,
@@ -832,35 +754,9 @@ final coverage and module set.
     cleanup, success/failure exits, and worktree status unchanged during the run.
 - **Then:** `tests/example/audit.sh` exits `0` and prints `ok CP16/A1` through `ok CP16/A7` and
   `ok CP16 (7 checks)`; any violation prints `FAIL CP16/<label>: <detail>` and exits nonzero with
-  `FAIL CP16: <n> of 7 checks failed`; all A1–A7 expectations hold on the S2 worktree bytes while
+  `FAIL CP16: <n> of 7 checks failed`; all A1–A7 expectations hold on the worktree bytes while
   CP1–CP12 check/contract bytes are preserved; the audit is deterministic and read-only, uses no
   network, clock, sleep, timeout, or flock, and never modifies repository files.
-- **Why:** owned-path confinement, unchanged library surfaces, self-contained package requirements,
+- **Why:** permitted-path confinement, unchanged library surfaces, self-contained package requirements,
   absence of the removed Bridge/second executor, direct composition, the read-only invariant, and
   runner integration must be mechanically verifiable on the final tree.
-- **Reachability:** `red` (changed existing audit boundary).
-- **Base observation at `a4d164bd0813801ad49b166dcc1ce298289a488d`:**
-  - Copy the drafted new `tests/example/audit.sh` into an isolated base clone/checkout at
-    `a4d164bd0813801ad49b166dcc1ce298289a488d` and run `bash tests/example/audit.sh`. Observed red:
-    exit nonzero with `FAIL CP16/A3` (base `CachedProjection/Bridge.lean` present, root module
-    imports `CachedProjection.Bridge`, root import count 5 instead of 4) and `FAIL CP16/A5` (base
-    example `Bridge.lean` and check contain
-    `CachedProjection.Bridge`/`Bridge`/`Runtime.Handle.submit`/`Sched.Executor` tokens, and the
-    base root module doc lacks direct `Service.handleRequestAsync` composition); A1/A2/A4/A6/A7
-    are green at base (the new audit's other checks do not falsely fail against base), and the A5
-    seeded `control.absent`/`control.direct` affirmative controls pass on the same run.
-  - Base old `audit.sh` asserts the opposite shape (Bridge presence against old base/S1 hashes), so
-    the new absence/direct-composition assertions are a changed existing boundary, not a `new
-    surface`.
-- **Expected failure for `red`:** the base audit run's own A3 and A5 assertions fail with the
-  details above (Bridge.lean present / root imports Bridge / import count 5 / forbidden example
-  and check tokens / root doc lacks direct composition), exit status nonzero (`2 of 7 checks
-  failed`). No staged cut is used. On the worktree the same audit bytes exit `0` with
-  `ok CP16 (7 checks)`.
-- **Mock shape:** read-only git/grep/find/cmp/sha256sum-style checks over the worktree and seeded
-  temporary control files (`mktemp -d`, EXIT trap); no network, clock, sleep, timeout, or writes to
-  the worktree.
-- **Repository path:** `/home/maren/scidonia/infra/leanin-fuse-wt/a1`.
-- **Planned scenario/fixture paths:** `tests/example/cached-projection.contract.md` (`### CP16`);
-  executable realization `tests/example/audit.sh` (worktree bytes); no fixture files.
-- **Focused command:** `bash tests/example/audit.sh` (worktree) and the base-clone run.

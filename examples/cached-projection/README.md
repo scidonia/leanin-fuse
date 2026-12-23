@@ -1,7 +1,7 @@
 # cached-projection
 
 A consumer example package under `examples/cached-projection/` that composes the public pure
-`Fuse.Provider`, `Fuse.Mem`, and `Fuse.Projection` primitives with LeanIn `v0.31.0` runtime, task,
+`Fuse.Provider`, `Fuse.Mem`, and `Fuse.Projection` primitives with LeanIn `v0.32.1` runtime, task,
 sync, and blocking-pool primitives into a user-scoped, read-only projection with a persistent
 per-user local cache.
 
@@ -15,8 +15,9 @@ shows that the public primitives suffice for:
 - explicit invalidation and model-driven cache clearing with generation-checked persistence;
 - read-only refusal of write-intent opens before any resolution, metadata load, cache read, or
   fetch;
-- a mounted-handler IO bridge (`Fuse.Request → IO (Except Fuse.Errno Fuse.Reply)`) for wrapping a
-  `Service` in LeanIn runtime carriers.
+- direct asynchronous request handling through `Service.handleRequestAsync`, awaited on the
+  caller's LeanIn runtime (for example a pump handler or a custom executor) with no separate
+  executor or carrier set of its own.
 
 Root `Fuse/`, root `tests/`, and `packages/` are unchanged by this example. The mounted device,
 kernel passthrough, and mounted verification live in `../../packages/leanin-fuse-device/` and
@@ -26,22 +27,21 @@ kernel passthrough, and mounted verification live in `../../packages/leanin-fuse
 
 | path | role |
 | --- | --- |
-| `lakefile.lean` | package `«cached-projection»`, requires `fuse` from `../..` and LeanIn `v0.31.0`; default `CachedProjection` library and non-default `cached-projection-check` executable |
+| `lakefile.lean` | package `«cached-projection»`, requires `fuse` from `../..` and LeanIn `v0.32.1`; default `CachedProjection` library and non-default `cached-projection-check` executable |
 | `lean-toolchain` | `leanprover/lean4:v4.35.0` |
-| `lake-manifest.json` | path pin for `fuse` (`../..`) and git pin for LeanIn `v0.31.0` (rev `3eac1a15a77ece901ddb66cbfc07e9f195114cba`, with inherited `leanin-core`) |
+| `lake-manifest.json` | path pin for `fuse` (`../..`) and git pin for LeanIn `v0.32.1` (rev `69a9c3a6415751ff5d0b8751c2cfabe79671caa0`, with inherited `leanin-core`) |
 | `CachedProjection.lean` | root module importing the submodules below |
 | `CachedProjection/Types.lean` | `Config`, cache path layout and component encoding, `Fetcher`, `MetadataSource`, `Stats`, `ServiceError` |
 | `CachedProjection/Locks.lean` | `KeyedLocks` over `Task.Sync.Mutex` and `CacheAdmin` generation lock |
 | `CachedProjection/Files.lean` | blocking directory creation, atomic write, regular-file checks, byte reads, and file/tree deletion through `Runtime.spawnBlockingE` |
 | `CachedProjection/Service.lean` | `Service` construction/lifecycle, setup and invalidation operations, and `handleRequestAsync` |
-| `CachedProjection/Bridge.lean` | `Bridge` over a LeanIn `Sched.Executor`, started carriers, and `Runtime.Handle.submit` |
-| `../../tests/example/CachedProjectionCheck.lean` | deterministic check executable source (built by `cached-projection-check`) |
+| `../../tests/example/CachedProjectionCheck.lean` | deterministic check executable source (built by `cached-projection-check`), groups CP1–CP15 |
 | `../../tests/example/run.sh` | builds the package and check target and runs the check under a temporary cache root |
-| `../../tests/example/audit.sh` | read-only repository audit over owned paths, package requirements, imports, forbidden mechanisms, and commit reachability |
+| `../../tests/example/audit.sh` | read-only repository audit over permitted change paths, package requirements, imports, forbidden mechanisms, direct composition, and absence of the removed bridge |
 | `../../tests/example/cached-projection.contract.md` | behavior contract for groups CP1–CP16 |
 
 The package uses `fixedToolchain := true` and `precompileImports := true`. It requires only the
-public `fuse` library and LeanIn `v0.31.0`; it does not import or require `packages/leanin-fuse` or
+public `fuse` library and LeanIn `v0.32.1`; it does not import or require `packages/leanin-fuse` or
 `packages/leanin-fuse-device`. The `cached-projection-check` executable takes its source from
 `../../tests/example` (root `CachedProjectionCheck`) and links with LeanIn's `-L` build
 directories plus `-lnetuv -luv`.
@@ -125,24 +125,8 @@ All modules live under the `CachedProjection` namespace.
   `invalidateScope`.
 - **`Service.handleRequestAsync service request : LeanIn.Task.Async (Except Fuse.Errno Fuse.Reply)`** — handles one decoded FUSE request on LeanIn tasks using the request header's
   `UserScope` for cache keys and fetcher/metadata calls and `Credential` for policy evaluation.
-  The caller awaits it on a LeanIn carrier runtime (or submits through `Bridge`).
-
-### `Bridge`
-
-- **`Bridge.new service (workers : Nat := 2) : IO Bridge`** — refuses `workers == 0` with
-  `CachedProjection: invalid configuration: bridge workers must be positive (got 0)` before
-  creating or starting anything. Otherwise creates a LeanIn `Sched.Executor` with capacity `256`,
-  starts `workers` runtime carriers, and builds the runtime handle.
-- **`Bridge.handle bridge request : IO (Except Fuse.Errno Fuse.Reply)`** — the exact request
-  handler shape a mounted pump handler wraps. After `Bridge.close` it returns `.error .io`
-  without submitting. Otherwise each call creates a fresh per-submission stop task
-  (`Task.Task.mk` over a fresh `Task.Join` and `Task.Cancel`), submits the service's async request
-  through `Runtime.Handle.submit`, blocks the calling thread until it settles, and returns the
-  typed reply or errno unchanged. Any `IO.Error` from submission or cancellation is flattened to
-  `.error .io`; blocking file work still runs on the service's own `BlockingPool`.
-- **`Bridge.close bridge : IO Unit`** — idempotently stops admission and stops and joins the
-  bridge's carriers. The first call does this; later calls are no-ops. It never closes the
-  supplied `Service`.
+  The caller awaits it directly on its own LeanIn runtime; the example defines no bridge, second
+  executor, or carrier set. `Service` owns only its blocking pool for cache file work.
 
 ## Request behavior
 
@@ -260,7 +244,7 @@ bump.
   through; fetcher and metadata-source typed errors pass through.
 - Outer `IO.Error` from fetcher, metadata source, blocking file work, or a cache path that is not
   a regular file → `.io`; a fetched byte length not equal to the declared size → `.io`; service
-  or bridge closed → `.io`.
+  closed → `.io`.
 
 ## Limits and known gaps
 
@@ -292,20 +276,13 @@ bump.
   under the cache administration lock before persisting, but a request that passed the closed
   gate concurrently with `Service.close` may still have started a metadata load or fetch;
   persistence re-checks closed and returns `.io` without writing.
-- **Bridge limits.** `Bridge.new` validates only `workers == 0`; upper bounds are left to the
-  executor (capacity `256`). A `Bridge.close` racing between `Bridge.handle`'s closed check and
-  `Runtime.Handle.submit` maps to `.error .io` rather than hanging. Sequential double close is
-  idempotent and joins; a second concurrent close caller may return before the first caller's
-  join completes. Each submission's stop task is never settled and becomes unreachable after the
-  submission settles.
 - **No record removal in the public primitives.** `Fuse.Provider`/`Fuse.Mem` provide metadata and
   policy replacement (`putMetadata`, `putPolicy`) and cache invalidation, but no metadata-record,
   policy-record, or remap removal; the example composes those public operations and does not add
   removal operations to the library or example.
-- **`tests/example/audit.sh` needs history.** The audit requires commits
-  `1ed21d2d44b39bb5579e5238a89340243de336b8` (base) and
-  `f35f0e77a42a096c60d11a382911fd9c64723fe3` to remain reachable in repository history, and
-  checks that the worktree status does not change during its run.
+- **`tests/example/audit.sh` needs the base commit.** The audit compares the worktree
+  against base `a4d164bd0813801ad49b166dcc1ce298289a488d` and checks that the worktree status does
+  not change during its run.
 
 ## Build and checks
 
@@ -337,10 +314,12 @@ available it fails nonzero. The check executable itself requires `CACHED_PROJECT
 to be an absolute existing directory and prints a `FAIL` line and exits nonzero when it is unset,
 empty, relative, or missing.
 
-The check runs groups CP1–CP15 with deterministic fake fetchers/metadata sources and coordinates
-concurrency with LeanIn `Task.Join`/`Std.Mutex`/`Std.Condvar` gates only: no network, clock,
-sleep, timeout, mount, `/dev/fuse`, foreign thread, or `IO.asTask`. Each group prints one
-`ok`/`FAIL` result with a case count, and the process exits `0` only when every case passes.
+The check runs groups CP1–CP15 (866 cases total) with deterministic fake fetchers/metadata sources
+and coordinates concurrency with LeanIn `Task.Join`/`Std.Mutex`/`Std.Condvar` gates only: no
+network, clock, sleep, timeout, mount, `/dev/fuse`, foreign thread, or `IO.asTask`. The
+`handleRequestAsync` path is composed directly on the check's single LeanIn executor, with no
+bridge or second carrier set. Each group prints one `ok`/`FAIL` result with a case count, and the
+process exits `0` only when every case passes.
 
 Run the read-only repository audit on a settled tree:
 
@@ -349,11 +328,13 @@ nix develop "path:$PWD" -c bash tests/example/audit.sh
 ```
 
 `audit.sh` prints one `ok CP16/<label>` or `FAIL CP16/<label>: <detail>` line for each of seven
-checks — owned-path confinement and unchanged non-owned surfaces relative to the base commit,
-package requirements and manifest pins, module imports, forbidden source mechanisms, preserved
-commits/files and check registrations, runner integration, and its own read-only behavior — and a
-final `ok CP16 (7 checks)` on success. It needs `git`, `grep`, and coreutils available and does
-not build the package.
+checks — permitted-path confinement and unchanged non-owned surfaces relative to base
+`a4d164bd0813801ad49b166dcc1ce298289a488d`, package requirements and `v0.32.1` manifest pins,
+imports and the module set without a bridge, forbidden source mechanisms, absence of
+`CachedProjection.Bridge`/second executor tokens with affirmative detector controls plus direct
+`Service.handleRequestAsync` composition and the read-only invariant, runner integration and
+preserved base bytes, and its own read-only behavior — and a final `ok CP16 (7 checks)` on
+success. It needs `git`, `grep`, and coreutils available and does not build the package.
 
 The behavior contract for groups CP1–CP16 lives at
 `../../tests/example/cached-projection.contract.md`.

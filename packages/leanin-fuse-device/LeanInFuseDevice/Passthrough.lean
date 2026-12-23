@@ -9,8 +9,11 @@ import LeanInFuseDevice.Pump
 /-!
 # `LeanInFuseDevice.Passthrough`
 
-The mixed-tree request handler over `Fuse.Mem` and `Backing.Adapter`. Every request is handled by
-`Fuse.Mem.handleRequest` under the shared `Fuse.Mem.State` mutex. Only a successful `OPEN` whose
+The async mixed-tree request handler over `Fuse.Mem` and `Backing.Adapter`. The returned
+`Pump.Handler` runs every request through `Fuse.Mem.handleRequest` under the shared
+`Fuse.Mem.State` mutex on the pump's runtime; an optional `Pump.BlockingRunner` routes adapter
+registration and release (platform file open/ioctl/close) onto its blocking pool, while an
+absent runner runs them inline. Only a successful `OPEN` whose
 newly allocated Mem handle carries a `HandlePayload.passthrough` logical id is registered with the
 backing adapter and rewritten to reply `FOPEN_PASSTHROUGH` with the kernel backing id; a virtual
 open, a denied open, and every metadata request leave the Mem reply unchanged. A `RELEASE` lets

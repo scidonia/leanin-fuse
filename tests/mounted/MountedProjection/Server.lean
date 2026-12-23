@@ -22,7 +22,7 @@ leanin-fuse-mounted-projection <mountpoint> <cache-root> <control-path> <report-
 ```
 
 `cache-root` is the per-user persistent cache root passed to `CachedProjection.Config`;
-`control-path` is the host file read by the synchronous control lookup channel (see
+`control-path` is the host file read by the asynchronous control lookup channel (see
 `MountedProjection.Control` for the command grammar); `report-path` receives every report line
 appended after it is printed to stdout.
 

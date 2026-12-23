@@ -349,9 +349,9 @@ actions, the relation that must hold, and the requirement intent.
   the flake dev shell; inside the privileged NixOS VM the guest-root client driver acts as users
   D `(4001,4001)`, E `(5001,5001)`, F `(6001,6001)`, plus A/B for serialized isolation.
 - **Boundary:** `bash tests/mounted/run.sh` stdout/stderr/exit status; printed raw
-  `READY`/`STATS`/`DONE`, `GUEST-PASS`, and S4 guest `ok mounted-vm: s4-*` evidence lines; real
+  `READY`/`STATS`/`DONE`, `GUEST-PASS`, and guest `ok mounted-vm: s4-*` evidence lines; real
   VM/kernel/mount and per-user cache root.
-- **Given:** S4 worktree contents; worktree root with root flake/lock; accessible `/dev/kvm`;
+- **Given:** worktree contents; worktree root with root flake/lock; accessible `/dev/kvm`;
   `nix`, `qemu-system-x86_64`, `python3`; unprivileged host; temporary trees outside repo;
   deterministic per-scope fixture bytes and cache layout.
 - **When:** the contract script runs `timeout 900 bash tests/mounted/run.sh` from the worktree
@@ -388,9 +388,9 @@ actions, the relation that must hold, and the requirement intent.
   the flake dev shell; inside the privileged NixOS VM the guest-root client driver runs 8-thread
   same-scope opens, two-fd same-scope reuse, both-direction held-handle different-scope opens,
   and concurrent virtual/metadata opens across users.
-- **Boundary:** `bash tests/mounted/run.sh` stdout/stderr/exit status; S4 concurrency evidence
+- **Boundary:** `bash tests/mounted/run.sh` stdout/stderr/exit status; concurrency evidence
   lines, raw `STATS`, `s4-final-relations`, `DONE`, and clean host state.
-- **Given:** S4 worktree; same host/VM prerequisites; deterministic per-scope bytes; users
+- **Given:** worktree; same host/VM prerequisites; deterministic per-scope bytes; users
   A/B/C/F as above.
 - **When:** the contract script runs `timeout 900 bash tests/mounted/run.sh` from the worktree
   root under a bounded watchdog.
@@ -436,9 +436,9 @@ actions, the relation that must hold, and the requirement intent.
   the flake dev shell; inside the privileged NixOS VM the guest-root client driver acts as users
   A/B/C/root on `fail-fetch.bin`, `broken-metadata/.metadata.json`, read-only write-intent
   opens, and `/definitely-missing`.
-- **Boundary:** `bash tests/mounted/run.sh` stdout/stderr/exit status and S4 error evidence lines
+- **Boundary:** `bash tests/mounted/run.sh` stdout/stderr/exit status and error evidence lines
   (`s4-fail-fetch`, `s4-broken-metadata`, `s4-readonly`, `s4-missing`), plus clean host state.
-- **Given:** S4 worktree; same host/VM prerequisites; deterministic error fixtures and temporary
+- **Given:** worktree; same host/VM prerequisites; deterministic error fixtures and temporary
   cache root.
 - **When:** the contract script runs `timeout 900 bash tests/mounted/run.sh` from the worktree
   root under a bounded watchdog.
@@ -473,7 +473,7 @@ actions, the relation that must hold, and the requirement intent.
 - **Boundary:** `bash tests/mounted/run.sh` stdout/stderr/exit status; parsed guest
   `ok mounted-vm: measurement phase=started/finished` lines and `ok mounted-vm: METRIC ...`
   evidence lines; raw report `READY`/`STATS`/`DONE`; mountinfo/process state.
-- **Given:** S5 worktree; worktree root with root flake/lock; accessible `/dev/kvm`; `nix`,
+- **Given:** worktree; worktree root with root flake/lock; accessible `/dev/kvm`; `nix`,
   `qemu-system-x86_64`, `python3`; unprivileged host; deterministic fixture sizes
   (`backing.bin` 262144 bytes, `virtual.txt` 32 bytes, A metadata v10 110 bytes); temporary trees
   under `${TMPDIR:-/tmp}` outside the repository.
@@ -525,7 +525,7 @@ actions, the relation that must hold, and the requirement intent.
 - **Boundary:** `bash tests/mounted/run.sh` stdout/stderr/exit status; parsed
   `ok mounted-vm: measurement-summary ...` line, raw report `READY`/`STATS`/`DONE`, and clean
   host state.
-- **Given:** S5 worktree; same host/VM prerequisites; deterministic fixture sizes and scope
+- **Given:** worktree; same host/VM prerequisites; deterministic fixture sizes and scope
   layout.
 - **When:** the contract script runs `timeout 900 bash tests/mounted/run.sh` from the worktree
   root under a bounded watchdog.
@@ -560,7 +560,7 @@ actions, the relation that must hold, and the requirement intent.
 - **Why:** the measurement phase must not change fetch/failure/metadata/denial counters, must
   leave backing inode registrations balanced with no active handles/fd leaks, must report the
   negotiated mount/protocol/pump and fixture sizes, and final report counters must reconcile
-  with the S4 checkpoint plus measurement deltas.
+  with the prior checkpoint plus measurement deltas.
 
 ### P7S6A
 

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Read-only CP16 audit for the cached-projection example package and its deterministic checks.
-# Verifies owned-path confinement and unchanged non-owned surfaces relative to the item base,
+# Verifies changed-path confinement and unchanged non-owned surfaces relative to the base revision,
 # package requirements, imports and the module set, forbidden source tokens, absence of the
 # removed bridge and any second executor/carrier set in example sources, direct
 # Service.handleRequestAsync composition with affirmative detector controls, the read-only
@@ -56,7 +56,7 @@ report_fail() {
 
 STATUS_AT_START="$(git -C "$ROOT" status --porcelain)"
 
-# A1 — owned paths and unchanged non-owned surfaces relative to the item base
+# A1 — permitted change paths and unchanged non-owned surfaces relative to the base revision
 detail_reset
 owned_path() {
   case "$1" in
@@ -73,7 +73,7 @@ a1_paths="$( {
 while IFS= read -r path; do
   [ -z "$path" ] && continue
   if ! owned_path "$path"; then
-    detail_add "path outside A1 owned prefixes: $path"
+    detail_add "path outside permitted change prefixes: $path"
   fi
 done <<< "$a1_paths"
 if ! git -C "$ROOT" diff --exit-code "$BASE" -- \
