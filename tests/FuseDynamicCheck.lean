@@ -461,8 +461,387 @@ def dyn4Group : CheckGroup :=
     ]
   { name := "DYN4", cases := cases }
 
+-- DYN1 ------------------------------------------------------------------------------------------
+
+def dyn1Scope : UserScope := { uid := 1000, gid := 2000 }
+
+def dyn1Group : CheckGroup :=
+  let scopeA := dyn1Scope
+  let rootEntry : Entry := { path := [], kind := .directory, attr := dirAttr 1 1 }
+  let storeEntry : Entry := { path := ["store"], kind := .directory, attr := dirAttr 10 2 }
+  let aV1 : Entry :=
+    { path := ["store", "a"], kind := .backing 11, attr := backingAttr 11 100 10,
+      contentVersion := 1 }
+  let aV2 : Entry :=
+    { path := ["store", "a"], kind := .backing 11, attr := backingAttr 11 101 10,
+      contentVersion := 2 }
+  let bV2 : Entry :=
+    { path := ["store", "b"], kind := .backing 12, attr := backingAttr 12 200 11,
+      contentVersion := 2 }
+  let newEntry : Entry :=
+    { path := ["store", "new"], kind := .backing 13, attr := backingAttr 13 300 12,
+      contentVersion := 1 }
+  let state0 := putBaseEntry ({} : State) rootEntry
+  let state1 := putBaseEntry state0 storeEntry
+  let state2 := putBaseEntry state1 aV1
+  let state := putBaseEntry state2 bV2
+  let desired : State :=
+    { baseEntries := [rootEntry, storeEntry, aV2, newEntry] }
+  let snap := Snapshot.ofState state scopeA 10
+  let (snapUnchanged, reportUnchanged) := Snapshot.refresh snap state
+  let expectedUnchangedReport : RefreshReport :=
+    { generation := 10, changed := [], removed := [], rebuiltDirectories := 0,
+      copiedEntries := 0, invalidatedCache := [] }
+  let (snapNext, reportNext) := Snapshot.refresh snap desired
+  let (newA?, _) := Snapshot.lookup snapNext ["store", "a"]
+  let (newNew?, _) := Snapshot.lookup snapNext ["store", "new"]
+  let (newB?, _) := Snapshot.lookup snapNext ["store", "b"]
+  let (newCVa?, _) := Snapshot.contentVersion? snapNext ["store", "a"]
+  let (oldA?, _) := Snapshot.lookup snap ["store", "a"]
+  let (oldB?, _) := Snapshot.lookup snap ["store", "b"]
+  let cases : List CheckCase :=
+    [ checkBool "unchanged refresh returns input snapshot" (snapUnchanged == snap)
+    , checkEq "unchanged refresh generation remains 10" (10 : UInt64) snapUnchanged.generation
+    , checkEq "unchanged refresh report is empty at generation 10" expectedUnchangedReport
+        reportUnchanged
+    , checkEq "changed refresh generation advances to 11" (11 : UInt64) reportNext.generation
+    , checkEq "changed refresh lists added and changed paths in order"
+        ([["store", "a"], ["store", "new"]] : List Path) reportNext.changed
+    , checkEq "changed refresh lists removed path" ([["store", "b"]] : List Path)
+        reportNext.removed
+    , checkEq "changed refresh reports no invalidated cache" ([] : List Path)
+        reportNext.invalidatedCache
+    , checkBool "changed refresh rebuilds at least one directory"
+        (reportNext.rebuiltDirectories > 0)
+    , checkBool "changed refresh copies at least one child slot"
+        (reportNext.copiedEntries > 0)
+    , checkEq "new snapshot generation advances to 11" (11 : UInt64) snapNext.generation
+    , checkEq "new lookup binds changed entry content version 2" (some aV2) newA?
+    , checkEq "new lookup binds added entry" (some newEntry) newNew?
+    , checkEq "new lookup removed path is none" (none : Option Entry) newB?
+    , checkEq "new contentVersion reports 2" (some (2 : UInt64)) newCVa?
+    , checkEq "old snapshot retains changed entry version 1" (some aV1) oldA?
+    , checkEq "old snapshot retains removed entry version 2" (some bV2) oldB?
+    ]
+  { name := "DYN1", cases := cases }
+
+-- DYN5 ------------------------------------------------------------------------------------------
+
+def dyn5Group : CheckGroup :=
+  let state := dyn4State
+  let totalEntries := state.baseEntries.length
+  let originalLeaf := leafEntry 7 33
+  let changedLeaf : Entry := { originalLeaf with contentVersion := 99 }
+  let desiredLeaves : List Entry :=
+    (List.range 16).flatMap fun i =>
+      (List.range 64).map fun j =>
+        if i == 7 && j == 33 then changedLeaf else leafEntry i j
+  let desired : State :=
+    { baseEntries := (List.range 16).map dirEntry ++ desiredLeaves }
+  let snap := Snapshot.ofState state dyn4Scope 7
+  let (snapUnchanged, reportUnchanged) := Snapshot.refresh snap state
+  let expectedUnchangedReport : RefreshReport := { generation := 7 }
+  let (snapNext, reportNext) := Snapshot.refresh snap desired
+  let (newChanged?, _) := Snapshot.lookup snapNext ["d7", "e33"]
+  let (oldChanged?, _) := Snapshot.lookup snap ["d7", "e33"]
+  let (newUntouched?, _) := Snapshot.lookup snapNext ["d0", "e0"]
+  let cases : List CheckCase :=
+    [ checkEq "state entry count binds 16*(1+64)" (1040 : Nat) totalEntries
+    , checkBool "unchanged refresh returns input snapshot" (snapUnchanged == snap)
+    , checkEq "unchanged refresh generation remains 7" (7 : UInt64) snapUnchanged.generation
+    , checkEq "unchanged refresh report is empty at generation 7" expectedUnchangedReport
+        reportUnchanged
+    , checkEq "single-path refresh generation advances to 8" (8 : UInt64)
+        reportNext.generation
+    , checkEq "single-path refresh lists changed leaf" ([["d7", "e33"]] : List Path)
+        reportNext.changed
+    , checkEq "single-path refresh lists no removed path" ([] : List Path)
+        reportNext.removed
+    , checkEq "single-path refresh rebuilds only ancestors" (2 : Nat)
+        reportNext.rebuiltDirectories
+    , checkEq "single-path refresh copies ancestor child slots" (80 : Nat)
+        reportNext.copiedEntries
+    , checkBool "single-path refresh copies far below state size"
+        (reportNext.copiedEntries * 8 < totalEntries)
+    , checkEq "new lookup binds changed leaf version 99" (some changedLeaf) newChanged?
+    , checkEq "old lookup retains leaf version 34" (some originalLeaf) oldChanged?
+    , checkEq "new lookup still finds untouched leaf" (some (leafEntry 0 0)) newUntouched?
+    ]
+  { name := "DYN5", cases := cases }
+
+-- DYN8 ------------------------------------------------------------------------------------------
+
+def dyn8ScopeA : UserScope := { uid := 1000, gid := 2000 }
+def dyn8ScopeB : UserScope := { uid := 1001, gid := 2001 }
+
+def dyn8Group : CheckGroup :=
+  let scopeA := dyn8ScopeA
+  let scopeB := dyn8ScopeB
+  let rootEntry : Entry := { path := [], kind := .directory, attr := dirAttr 1 1 }
+  let storeEntry : Entry := { path := ["store"], kind := .directory, attr := dirAttr 10 2 }
+  let otherEntry : Entry := { path := ["other"], kind := .directory, attr := dirAttr 20 3 }
+  let aV1 : Entry :=
+    { path := ["store", "a"], kind := .backing 11, attr := backingAttr 11 100 10,
+      contentVersion := 1 }
+  let bV1 : Entry :=
+    { path := ["store", "b"], kind := .backing 12, attr := backingAttr 12 100 10,
+      contentVersion := 1 }
+  let cV1 : Entry :=
+    { path := ["store", "c"], kind := .backing 13, attr := backingAttr 13 100 10,
+      contentVersion := 1 }
+  let xV1 : Entry :=
+    { path := ["other", "x"], kind := .backing 21, attr := backingAttr 21 100 10,
+      contentVersion := 1 }
+  let aV2 : Entry := { aV1 with contentVersion := 2 }
+  let state0 := putBaseEntry ({} : State) rootEntry
+  let state1 := putBaseEntry state0 storeEntry
+  let state2 := putBaseEntry state1 otherEntry
+  let state3 := putBaseEntry state2 aV1
+  let state4 := putBaseEntry state3 bV1
+  let state5 := putBaseEntry state4 cV1
+  let stateCore := putBaseEntry state5 xV1
+  let cachedPaths : List Path :=
+    [["store", "a"], ["store", "b"], ["store", "c"], ["other", "x"]]
+  let stateCachedA :=
+    cachedPaths.foldl (fun s path => markCached s scopeA path 1) stateCore
+  let stateCached :=
+    cachedPaths.foldl (fun s path => markCached s scopeB path 1) stateCachedA
+  let desired : State :=
+    { baseEntries := [rootEntry, storeEntry, otherEntry, aV2, cV1, xV1] }
+  let snapA := Snapshot.ofState stateCached scopeA 5
+  let snapB := Snapshot.ofState stateCached scopeB 5
+  let (snapA1, reportA) := Snapshot.refresh snapA desired
+  let (snapB1, _) := Snapshot.refresh snapB desired
+  let cases : List CheckCase :=
+    [ checkEq "refresh A generation advances to 6" (6 : UInt64) reportA.generation
+    , checkEq "refresh A lists changed path" ([["store", "a"]] : List Path) reportA.changed
+    , checkEq "refresh A lists removed path" ([["store", "b"]] : List Path) reportA.removed
+    , checkEq "refresh A invalidates cache for changed and removed paths"
+        ([["store", "a"], ["store", "b"]] : List Path) reportA.invalidatedCache
+    , checkEq "refreshed A drops changed path cache" (none : Option CacheEntry)
+        (Snapshot.cacheEntry? snapA1 ["store", "a"])
+    , checkEq "refreshed A drops removed path cache" (none : Option CacheEntry)
+        (Snapshot.cacheEntry? snapA1 ["store", "b"])
+    , checkEq "refreshed A retains unrelated store cache"
+        (some ({ scope := scopeA, path := ["store", "c"], version := 1 } : CacheEntry))
+        (Snapshot.cacheEntry? snapA1 ["store", "c"])
+    , checkEq "refreshed A retains other directory path cache"
+        (some ({ scope := scopeA, path := ["other", "x"], version := 1 } : CacheEntry))
+        (Snapshot.cacheEntry? snapA1 ["other", "x"])
+    , checkBool "refreshing A leaves snapshot B equal to pre-refresh value"
+        (snapB == Snapshot.ofState stateCached scopeB 5)
+    , checkEq "snapshot B caches store a"
+        (some ({ scope := scopeB, path := ["store", "a"], version := 1 } : CacheEntry))
+        (Snapshot.cacheEntry? snapB ["store", "a"])
+    , checkEq "snapshot B caches store b"
+        (some ({ scope := scopeB, path := ["store", "b"], version := 1 } : CacheEntry))
+        (Snapshot.cacheEntry? snapB ["store", "b"])
+    , checkEq "snapshot B caches store c"
+        (some ({ scope := scopeB, path := ["store", "c"], version := 1 } : CacheEntry))
+        (Snapshot.cacheEntry? snapB ["store", "c"])
+    , checkEq "snapshot B caches other x"
+        (some ({ scope := scopeB, path := ["other", "x"], version := 1 } : CacheEntry))
+        (Snapshot.cacheEntry? snapB ["other", "x"])
+    , checkEq "refreshed B drops changed path cache" (none : Option CacheEntry)
+        (Snapshot.cacheEntry? snapB1 ["store", "a"])
+    , checkEq "refreshed B drops removed path cache" (none : Option CacheEntry)
+        (Snapshot.cacheEntry? snapB1 ["store", "b"])
+    , checkEq "refreshed B retains unrelated store cache"
+        (some ({ scope := scopeB, path := ["store", "c"], version := 1 } : CacheEntry))
+        (Snapshot.cacheEntry? snapB1 ["store", "c"])
+    , checkEq "refreshed B retains other path cache"
+        (some ({ scope := scopeB, path := ["other", "x"], version := 1 } : CacheEntry))
+        (Snapshot.cacheEntry? snapB1 ["other", "x"])
+    , checkEq "refreshing B leaves refreshed A cache unchanged"
+        (some ({ scope := scopeA, path := ["store", "c"], version := 1 } : CacheEntry))
+        (Snapshot.cacheEntry? snapA1 ["store", "c"])
+    , checkEq "refreshing B leaves refreshed A other path cache unchanged"
+        (some ({ scope := scopeA, path := ["other", "x"], version := 1 } : CacheEntry))
+        (Snapshot.cacheEntry? snapA1 ["other", "x"])
+    ]
+  { name := "DYN8", cases := cases }
+
+-- DYN9 ------------------------------------------------------------------------------------------
+
+def dyn9Scope : UserScope := { uid := 1000, gid := 2000 }
+
+def dyn9Group : CheckGroup :=
+  let scopeA := dyn9Scope
+  let rootEntry : Entry := { path := [], kind := .directory, attr := dirAttr 1 1 }
+  let storeEntry : Entry := { path := ["store"], kind := .directory, attr := dirAttr 10 2 }
+  let aAttr := backingAttr 11 100 10
+  let aV7 : Entry :=
+    { path := ["store", "a"], kind := .backing 11, attr := aAttr, contentVersion := 7 }
+  let aV8 : Entry := { aV7 with contentVersion := 8 }
+  let bAttr := backingAttr 12 50 11
+  let bV3 : Entry :=
+    { path := ["store", "b"], kind := .backing 12, attr := bAttr, contentVersion := 3 }
+  let state0 := putBaseEntry ({} : State) rootEntry
+  let state1 := putBaseEntry state0 storeEntry
+  let state2 := putBaseEntry state1 aV7
+  let state := putBaseEntry state2 bV3
+  let desired : State :=
+    { baseEntries := [rootEntry, storeEntry, aV8, bV3] }
+  let snap0 := Snapshot.ofState state scopeA 5
+  let (snapStale, acceptedStale) := Snapshot.fillCache snap0 4 ["store", "a"] 7
+  let (snapA, acceptedA) := Snapshot.fillCache snapStale 5 ["store", "a"] 7
+  let (snapAB, acceptedB) := Snapshot.fillCache snapA 5 ["store", "b"] 99
+  let (resolveA, _) := Snapshot.resolve snapAB ["store", "a"]
+  let (resolveB, _) := Snapshot.resolve snapAB ["store", "b"]
+  let resolveAExpected : Resolution :=
+    .found
+      { kind := .backing 11, attr := aAttr, openPolicy := .mode }
+      .none
+  let resolveBExpected : Resolution :=
+    .found
+      { kind := .backing 12, attr := bAttr, openPolicy := .mode }
+      (.fetchBacking ["store", "b"] 12 50)
+  let (snapR, _) := Snapshot.refresh snapAB desired
+  let (snapRStale, acceptedRStale) := Snapshot.fillCache snapR 5 ["store", "a"] 8
+  let (snapR2, acceptedR2) := Snapshot.fillCache snapRStale 6 ["store", "a"] 8
+  let (resolveR2, _) := Snapshot.resolve snapR2 ["store", "a"]
+  let resolveR2Expected : Resolution :=
+    .found
+      { kind := .backing 11, attr := aAttr, openPolicy := .mode }
+      .none
+  let cases : List CheckCase :=
+    [ checkEq "stale generation 4 fill rejected" false acceptedStale
+    , checkBool "stale generation 4 fill returns input snapshot" (snapStale == snap0)
+    , checkEq "stale generation 4 fill leaves cache empty" (none : Option CacheEntry)
+        (Snapshot.cacheEntry? snapStale ["store", "a"])
+    , checkEq "current generation 5 fill accepted" true acceptedA
+    , checkEq "accepted fill binds scope path version and generation"
+        (some ({ scope := scopeA, path := ["store", "a"], version := 7,
+                 generation := 5 } : CacheEntry))
+        (Snapshot.cacheEntry? snapA ["store", "a"])
+    , checkEq "matching version cache resolves with hit miss" resolveAExpected resolveA
+    , checkEq "version 99 fill accepted" true acceptedB
+    , checkEq "mismatched version cache resolves as backing miss" resolveBExpected resolveB
+    , checkEq "refresh advances to generation 6" (6 : UInt64) snapR.generation
+    , checkEq "refresh drops changed path cache" (none : Option CacheEntry)
+        (Snapshot.cacheEntry? snapR ["store", "a"])
+    , checkEq "stale generation 5 fill rejected after refresh" false acceptedRStale
+    , checkBool "stale generation 5 fill returns generation 6 snapshot unchanged"
+        (snapRStale == snapR)
+    , checkEq "stale fill does not resurrect cache" (none : Option CacheEntry)
+        (Snapshot.cacheEntry? snapRStale ["store", "a"])
+    , checkEq "generation 6 fill accepted" true acceptedR2
+    , checkEq "generation 6 fill binds refreshed version and generation"
+        (some ({ scope := scopeA, path := ["store", "a"], version := 8,
+                 generation := 6 } : CacheEntry))
+        (Snapshot.cacheEntry? snapR2 ["store", "a"])
+    , checkEq "refreshed content version cache resolves with hit miss" resolveR2Expected
+        resolveR2
+    ]
+  { name := "DYN9", cases := cases }
+
+-- DYN10 -----------------------------------------------------------------------------------------
+
+def dyn10ScopeA : UserScope := { uid := 1000, gid := 2000 }
+def dyn10ScopeB : UserScope := { uid := 1001, gid := 2001 }
+
+def dyn10Group : CheckGroup :=
+  let scopeA := dyn10ScopeA
+  let scopeB := dyn10ScopeB
+  let rootEntry : Entry := { path := [], kind := .directory, attr := dirAttr 1 1 }
+  let storeEntry : Entry := { path := ["store"], kind := .directory, attr := dirAttr 10 2 }
+  let fEntry : Entry :=
+    { path := ["store", "f"], kind := .backing 21, attr := backingAttr 21 100 10,
+      contentVersion := 1 }
+  let meta4 : Metadata := { version := 4, entries := [("zeta", "z"), ("alpha", "a")] }
+  let meta4Reordered : Metadata :=
+    { version := 4, entries := [("alpha", "a"), ("zeta", "z")] }
+  let meta5 : Metadata := { version := 5, entries := [("alpha", "a2"), ("zeta", "z")] }
+  let meta5Reordered : Metadata :=
+    { version := 5, entries := [("zeta", "z"), ("alpha", "a2")] }
+  let metaB : Metadata := { version := 9, entries := [("beta", "b")] }
+  let state0 := putBaseEntry ({} : State) rootEntry
+  let state1 := putBaseEntry state0 storeEntry
+  let state2 := putBaseEntry state1 fEntry
+  let state3 := putMetadata state2 scopeA ["store"] meta4
+  let state4 := putMetadata state3 scopeB ["store"] metaB
+  let state5 := markCached state4 scopeA ["store", metadataFileName] 4
+  let stateCached := markCached state5 scopeB ["store", metadataFileName] 9
+  let desired := putMetadata stateCached scopeA ["store"] meta5
+  let snapA := Snapshot.ofState stateCached scopeA 5
+  let snapB := Snapshot.ofState stateCached scopeB 5
+  let render4 := Metadata.renderJson meta4
+  let render4Reordered := Metadata.renderJson meta4Reordered
+  let render5 := Metadata.renderJson meta5
+  let render5Reordered := Metadata.renderJson meta5Reordered
+  let renderB := Metadata.renderJson metaB
+  let metaPath : Path := ["store", metadataFileName]
+  let metaContent4 : VirtualContent := { version := 4, data := render4 }
+  let metaAttrA4 : NodeAttr :=
+    { ino := 0, size := metaContent4.size, mode := 0x124, nlink := 1,
+      uid := scopeA.uid, gid := scopeA.gid, mtime := 4, mtimeNsec := 0 }
+  let resolveA4Expected : Resolution :=
+    .found
+      { kind := .virtual metaContent4, attr := metaAttrA4, openPolicy := .mode }
+      .none
+  let metaContentB : VirtualContent := { version := 9, data := renderB }
+  let metaAttrB : NodeAttr :=
+    { ino := 0, size := metaContentB.size, mode := 0x124, nlink := 1,
+      uid := scopeB.uid, gid := scopeB.gid, mtime := 9, mtimeNsec := 0 }
+  let resolveBExpected : Resolution :=
+    .found
+      { kind := .virtual metaContentB, attr := metaAttrB, openPolicy := .mode }
+      .none
+  let (resolveA0, _) := Snapshot.resolve snapA metaPath
+  let (resolveB0, _) := Snapshot.resolve snapB metaPath
+  let (cvA0?, _) := Snapshot.contentVersion? snapA metaPath
+  let (cvB0?, _) := Snapshot.contentVersion? snapB metaPath
+  let (snapA1, reportA) := Snapshot.refresh snapA desired
+  let expectedReportA : RefreshReport :=
+    { generation := 6, changed := [metaPath], removed := [], rebuiltDirectories := 0,
+      copiedEntries := 0, invalidatedCache := [metaPath] }
+  let metaContent5 : VirtualContent := { version := 5, data := render5 }
+  let metaAttrA5 : NodeAttr :=
+    { ino := 0, size := metaContent5.size, mode := 0x124, nlink := 1,
+      uid := scopeA.uid, gid := scopeA.gid, mtime := 5, mtimeNsec := 0 }
+  let resolveA5Expected : Resolution :=
+    .found
+      { kind := .virtual metaContent5, attr := metaAttrA5, openPolicy := .mode }
+      (.generateMetadata scopeA ["store"])
+  let (resolveA1, _) := Snapshot.resolve snapA1 metaPath
+  let (resolveAOld, _) := Snapshot.resolve snapA metaPath
+  let (cvA1?, _) := Snapshot.contentVersion? snapA1 metaPath
+  let (cvAOld?, _) := Snapshot.contentVersion? snapA metaPath
+  let (resolveBAfter, _) := Snapshot.resolve snapB metaPath
+  let (cvBAfter?, _) := Snapshot.contentVersion? snapB metaPath
+  let cases : List CheckCase :=
+    [ checkBool "render version 4 is independent of entry order"
+        (render4 == render4Reordered)
+    , checkBool "render version 5 is independent of entry order"
+        (render5 == render5Reordered)
+    , checkBool "render differs between metadata versions" (render4 != render5)
+    , checkEq "initial A metadata resolves version 4 exact resolution" resolveA4Expected
+        resolveA0
+    , checkEq "initial A metadata content version is 4" (some (4 : UInt64)) cvA0?
+    , checkEq "initial B metadata resolves version 9 exact resolution" resolveBExpected
+        resolveB0
+    , checkEq "initial B metadata content version is 9" (some (9 : UInt64)) cvB0?
+    , checkEq "refresh A report binds generation changed and invalidation"
+        expectedReportA reportA
+    , checkEq "refreshed A drops metadata cache entry" (none : Option CacheEntry)
+        (Snapshot.cacheEntry? snapA1 metaPath)
+    , checkEq "refreshed A metadata content version is 5" (some (5 : UInt64)) cvA1?
+    , checkEq "refreshed A metadata resolves version 5 and requires regeneration"
+        resolveA5Expected resolveA1
+    , checkEq "old A metadata content version remains 4" (some (4 : UInt64)) cvAOld?
+    , checkEq "old A metadata still resolves version 4 content" resolveA4Expected resolveAOld
+    , checkEq "snapshot B metadata content version remains 9" (some (9 : UInt64)) cvBAfter?
+    , checkEq "snapshot B metadata resolves version 9 exact resolution" resolveBExpected
+        resolveBAfter
+    , checkEq "snapshot B metadata cache entry intact"
+        (some ({ scope := scopeB, path := metaPath, version := 9 } : CacheEntry))
+        (Snapshot.cacheEntry? snapB metaPath)
+    ]
+  { name := "DYN10", cases := cases }
+
 def main : IO Unit := do
-  let groups := [dyn3Group, dyn4Group]
+  let groups := [dyn3Group, dyn4Group, dyn1Group, dyn5Group, dyn8Group, dyn9Group,
+    dyn10Group]
   let ok ← runGroups groups
   if !ok then IO.Process.exit 1
 
