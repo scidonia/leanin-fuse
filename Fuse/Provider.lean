@@ -19,7 +19,16 @@ the entry, remap, metadata, policy, and cache lists and drop the cache entries t
 An immutable per-scope `Snapshot` indexes the effective stored entries in sorted per-directory
 child arrays, so indexed lookup, resolution, and listing binary-search one directory at a time
 and observe their traversal work as plain counters; its indexed semantics match the static
-resolution and listing operations for the same state and scope.
+resolution and listing operations for the same state and scope. Refreshing a snapshot against a
+desired provider state is atomic: it returns a new snapshot with a monotone generation and a
+report of added, changed, and removed paths (including each directory's synthetic
+`.metadata.json` path when its metadata changed), rebuilt directories and copied entry slots, and
+invalidated cache paths in the snapshot's scope. An unchanged refresh returns the same snapshot
+value and generation with zero rebuilt directories and copied entries, a changed path rebuilds
+only its ancestor directory chain while sharing untouched subtrees, and cache entries are dropped
+only for changed or removed paths. Cache fills are generation-checked: a fill whose observed
+generation differs from the snapshot's generation is rejected unchanged, and an accepted fill
+records that generation for later version- and generation-checked cache hits.
 
 The module is pure: it imports only `Fuse.Projection`, performs no `IO`, reads no clock, and
 touches no backend, device, or mount.

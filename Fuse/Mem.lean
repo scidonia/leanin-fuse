@@ -6,11 +6,22 @@ open Fuse.Projection
 # `Fuse.Mem`
 
 The in-memory reference provider and request handler over the pure projection model. State threads
-the provider model (`Fuse.Provider.State`) together with the open handle table, directory handles,
-and the stable binding from logical paths to kernel node identifiers. Node identifiers start at
-`rootId` for the root path and at 2 for every other logical path, are allocated on the first
-successful resolution of a logical path, and are never reused; remapping changes the storage
-target without changing the logical path's node identifier.
+the provider model (`Fuse.Provider.State`) and any installed per-scope immutable
+`Fuse.Provider.Snapshot` values together with the open handle table, directory handles, and the
+binding from logical paths to kernel node identifiers. Node identifiers start at `rootId` for the
+root path and at 2 for every other logical path, are allocated on the first successful resolution
+of a logical path, and are never reused; remapping changes the storage target without changing the
+logical path's node identifier.
+
+Installing or refreshing a scope snapshot reconciles the logical-path bindings with the new
+snapshot: unchanged surviving paths keep their node identifiers, changed or removed paths drop
+their binding and permanently retire the old identifier, and a changed path allocates a fresh
+identifier on its next found resolution without ever reusing a retired one. When a snapshot is
+installed for a request's scope, one request-handler call captures that snapshot once at entry and
+uses it for every resolution and listing in that request (lookup, getattr, open, opendir, readdir,
+and access); when no snapshot is installed for the scope, the static provider state is used as
+before. A removed path fails new lookup and open with `.noent`, while an already-open handle keeps
+reading its pinned virtual content snapshot until release.
 
 Setup operations delegate to the provider model and preserve handles, node bindings, and
 directory handles. Resolution reports the resolved node and cache-miss action, and opening
