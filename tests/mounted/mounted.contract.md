@@ -342,3 +342,125 @@ actions, the relation that must hold, and the requirement intent.
 - **Why:** shadowed and remapped virtual entries must be served by the userspace projection (not
   backing passthrough/fetch), and per-user cache trees must not gain files for shadowed/remapped
   paths or a scope that never fetched.
+
+### P7S4A
+
+- **Actor:** an unprivileged host user invoking the top-level gate from the worktree root inside
+  the flake dev shell; inside the privileged NixOS VM the guest-root client driver acts as users
+  D `(4001,4001)`, E `(5001,5001)`, F `(6001,6001)`, plus A/B for serialized isolation.
+- **Boundary:** `bash tests/mounted/run.sh` stdout/stderr/exit status; printed raw
+  `READY`/`STATS`/`DONE`, `GUEST-PASS`, and S4 guest `ok mounted-vm: s4-*` evidence lines; real
+  VM/kernel/mount and per-user cache root.
+- **Given:** S4 worktree contents; worktree root with root flake/lock; accessible `/dev/kvm`;
+  `nix`, `qemu-system-x86_64`, `python3`; unprivileged host; temporary trees outside repo;
+  deterministic per-scope fixture bytes and cache layout.
+- **When:** the contract script runs `timeout 900 bash tests/mounted/run.sh` from the worktree
+  root under a bounded watchdog.
+- **Then:**
+  1. gate exits 0; `ok tests/mounted/run.sh`, `ok host evidence`, `ok privileged VM passthrough`,
+     `GUEST-PASS mounted-vm`, and exactly one raw `READY`/`STATS`/`DONE` appear; no `FAIL ` line
+     in stdout/stderr;
+  2. `s4-cache-miss` line binds D `uid=4001 gid=4001 path=backing.bin bytes=262144
+     fetches-delta=1 cacheHits-delta=0 opensBacking-delta=1 kernelOpens-delta=1 exact=1
+     cache-exact=1`;
+  3. `s4-cache-hit` line binds D `bytes=262144 fetches-delta=0 cacheHits-delta=<n>` with numeric
+     `n>=1`, `opensBacking-delta=1 cache-file-unchanged=1 exact=1`;
+  4. `s4-scope-isolation` cold E line binds `user=e uid=5001 gid=5001 path=backing.bin
+     bytes=262144 fetches-delta=1 cacheHits-delta=0 opensBacking-delta=1 kernelOpens-delta=1
+     distinct-from=d exact=1 cache-exact=1`;
+  5. `s4-scope-isolation-serialized` line binds `users=a,b path=backing.bin
+     a-cache=users/1000/100/backing.bin b-cache=users/2000/200/backing.bin exact=1
+     distinct-content=1 cache-exact=1 fetches-delta=2 opensBacking-delta=2 kernelOpens-delta=2
+     kernelCloses-delta=2 releases-delta=2 reuses-delta=0 kernel-balanced=1 activeEntries=0
+     activeHandles=0`;
+  6. `s4-cache-tree` line binds numeric `files=10 scopes=6`, `shadow-files=0 alias-files=0
+     fail-fetch-files=0 broken-metadata-files=0 c-scope-absent=1 distinct-scope-content=1
+     exact=1`;
+  7. clean host state after gate: no mountinfo entry references `/leanin-fuse-mounted-gate.`,
+     no leftover gate/VM process, no `FAIL vm:`/`ERROR guest` line.
+- **Why:** cache misses must fetch once through the reference composition into the correct
+  per-scope cache file, hits must not refetch or rewrite, different scopes must have distinct
+  contents/cache paths, and shadowed/failed paths must never create cache files.
+
+### P7S4B
+
+- **Actor:** an unprivileged host user invoking the top-level gate from the worktree root inside
+  the flake dev shell; inside the privileged NixOS VM the guest-root client driver runs 8-thread
+  same-scope opens, two-fd same-scope reuse, both-direction held-handle different-scope opens,
+  and concurrent virtual/metadata opens across users.
+- **Boundary:** `bash tests/mounted/run.sh` stdout/stderr/exit status; S4 concurrency evidence
+  lines, raw `STATS`, `s4-final-relations`, `DONE`, and clean host state.
+- **Given:** S4 worktree; same host/VM prerequisites; deterministic per-scope bytes; users
+  A/B/C/F as above.
+- **When:** the contract script runs `timeout 900 bash tests/mounted/run.sh` from the worktree
+  root under a bounded watchdog.
+- **Then:**
+  1. gate exits 0; `READY`/`STATS`/`DONE`, `GUEST-PASS mounted-vm`; no `FAIL ` line;
+  2. same-scope N=8 `s4-concurrency-same` line binds `user=f uid=6001 gid=6001 path=backing.bin
+     threads=8 creds-per-thread=verified restored=1 exact=1 fetches-delta=1 cacheHits-delta=7
+     opensBacking-delta=8 readsBacking-delta=0 kernelOpens-delta=1 reuses-delta=7
+     kernelCloses-equals-opens=1 activeEntries=0 activeHandles=0 cache-exact=1`;
+  3. `s4-same-scope-reuse` line binds `user=a uid=1000 gid=100 path=backing.bin opens=2
+     bytes=262144 exact=2 opensBacking-delta=2 kernelOpens-delta=1 kernelCloses-delta=1
+     reuses-delta=1 releases-delta=2 cacheHits-delta=2 kernel-balanced=1 activeEntries=0
+     activeHandles=0 exact=1`;
+  4. `s4-kernel-different-backing-eio` line binds `directions=2 errno=5 a-holds-b=errno5
+     b-holds-a=errno5 held-fd-exact=2 retry-exact=2 cross-scope-bytes=0 opensBacking-delta=6
+     kernelOpens-delta=6 kernelCloses-delta=6 releases-delta=6 cacheHits-delta=6
+     reuses-delta=0 fetches-delta=0 deniedOpens-delta=0 registerFailures-delta=0
+     releaseFailures-delta=0 fetchFailures-delta=0 kernel-balanced=1 activeEntries=0
+     activeHandles=0 exact=1` (kernel one-active-backing-per-inode rule; no userspace fallback);
+  5. `s4-concurrency-virtual` line binds `users=a,b,c path=virtual.txt threads=3 exact=1
+     opensVirtual-delta=3 readsVirtual-delta=<n>` with `n>=3`, and zero
+     `opensBacking/fetches/fetchFailures/kernelOpens/deniedOpens` deltas,
+     `activeEntries=0 activeHandles=0 exact-bytes=3`;
+  6. `s4-concurrency-metadata` line binds `users=a,b path=docs/.metadata.json threads=2 exact=1
+     opensVirtual-delta=2 readsVirtual-delta=<n>` with `n>=2`, zero
+     `opensBacking/fetches/fetchFailures/metadataPersists/deniedOpens/readsBacking` deltas,
+     `activeEntries=0 activeHandles=0 exact-bytes=2`;
+  7. `s4-final-relations` line parses numeric fields binding `fetches>=10`, `fetchFailures=3`,
+     `opensBacking>=23`, `releases == opensBacking + opensVirtual`, `kernelCloses == kernelOpens`,
+     `readsBacking=0`, `scopes=6`, `scopesNegotiated=6`, `metadataPersists=4`,
+     `deniedOpens>=12`, `cacheHits>=16`, `registerFailures=0`, `releaseFailures=0`,
+     `closeFailures=0`, `activeEntries=0`, `activeHandles=0`; raw `STATS` binds the same
+     relational/zero invariants and raw `DONE` has `status=ok cleanUnmount=ok`;
+  8. clean host state (no gate mountinfo entry, no leftover gate/VM process).
+- **Why:** same-scope concurrency must coalesce fetch and reuse a backing id; simultaneous
+  different-scope backing handles are kernel-limited to `EIO` with no cross-scope bytes and clean
+  balance; virtual/metadata opens must remain fully concurrent and isolated; counter balance
+  proves no lost reply/release or fallback.
+
+### P7S4C
+
+- **Actor:** an unprivileged host user invoking the top-level gate from the worktree root inside
+  the flake dev shell; inside the privileged NixOS VM the guest-root client driver acts as users
+  A/B/C/root on `fail-fetch.bin`, `broken-metadata/.metadata.json`, read-only write-intent
+  opens, and `/definitely-missing`.
+- **Boundary:** `bash tests/mounted/run.sh` stdout/stderr/exit status and S4 error evidence lines
+  (`s4-fail-fetch`, `s4-broken-metadata`, `s4-readonly`, `s4-missing`), plus clean host state.
+- **Given:** S4 worktree; same host/VM prerequisites; deterministic error fixtures and temporary
+  cache root.
+- **When:** the contract script runs `timeout 900 bash tests/mounted/run.sh` from the worktree
+  root under a bounded watchdog.
+- **Then:**
+  1. gate exits 0; `READY`/`STATS`/`DONE` and `GUEST-PASS mounted-vm`; no `FAIL ` line;
+  2. `s4-fail-fetch` line binds `users=a,b attempts=3 errno=5 fetches-delta=3
+     fetchFailures-delta=3 opensBacking-delta=0 kernelOpens-delta=0 metadata-load-delta=0
+     deniedOpens-delta=3 activeEntries=0 activeHandles=0 cache-files=0 no-fallback-bytes=1
+     exact=1`;
+  3. `s4-broken-metadata` line binds `users=c,b attempts=2 errno=5
+     metadata-load-delta=<n>` with numeric `n>=2`, `metadata-persist-delta=0 fetches-delta=0
+     opensVirtual-delta=0 deniedOpens-delta=0 cache-files=0 leak=0 exact=1`;
+  4. `s4-readonly` line binds `attempts=18 errno=30
+     paths=virtual.txt,shadowed.txt,backing.bin
+     flags=WRONLY,RDWR,TRUNC,APPEND,WRONLY_TRUNC,WRONLY_APPEND unchanged=1
+     opensBacking-delta=0 fetches-delta=0 kernelOpens-delta=0 readsBacking-delta=0` and numeric
+     `deniedOpens-delta`/`daemon-write-intent-delta` equal to each other (the daemon-reached
+     `O_APPEND` path is not required from kernel-`ro`-rejected flags), `exact=1`;
+  5. `s4-missing` line binds `path=/definitely-missing errno=2 metadata-load-delta=0
+     fetch-delta=0 deniedOpens-delta=0 existing=docs/readme.txt existing-exact=1 exact=1`;
+  6. clean host state (no gate mountinfo entry, no leftover gate/VM process).
+- **Why:** fetch/metadata failures must surface typed errors without creating cache files or
+  fallback bytes; write-intent opens must fail `EROFS` with content unchanged and no daemon
+  open/fetch/passthrough side effects; missing paths return `ENOENT` with no work and leave
+  existing paths readable.

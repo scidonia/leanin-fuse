@@ -109,7 +109,7 @@ echo "GUEST-PREFLIGHT server-usage-rc=2"
 rm -rf "$run_dir"
 mkdir -p "$run_dir" || fail "cannot create $run_dir"
 
-if ! python3 "$work/client_driver.py" \
+if ! python3 -u "$work/client_driver.py" \
     --server "$work/leanin-fuse-mounted-projection" \
     --lib-dir "$shared_lib" \
     --loader "$loader" \

@@ -8,6 +8,14 @@ including kernel passthrough (readsBacking=0), stops the server with SIGTERM, ve
 clean-unmount report and mountpoint absence from /proc/self/mountinfo, and copies the server
 report to --report-out. Every failure prints a loud FAIL line and exits nonzero; a bounded wait
 that expires is a failure, never a skip.
+
+Linux FUSE passthrough restricts per-inode backing handles: while one scope holds a backing open
+on an inode, a second scope opening that inode with a different backing id receives EIO (errno 5)
+even though the daemon registers the backing id; same-scope opens reuse the backing id and
+succeed, and after the first handle closes the other scope succeeds. Cross-scope isolation is
+therefore checked sequentially and the held-handle EIO rule deterministically instead of
+requiring concurrent different-backing handles on one inode. The LeanInFuseDevice.Shim.Abi
+surface does not document or expose this protocol rule; this is a library/protocol gap.
 """
 
 import argparse
@@ -21,6 +29,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import threading
 import time
 
 
@@ -34,6 +43,9 @@ PERM_BYTES = b"permission controlled virtual content\n"
 USER_A = ("a", 1000, 100)
 USER_B = ("b", 2000, 200)
 USER_C = ("c", 3001, 3001)
+USER_D = ("d", 4001, 4001)
+USER_E = ("e", 5001, 5001)
+USER_F = ("f", 6001, 6001)
 ROOT_ENTRIES = [
     ".metadata.json",
     "alias",
@@ -132,9 +144,14 @@ def get_libc():
 
 
 def current_fsids():
+    # /proc/thread-self/status is the per-thread credential view; /proc/self/status resolves to
+    # the process leader and would hide per-thread fsuid/fsgid changes.
+    status_path = "/proc/thread-self/status"
+    if not os.path.exists(status_path):
+        status_path = "/proc/self/status"
     fsuid = None
     fsgid = None
-    with open("/proc/self/status", "r", encoding="utf-8") as handle:
+    with open(status_path, "r", encoding="utf-8") as handle:
         for line in handle:
             parts = line.split()
             if len(parts) < 5:
@@ -144,7 +161,7 @@ def current_fsids():
             elif parts[0] == "Gid:":
                 fsgid = int(parts[4])
     require(fsuid is not None and fsgid is not None,
-            "could not read fsuid/fsgid from /proc/self/status")
+            f"could not read fsuid/fsgid from {status_path}")
     return fsuid, fsgid
 
 
@@ -184,6 +201,10 @@ def try_read_as(uid, gid, path, context="read"):
                 return handle.read(), None
         except OSError as exc:
             return None, exc.errno
+
+
+def cache_path_for(cache_root, uid, gid, path_components):
+    return os.path.join(cache_root, "users", str(uid), str(gid), *path_components)
 
 
 def cache_files(cache_root):
@@ -359,8 +380,9 @@ def validate_stats(stats_line):
     for key in [
         "opensBacking", "opensVirtual", "readsVirtual", "metadataRequests", "releases",
         "kernelOpens", "kernelCloses", "scopes", "scopesNegotiated", "fetches",
-        "metadataLoads", "metadataPersists", "activeEntries", "activeHandles",
-        "registerFailures", "releaseFailures", "closeFailures",
+        "fetchFailures", "cacheHits", "deniedOpens", "metadataLoads", "metadataPersists",
+        "activeEntries", "activeHandles", "registerFailures", "releaseFailures",
+        "closeFailures", "reuses",
     ]:
         value = fields.get(key, "")
         require(re.fullmatch(r"[0-9]+", value) is not None,
@@ -904,6 +926,817 @@ def run_suite(args):
             f"b-metadata-v1=1 a-small-exact=1 root-backing-exact=1"
         )
 
+        # S3 checkpoint evidence keeps the previously pinned final-relations values intact.
+        s3_snapshot = channel.counters()
+        require(int(s3_snapshot["fetches"]) == 2,
+                f"S3 checkpoint fetches={s3_snapshot['fetches']} (expected 2)")
+        require(int(s3_snapshot["opensBacking"]) == 2,
+                f"S3 checkpoint opensBacking={s3_snapshot['opensBacking']} (expected 2)")
+        require(int(s3_snapshot["kernelOpens"]) == 2,
+                f"S3 checkpoint kernelOpens={s3_snapshot['kernelOpens']} (expected 2)")
+        require(int(s3_snapshot["kernelCloses"]) == 2,
+                f"S3 checkpoint kernelCloses={s3_snapshot['kernelCloses']} (expected 2)")
+        require(int(s3_snapshot["readsBacking"]) == 0,
+                f"S3 checkpoint readsBacking={s3_snapshot['readsBacking']} (expected 0)")
+        require(int(s3_snapshot["scopes"]) == 2,
+                f"S3 checkpoint scopes={s3_snapshot['scopes']} (expected 2)")
+        require(int(s3_snapshot["scopesNegotiated"]) == 2,
+                f"S3 checkpoint scopesNegotiated={s3_snapshot['scopesNegotiated']} (expected 2)")
+        require(int(s3_snapshot["metadataPersists"]) >= 4,
+                f"S3 checkpoint metadataPersists={s3_snapshot['metadataPersists']} (expected >= 4)")
+        require(int(s3_snapshot["deniedOpens"]) >= 9,
+                f"S3 checkpoint deniedOpens={s3_snapshot['deniedOpens']} (expected >= 9)")
+        print(
+            f"ok {label}: final-relations fetches={s3_snapshot['fetches']} "
+            f"opensBacking={s3_snapshot['opensBacking']} "
+            f"kernelOpens={s3_snapshot['kernelOpens']} "
+            f"kernelCloses={s3_snapshot['kernelCloses']} "
+            f"readsBacking={s3_snapshot['readsBacking']} "
+            f"scopes={s3_snapshot['scopes']} "
+            f"scopesNegotiated={s3_snapshot['scopesNegotiated']} "
+            f"opensVirtual={s3_snapshot['opensVirtual']} "
+            f"readsVirtual={s3_snapshot['readsVirtual']} "
+            f"metadataPersists={s3_snapshot['metadataPersists']} "
+            f"deniedOpens={s3_snapshot['deniedOpens']}"
+        )
+
+        # --- S4 cache miss/hit, concurrency, error paths, and per-user isolation ---
+        backing_path = os.path.join(mountpoint, "backing.bin")
+        d_uid, d_gid = USER_D[1], USER_D[2]
+        e_uid, e_gid = USER_E[1], USER_E[2]
+        f_uid, f_gid = USER_F[1], USER_F[2]
+        d_expected = expected_backing_bytes(d_uid, d_gid, BACKING_PATH, BACKING_SIZE)
+        e_expected = expected_backing_bytes(e_uid, e_gid, BACKING_PATH, BACKING_SIZE)
+        f_expected = expected_backing_bytes(f_uid, f_gid, BACKING_PATH, BACKING_SIZE)
+        a_backing_expected = expected_backing_bytes(1000, 100, BACKING_PATH, BACKING_SIZE)
+        b_backing_expected = expected_backing_bytes(2000, 200, BACKING_PATH, BACKING_SIZE)
+
+        def run_concurrent_reads(scenario, specs, path):
+            count = len(specs)
+            barrier = threading.Barrier(count)
+            results = [None] * count
+            errors = []
+
+            def worker(index, name, user_uid, user_gid, expected):
+                stage = "credentials"
+                try:
+                    with as_user(user_uid, user_gid, f"{scenario} {name}"):
+                        fsuid, fsgid = current_fsids()
+                        require((fsuid, fsgid) == (user_uid, user_gid),
+                                f"{scenario} {name}: per-thread fsuid/fsgid "
+                                f"({fsuid},{fsgid}) != ({user_uid},{user_gid})")
+                        stage = "barrier"
+                        barrier.wait(timeout=60.0)
+                        stage = "open"
+                        fd = os.open(path, os.O_RDONLY)
+                        try:
+                            stage = "read"
+                            chunks = []
+                            while True:
+                                chunk = os.read(fd, 65536)
+                                if not chunk:
+                                    break
+                                chunks.append(chunk)
+                            data = b"".join(chunks)
+                        finally:
+                            os.close(fd)
+                        stage = "verify"
+                        require(data == expected,
+                                f"{scenario} {name}: bytes mismatch len={len(data)} "
+                                f"expected={len(expected)}")
+                        results[index] = len(data)
+                except BaseException as exc:
+                    results[index] = None
+                    errors.append((name, stage, f"{type(exc).__name__}: {exc}"))
+                    try:
+                        barrier.abort()
+                    except Exception:
+                        pass
+
+            threads = []
+            for index, (name, user_uid, user_gid, expected) in enumerate(specs):
+                thread = threading.Thread(
+                    target=worker,
+                    args=(index, name, user_uid, user_gid, expected),
+                    name=f"{scenario}-{index}",
+                    daemon=True,
+                )
+                threads.append(thread)
+                thread.start()
+            deadline = time.monotonic() + 90.0
+            for thread in threads:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise SuiteFailure(f"{scenario}: thread join watchdog expired")
+                thread.join(remaining)
+                if thread.is_alive():
+                    raise SuiteFailure(
+                        f"{scenario}: thread {thread.name} did not finish within watchdog")
+            require(not errors, f"{scenario}: worker errors: {errors!r}")
+            require(all(result is not None for result in results),
+                    f"{scenario}: incomplete thread results {results!r}")
+            require(current_fsids() == (root_uid, root_gid),
+                    f"{scenario}: main thread credentials changed to {current_fsids()} "
+                    f"after joins")
+            return results
+
+        # (1a) fresh scope D: miss then hit on backing.bin
+        d_cache = cache_path_for(cache_root, d_uid, d_gid, BACKING_PATH)
+        require(not os.path.exists(d_cache),
+                f"D cache path unexpectedly exists before miss: {d_cache}")
+        before = channel.counters()
+        d_data, err = try_read_as(d_uid, d_gid, backing_path, "S4 D miss")
+        require(err is None and d_data == d_expected,
+                f"S4 D backing miss: errno={err!r} len={len(d_data or b'')} "
+                f"expected={len(d_expected)}")
+        require(os.path.isfile(d_cache) and os.path.getsize(d_cache) == BACKING_SIZE
+                and read_bytes(d_cache) == d_expected,
+                f"D cache file {d_cache} missing or wrong bytes after miss")
+        after = channel.counters()
+        require(counter_delta(before, after, "fetches") == 1,
+                f"S4 D miss fetches delta {counter_delta(before, after, 'fetches')} != 1")
+        require(counter_delta(before, after, "cacheHits") == 0,
+                f"S4 D miss cacheHits delta {counter_delta(before, after, 'cacheHits')} != 0")
+        require(counter_delta(before, after, "fetchFailures") == 0,
+                f"S4 D miss fetchFailures delta != 0")
+        require(counter_delta(before, after, "opensBacking") == 1,
+                f"S4 D miss opensBacking delta != 1")
+        require(counter_delta(before, after, "kernelOpens") == 1,
+                f"S4 D miss kernelOpens delta {counter_delta(before, after, 'kernelOpens')} != 1")
+        require(counter_delta(before, after, "readsBacking") == 0,
+                f"S4 D miss readsBacking delta != 0")
+        require(counter_delta(before, after, "deniedOpens") == 0,
+                f"S4 D miss deniedOpens delta != 0")
+        print(
+            f"ok {label}: s4-cache-miss user=d uid={d_uid} gid={d_gid} path=backing.bin "
+            f"bytes={len(d_data)} fetches-delta=1 cacheHits-delta=0 opensBacking-delta=1 "
+            f"kernelOpens-delta=1 exact=1 cache-exact=1"
+        )
+
+        d_stat_before = os.stat(d_cache)
+        before = channel.counters()
+        d_hit_data, err = try_read_as(d_uid, d_gid, backing_path, "S4 D hit")
+        require(err is None and d_hit_data == d_expected,
+                f"S4 D backing hit: errno={err!r} len={len(d_hit_data or b'')} "
+                f"expected={len(d_expected)}")
+        after = channel.counters()
+        d_stat_after = os.stat(d_cache)
+        require(read_bytes(d_cache) == d_expected
+                and d_stat_after.st_size == d_stat_before.st_size
+                and d_stat_after.st_mtime_ns == d_stat_before.st_mtime_ns,
+                f"D cache file {d_cache} changed during hit")
+        hit_cache_hits = counter_delta(before, after, "cacheHits")
+        require(counter_delta(before, after, "fetches") == 0,
+                f"S4 D hit fetches delta {counter_delta(before, after, 'fetches')} != 0")
+        require(hit_cache_hits >= 1,
+                f"S4 D hit cacheHits delta {hit_cache_hits} < 1")
+        require(counter_delta(before, after, "opensBacking") == 1,
+                f"S4 D hit opensBacking delta {counter_delta(before, after, 'opensBacking')} != 1")
+        require(counter_delta(before, after, "fetchFailures") == 0,
+                f"S4 D hit fetchFailures delta != 0")
+        require(counter_delta(before, after, "readsBacking") == 0,
+                f"S4 D hit readsBacking delta != 0")
+        print(
+            f"ok {label}: s4-cache-hit user=d uid={d_uid} gid={d_gid} path=backing.bin "
+            f"bytes={len(d_hit_data)} fetches-delta=0 cacheHits-delta={hit_cache_hits} "
+            f"opensBacking-delta=1 cache-file-unchanged=1 exact=1"
+        )
+
+        # (1b) distinct cold scope E fetches independently and keeps own bytes.
+        e_cache = cache_path_for(cache_root, e_uid, e_gid, BACKING_PATH)
+        require(not os.path.exists(e_cache),
+                f"E cache path unexpectedly exists before cold fetch: {e_cache}")
+        before = channel.counters()
+        e_data, err = try_read_as(e_uid, e_gid, backing_path, "S4 E cold")
+        require(err is None and e_data == e_expected,
+                f"S4 E backing cold: errno={err!r} len={len(e_data or b'')} "
+                f"expected={len(e_expected)}")
+        after = channel.counters()
+        require(os.path.isfile(e_cache) and read_bytes(e_cache) == e_expected,
+                f"E cache file {e_cache} missing or wrong bytes")
+        require(counter_delta(before, after, "fetches") == 1,
+                f"S4 E fetches delta {counter_delta(before, after, 'fetches')} != 1")
+        require(counter_delta(before, after, "cacheHits") == 0,
+                f"S4 E cacheHits delta {counter_delta(before, after, 'cacheHits')} != 0")
+        require(counter_delta(before, after, "opensBacking") == 1,
+                f"S4 E opensBacking delta != 1")
+        require(counter_delta(before, after, "kernelOpens") == 1,
+                f"S4 E kernelOpens delta {counter_delta(before, after, 'kernelOpens')} != 1")
+        require(d_expected != e_expected and read_bytes(d_cache) == d_expected,
+                "D/E scope backing bytes are not distinct or D cache changed")
+        print(
+            f"ok {label}: s4-scope-isolation user=e uid={e_uid} gid={e_gid} path=backing.bin "
+            f"bytes={len(e_data)} fetches-delta=1 cacheHits-delta=0 opensBacking-delta=1 "
+            f"kernelOpens-delta=1 distinct-from=d exact=1 cache-exact=1"
+        )
+
+        # (2a) N=8 threads, same cold scope F, same backing path.
+        f_cache = cache_path_for(cache_root, f_uid, f_gid, BACKING_PATH)
+        require(not os.path.exists(f_cache),
+                f"F cache path unexpectedly exists before concurrent cold fetch: {f_cache}")
+        before = channel.counters()
+        same_specs = [
+            (f"thread{index}", f_uid, f_gid, f_expected) for index in range(8)
+        ]
+        same_results = run_concurrent_reads("S4 same-scope concurrency", same_specs,
+                                            backing_path)
+        after = channel.counters()
+        require(all(result == BACKING_SIZE for result in same_results),
+                f"S4 same-scope concurrency incomplete sizes: {same_results!r}")
+        require(os.path.isfile(f_cache) and read_bytes(f_cache) == f_expected,
+                f"F cache file {f_cache} missing or wrong bytes")
+        require(counter_delta(before, after, "fetches") == 1,
+                f"S4 same-scope fetches delta {counter_delta(before, after, 'fetches')} != 1")
+        same_hits = counter_delta(before, after, "cacheHits")
+        require(same_hits >= 7,
+                f"S4 same-scope cacheHits delta {same_hits} < 7")
+        require(counter_delta(before, after, "opensBacking") == 8,
+                f"S4 same-scope opensBacking delta "
+                f"{counter_delta(before, after, 'opensBacking')} != 8")
+        require(counter_delta(before, after, "readsBacking") == 0,
+                f"S4 same-scope readsBacking delta != 0")
+        require(counter_delta(before, after, "fetchFailures") == 0,
+                f"S4 same-scope fetchFailures delta != 0")
+        require(counter_delta(before, after, "deniedOpens") == 0,
+                f"S4 same-scope deniedOpens delta != 0")
+        require(int(after["kernelCloses"]) == int(after["kernelOpens"]),
+                f"S4 same-scope kernelCloses={after['kernelCloses']} != "
+                f"kernelOpens={after['kernelOpens']} after joins")
+        require(int(after["activeEntries"]) == 0 and int(after["activeHandles"]) == 0,
+                f"S4 same-scope active entries/handles nonzero after joins: "
+                f"{after['activeEntries']}/{after['activeHandles']}")
+        same_kernel_delta = counter_delta(before, after, "kernelOpens")
+        same_reuses = counter_delta(before, after, "reuses")
+        require(same_reuses >= 1,
+                f"S4 same-scope reuses delta {same_reuses} < 1")
+        print(
+            f"ok {label}: s4-concurrency-same user=f uid={f_uid} gid={f_gid} path=backing.bin "
+            f"threads=8 creds-per-thread=verified restored=1 exact=1 fetches-delta=1 "
+            f"cacheHits-delta={same_hits} opensBacking-delta=8 readsBacking-delta=0 "
+            f"kernelOpens-delta={same_kernel_delta} reuses-delta={same_reuses} "
+            f"kernelCloses-equals-opens=1 activeEntries=0 activeHandles=0 cache-exact=1"
+        )
+
+        # Linux FUSE passthrough per-inode different-backing-handle rule:
+        # while one scope holds a backing handle on an inode, a second scope opening
+        # that inode with a different backing id receives EIO (errno 5) from the
+        # kernel even though the daemon registered the backing id and returned a
+        # successful open reply. Same-scope opens reuse the backing id and succeed;
+        # after the first handle closes the other scope succeeds. Cross-scope
+        # isolation is therefore checked serially and the held-handle EIO rule
+        # deterministically instead of requiring concurrent different-backing
+        # handles on one inode. Library gap: LeanInFuseDevice.Shim.Abi and its docs
+        # do not state or expose this per-inode restriction.
+        def read_explicit_as(user_uid, user_gid, path, description):
+            with as_user(user_uid, user_gid, description):
+                fd = os.open(path, os.O_RDONLY)
+                try:
+                    chunks = []
+                    while True:
+                        chunk = os.read(fd, 65536)
+                        if not chunk:
+                            break
+                        chunks.append(chunk)
+                    return b"".join(chunks)
+                finally:
+                    os.close(fd)
+
+        def read_fd_from_start(fd):
+            os.lseek(fd, 0, os.SEEK_SET)
+            chunks = []
+            while True:
+                chunk = os.read(fd, 65536)
+                if not chunk:
+                    break
+                chunks.append(chunk)
+            return b"".join(chunks)
+
+        # (2b) serialized cross-scope isolation: A open/read/close, then B open/read/close.
+        a_backing_cache = cache_path_for(cache_root, 1000, 100, BACKING_PATH)
+        b_backing_cache = cache_path_for(cache_root, 2000, 200, BACKING_PATH)
+        require(not os.path.exists(a_backing_cache),
+                f"A backing cache unexpectedly exists before serialized isolation: "
+                f"{a_backing_cache}")
+        require(not os.path.exists(b_backing_cache),
+                f"B backing cache unexpectedly exists before serialized isolation: "
+                f"{b_backing_cache}")
+        before = channel.counters()
+        serial_a = read_explicit_as(1000, 100, backing_path, "S4 serialized A backing")
+        require(serial_a == a_backing_expected,
+                f"S4 serialized A backing bytes mismatch: len={len(serial_a)}")
+        serial_b = read_explicit_as(2000, 200, backing_path, "S4 serialized B backing")
+        require(serial_b == b_backing_expected,
+                f"S4 serialized B backing bytes mismatch: len={len(serial_b)}")
+        after = channel.counters()
+        require(os.path.isfile(a_backing_cache)
+                and read_bytes(a_backing_cache) == a_backing_expected,
+                f"A backing cache {a_backing_cache} missing or wrong bytes")
+        require(os.path.isfile(b_backing_cache)
+                and read_bytes(b_backing_cache) == b_backing_expected,
+                f"B backing cache {b_backing_cache} missing or wrong bytes")
+        require(len({root_backing_expected, a_backing_expected, b_backing_expected,
+                     d_expected, e_expected, f_expected}) == 6,
+                "per-scope backing contents are not distinct")
+        for key in ("fetches", "opensBacking", "kernelOpens", "kernelCloses", "releases"):
+            delta = counter_delta(before, after, key)
+            require(delta == 2,
+                    f"S4 serialized isolation {key} delta {delta} != 2")
+        for key in ("reuses", "fetchFailures", "readsBacking", "deniedOpens",
+                    "registerFailures", "releaseFailures", "closeFailures",
+                    "adapterRegisterFailures"):
+            delta = counter_delta(before, after, key)
+            require(delta == 0,
+                    f"S4 serialized isolation {key} delta {delta} != 0")
+        require(int(after["kernelCloses"]) == int(after["kernelOpens"]),
+                f"S4 serialized isolation kernelCloses={after['kernelCloses']} != "
+                f"kernelOpens={after['kernelOpens']}")
+        require(int(after["activeEntries"]) == 0 and int(after["activeHandles"]) == 0,
+                f"S4 serialized isolation active entries/handles nonzero: "
+                f"{after['activeEntries']}/{after['activeHandles']}")
+        print(
+            f"ok {label}: s4-scope-isolation-serialized users=a,b path=backing.bin "
+            f"a-cache=users/1000/100/backing.bin b-cache=users/2000/200/backing.bin "
+            f"exact=1 distinct-content=1 cache-exact=1 fetches-delta=2 "
+            f"opensBacking-delta=2 kernelOpens-delta=2 kernelCloses-delta=2 "
+            f"releases-delta=2 reuses-delta=0 kernel-balanced=1 "
+            f"activeEntries=0 activeHandles=0"
+        )
+
+        # (2c) same-scope overlapping opens reuse the backing id and succeed.
+        before = channel.counters()
+        with as_user(1000, 100, "S4 same-scope reuse holder"):
+            fd_one = os.open(backing_path, os.O_RDONLY)
+            try:
+                fd_two = os.open(backing_path, os.O_RDONLY)
+                try:
+                    reuse_data_one = read_fd_from_start(fd_one)
+                    reuse_data_two = read_fd_from_start(fd_two)
+                    require(reuse_data_one == a_backing_expected
+                            and reuse_data_two == a_backing_expected,
+                            "S4 same-scope overlapping opens did not return exact A bytes")
+                finally:
+                    os.close(fd_two)
+            finally:
+                os.close(fd_one)
+        after = channel.counters()
+        same_reuse_expected = {
+            "opensBacking": 2,
+            "kernelOpens": 1,
+            "kernelCloses": 1,
+            "reuses": 1,
+            "releases": 2,
+            "cacheHits": 2,
+        }
+        for key, expected_delta in same_reuse_expected.items():
+            delta = counter_delta(before, after, key)
+            require(delta == expected_delta,
+                    f"S4 same-scope reuse {key} delta {delta} != {expected_delta}")
+        for key in ("fetches", "fetchFailures", "readsBacking", "deniedOpens",
+                    "registerFailures", "releaseFailures", "closeFailures",
+                    "adapterRegisterFailures"):
+            delta = counter_delta(before, after, key)
+            require(delta == 0,
+                    f"S4 same-scope reuse {key} delta {delta} != 0")
+        require(int(after["kernelCloses"]) == int(after["kernelOpens"]),
+                f"S4 same-scope reuse kernelCloses={after['kernelCloses']} != "
+                f"kernelOpens={after['kernelOpens']}")
+        require(int(after["activeEntries"]) == 0 and int(after["activeHandles"]) == 0,
+                f"S4 same-scope reuse active entries/handles nonzero: "
+                f"{after['activeEntries']}/{after['activeHandles']}")
+        print(
+            f"ok {label}: s4-same-scope-reuse user=a uid=1000 gid=100 path=backing.bin "
+            f"opens=2 bytes=262144 exact=2 opensBacking-delta=2 kernelOpens-delta=1 "
+            f"kernelCloses-delta=1 reuses-delta=1 releases-delta=2 cacheHits-delta=2 "
+            f"kernel-balanced=1 activeEntries=0 activeHandles=0 exact=1"
+        )
+
+        # (2d) deterministic held-handle kernel rule in both directions.
+        def exercise_hold_direction(holder, challenger):
+            holder_name, holder_uid, holder_gid, holder_expected = holder
+            challenger_name, challenger_uid, challenger_gid, challenger_expected = challenger
+            before = channel.counters()
+            with as_user(holder_uid, holder_gid, f"S4 hold {holder_name}"):
+                held_fd = os.open(backing_path, os.O_RDONLY)
+                try:
+                    with as_user(challenger_uid, challenger_gid,
+                                 f"S4 challenger {challenger_name}"):
+                        rejected_errno = None
+                        try:
+                            bad_fd = os.open(backing_path, os.O_RDONLY)
+                        except OSError as exc:
+                            rejected_errno = exc.errno
+                        else:
+                            os.close(bad_fd)
+                            raise SuiteFailure(
+                                f"S4 hold {holder_name}/{challenger_name}: "
+                                "different-scope open succeeded while holder fd was open")
+                    require(rejected_errno == errno.EIO,
+                            f"S4 hold {holder_name}/{challenger_name}: expected EIO (5), "
+                            f"observed errno={rejected_errno!r}")
+                    held_data = read_fd_from_start(held_fd)
+                    require(held_data == holder_expected,
+                            f"S4 hold {holder_name}: held fd bytes mismatch: "
+                            f"len={len(held_data)}")
+                finally:
+                    os.close(held_fd)
+            retry_data = read_explicit_as(challenger_uid, challenger_gid, backing_path,
+                                          f"S4 retry {challenger_name} after hold")
+            require(retry_data == challenger_expected,
+                    f"S4 retry {challenger_name} after hold bytes mismatch: "
+                    f"len={len(retry_data)}")
+            after = channel.counters()
+            for key in ("opensBacking", "kernelOpens", "kernelCloses", "releases",
+                        "cacheHits"):
+                delta = counter_delta(before, after, key)
+                require(delta == 3,
+                        f"S4 hold {holder_name}/{challenger_name} {key} delta {delta} != 3")
+            for key in ("fetches", "reuses", "fetchFailures", "deniedOpens",
+                        "registerFailures", "releaseFailures", "closeFailures",
+                        "adapterRegisterFailures"):
+                delta = counter_delta(before, after, key)
+                require(delta == 0,
+                        f"S4 hold {holder_name}/{challenger_name} {key} delta {delta} != 0")
+            require(counter_delta(before, after, "readsBacking") == 0,
+                    f"S4 hold {holder_name}/{challenger_name} readsBacking delta != 0")
+            require(int(after["kernelCloses"]) == int(after["kernelOpens"]),
+                    f"S4 hold {holder_name}/{challenger_name} kernelCloses="
+                    f"{after['kernelCloses']} != kernelOpens={after['kernelOpens']}")
+            require(int(after["activeEntries"]) == 0 and int(after["activeHandles"]) == 0,
+                    f"S4 hold {holder_name}/{challenger_name} active entries/handles nonzero: "
+                    f"{after['activeEntries']}/{after['activeHandles']}")
+            return before, after, rejected_errno
+
+        hold_a_before, hold_a_after, reject_ab = exercise_hold_direction(
+            ("a", 1000, 100, a_backing_expected),
+            ("b", 2000, 200, b_backing_expected),
+        )
+        hold_b_before, hold_b_after, reject_ba = exercise_hold_direction(
+            ("b", 2000, 200, b_backing_expected),
+            ("a", 1000, 100, a_backing_expected),
+        )
+        hold_combined_before = hold_a_before
+        hold_combined_after = hold_b_after
+        hold_deltas = {
+            key: counter_delta(hold_combined_before, hold_combined_after, key)
+            for key in ("opensBacking", "kernelOpens", "kernelCloses", "releases",
+                        "cacheHits", "reuses", "fetches", "fetchFailures",
+                        "deniedOpens", "registerFailures", "releaseFailures",
+                        "closeFailures", "readsBacking")
+        }
+        for key in ("opensBacking", "kernelOpens", "kernelCloses", "releases",
+                    "cacheHits"):
+            require(hold_deltas[key] == 6,
+                    f"S4 hold combined {key} delta {hold_deltas[key]} != 6")
+        for key in ("reuses", "fetches", "fetchFailures", "deniedOpens",
+                    "registerFailures", "releaseFailures", "closeFailures",
+                    "readsBacking"):
+            require(hold_deltas[key] == 0,
+                    f"S4 hold combined {key} delta {hold_deltas[key]} != 0")
+        require(int(hold_combined_after["activeEntries"]) == 0
+                and int(hold_combined_after["activeHandles"]) == 0,
+                f"S4 hold combined active entries/handles nonzero: "
+                f"{hold_combined_after['activeEntries']}/{hold_combined_after['activeHandles']}")
+        require(int(hold_combined_after["kernelCloses"]) == int(hold_combined_after["kernelOpens"]),
+                f"S4 hold combined kernelCloses={hold_combined_after['kernelCloses']} != "
+                f"kernelOpens={hold_combined_after['kernelOpens']}")
+        print(
+            f"ok {label}: s4-kernel-different-backing-eio directions=2 errno=5 "
+            f"a-holds-b=errno5 b-holds-a=errno5 held-fd-exact=2 retry-exact=2 "
+            f"cross-scope-bytes=0 opensBacking-delta={hold_deltas['opensBacking']} "
+            f"kernelOpens-delta={hold_deltas['kernelOpens']} "
+            f"kernelCloses-delta={hold_deltas['kernelCloses']} "
+            f"releases-delta={hold_deltas['releases']} "
+            f"cacheHits-delta={hold_deltas['cacheHits']} "
+            f"reuses-delta={hold_deltas['reuses']} fetches-delta={hold_deltas['fetches']} "
+            f"deniedOpens-delta={hold_deltas['deniedOpens']} "
+            f"registerFailures-delta={hold_deltas['registerFailures']} "
+            f"releaseFailures-delta={hold_deltas['releaseFailures']} "
+            f"fetchFailures-delta={hold_deltas['fetchFailures']} "
+            f"kernel-balanced=1 activeEntries=0 activeHandles=0 exact=1"
+        )
+
+        # (2e) concurrent virtual and metadata opens across users succeed with exact bytes.
+        virtual_path = os.path.join(mountpoint, "virtual.txt")
+        before = channel.counters()
+        virtual_specs = [
+            ("a", 1000, 100, VIRTUAL_BYTES),
+            ("b", 2000, 200, VIRTUAL_BYTES),
+            ("c", 3001, 3001, VIRTUAL_BYTES),
+        ]
+        virtual_results = run_concurrent_reads("S4 concurrent virtual", virtual_specs,
+                                               virtual_path)
+        after = channel.counters()
+        require(all(result == len(VIRTUAL_BYTES) for result in virtual_results),
+                f"S4 concurrent virtual incomplete sizes: {virtual_results!r}")
+        require(counter_delta(before, after, "opensVirtual") == 3,
+                f"S4 concurrent virtual opensVirtual delta "
+                f"{counter_delta(before, after, 'opensVirtual')} != 3")
+        virtual_reads_delta = counter_delta(before, after, "readsVirtual")
+        require(virtual_reads_delta >= 3,
+                f"S4 concurrent virtual readsVirtual delta {virtual_reads_delta} < 3")
+        for key in ("opensBacking", "fetches", "fetchFailures", "kernelOpens",
+                    "metadataLoads", "metadataPersists", "deniedOpens", "readsBacking"):
+            delta = counter_delta(before, after, key)
+            require(delta == 0,
+                    f"S4 concurrent virtual {key} delta {delta} != 0")
+        require(int(after["kernelCloses"]) == int(after["kernelOpens"]),
+                "S4 concurrent virtual kernel close/open mismatch")
+        require(int(after["activeEntries"]) == 0 and int(after["activeHandles"]) == 0,
+                "S4 concurrent virtual active entries/handles nonzero")
+        print(
+            f"ok {label}: s4-concurrency-virtual users=a,b,c path=virtual.txt threads=3 "
+            f"exact=1 opensVirtual-delta=3 readsVirtual-delta={virtual_reads_delta} "
+            f"opensBacking-delta=0 fetches-delta=0 fetchFailures-delta=0 "
+            f"kernelOpens-delta=0 deniedOpens-delta=0 activeEntries=0 activeHandles=0 exact-bytes=3"
+        )
+
+        before = channel.counters()
+        metadata_specs = [
+            ("a", 1000, 100, expected_a_v10),
+            ("b", 2000, 200, expected_b_v1),
+        ]
+        metadata_results = run_concurrent_reads("S4 concurrent metadata", metadata_specs,
+                                                docs_meta_path)
+        after = channel.counters()
+        require(metadata_results == [len(expected_a_v10), len(expected_b_v1)],
+                f"S4 concurrent metadata incomplete sizes: {metadata_results!r}")
+        require(counter_delta(before, after, "opensVirtual") == 2,
+                f"S4 concurrent metadata opensVirtual delta "
+                f"{counter_delta(before, after, 'opensVirtual')} != 2")
+        metadata_reads_delta = counter_delta(before, after, "readsVirtual")
+        require(metadata_reads_delta >= 2,
+                f"S4 concurrent metadata readsVirtual delta {metadata_reads_delta} < 2")
+        require(counter_delta(before, after, "metadataLoads") >= 2,
+                f"S4 concurrent metadata metadataLoads delta "
+                f"{counter_delta(before, after, 'metadataLoads')} < 2")
+        for key in ("opensBacking", "fetches", "fetchFailures", "kernelOpens",
+                    "metadataPersists", "deniedOpens", "readsBacking"):
+            delta = counter_delta(before, after, key)
+            require(delta == 0,
+                    f"S4 concurrent metadata {key} delta {delta} != 0")
+        require(int(after["kernelCloses"]) == int(after["kernelOpens"]),
+                "S4 concurrent metadata kernel close/open mismatch")
+        require(int(after["activeEntries"]) == 0 and int(after["activeHandles"]) == 0,
+                "S4 concurrent metadata active entries/handles nonzero")
+        print(
+            f"ok {label}: s4-concurrency-metadata users=a,b path=docs/.metadata.json "
+            f"threads=2 exact=1 opensVirtual-delta=2 "
+            f"readsVirtual-delta={metadata_reads_delta} opensBacking-delta=0 "
+            f"fetches-delta=0 fetchFailures-delta=0 readsBacking-delta=0 "
+            f"metadataPersists-delta=0 deniedOpens-delta=0 "
+            f"activeEntries=0 activeHandles=0 exact-bytes=2"
+        )
+
+        # (3a) fail-fetch.bin for multiple users and a repeated attempt.
+        fail_fetch_path = os.path.join(mountpoint, "fail-fetch.bin")
+        ff_a = cache_path_for(cache_root, 1000, 100, ["fail-fetch.bin"])
+        ff_b = cache_path_for(cache_root, 2000, 200, ["fail-fetch.bin"])
+        require(not os.path.exists(ff_a) and not os.path.exists(ff_b),
+                "fail-fetch cache file unexpectedly exists before attempts")
+        before = channel.counters()
+        fail_attempts = [("a", 1000, 100), ("b", 2000, 200), ("a", 1000, 100)]
+        for name, user_uid, user_gid in fail_attempts:
+            data, err = try_read_as(user_uid, user_gid, fail_fetch_path,
+                                    f"fail-fetch {name}")
+            require(data is None and err == errno.EIO,
+                    f"fail-fetch.bin {name}: expected EIO (5), observed errno={err!r} "
+                    f"bytes={data!r}")
+        after = channel.counters()
+        require(not os.path.exists(ff_a) and not os.path.exists(ff_b)
+                and not any(os.path.basename(path) == "fail-fetch.bin"
+                            for path in cache_files(cache_root)),
+                "fail-fetch.bin created a cache file")
+        require(counter_delta(before, after, "fetches") == 3,
+                f"fail-fetch fetches delta {counter_delta(before, after, 'fetches')} != 3")
+        require(counter_delta(before, after, "fetchFailures") == 3,
+                f"fail-fetch fetchFailures delta "
+                f"{counter_delta(before, after, 'fetchFailures')} != 3")
+        require(counter_delta(before, after, "opensBacking") == 0,
+                f"fail-fetch opensBacking delta != 0")
+        require(counter_delta(before, after, "kernelOpens") == 0,
+                f"fail-fetch kernelOpens delta != 0")
+        require(counter_delta(before, after, "metadataLoads") == 0,
+                f"fail-fetch metadataLoads delta != 0")
+        require(counter_delta(before, after, "metadataPersists") == 0,
+                f"fail-fetch metadataPersists delta != 0")
+        require(counter_delta(before, after, "readsBacking") == 0,
+                f"fail-fetch readsBacking delta != 0")
+        require(counter_delta(before, after, "deniedOpens") == 3,
+                f"fail-fetch deniedOpens delta "
+                f"{counter_delta(before, after, 'deniedOpens')} != 3")
+        require(int(after["activeEntries"]) == 0 and int(after["activeHandles"]) == 0,
+                f"fail-fetch active entries/handles nonzero: "
+                f"{after['activeEntries']}/{after['activeHandles']}")
+        print(
+            f"ok {label}: s4-fail-fetch users=a,b attempts=3 errno=5 fetches-delta=3 "
+            f"fetchFailures-delta=3 opensBacking-delta=0 kernelOpens-delta=0 "
+            f"metadata-load-delta=0 deniedOpens-delta=3 activeEntries=0 activeHandles=0 "
+            f"cache-files=0 no-fallback-bytes=1 exact=1"
+        )
+
+        # (3b) broken-metadata/.metadata.json fails EIO without persisting data.
+        broken_meta_path = os.path.join(mountpoint, "broken-metadata", ".metadata.json")
+        before = channel.counters()
+        for name, user_uid, user_gid in (USER_C, USER_B):
+            data, err = try_read_as(user_uid, user_gid, broken_meta_path,
+                                    f"broken-metadata {name}")
+            require(data is None and err == errno.EIO,
+                    f"broken-metadata {name}: expected EIO (5), observed errno={err!r} "
+                    f"bytes={data!r}")
+        after = channel.counters()
+        bm_loads_delta = counter_delta(before, after, "metadataLoads")
+        require(bm_loads_delta >= 2,
+                f"broken-metadata metadataLoads delta {bm_loads_delta} < 2")
+        require(counter_delta(before, after, "metadataPersists") == 0,
+                f"broken-metadata metadataPersists delta != 0")
+        require(counter_delta(before, after, "fetches") == 0,
+                f"broken-metadata fetches delta != 0")
+        require(counter_delta(before, after, "opensBacking") == 0,
+                f"broken-metadata opensBacking delta != 0")
+        require(counter_delta(before, after, "kernelOpens") == 0,
+                f"broken-metadata kernelOpens delta != 0")
+        require(counter_delta(before, after, "opensVirtual") == 0,
+                f"broken-metadata opensVirtual delta != 0")
+        require(counter_delta(before, after, "readsVirtual") == 0,
+                f"broken-metadata readsVirtual delta != 0")
+        require(counter_delta(before, after, "readsBacking") == 0,
+                f"broken-metadata readsBacking delta != 0")
+        require(counter_delta(before, after, "deniedOpens") == 0,
+                f"broken-metadata deniedOpens delta != 0")
+        require(not any("broken-metadata" in path for path in cache_files(cache_root))
+                and not os.path.exists(os.path.join(cache_root, "users", "3001")),
+                "broken-metadata created cache paths or user c scope")
+        print(
+            f"ok {label}: s4-broken-metadata users=c,b attempts=2 errno=5 "
+            f"metadata-load-delta={bm_loads_delta} metadata-persist-delta=0 "
+            f"fetches-delta=0 opensVirtual-delta=0 deniedOpens-delta=0 cache-files=0 "
+            f"leak=0 exact=1"
+        )
+
+        # (3c) kernel read-only mount rejects write-intent opens with EROFS before FUSE.
+        virtual_path = os.path.join(mountpoint, "virtual.txt")
+        write_paths = [
+            ("virtual.txt", virtual_path),
+            ("shadowed.txt", shadow_path),
+            ("backing.bin", backing_path),
+        ]
+        virtual_before = read_as_user(root_uid, root_gid, virtual_path,
+                                      "S4 virtual before write attempts")
+        require(virtual_before == VIRTUAL_BYTES,
+                f"S4 virtual before write attempts bytes {virtual_before!r}")
+        shadow_before = read_as_user(root_uid, root_gid, shadow_path,
+                                     "S4 shadow before write attempts")
+        require(shadow_before == SHADOW_BYTES,
+                f"S4 shadow before write attempts bytes {shadow_before!r}")
+        root_backing_cache = cache_path_for(cache_root, root_uid, root_gid, BACKING_PATH)
+        backing_before = read_bytes(root_backing_cache)
+        require(backing_before == root_backing_expected,
+                "root backing cache bytes changed before write attempts")
+        write_flags = [
+            ("WRONLY", os.O_WRONLY),
+            ("RDWR", os.O_RDWR),
+            ("TRUNC", os.O_RDONLY | os.O_TRUNC),
+            ("APPEND", os.O_RDONLY | os.O_APPEND),
+            ("WRONLY_TRUNC", os.O_WRONLY | os.O_TRUNC),
+            ("WRONLY_APPEND", os.O_WRONLY | os.O_APPEND),
+        ]
+        before = channel.counters()
+        write_attempts = 0
+        with as_user(root_uid, root_gid, "S4 write-intent attempts"):
+            for path_name, path_value in write_paths:
+                for flag_name, flags in write_flags:
+                    write_attempts += 1
+                    try:
+                        fd = os.open(path_value, flags)
+                    except OSError as exc:
+                        require(exc.errno == errno.EROFS,
+                                f"S4 write-intent {path_name} {flag_name}: expected EROFS (30), "
+                                f"observed errno={exc.errno}")
+                    else:
+                        os.close(fd)
+                        raise SuiteFailure(
+                            f"S4 write-intent {path_name} {flag_name}: open unexpectedly succeeded")
+        after = channel.counters()
+        for key in ("opensVirtual", "opensBacking", "fetches", "kernelOpens",
+                    "readsVirtual", "readsBacking", "metadataLoads", "metadataPersists"):
+            require(counter_delta(before, after, key) == 0,
+                    f"S4 write-intent attempts changed {key}: "
+                    f"before={before[key]} after={after[key]}")
+        write_denied_delta = counter_delta(before, after, "deniedOpens")
+        write_readonly_delta = counter_delta(before, after, "readOnlyRefusals")
+        require(int(after["activeEntries"]) == 0 and int(after["activeHandles"]) == 0,
+                f"S4 write-intent active entries/handles nonzero: "
+                f"{after['activeEntries']}/{after['activeHandles']}")
+        virtual_after = read_as_user(root_uid, root_gid, virtual_path,
+                                     "S4 virtual after write attempts")
+        shadow_after = read_as_user(root_uid, root_gid, shadow_path,
+                                    "S4 shadow after write attempts")
+        backing_after = read_bytes(root_backing_cache)
+        require(virtual_after == virtual_before == VIRTUAL_BYTES,
+                "virtual.txt bytes changed after write-intent attempts")
+        require(shadow_after == shadow_before == SHADOW_BYTES,
+                "shadowed.txt bytes changed after write-intent attempts")
+        require(backing_after == backing_before == root_backing_expected,
+                "backing.bin cache bytes changed after write-intent attempts")
+        print(
+            f"ok {label}: s4-readonly attempts={write_attempts} errno=30 "
+            f"paths=virtual.txt,shadowed.txt,backing.bin "
+            f"flags=WRONLY,RDWR,TRUNC,APPEND,WRONLY_TRUNC,WRONLY_APPEND "
+            f"unchanged=1 opensBacking-delta=0 fetches-delta=0 kernelOpens-delta=0 "
+            f"readsBacking-delta=0 deniedOpens-delta={write_denied_delta} "
+            f"daemon-write-intent-delta={write_readonly_delta} exact=1"
+        )
+
+        # (3d) missing path returns ENOENT, existing path remains readable.
+        missing_path = os.path.join(mountpoint, "definitely-missing")
+        before = channel.counters()
+        missing_data, missing_err = try_read_as(root_uid, root_gid, missing_path,
+                                               "S4 missing path")
+        require(missing_data is None and missing_err == errno.ENOENT,
+                f"S4 missing path: expected ENOENT (2), observed errno={missing_err!r} "
+                f"bytes={missing_data!r}")
+        after = channel.counters()
+        require(counter_delta(before, after, "metadataLoads") == 0,
+                f"S4 missing path metadataLoads delta != 0")
+        require(counter_delta(before, after, "fetches") == 0,
+                f"S4 missing path fetches delta != 0")
+        require(counter_delta(before, after, "deniedOpens") == 0,
+                f"S4 missing path deniedOpens delta != 0")
+        require(counter_delta(before, after, "opensVirtual") == 0,
+                f"S4 missing path opensVirtual delta != 0")
+        require(counter_delta(before, after, "opensBacking") == 0,
+                f"S4 missing path opensBacking delta != 0")
+        require(counter_delta(before, after, "readsVirtual") == 0,
+                f"S4 missing path readsVirtual delta != 0")
+        require(counter_delta(before, after, "readsBacking") == 0,
+                f"S4 missing path readsBacking delta != 0")
+        require(counter_delta(before, after, "metadataPersists") == 0,
+                f"S4 missing path metadataPersists delta != 0")
+        existing_data = read_as_user(root_uid, root_gid, docs_readme_path,
+                                     "S4 existing readme still readable")
+        require(existing_data == DOCS_README_BYTES,
+                f"S4 existing docs/readme.txt after missing path bytes {existing_data!r}")
+        print(
+            f"ok {label}: s4-missing path=/definitely-missing errno=2 "
+            f"metadata-load-delta=0 fetch-delta=0 deniedOpens-delta=0 "
+            f"existing=docs/readme.txt existing-exact=1 exact=1"
+        )
+
+        # (4) final per-user cache tree isolation and content binding.
+        expected_final_cache_files = [
+            "users/0/0/backing.bin",
+            "users/0/0/docs/.metadata.json",
+            "users/1000/100/backing.bin",
+            "users/1000/100/docs/.metadata.json",
+            "users/1000/100/small.bin",
+            "users/2000/200/backing.bin",
+            "users/2000/200/docs/.metadata.json",
+            "users/4001/4001/backing.bin",
+            "users/5001/5001/backing.bin",
+            "users/6001/6001/backing.bin",
+        ]
+        final_cache_files = cache_files(cache_root)
+        require(final_cache_files == expected_final_cache_files,
+                f"S4 final cache file set {final_cache_files!r} != "
+                f"{expected_final_cache_files!r}")
+        require(not any("shadowed.txt" in path or "alias" in path
+                        or "fail-fetch.bin" in path or "broken-metadata" in path
+                        for path in final_cache_files),
+                f"S4 final cache contains disallowed userspace/failure path: "
+                f"{final_cache_files!r}")
+        require(not os.path.exists(os.path.join(cache_root, "users", "3001")),
+                "S4 final cache contains user c scope")
+        backing_cache_expectations = {
+            "users/0/0/backing.bin": root_backing_expected,
+            "users/1000/100/backing.bin": a_backing_expected,
+            "users/2000/200/backing.bin": b_backing_expected,
+            "users/4001/4001/backing.bin": d_expected,
+            "users/5001/5001/backing.bin": e_expected,
+            "users/6001/6001/backing.bin": f_expected,
+        }
+        seen_backing = set()
+        for relative_path, expected_bytes in backing_cache_expectations.items():
+            content = read_bytes(os.path.join(cache_root, relative_path))
+            require(content == expected_bytes,
+                    f"S4 cache {relative_path} content mismatch")
+            require(content not in seen_backing,
+                    f"S4 cache {relative_path} duplicates another scope's bytes")
+            seen_backing.add(content)
+        require(read_bytes(cache_a_meta) == expected_a_v10,
+                "S4 A docs metadata cache changed")
+        require(read_bytes(cache_b_meta) == expected_b_v1,
+                "S4 B docs metadata cache changed")
+        require(read_bytes(small_cache_path) == small_expected,
+                "S4 A small.bin cache changed")
+        require(read_bytes(os.path.join(cache_root, "users", "0", "0", "docs",
+                                        ".metadata.json")) == root_meta_expected,
+                "S4 root docs metadata cache changed")
+        print(
+            f"ok {label}: s4-cache-tree files={len(final_cache_files)} scopes=6 "
+            f"shadow-files=0 alias-files=0 fail-fetch-files=0 broken-metadata-files=0 "
+            f"c-scope-absent=1 distinct-scope-content=1 exact=1"
+        )
+
         proc.send_signal(signal.SIGTERM)
         deadline = time.monotonic() + STOP_TIMEOUT
         while proc.poll() is None and time.monotonic() < deadline:
@@ -932,39 +1765,59 @@ def run_suite(args):
             f"metadataLoads={stats_fields['metadataLoads']} "
             f"metadataPersists={stats_fields['metadataPersists']}"
         )
-        require(int(stats_fields["fetches"]) == 2,
-                f"final STATS fetches={stats_fields['fetches']} (expected 2: root backing.bin "
-                f"plus user a small.bin; denied opens must not fetch)")
-        require(int(stats_fields["fetchFailures"]) == 0,
-                f"final STATS fetchFailures={stats_fields['fetchFailures']} (expected 0)")
-        require(int(stats_fields["opensBacking"]) == 2,
-                f"final STATS opensBacking={stats_fields['opensBacking']} (expected 2)")
-        require(int(stats_fields["kernelOpens"]) == 2,
-                f"final STATS kernelOpens={stats_fields['kernelOpens']} (expected 2)")
-        require(int(stats_fields["kernelCloses"]) == 2,
-                f"final STATS kernelCloses={stats_fields['kernelCloses']} (expected 2)")
-        require(int(stats_fields["scopes"]) == 2,
-                f"final STATS scopes={stats_fields['scopes']} (expected 2)")
-        require(int(stats_fields["scopesNegotiated"]) == 2,
-                f"final STATS scopesNegotiated={stats_fields['scopesNegotiated']} (expected 2)")
+        require(int(stats_fields["fetches"]) == 10,
+                f"final STATS fetches={stats_fields['fetches']} (expected 10: S3 fetches plus "
+                f"D miss, E cold, F coalesced miss, A/B two cold scopes, and 3 fail-fetch attempts)")
+        require(int(stats_fields["fetchFailures"]) == 3,
+                f"final STATS fetchFailures={stats_fields['fetchFailures']} (expected 3)")
+        require(int(stats_fields["opensBacking"]) == 23,
+                f"final STATS opensBacking={stats_fields['opensBacking']} (expected 23)")
+        require(int(stats_fields["releases"]) ==
+                int(stats_fields["opensBacking"]) + int(stats_fields["opensVirtual"]),
+                f"final STATS releases={stats_fields['releases']} != "
+                f"opensBacking+opensVirtual="
+                f"{int(stats_fields['opensBacking']) + int(stats_fields['opensVirtual'])}")
+        require(int(stats_fields["kernelOpens"]) >= 7,
+                f"final STATS kernelOpens={stats_fields['kernelOpens']} (expected >= 7)")
         require(int(stats_fields["readsBacking"]) == 0,
                 f"final STATS readsBacking={stats_fields['readsBacking']} (expected 0)")
-        require(int(stats_fields["metadataPersists"]) >= 4,
-                f"final STATS metadataPersists={stats_fields['metadataPersists']} (expected >= 4)")
-        require(int(stats_fields["deniedOpens"]) >= 9,
-                f"final STATS deniedOpens={stats_fields['deniedOpens']} (expected >= 9)")
+        require(int(stats_fields["scopes"]) == 6,
+                f"final STATS scopes={stats_fields['scopes']} (expected 6)")
+        require(int(stats_fields["scopesNegotiated"]) == 6,
+                f"final STATS scopesNegotiated={stats_fields['scopesNegotiated']} (expected 6)")
+        require(int(stats_fields["metadataPersists"]) == 4,
+                f"final STATS metadataPersists={stats_fields['metadataPersists']} (expected 4)")
+        require(int(stats_fields["deniedOpens"]) >= 12,
+                f"final STATS deniedOpens={stats_fields['deniedOpens']} (expected >= 12)")
+        require(int(stats_fields["cacheHits"]) >= 16,
+                f"final STATS cacheHits={stats_fields['cacheHits']} (expected >= 16)")
+        require(int(stats_fields["registerFailures"]) == 0
+                and int(stats_fields["releaseFailures"]) == 0
+                and int(stats_fields["closeFailures"]) == 0,
+                f"final STATS failure counters nonzero: register={stats_fields['registerFailures']} "
+                f"release={stats_fields['releaseFailures']} close={stats_fields['closeFailures']}")
         print(
-            f"ok {label}: final-relations fetches={stats_fields['fetches']} "
+            f"ok {label}: s4-final-relations fetches={stats_fields['fetches']} "
+            f"fetchFailures={stats_fields['fetchFailures']} "
             f"opensBacking={stats_fields['opensBacking']} "
+            f"releases={stats_fields['releases']} "
             f"kernelOpens={stats_fields['kernelOpens']} "
             f"kernelCloses={stats_fields['kernelCloses']} "
+            f"reuses={stats_fields['reuses']} "
             f"readsBacking={stats_fields['readsBacking']} "
             f"scopes={stats_fields['scopes']} "
             f"scopesNegotiated={stats_fields['scopesNegotiated']} "
             f"opensVirtual={stats_fields['opensVirtual']} "
             f"readsVirtual={stats_fields['readsVirtual']} "
+            f"metadataLoads={stats_fields['metadataLoads']} "
             f"metadataPersists={stats_fields['metadataPersists']} "
-            f"deniedOpens={stats_fields['deniedOpens']}"
+            f"deniedOpens={stats_fields['deniedOpens']} "
+            f"cacheHits={stats_fields['cacheHits']} "
+            f"registerFailures={stats_fields['registerFailures']} "
+            f"releaseFailures={stats_fields['releaseFailures']} "
+            f"closeFailures={stats_fields['closeFailures']} "
+            f"activeEntries={stats_fields['activeEntries']} "
+            f"activeHandles={stats_fields['activeHandles']}"
         )
 
         done_line = find_line(report_lines, "DONE ")
