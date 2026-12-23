@@ -105,6 +105,27 @@ lean_exe «leanin-fuse-dynamic-slice1-contract-check» where
     "-lnetuv", "-luv"
   ]
 
+/-- The slice-2 dynamic emission, pump hook, and active-emitter shutdown contract check executable
+under `tests/dynamic/`. -/
+lean_exe «leanin-fuse-dynamic-slice2-contract-check» where
+  root := `Slice2ContractCheck
+  srcDir := "../../tests/dynamic"
+  moreLinkArgs := #[
+    "-L", ".lake/packages/leanin/.lake/build/lib",
+    "-L", ".lake/packages/leanin/leanin-core/.lake/build/lib",
+    "-lnetuv", "-luv"
+  ]
+
+/-- The slice-2 zero-validity reply staleness contract check executable under `tests/dynamic/`. -/
+lean_exe «leanin-fuse-dynamic-slice2-zerovalidity-check» where
+  root := `Slice2ZeroValidityCheck
+  srcDir := "../../tests/dynamic"
+  moreLinkArgs := #[
+    "-L", ".lake/packages/leanin/.lake/build/lib",
+    "-L", ".lake/packages/leanin/leanin-core/.lake/build/lib",
+    "-lnetuv", "-luv"
+  ]
+
 /-- The passthrough behavior contract check executable under `tests/passthrough/`. -/
 lean_exe «leanin-fuse-passthrough-contract-check» where
   root := `PassthroughContractCheck

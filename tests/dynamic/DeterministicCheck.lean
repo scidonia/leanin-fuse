@@ -4,6 +4,8 @@ import Fuse
 import Fuse.Op
 import Fuse.Session
 import Fuse.Mem
+import LeanInFuse
+import LeanInFuseDevice
 import LeanInFuse.Dynamic
 
 /-!
@@ -434,13 +436,445 @@ private def dyns5Group : IO CheckGroup := do
   let cases := outcomeCases ++ concurrentCases
   pure { name := "DYNS5 Refresher blocking-pool refresh, sink emission, serialization", cases }
 
+-- Slice 2 helpers ------------------------------------------------------------------------------
+
+private def mkRequest (unique nodeid : UInt64) (body : Fuse.RequestBody) : Fuse.Request :=
+  { header :=
+      { len := 0
+        opcode := 0
+        unique := unique
+        nodeid := nodeid
+        uid := 1000
+        gid := 1000
+        pid := 4321
+        totalExtlen := 0
+        padding := 0 }
+    body := body }
+
+private def initFrame (unique : UInt64) (minor : UInt32 := 50) : ByteArray :=
+  Fuse.encodeRequest (mkRequest unique 0
+    (.init { major := 7, minor := minor, maxReadahead := 262144, flags := 7, flags2 := 28 }))
+
+private def lookupFrame (unique nodeid : UInt64) (name : String) : ByteArray :=
+  Fuse.encodeRequest (mkRequest unique nodeid (.lookup name.toUTF8))
+
+private def getattrFrame (unique nodeid fh : UInt64) : ByteArray :=
+  Fuse.encodeRequest (mkRequest unique nodeid
+    (.getattr { getattrFlags := 1, dummy := 2, fh := fh }))
+
+private def sampleAttr : Fuse.Attr :=
+  { ino := 77
+    size := 12
+    blocks := 3
+    atime := 1
+    mtime := 2
+    ctime := 3
+    atimensec := 4
+    mtimensec := 5
+    ctimensec := 6
+    mode := 0x1a4
+    nlink := 1
+    uid := 1000
+    gid := 2000
+    rdev := 0
+    blksize := 4096
+    flags := 0 }
+
+private def entryWithValid : Fuse.EntryOut :=
+  { nodeid := 77
+    generation := 9
+    entryValid := 11
+    attrValid := 12
+    entryValidNsec := 13
+    attrValidNsec := 14
+    attr := sampleAttr }
+
+private def entryBounded : Fuse.EntryOut :=
+  { nodeid := 77
+    generation := 9
+    entryValid := 0
+    attrValid := 0
+    entryValidNsec := 0
+    attrValidNsec := 0
+    attr := sampleAttr }
+
+private def attrWithValid : Fuse.AttrOut :=
+  { attrValid := 15, attrValidNsec := 16, dummy := 17, attr := sampleAttr }
+
+private def attrBounded : Fuse.AttrOut :=
+  { attrValid := 0, attrValidNsec := 0, dummy := 17, attr := sampleAttr }
+
+private def sampleEntryInv : Fuse.Invalidation := Fuse.Invalidation.entry 2 "a".toUTF8
+private def sampleInodeInv : Fuse.Invalidation := Fuse.Invalidation.inode 3 0 0
+
+private def newJoinUnit : IO (LeanIn.Task.Join Unit) :=
+  (LeanIn.Task.Join.new : IO (LeanIn.Task.Join Unit))
+
+private def awaitJoin {α : Type} (j : LeanIn.Task.Join α) : LeanIn.Task.Async α :=
+  ⟨fun k ctx => LeanIn.Task.Join.onReady j ctx k⟩
+
+private def joinWaitIO (j : LeanIn.Task.Join Unit) : IO Unit := do
+  let signal ← Std.Mutex.new (false : Bool)
+  let cv ← Std.Condvar.new
+  let cancel ← LeanIn.Task.Cancel.new
+  let ctx := LeanIn.Task.Ctx.unbound cancel
+    (fun (_ : LeanIn.Task.Item) => (pure () : BaseIO Unit))
+  LeanIn.Task.Join.onReady j ctx (fun () _ => do
+    signal.atomically do set true
+    cv.notifyAll)
+  let _ ← signal.atomicallyOnce cv
+    (pred := do return (← get))
+    (k := do return ())
+
+private def sharedSpawnRoute {α : Type} (sharedRoute : LeanIn.Task.Item → BaseIO Unit)
+    (a : LeanIn.Task.Async α) : LeanIn.Task.Async α :=
+  ⟨fun k ctx => a.step k { ctx with resume := sharedRoute }⟩
+
+private def withCarriers {α : Type}
+    (action : (LeanIn.Task.Item → BaseIO Unit) → LeanIn.Task.Async α) :
+    IO (Except String α) := do
+  let e ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 6
+  let sharedRoute := LeanIn.Runtime.sharedPush e
+  try
+    let (_, result) ← LeanIn.Runtime.runCarriersWait e 6 (action sharedRoute)
+    pure (.ok result)
+  catch err => pure (.error (toString err))
+
+private def gatedDevice (fake : LeanInFuse.FakeDevice) (openFrames : Nat)
+    (gate : LeanIn.Task.Join Unit) : IO LeanInFuse.Device := do
+  let reads ← IO.mkRef (0 : Nat)
+  let base := fake.toDevice
+  pure
+    { readMessage := do
+        let n ← reads.modifyGet fun n => (n, n + 1)
+        if n < openFrames then
+          base.readMessage
+        else
+          joinWaitIO gate
+          pure none
+      writeReady := base.writeReady
+      writeReply := base.writeReply
+      close := base.close }
+
+private def frameHeader? (frame : ByteArray) : Option Fuse.OutHeader :=
+  match Fuse.decodeOutHeader frame with
+  | .ok header => some header
+  | .error _ => none
+
+private def frameUnique? (frame : ByteArray) : Option UInt64 :=
+  (frameHeader? frame).map (fun header => header.unique)
+
+private def frameComplete (frame : ByteArray) : Bool :=
+  match frameHeader? frame with
+  | some header => header.len.toNat == frame.size
+  | none => false
+
+private def framesComplete (frames : List ByteArray) : Bool :=
+  frames.all frameComplete
+
+private def notificationOfFrame? (frame : ByteArray) : Option Fuse.Invalidation :=
+  match Fuse.decodeNotification frame with
+  | .ok invalidation => some invalidation
+  | .error _ => none
+
+private def notificationFrames (frames : List ByteArray) : List ByteArray :=
+  frames.filter (fun frame => frameUnique? frame == some (0 : UInt64))
+
+private def frameWithUnique? (frames : List ByteArray) (unique : UInt64) : Option ByteArray :=
+  frames.find? (fun frame => frameUnique? frame == some unique)
+
+private def decodeEntryFrame? (frame : ByteArray) : Option Fuse.EntryOut :=
+  match frameHeader? frame with
+  | some header =>
+    if header.error != 0 then none
+    else
+      match Fuse.decodeEntryOut (frame.extract Fuse.outHeaderSize frame.size) with
+      | .ok entry => some entry
+      | .error _ => none
+  | none => none
+
+private def decodeAttrFrame? (frame : ByteArray) : Option Fuse.AttrOut :=
+  match frameHeader? frame with
+  | some header =>
+    if header.error != 0 then none
+    else
+      match Fuse.decodeAttrOut (frame.extract Fuse.outHeaderSize frame.size) with
+      | .ok attr => some attr
+      | .error _ => none
+  | none => none
+
+-- DYNS6: Adapter notification emission, suppression, zero validity, gated flush -----------------
+
+private def dyns6Program (sharedRoute : LeanIn.Task.Item → BaseIO Unit) :
+    LeanIn.Task.Async (List CheckCase) := do
+  -- Uninitialized session refuses every notification with unavailable and writes nothing.
+  let fake0 ← LeanIn.Task.Async.ofIO (LeanInFuse.FakeDevice.new [])
+  let handler0 : LeanInFuse.Adapter.Handler :=
+    { handle := fun _ _ => pure (.ok .empty) }
+  let adapter0 ← LeanIn.Task.Async.ofIO (LeanInFuse.Adapter.new {} fake0.toDevice handler0)
+  let summary0 ← LeanInFuse.Adapter.emitInvalidations adapter0 [sampleEntryInv]
+  let snap0 ← LeanIn.Task.Async.ofIO fake0.snapshot
+
+  let u0 : UInt64 := 0x5001
+  let u1 : UInt64 := 0x5002
+  let u2 : UInt64 := 0x5003
+  let fake ← LeanIn.Task.Async.ofIO
+    (LeanInFuse.FakeDevice.new [initFrame u0 50, lookupFrame u1 10 "name", getattrFrame u2 10 1])
+  let _ ← fake.closeWriteGate
+  let readGate ← LeanIn.Task.Async.ofIO newJoinUnit
+  let handledJoin ← LeanIn.Task.Async.ofIO newJoinUnit
+  let handledCount ← LeanIn.Task.Async.ofIO (IO.mkRef (0 : Nat))
+  let handler : LeanInFuse.Adapter.Handler :=
+    { handle := fun request _ => do
+        let n ← handledCount.modifyGet fun n => (n, n + 1)
+        if n + 1 == 2 then
+          let _ ← LeanIn.Task.Join.resolveFirst? handledJoin sharedRoute ()
+          pure ()
+        match request.body with
+        | .lookup _ => pure (.ok (.entry entryWithValid))
+        | .getattr _ => pure (.ok (.attr attrWithValid))
+        | _ => pure (.error .inval) }
+  let device ← LeanIn.Task.Async.ofIO (gatedDevice fake 3 readGate)
+  let adapter ← LeanIn.Task.Async.ofIO
+    (LeanInFuse.Adapter.new { maxInFlight := 16, maxQueuedReplies := 16 } device handler)
+  let adapterTask ← LeanIn.Task.Async.spawn (sharedSpawnRoute sharedRoute adapter.runAsync)
+  let _ ← awaitJoin handledJoin
+  let summary ← LeanInFuse.Adapter.emitInvalidations adapter [sampleEntryInv, sampleInodeInv]
+  let badInvs : List Fuse.Invalidation :=
+    [ .entry 0 "bad".toUTF8, .entry 2 "".toUTF8 ]
+  let summaryBad ← LeanInFuse.Adapter.emitInvalidations adapter badInvs
+  let _ ← LeanIn.Task.Async.ofIO (LeanIn.Task.Join.resolveFirst? readGate sharedRoute ())
+  let _ ← fake.openWriteGate
+  let runResult ← LeanIn.Task.Async.await adapterTask
+  let fakeSnap ← LeanIn.Task.Async.ofIO fake.snapshot
+  let frames := fakeSnap.replies
+  let notifFrames := notificationFrames frames
+  let notifValues := notifFrames.filterMap notificationOfFrame?
+  let entryReply? := (frameWithUnique? frames u1).bind decodeEntryFrame?
+  let attrReply? := (frameWithUnique? frames u2).bind decodeAttrFrame?
+  let expectedBadSuppressions : List Suppression :=
+    [ { invalidation := .entry 0 "bad".toUTF8, reason := .invalid .zeroParent }
+    , { invalidation := .entry 2 "".toUTF8, reason := .invalid .emptyName } ]
+  pure
+    [ checkEq "uninitialized emission reports no emitted frames" (0 : Nat) summary0.emitted
+    , checkEq "uninitialized emission suppresses request as unavailable"
+        [ { invalidation := sampleEntryInv, reason := .unavailable } ] summary0.suppressed
+    , checkCond "uninitialized emission writes nothing" snap0.replies.isEmpty
+        "expected no device writes"
+    , checkEq "adapter run completes ok with gated writer flush" true
+        (match runResult with | .ok () => true | .error _ => false)
+    , checkEq "valid emission reports two emitted frames" (2 : Nat) summary.emitted
+    , checkEq "valid emission has no suppressions" ([] : List Suppression) summary.suppressed
+    , checkEq "invalid emission reports no emitted frames" (0 : Nat) summaryBad.emitted
+    , checkEq "invalid emission reports typed validation suppressions"
+        expectedBadSuppressions summaryBad.suppressed
+    , checkEq "all adapter outbound frames are complete"
+        true (framesComplete frames)
+    , checkEq "notification frames are complete unique-0 frames in derivation order"
+        [sampleEntryInv, sampleInodeInv]
+        (notifValues)
+    , checkEq "entry reply has zero validity with other fields preserved"
+        (some entryBounded) entryReply?
+    , checkEq "attr reply has zero validity with other fields preserved"
+        (some attrBounded) attrReply?
+    , checkEq "writer flushed all queued frames before closing device once"
+        true (fakeSnap.writes == frames.length && fakeSnap.closes == 1)
+    ]
+
+private def dyns6Group : IO CheckGroup := do
+  match ← withCarriers dyns6Program with
+  | .ok cases =>
+    pure { name := "DYNS6 Adapter emission, suppression, zero validity, gated flush", cases }
+  | .error detail =>
+    pure { name := "DYNS6 Adapter emission, suppression, zero validity, gated flush"
+           cases := [ failCase "adapter program completes" detail ] }
+
+-- DYNS7: Adapter protocol-minor suppression ------------------------------------------------
+
+private def dyns7Program (sharedRoute : LeanIn.Task.Item → BaseIO Unit) :
+    LeanIn.Task.Async (List CheckCase) := do
+  let u0 : UInt64 := 0x5101
+  let u1 : UInt64 := 0x5102
+  let fake ← LeanIn.Task.Async.ofIO
+    (LeanInFuse.FakeDevice.new [initFrame u0 11, lookupFrame u1 10 "name"])
+  let readGate ← LeanIn.Task.Async.ofIO newJoinUnit
+  let handledJoin ← LeanIn.Task.Async.ofIO newJoinUnit
+  let handler : LeanInFuse.Adapter.Handler :=
+    { handle := fun _ _ => do
+        let _ ← LeanIn.Task.Join.resolveFirst? handledJoin sharedRoute ()
+        pure (.ok .empty) }
+  let device ← LeanIn.Task.Async.ofIO (gatedDevice fake 2 readGate)
+  let adapter ← LeanIn.Task.Async.ofIO
+    (LeanInFuse.Adapter.new { maxInFlight := 16, maxQueuedReplies := 16 } device handler)
+  let adapterTask ← LeanIn.Task.Async.spawn (sharedSpawnRoute sharedRoute adapter.runAsync)
+  let _ ← awaitJoin handledJoin
+  let summary ← LeanInFuse.Adapter.emitInvalidations adapter [sampleEntryInv]
+  let _ ← LeanIn.Task.Async.ofIO (LeanIn.Task.Join.resolveFirst? readGate sharedRoute ())
+  let runResult ← LeanIn.Task.Async.await adapterTask
+  let afterClose ← LeanInFuse.Adapter.emitInvalidations adapter [sampleEntryInv]
+  let fakeSnap ← LeanIn.Task.Async.ofIO fake.snapshot
+  let frames := fakeSnap.replies
+  pure
+    [ checkEq "minor-11 adapter run completes ok" true
+        (match runResult with | .ok () => true | .error _ => false)
+    , checkEq "minor-11 emission suppressed with protocolUnsupported"
+        [ { invalidation := sampleEntryInv, reason := .protocolUnsupported } ] summary.suppressed
+    , checkEq "minor-11 emission emits no frames" (0 : Nat) summary.emitted
+    , checkCond "minor-11 writes no unique-0 notification frame"
+        (notificationFrames frames).isEmpty
+        "expected no unique-0 notification frame"
+    , checkEq "minor-11 still writes init and lookup replies"
+        true (frames.length == 2 && (frameWithUnique? frames u0).isSome &&
+          (frameWithUnique? frames u1).isSome)
+    , checkEq "emission after adapter finish suppressed as unavailable"
+        [ { invalidation := sampleEntryInv, reason := .unavailable } ] afterClose.suppressed ]
+
+private def dyns7Group : IO CheckGroup := do
+  match ← withCarriers dyns7Program with
+  | .ok cases =>
+    pure { name := "DYNS7 Adapter minor-11 and closed-emission suppression", cases }
+  | .error detail =>
+    pure { name := "DYNS7 Adapter minor-11 and closed-emission suppression"
+           cases := [ failCase "adapter minor-11 program completes" detail ] }
+
+-- DYNS8: Pump notification emission, onPump hook, zero validity, Source.write path ------------
+
+private def dyns8Program (sharedRoute : LeanIn.Task.Item → BaseIO Unit) :
+    LeanIn.Task.Async (List CheckCase) := do
+  let u0 : UInt64 := 0x5201
+  let u1 : UInt64 := 0x5202
+  let u2 : UInt64 := 0x5203
+  let fuseS ← LeanIn.Task.Async.ofIO (LeanInFuseDevice.ScriptedSource.new)
+  let stopS ← LeanIn.Task.Async.ofIO (LeanInFuseDevice.ScriptedSource.new)
+  let _ ← LeanIn.Task.Async.ofIO (fuseS.pushRead (initFrame u0 50))
+  let _ ← LeanIn.Task.Async.ofIO (fuseS.pushRead (lookupFrame u1 10 "name"))
+  let _ ← LeanIn.Task.Async.ofIO (fuseS.pushRead (getattrFrame u2 10 1))
+  LeanIn.Task.Async.ofIO fuseS.signalReadable
+  let enteredJoin ← LeanIn.Task.Async.ofIO newJoinUnit
+  let releaseJoin ← LeanIn.Task.Async.ofIO newJoinUnit
+  let enteredCount ← LeanIn.Task.Async.ofIO (IO.mkRef (0 : Nat))
+  let handler : LeanInFuseDevice.Pump.Handler :=
+    { handle := fun request _ => do
+        let n ← enteredCount.modifyGet fun n => (n, n + 1)
+        if n + 1 == 2 then
+          let _ ← LeanIn.Task.Join.resolveFirst? enteredJoin sharedRoute ()
+          pure ()
+        joinWaitIO releaseJoin
+        match request.body with
+        | .lookup _ => pure (.ok (.entry entryWithValid))
+        | .getattr _ => pure (.ok (.attr attrWithValid))
+        | _ => pure (.error .inval) }
+  let onPumpCount ← LeanIn.Task.Async.ofIO (IO.mkRef (0 : Nat))
+  let captured ← LeanIn.Task.Async.ofIO (IO.mkRef (none : Option LeanInFuseDevice.Pump))
+  let hooks : LeanInFuseDevice.Pump.Hooks :=
+    { onPump := fun pump => do
+        onPumpCount.modify fun n => n + 1
+        captured.set (some pump) }
+  let pump ← LeanIn.Task.Async.ofIO
+    (LeanInFuseDevice.Pump.new { maxInFlight := 16, maxQueuedReplies := 16 }
+      fuseS.source stopS.source handler hooks)
+  let pumpTask ← LeanIn.Task.Async.spawn (sharedSpawnRoute sharedRoute pump.runAsync)
+  let _ ← awaitJoin enteredJoin
+  let _ ← fuseS.awaitReadPending
+  let summary ← LeanInFuseDevice.Pump.emitInvalidations pump
+    [sampleEntryInv, sampleInodeInv, .entry 0 "bad".toUTF8]
+  let _ ← LeanIn.Task.Async.ofIO (LeanIn.Task.Join.resolveFirst? releaseJoin sharedRoute ())
+  LeanIn.Task.Async.ofIO stopS.signalReadable
+  let _ ← LeanIn.Task.Async.ofIO fuseS.pushEof
+  let pumpResult ← LeanIn.Task.Async.await pumpTask
+  let afterClose ← LeanInFuseDevice.Pump.emitInvalidations pump [sampleEntryInv]
+  let fuseSnap ← LeanIn.Task.Async.ofIO fuseS.snapshot
+  let stopSnap ← LeanIn.Task.Async.ofIO stopS.snapshot
+  let onPumpHits ← LeanIn.Task.Async.ofIO (onPumpCount.get)
+  let capturedPump ← LeanIn.Task.Async.ofIO (captured.get)
+  let frames := fuseSnap.writes
+  let notifValues := (notificationFrames frames).filterMap notificationOfFrame?
+  let entryReply? := (frameWithUnique? frames u1).bind decodeEntryFrame?
+  let attrReply? := (frameWithUnique? frames u2).bind decodeAttrFrame?
+  let expectedSummary : EmissionSummary :=
+    { emitted := 2
+      suppressed :=
+        [ { invalidation := .entry 0 "bad".toUTF8, reason := .invalid .zeroParent } ] }
+  pure
+    [ checkEq "onPump hook runs once after pump construction" (1 : Nat) onPumpHits
+    , checkEq "onPump receives the live pump handle" true capturedPump.isSome
+    , checkEq "pump run completes ok" true
+        (match pumpResult with | .ok () => true | .error _ => false)
+    , checkEq "pump emission summary reports valid frames and typed suppression"
+        expectedSummary { emitted := summary.emitted, suppressed := summary.suppressed }
+    , checkEq "all pump outbound writes are complete frames"
+        true (framesComplete frames)
+    , checkEq "pump writes validated notification frames in input order"
+        [sampleEntryInv, sampleInodeInv] notifValues
+    , checkEq "pump entry reply has zero validity with fields preserved"
+        (some entryBounded) entryReply?
+    , checkEq "pump attr reply has zero validity with fields preserved"
+        (some attrBounded) attrReply?
+    , checkEq "pump closes both sources once"
+        true (fuseSnap.closeCalls == 1 && stopSnap.closeCalls == 1)
+    , checkEq "emission after pump finish suppressed as unavailable"
+        [ { invalidation := sampleEntryInv, reason := .unavailable } ] afterClose.suppressed ]
+
+private def dyns8Group : IO CheckGroup := do
+  match ← withCarriers dyns8Program with
+  | .ok cases =>
+    pure { name := "DYNS8 Pump emission, onPump, zero validity, Source.write path", cases }
+  | .error detail =>
+    pure { name := "DYNS8 Pump emission, onPump, zero validity, Source.write path"
+           cases := [ failCase "pump program completes" detail ] }
+
+-- DYNS9: Pump protocol-minor suppression ------------------------------------------------
+
+private def dyns9Program (sharedRoute : LeanIn.Task.Item → BaseIO Unit) :
+    LeanIn.Task.Async (List CheckCase) := do
+  let u0 : UInt64 := 0x5301
+  let fuseS ← LeanIn.Task.Async.ofIO (LeanInFuseDevice.ScriptedSource.new)
+  let stopS ← LeanIn.Task.Async.ofIO (LeanInFuseDevice.ScriptedSource.new)
+  let _ ← LeanIn.Task.Async.ofIO (fuseS.pushRead (initFrame u0 11))
+  LeanIn.Task.Async.ofIO fuseS.signalReadable
+  let handler : LeanInFuseDevice.Pump.Handler :=
+    { handle := fun _ _ => pure (.ok .empty) }
+  let pump ← LeanIn.Task.Async.ofIO
+    (LeanInFuseDevice.Pump.new {} fuseS.source stopS.source handler)
+  let pumpTask ← LeanIn.Task.Async.spawn (sharedSpawnRoute sharedRoute pump.runAsync)
+  let _ ← fuseS.awaitReadPending
+  let summary ← LeanInFuseDevice.Pump.emitInvalidations pump [sampleEntryInv]
+  LeanIn.Task.Async.ofIO stopS.signalReadable
+  let _ ← LeanIn.Task.Async.ofIO fuseS.pushEof
+  let pumpResult ← LeanIn.Task.Async.await pumpTask
+  let fuseSnap ← LeanIn.Task.Async.ofIO fuseS.snapshot
+  let frames := fuseSnap.writes
+  pure
+    [ checkEq "minor-11 pump run completes ok" true
+        (match pumpResult with | .ok () => true | .error _ => false)
+    , checkEq "minor-11 pump emission suppressed with protocolUnsupported"
+        [ { invalidation := sampleEntryInv, reason := .protocolUnsupported } ] summary.suppressed
+    , checkEq "minor-11 pump emission emits no frames" (0 : Nat) summary.emitted
+    , checkEq "minor-11 pump writes only the init reply"
+        true (frames.length == 1 && (frameWithUnique? frames u0).isSome)
+    , checkCond "minor-11 pump writes no unique-0 notification frame"
+        (notificationFrames frames).isEmpty
+        "expected no unique-0 notification frame" ]
+
+private def dyns9Group : IO CheckGroup := do
+  match ← withCarriers dyns9Program with
+  | .ok cases =>
+    pure { name := "DYNS9 Pump minor-11 suppression", cases }
+  | .error detail =>
+    pure { name := "DYNS9 Pump minor-11 suppression"
+           cases := [ failCase "pump minor-11 program completes" detail ] }
+
 def main : IO UInt32 := do
   let g1 ← dyns1Group
   let g2 ← dyns2Group
   let g3 ← dyns3Group
   let g4 ← dyns4Group
   let g5 ← dyns5Group
-  let ok ← runGroups [g1, g2, g3, g4, g5]
+  let g6 ← dyns6Group
+  let g7 ← dyns7Group
+  let g8 ← dyns8Group
+  let g9 ← dyns9Group
+  let ok ← runGroups [g1, g2, g3, g4, g5, g6, g7, g8, g9]
   pure (if ok then 0 else 1)
 
 end DeterministicCheck

@@ -3,6 +3,7 @@ import Fuse.Wire
 import Fuse.Op
 import Fuse.Session
 import Fuse.Mem
+import LeanInFuse.Dynamic
 import LeanInFuseDevice.Shim
 import LeanInFuseDevice.Source
 
@@ -140,25 +141,6 @@ structure Handler where
   handle : Fuse.Request → InterruptContext → IO (Except Fuse.Errno Fuse.Reply)
   forget : UInt64 → UInt64 → IO Unit := fun _ _ => pure ()
 
-/-- Lifecycle hooks for one pump run. -/
-structure Hooks where
-  /-- Run once after the pump has drained and closed both sources (for example, unmounting the
-  fuse mount). A returned failure is recorded as `Error.cleanupFailed` when the run has no
-  earlier failure. -/
-   onShutdown : IO (Except String Unit) := pure (.ok ())
-  /-- Run once when the session has negotiated a FUSE protocol version from the `INIT` exchange.
-  The pump has recorded the version before the hook runs. -/
-  onNegotiated : ProtocolVersion → IO Unit := fun _ => pure ()
-  /-- Run once after configuration validation and before the pump loop starts, receiving the
-  live fuse source (for example, to capture it for backing-id ioctls). -/
-  onFuseSource : Source → IO Unit := fun _ => pure ()
-  /-- Run once after the pump has drained and flushed replies, and before either source is
-  closed (for example, to close kernel backing ids while the fuse descriptor is still live). A
-  returned failure is recorded as `Error.cleanupFailed` when the run has no earlier failure. -/
-  onBeforeClose : IO (Except String Unit) := pure (.ok ())
-
-instance : Inhabited Hooks := ⟨{}⟩
-
 /-- A read-only observation of pump progress. -/
 structure Snapshot where
   /-- Admitted requests whose handlers have not settled yet. -/
@@ -209,6 +191,7 @@ private structure CoreState where
   writerStop : Bool := false
   fuseClosed : Bool := false
   stopClosed : Bool := false
+  emissionsClosed : Bool := false
   abort : Option Error := none
   kernelInitMinor : Option UInt32 := none
   negotiatedProtocol : Option ProtocolVersion := none
@@ -217,6 +200,14 @@ private structure CoreState where
 
 end Pump
 
+/-- The callback subset stored on a pump; the public `Hooks` record also carries `onPump`, whose
+argument is the constructed pump handle. -/
+private structure HookCallbacks where
+  onShutdown : IO (Except String Unit) := pure (.ok ())
+  onNegotiated : Pump.ProtocolVersion → IO Unit := fun _ => pure ()
+  onFuseSource : Source → IO Unit := fun _ => pure ()
+  onBeforeClose : IO (Except String Unit) := pure (.ok ())
+
 /-- The pump state: configuration, fuse and stop sources, handler, hooks, and the shared bookkeeping
 that the pump loop, reply writer, and per-request tasks coordinate through. -/
 structure Pump where
@@ -224,14 +215,39 @@ structure Pump where
   fuse : Source
   stop : Source
   handler : Pump.Handler
-  hooks : Pump.Hooks
+  private hooks : HookCallbacks
+  private onPumpCell : Std.Mutex (Option (Unit → IO Unit))
   private state : Std.Mutex Pump.CoreState
   private replySignal : LeanIn.Task.Sync.Semaphore
   private replyCapacity : LeanIn.Task.Sync.Semaphore
   private inFlightCapacity : LeanIn.Task.Sync.Semaphore
   private abortSignal : LeanIn.Task.Join Unit
+  private emitMutex : LeanIn.Task.Sync.Mutex
+  private emitterGroup : LeanIn.Task.Sync.WaitGroup
 
 namespace Pump
+
+/-- Lifecycle hooks for one pump run. -/
+structure Hooks where
+  /-- Run once after the pump has drained and closed both sources (for example, unmounting the
+  fuse mount). A returned failure is recorded as `Error.cleanupFailed` when the run has no
+  earlier failure. -/
+   onShutdown : IO (Except String Unit) := pure (.ok ())
+  /-- Run once when the session has negotiated a FUSE protocol version from the `INIT` exchange.
+  The pump has recorded the version before the hook runs. -/
+  onNegotiated : ProtocolVersion → IO Unit := fun _ => pure ()
+  /-- Run once after configuration validation and before the pump loop starts, receiving the
+  live fuse source (for example, to capture it for backing-id ioctls). -/
+  onFuseSource : Source → IO Unit := fun _ => pure ()
+  /-- Run once after the pump has drained and flushed replies, and before either source is
+  closed (for example, to close kernel backing ids while the fuse descriptor is still live). A
+  returned failure is recorded as `Error.cleanupFailed` when the run has no earlier failure. -/
+  onBeforeClose : IO (Except String Unit) := pure (.ok ())
+  /-- Run once after configuration validation and the live fuse-source hook, receiving the live
+  pump handle (for example, to retain it for dynamic refresh triggers). -/
+  onPump : Pump → IO Unit := fun _ => pure ()
+
+instance : Inhabited Hooks := ⟨{}⟩
 
 /-- Create a pump over separate fuse and stop sources. No source or device operation runs here;
 an invalid configuration is refused by `runAsync`/`run` before any contact. -/
@@ -244,6 +260,7 @@ def new (config : Config) (fuse stop : Source) (handler : Handler)
        writerStop := false
        fuseClosed := false
        stopClosed := false
+       emissionsClosed := false
        abort := none
        kernelInitMinor := none
        negotiatedProtocol := none
@@ -254,8 +271,20 @@ def new (config : Config) (fuse stop : Source) (handler : Handler)
   let inFlightCapacity ← LeanIn.Task.Sync.Semaphore.new config.maxInFlight
   let abortSignal ←
     (LeanIn.Task.Join.new : IO (LeanIn.Task.Join Unit))
-  pure { config, fuse, stop, handler, hooks, state, replySignal, replyCapacity,
-         inFlightCapacity, abortSignal }
+  let emitMutex ← LeanIn.Task.Sync.Mutex.new
+  let emitterGroup ← LeanIn.Task.Sync.WaitGroup.new
+  let onPumpCell ← Std.Mutex.new (none : Option (Unit → IO Unit))
+  let callbacks : HookCallbacks :=
+    { onShutdown := hooks.onShutdown
+      onNegotiated := hooks.onNegotiated
+      onFuseSource := hooks.onFuseSource
+      onBeforeClose := hooks.onBeforeClose }
+  let pump : Pump :=
+    { config, fuse, stop, handler, hooks := callbacks, onPumpCell, state, replySignal,
+      replyCapacity, inFlightCapacity, abortSignal, emitMutex, emitterGroup }
+  onPumpCell.atomically do
+    set (some (fun () => hooks.onPump pump))
+  pure pump
 
 /-- Read-only observation of in-flight requests, queued replies, pending uniques, buffer size,
 source closes, and the recorded failure. -/
@@ -281,6 +310,19 @@ private def modifyState {α : Type} (pump : Pump) (f : CoreState → α × CoreS
     let (out, st') := f st
     set st'
     pure out
+
+/-- Encode a reply frame with the zero-validity staleness policy applied to entry and attribute
+replies, preserving every other field. -/
+private def encodeReplyFrame (unique : UInt64) (result : Except Fuse.Errno Fuse.Reply) :
+    ByteArray :=
+  let bounded :=
+    match result with
+    | .ok (.entry entry) =>
+      .ok (.entry (Fuse.Session.applyEntryValidity Fuse.Session.zeroValidityPolicy entry))
+    | .ok (.attr attr) =>
+      .ok (.attr (Fuse.Session.applyAttrValidity Fuse.Session.zeroValidityPolicy attr))
+    | other => other
+  Fuse.encodeReply unique bounded
 
 private def abortError (pump : Pump) : LeanIn.Task.Async (Option Error) :=
   pump.modifyState fun st => (st.abort, st)
@@ -508,7 +550,7 @@ private def requestTask (pump : Pump) (request : Fuse.Request) (context : Interr
     let pending := st.pending.filter (fun handle => handle.unique != request.header.unique)
     let frames := step.actions.filterMap fun action =>
       match action with
-      | .reply unique reply => some (Fuse.encodeReply unique reply)
+      | .reply unique reply => some (encodeReplyFrame unique reply)
       | _ => none
     let frames := if st.abort.isSome then [] else frames
     (frames,
@@ -538,7 +580,7 @@ private def performAction (pump : Pump) (action : Fuse.Session.Action) :
       let task ← spawnShared (pump.requestTask request context)
       pure { tasks := [task] }
   | .reply unique result =>
-      let frame := Fuse.encodeReply unique result
+      let frame := encodeReplyFrame unique result
       let _ ← LeanIn.Task.Sync.Semaphore.acquire pump.replyCapacity
       let enqueued ← pump.modifyState fun st =>
         if st.abort.isSome then
@@ -705,9 +747,11 @@ private def finish (pump : Pump)
     (tasks : List (LeanIn.Task.Task (Except Fuse.Errno Fuse.Reply)))
     (writer : LeanIn.Task.Task (Except Error Unit)) :
     LeanIn.Task.Async (Except Error Unit) := do
+  pump.modifyState fun st => ((), { st with emissionsClosed := true })
   pump.signalPending
   for task in tasks do
     let _ ← LeanIn.Task.Async.await task
+  let _ ← pump.emitterGroup.wait
   pump.modifyState fun st => ((), { st with writerStop := true })
   releaseCount pump.replySignal 1
   let writerResult ← LeanIn.Task.Async.await writer
@@ -781,6 +825,13 @@ private partial def pumpLoop (pump : Pump)
                       else
                         pumpLoop pump tasks writer
 
+private def runOnPumpHook (pump : Pump) : LeanIn.Task.Async Unit := do
+  let runHook? ← LeanIn.Task.Async.ofIO <| pump.onPumpCell.atomically do
+    pure (← get)
+  match runHook? with
+  | some runHook => LeanIn.Task.Async.ofIO (runHook ())
+  | none => pure ()
+
 /-- Run the pump on the LeanIn runtime that drives this computation. The writer task, the pump
 loop, and every dispatched request are LeanIn tasks; the fuse and stop sources are only contacted
 after the configuration is validated. -/
@@ -793,8 +844,92 @@ def runAsync (pump : Pump) : LeanIn.Task.Async (Except Error Unit) := do
     pump.modifyState fun st =>
       ((), { st with minReadBuffer := base, readBufferSize := base })
     LeanIn.Task.Async.ofIO (pump.hooks.onFuseSource pump.fuse)
+    pump.runOnPumpHook
     let writer ← LeanIn.Task.Async.spawn (writerLoop pump)
     pumpLoop pump [] writer
+
+private structure EmitItem where
+  invalidation : Fuse.Invalidation
+  frame? : Option ByteArray
+  reason? : Option LeanInFuse.Dynamic.SuppressionReason
+
+private def unlockEmit (pump : Pump) : LeanIn.Task.Async Unit := do
+  let push ← LeanIn.Task.Async.push
+  LeanIn.Task.Sync.Mutex.unlock pump.emitMutex push
+
+/-- Validate invalidations through the session, enqueue accepted complete unique-0 frames into the
+bounded ordered reply queue in input order, and report emitted and suppressed counts with typed
+reasons. Emissions are serialized so one list's frames stay contiguous. Admission is closed by
+`finish`; each admitted emission is counted in the active-emitter group so shutdown waits for it
+before stopping the writer. -/
+def emitInvalidations (pump : Pump) (invalidations : List Fuse.Invalidation) :
+    LeanIn.Task.Async LeanInFuse.Dynamic.EmissionSummary := do
+  if invalidations.isEmpty then
+    pure {}
+  else
+    let _ ← LeanIn.Task.Sync.Mutex.lock pump.emitMutex
+    let admitted ← LeanIn.Task.Async.ofIO <| pump.state.atomically do
+      let st ← get
+      if st.emissionsClosed then
+        pure false
+      else
+        pump.emitterGroup.add 1
+        pure true
+    if !admitted then
+      unlockEmit pump
+      pure
+        { emitted := 0
+          suppressed := invalidations.map fun invalidation =>
+            { invalidation := invalidation, reason := .unavailable } }
+    else
+      let items ← pump.modifyState fun st =>
+        let items : List EmitItem :=
+          if st.abort.isSome then
+            invalidations.map fun invalidation =>
+              { invalidation := invalidation
+                frame? := none
+                reason? := some .unavailable }
+          else
+            invalidations.map fun invalidation =>
+              match Fuse.Session.notificationFrame st.session invalidation with
+              | .ok frame =>
+                { invalidation := invalidation, frame? := some frame, reason? := none }
+              | .error err =>
+                { invalidation := invalidation
+                  frame? := none
+                  reason? := some (LeanInFuse.Dynamic.SuppressionReason.ofNotificationError err) }
+        (items, st)
+      let mut emitted := 0
+      let mut suppressed : List LeanInFuse.Dynamic.Suppression := []
+      for item in items do
+        match item.frame? with
+        | none =>
+          match item.reason? with
+          | some reason =>
+            suppressed := suppressed ++
+              [{ invalidation := item.invalidation, reason := reason }]
+          | none => pure ()
+        | some frame =>
+          let _ ← LeanIn.Task.Sync.Semaphore.acquire pump.replyCapacity
+          let enqueued ← pump.modifyState fun st =>
+            if st.abort.isSome then
+              (false, st)
+            else
+              (true, { st with replies := st.replies ++ [frame] })
+          if enqueued then
+            releaseCount pump.replySignal 1
+            emitted := emitted + 1
+          else
+            releaseCount pump.replyCapacity 1
+            suppressed := suppressed ++
+              [{ invalidation := item.invalidation, reason := .unavailable }]
+      LeanIn.Task.Async.ofIO (pump.emitterGroup.done)
+      unlockEmit pump
+      pure { emitted := emitted, suppressed := suppressed }
+
+/-- View the pump as a dynamic notification sink. -/
+def toSink (pump : Pump) : LeanInFuse.Dynamic.Sink :=
+  { emit := fun invalidations => pump.emitInvalidations invalidations }
 
 /-- Run the pump on a fresh multi-carrier LeanIn runtime and return after the shutdown drain. -/
 def run (pump : Pump) : IO (Except Error Unit) := do
