@@ -533,6 +533,13 @@ the outcome that must hold, and the requirement intent. Check groups use the sam
 - **Why:** the check must run deterministically from a temporary cache root, report every group,
   propagate failures, and leave the repository's existing surfaces untouched.
 
+**Note on CP12 at commit `f35f0e77a42a096c60d11a382911fd9c64723fe3`:** CP12 describes the check
+executable and module set at commit `f35f0e77a42a096c60d11a382911fd9c64723fe3`, when the
+executable ran CP1 through CP12 as groups and no additional module existed. On the final tree the
+executable runs CP1 through CP15 as groups and CP16 is a separate repository audit run via
+`tests/example/audit.sh`; CP13–CP16 below and `examples/cached-projection/README.md` state the
+final coverage and module set.
+
 ### CP13
 
 - **Actor:** a caller of the public `CachedProjection.Bridge` API (`Bridge.new`,
