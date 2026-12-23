@@ -4,6 +4,7 @@ import LeanIn.Runtime.Io
 import Fuse.Op
 import Fuse.Wire
 import Fuse.Session
+import LeanInFuse
 import LeanInFuseDevice
 
 /-!
@@ -25,7 +26,10 @@ public package surface over deterministic fakes:
   release and `closeAll`, negotiation gating, and `Error.toErrno`/`describe` mapping;
 - PASS4: mixed request replies over `Fuse.Mem` through `Passthrough.handlerWithStats`/`handler`,
   including backing open rewrite, virtual files, metadata pass-through, backing-read `ENOSYS`,
-  denied opens, rollback, release failure replies, statistics, and `errnoToFuse`.
+  denied opens, rollback, release failure replies, statistics, and `errnoToFuse`;
+- PASS9: adapter notification `ENOENT` suppression continues later frames;
+- PASS10: fatal adapter write regressions — a non-notification `ENOENT` reply failure and a
+  notification failure with a non-`ENOENT` error drop later queued frames.
 
 Each failing case prints `FAIL` and each group prints `ok` or `FAIL`; the process exits nonzero on
 any failure. No case is skipped silently.
@@ -2402,21 +2406,469 @@ private def pass4Group : LeanIn.Task.Async CheckGroup := do
     cases := cases ++ pass4ErrnoCases
     pure { name := name, cases := cases }
 
+-- PASS9/PASS10 helpers -----------------------------------------------------------------------
+
+private def newJoinUnit : IO (LeanIn.Task.Join Unit) :=
+  (LeanIn.Task.Join.new : IO (LeanIn.Task.Join Unit))
+
+private def awaitJoin {α : Type} (j : LeanIn.Task.Join α) : LeanIn.Task.Async α :=
+  ⟨fun k ctx => LeanIn.Task.Join.onReady j ctx k⟩
+
+private def joinWaitIO (j : LeanIn.Task.Join Unit) : IO Unit := do
+  let signal ← Std.Mutex.new (false : Bool)
+  let cv ← Std.Condvar.new
+  let cancel ← LeanIn.Task.Cancel.new
+  let ctx := LeanIn.Task.Ctx.unbound cancel
+    (fun (_ : LeanIn.Task.Item) => (pure () : BaseIO Unit))
+  LeanIn.Task.Join.onReady j ctx (fun () _ => do
+    signal.atomically do set true
+    cv.notifyAll)
+  let _ ← signal.atomicallyOnce cv
+    (pred := do return (← get))
+    (k := do return ())
+
+private def sharedSpawnRoute {α : Type} (sharedRoute : LeanIn.Task.Item → BaseIO Unit)
+    (a : LeanIn.Task.Async α) : LeanIn.Task.Async α :=
+  ⟨fun k ctx => a.step k { ctx with resume := sharedRoute }⟩
+
+private def getattrRequestFrame (unique nodeid fh : UInt64) : ByteArray :=
+  Fuse.encodeRequest (mkRequest unique nodeid
+    (.getattr { getattrFlags := 1, dummy := 2, fh := fh }))
+
+private def nth? {α : Type} (xs : List α) (n : Nat) : Option α :=
+  (xs.drop n).head?
+
+private def passFrameUnique? (frame : ByteArray) : Option UInt64 :=
+  match Fuse.decodeOutHeader frame with
+  | .ok header => some header.unique
+  | .error _ => none
+
+private def passDescribeFrame (frame : ByteArray) : String :=
+  match Fuse.decodeOutHeader frame with
+  | .ok header =>
+      s!"len={header.len.toNat} error={header.error} unique={header.unique} size={frame.size}"
+  | .error err => s!"decode-failed {repr err} size={frame.size}"
+
+private def passUniquesOfFrames (frames : List ByteArray) : List UInt64 :=
+  frames.foldl (fun acc frame =>
+    match passFrameUnique? frame with
+    | some u => acc ++ [u]
+    | none => acc) []
+
+private def passFramesFramingOk (frames : List ByteArray) : Bool :=
+  frames.foldl (fun ok frame =>
+    ok && match Fuse.decodeOutHeader frame with
+      | .error _ => false
+      | .ok header =>
+          let payload := frame.extract Fuse.outHeaderSize frame.size
+          header.len.toNat == frame.size &&
+            header.len.toNat == Fuse.outHeaderSize + payload.size) true
+
+private def passNotificationOf? (frame : ByteArray) : Option Fuse.Invalidation :=
+  match Fuse.decodeNotification frame with
+  | .ok invalidation => some invalidation
+  | .error _ => none
+
+private def describeAdapterResult : Except LeanInFuse.Adapter.Error Unit → String
+  | .ok () => "ok ()"
+  | .error e => s!"error {repr e}"
+
+private def adapterSucceeded : Except LeanInFuse.Adapter.Error Unit → Bool
+  | .ok () => true
+  | .error _ => false
+
+private def countFrameUnique (u : UInt64) (frames : List ByteArray) : Nat :=
+  (passUniquesOfFrames frames).foldl (fun n x => if x == u then n + 1 else n) 0
+
+private def notificationCount (inv : Fuse.Invalidation) (frames : List ByteArray) : Nat :=
+  frames.foldl (fun n frame =>
+    n + (match Fuse.decodeNotification frame with
+      | .ok observed => if observed == inv then 1 else 0
+      | .error _ => 0)) 0
+
+-- PASS9: adapter notification ENOENT suppression continues later frames -----------------------
+
+private def pass9Group (sharedRoute : LeanIn.Task.Item → BaseIO Unit) :
+    LeanIn.Task.Async CheckGroup := do
+  let name := "PASS9 adapter notification ENOENT suppression continues later frames"
+  let u0 : UInt64 := 0xC01
+  let u1 : UInt64 := 0xC02
+  let inv1 : Fuse.Invalidation := .inode 81 0 0
+  let inv2 : Fuse.Invalidation := .entry 82 "late".toUTF8
+  let eofGate ← LeanIn.Task.Async.ofIO newJoinUnit
+  let initWritten ← LeanIn.Task.Async.ofIO newJoinUnit
+  let failedAttempt ← LeanIn.Task.Async.ofIO newJoinUnit
+  let u1Written ← LeanIn.Task.Async.ofIO newJoinUnit
+  let notif2Written ← LeanIn.Task.Async.ofIO newJoinUnit
+  let enteredU1 ← LeanIn.Task.Async.ofIO newJoinUnit
+  let releaseU1 ← LeanIn.Task.Async.ofIO newJoinUnit
+  let handlerObserved ← LeanIn.Task.Async.ofIO
+    (LeanIn.Task.Join.new : IO (LeanIn.Task.Join Bool))
+  let writerPush ← LeanIn.Task.Async.ofIO
+    (Std.Mutex.new (none : Option (LeanIn.Task.Item → BaseIO Unit)))
+  let attempts ← LeanIn.Task.Async.ofIO (Std.Mutex.new ([] : List (ByteArray × Bool)))
+  let notificationFailed ← LeanIn.Task.Async.ofIO (Std.Mutex.new (false : Bool))
+  let fake ← LeanIn.Task.Async.ofIO
+    (LeanInFuse.FakeDevice.new [initRequestFrame u0 0 0, getattrRequestFrame u1 10 1])
+  let baseDevice := fake.toDevice
+  let readCount ← LeanIn.Task.Async.ofIO (Std.Mutex.new (0 : Nat))
+  let device : LeanInFuse.Device :=
+    { readMessage := do
+        let n ← readCount.atomically do
+          let n ← get
+          set (n + 1)
+          pure n
+        if n < 2 then
+          baseDevice.readMessage
+        else
+          joinWaitIO eofGate
+          pure none
+      writeReady := ⟨fun k ctx => do
+        writerPush.atomically do set (some ctx.resume)
+        baseDevice.writeReady.step k ctx⟩
+      writeReply := fun frame => do
+        let isNotif := match Fuse.decodeNotification frame with
+          | .ok _ => true
+          | .error _ => false
+        let failedNow ←
+          if isNotif then
+            notificationFailed.atomically do
+              let already ← get
+              if already then
+                pure false
+              else
+                set true
+                pure true
+          else
+            pure false
+        if failedNow then
+          attempts.atomically do
+            let xs ← get
+            set (xs ++ [(frame, true)])
+          let push ← writerPush.atomically do pure ((← get).getD sharedRoute)
+          let _ ← LeanIn.Task.Join.resolveFirst failedAttempt push ()
+          throw (IO.userError "IoSource.write: a write failed: ENOENT (-2)")
+        else
+          attempts.atomically do
+            let xs ← get
+            set (xs ++ [(frame, false)])
+          baseDevice.writeReply frame
+          match passFrameUnique? frame with
+          | some u =>
+              if u == u0 then
+                let _ ← LeanIn.Task.Join.resolveFirst initWritten sharedRoute ()
+              else if u == u1 then
+                let _ ← LeanIn.Task.Join.resolveFirst u1Written sharedRoute ()
+              else if u == 0 then
+                let _ ← LeanIn.Task.Join.resolveFirst notif2Written sharedRoute ()
+              else
+                pure ()
+          | none =>
+              pure ()
+      close := baseDevice.close }
+  let handler : LeanInFuse.Adapter.Handler :=
+    { handle := fun request ctx => do
+        if request.header.unique == u1 then
+          LeanIn.Task.Join.resolve enteredU1 sharedRoute ()
+          joinWaitIO releaseU1
+          let interrupted ← ctx.interrupted
+          let _ ← LeanIn.Task.Join.resolveFirst handlerObserved sharedRoute interrupted
+          pure (.ok .empty)
+        else
+          pure (.ok .empty) }
+  let adapter ← LeanIn.Task.Async.ofIO
+    (LeanInFuse.Adapter.new { maxInFlight := 4, maxQueuedReplies := 8 } device handler)
+  let adapterTask ← LeanIn.Task.Async.spawn
+    (sharedSpawnRoute sharedRoute adapter.runAsync)
+  let _ ← awaitJoin initWritten
+  let _ ← awaitJoin enteredU1
+  let summary1 ← LeanInFuse.Adapter.emitInvalidations adapter [inv1]
+  let _ ← awaitJoin failedAttempt
+  LeanIn.Task.Async.ofIO (LeanIn.Task.Join.resolve releaseU1 sharedRoute ())
+  let interrupted ← awaitJoin handlerObserved
+  let summary2 ←
+    if !interrupted then
+      let _ ← awaitJoin u1Written
+      let s2 ← LeanInFuse.Adapter.emitInvalidations adapter [inv2]
+      let _ ← awaitJoin notif2Written
+      LeanIn.Task.Async.ofIO (LeanIn.Task.Join.resolve eofGate sharedRoute ())
+      pure s2
+    else
+      let s2 ← LeanInFuse.Adapter.emitInvalidations adapter [inv2]
+      LeanIn.Task.Async.ofIO (LeanIn.Task.Join.resolve eofGate sharedRoute ())
+      pure s2
+  let result ← LeanIn.Task.Async.await adapterTask
+  let attemptsList ← LeanIn.Task.Async.ofIO (attempts.atomically do pure (← get))
+  let attemptFrames := attemptsList.map (fun p => p.1)
+  let attemptFailed := attemptsList.map (fun p => p.2)
+  let fakeSnap ← LeanIn.Task.Async.ofIO fake.snapshot
+  let adapterSnap ← LeanIn.Task.Async.ofIO adapter.snapshot
+  let replies := fakeSnap.replies
+  let replyUniques := passUniquesOfFrames replies
+  let initReply := nth? replies 0 |>.getD ByteArray.empty
+  let u1Reply := nth? replies 1 |>.getD ByteArray.empty
+  let notif2Reply := nth? replies 2 |>.getD ByteArray.empty
+  pure
+    { name := name
+      cases :=
+        [ checkCond "adapter returns ok after suppressed notification ENOENT and drain"
+            (adapterSucceeded result) (describeAdapterResult result)
+        , checkEq "wrapper attempted four writes in order" (4 : Nat) attemptFrames.length
+        , checkEq "attempt order binds unique identities" [u0, 0, u1, 0]
+            (passUniquesOfFrames attemptFrames)
+        , checkEq "only the first notification attempt failed"
+            [false, true, false, false] attemptFailed
+        , checkEq "first notification attempted frame decodes to supplied invalidation"
+            (some inv1) (passNotificationOf? (nth? attemptFrames 1 |>.getD ByteArray.empty))
+        , checkEq "second notification attempted frame decodes to supplied invalidation"
+            (some inv2) (passNotificationOf? (nth? attemptFrames 3 |>.getD ByteArray.empty))
+        , checkEq "device accepted replies are INIT, U1 reply, notif2" [u0, u1, 0] replyUniques
+        , checkEq "device captured exactly three accepted reply frames" (3 : Nat) replies.length
+        , checkCond "INIT reply is a complete success frame bound to u0"
+            (passFrameUnique? initReply == some u0 && passFramesFramingOk [initReply])
+            (passDescribeFrame initReply)
+        , checkCond "U1 reply is a complete success frame bound to u1"
+            (passFrameUnique? u1Reply == some u1 && passFramesFramingOk [u1Reply])
+            (passDescribeFrame u1Reply)
+        , checkEq "second notification reply decodes to the supplied invalidation"
+            (some inv2) (passNotificationOf? notif2Reply)
+        , checkEq "first emission reported one emitted frame" (1 : Nat) summary1.emitted
+        , checkEq "second emission reported one emitted frame" (1 : Nat) summary2.emitted
+        , checkEq "handler was not signaled interrupted" false interrupted
+        , checkEq "device closed exactly once" (1 : Nat) fakeSnap.closes
+        , checkEq "final adapter inFlight is 0" (0 : Nat) adapterSnap.inFlight
+        , checkEq "final adapter queuedReplies is 0" (0 : Nat) adapterSnap.queuedReplies
+        , checkEq "final adapter pendingUniques is empty" ([] : List UInt64)
+            adapterSnap.pendingUniques ] }
+
+-- PASS10: fatal adapter write regressions drop later queued frames ----------------------------
+
+private def pass10NonNotificationEnoent (sharedRoute : LeanIn.Task.Item → BaseIO Unit) :
+    LeanIn.Task.Async (List CheckCase) := do
+  let u0 : UInt64 := 0xC11
+  let u1 : UInt64 := 0xC12
+  let inv1 : Fuse.Invalidation := .inode 91 0 0
+  let eofGate ← LeanIn.Task.Async.ofIO newJoinUnit
+  let initWritten ← LeanIn.Task.Async.ofIO newJoinUnit
+  let failedAttempt ← LeanIn.Task.Async.ofIO newJoinUnit
+  let enteredU1 ← LeanIn.Task.Async.ofIO newJoinUnit
+  let releaseU1 ← LeanIn.Task.Async.ofIO newJoinUnit
+  let attempts ← LeanIn.Task.Async.ofIO (Std.Mutex.new ([] : List (ByteArray × Bool)))
+  let fake ← LeanIn.Task.Async.ofIO
+    (LeanInFuse.FakeDevice.new [initRequestFrame u0 0 0, getattrRequestFrame u1 10 1])
+  let baseDevice := fake.toDevice
+  let readCount ← LeanIn.Task.Async.ofIO (Std.Mutex.new (0 : Nat))
+  let device : LeanInFuse.Device :=
+    { readMessage := do
+        let n ← readCount.atomically do
+          let n ← get
+          set (n + 1)
+          pure n
+        if n < 2 then
+          baseDevice.readMessage
+        else
+          joinWaitIO eofGate
+          pure none
+      writeReady := baseDevice.writeReady
+      writeReply := fun frame => do
+        if passFrameUnique? frame == some u1 then
+          attempts.atomically do
+            let xs ← get
+            set (xs ++ [(frame, true)])
+          let _ ← LeanIn.Task.Join.resolveFirst failedAttempt sharedRoute ()
+          throw (IO.userError "IoSource.write: a write failed: ENOENT (-2)")
+        else
+          attempts.atomically do
+            let xs ← get
+            set (xs ++ [(frame, false)])
+          baseDevice.writeReply frame
+          if passFrameUnique? frame == some u0 then
+            let _ ← LeanIn.Task.Join.resolveFirst initWritten sharedRoute ()
+      close := baseDevice.close }
+  let handler : LeanInFuse.Adapter.Handler :=
+    { handle := fun request _ctx => do
+        if request.header.unique == u1 then
+          LeanIn.Task.Join.resolve enteredU1 sharedRoute ()
+          joinWaitIO releaseU1
+          pure (.ok .empty)
+        else
+          pure (.ok .empty) }
+  let adapter ← LeanIn.Task.Async.ofIO
+    (LeanInFuse.Adapter.new { maxInFlight := 4, maxQueuedReplies := 8 } device handler)
+  let adapterTask ← LeanIn.Task.Async.spawn
+    (sharedSpawnRoute sharedRoute adapter.runAsync)
+  let _ ← awaitJoin initWritten
+  let _ ← awaitJoin enteredU1
+  let _ ← fake.closeWriteGate
+  LeanIn.Task.Async.ofIO (LeanIn.Task.Join.resolve releaseU1 sharedRoute ())
+  let _ ← fake.awaitWriteParked
+  let _ ← LeanInFuse.Adapter.emitInvalidations adapter [inv1]
+  let midSnap ← LeanIn.Task.Async.ofIO adapter.snapshot
+  let _ ← fake.openWriteGate
+  let _ ← awaitJoin failedAttempt
+  LeanIn.Task.Async.ofIO (LeanIn.Task.Join.resolve eofGate sharedRoute ())
+  let result ← LeanIn.Task.Async.await adapterTask
+  let attemptsList ← LeanIn.Task.Async.ofIO (attempts.atomically do pure (← get))
+  let attemptFrames := attemptsList.map (fun p => p.1)
+  let attemptFailed := attemptsList.map (fun p => p.2)
+  let fakeSnap ← LeanIn.Task.Async.ofIO fake.snapshot
+  let adapterSnap ← LeanIn.Task.Async.ofIO adapter.snapshot
+  let detailOk := match result with
+    | .error (.writeFailed detail) => detail.contains "ENOENT (-2)"
+    | _ => false
+  pure
+    [ checkCond "non-notification U1 ENOENT reply failure returns typed writeFailed"
+        detailOk (describeAdapterResult result)
+    , checkEq "both INIT and U1 reply were attempted" [u0, u1]
+        (passUniquesOfFrames attemptFrames)
+    , checkEq "only the U1 reply attempt failed" [false, true] attemptFailed
+    , checkEq "failing U1 reply frame attempted exactly once" (1 : Nat)
+        (countFrameUnique u1 attemptFrames)
+    , checkEq "later notification frame was queued before the failing write"
+        (2 : Nat) midSnap.queuedReplies
+    , checkEq "later notification frame was never attempted" (0 : Nat)
+        (notificationCount inv1 attemptFrames)
+    , checkEq "device accepted only the INIT reply" [u0]
+        (passUniquesOfFrames fakeSnap.replies)
+    , checkEq "device closed exactly once" (1 : Nat) fakeSnap.closes
+    , checkEq "final adapter queuedReplies is 0" (0 : Nat) adapterSnap.queuedReplies
+    , checkEq "final adapter pendingUniques is empty" ([] : List UInt64)
+        adapterSnap.pendingUniques ]
+
+private def pass10NotificationFatal (sharedRoute : LeanIn.Task.Item → BaseIO Unit)
+    (label : String) (message : String) (expectDetail : String) :
+    LeanIn.Task.Async (List CheckCase) := do
+  let u0 : UInt64 := 0xC21
+  let inv1 : Fuse.Invalidation := .inode 111 0 0
+  let inv2 : Fuse.Invalidation := .inode 112 0 0
+  let eofGate ← LeanIn.Task.Async.ofIO newJoinUnit
+  let initWritten ← LeanIn.Task.Async.ofIO newJoinUnit
+  let failedAttempt ← LeanIn.Task.Async.ofIO newJoinUnit
+  let attempts ← LeanIn.Task.Async.ofIO (Std.Mutex.new ([] : List (ByteArray × Bool)))
+  let notificationFailed ← LeanIn.Task.Async.ofIO (Std.Mutex.new (false : Bool))
+  let fake ← LeanIn.Task.Async.ofIO
+    (LeanInFuse.FakeDevice.new [initRequestFrame u0 0 0])
+  let baseDevice := fake.toDevice
+  let readCount ← LeanIn.Task.Async.ofIO (Std.Mutex.new (0 : Nat))
+  let device : LeanInFuse.Device :=
+    { readMessage := do
+        let n ← readCount.atomically do
+          let n ← get
+          set (n + 1)
+          pure n
+        if n < 1 then
+          baseDevice.readMessage
+        else
+          joinWaitIO eofGate
+          pure none
+      writeReady := baseDevice.writeReady
+      writeReply := fun frame => do
+        let isNotif := match Fuse.decodeNotification frame with
+          | .ok _ => true
+          | .error _ => false
+        let failedNow ←
+          if isNotif then
+            notificationFailed.atomically do
+              let already ← get
+              if already then
+                pure false
+              else
+                set true
+                pure true
+          else
+            pure false
+        if failedNow then
+          attempts.atomically do
+            let xs ← get
+            set (xs ++ [(frame, true)])
+          let _ ← LeanIn.Task.Join.resolveFirst failedAttempt sharedRoute ()
+          throw (IO.userError message)
+        else
+          attempts.atomically do
+            let xs ← get
+            set (xs ++ [(frame, false)])
+          baseDevice.writeReply frame
+          if passFrameUnique? frame == some u0 then
+            let _ ← LeanIn.Task.Join.resolveFirst initWritten sharedRoute ()
+      close := baseDevice.close }
+  let handler : LeanInFuse.Adapter.Handler :=
+    { handle := fun _ _ => pure (.ok .empty) }
+  let adapter ← LeanIn.Task.Async.ofIO
+    (LeanInFuse.Adapter.new { maxInFlight := 4, maxQueuedReplies := 8 } device handler)
+  let adapterTask ← LeanIn.Task.Async.spawn
+    (sharedSpawnRoute sharedRoute adapter.runAsync)
+  let _ ← awaitJoin initWritten
+  let _ ← fake.closeWriteGate
+  let summary1 ← LeanInFuse.Adapter.emitInvalidations adapter [inv1]
+  let _ ← fake.awaitWriteParked
+  let summary2 ← LeanInFuse.Adapter.emitInvalidations adapter [inv2]
+  let midSnap ← LeanIn.Task.Async.ofIO adapter.snapshot
+  let _ ← fake.openWriteGate
+  let _ ← awaitJoin failedAttempt
+  LeanIn.Task.Async.ofIO (LeanIn.Task.Join.resolve eofGate sharedRoute ())
+  let result ← LeanIn.Task.Async.await adapterTask
+  let attemptsList ← LeanIn.Task.Async.ofIO (attempts.atomically do pure (← get))
+  let attemptFrames := attemptsList.map (fun p => p.1)
+  let attemptFailed := attemptsList.map (fun p => p.2)
+  let fakeSnap ← LeanIn.Task.Async.ofIO fake.snapshot
+  let adapterSnap ← LeanIn.Task.Async.ofIO adapter.snapshot
+  let detailOk := match result with
+    | .error (.writeFailed detail) => detail.contains expectDetail
+    | _ => false
+  let attemptFrame1 := nth? attemptFrames 1 |>.getD ByteArray.empty
+  pure
+    [ checkCond s!"{label}: typed writeFailed with the non-ENOENT detail"
+        detailOk (describeAdapterResult result)
+    , checkEq s!"{label}: INIT and the failing notification were attempted" [u0, 0]
+        (passUniquesOfFrames attemptFrames)
+    , checkEq s!"{label}: only the first notification attempt failed" [false, true]
+        attemptFailed
+    , checkEq s!"{label}: failing notification decodes to supplied invalidation"
+        (some inv1) (passNotificationOf? attemptFrame1)
+    , checkEq s!"{label}: both notifications were queued before the failing write"
+        (2 : Nat) midSnap.queuedReplies
+    , checkEq s!"{label}: first emission reported one emitted frame" (1 : Nat)
+        summary1.emitted
+    , checkEq s!"{label}: second emission reported one emitted frame" (1 : Nat)
+        summary2.emitted
+    , checkEq s!"{label}: second notification was never attempted" (0 : Nat)
+        (notificationCount inv2 attemptFrames)
+    , checkEq s!"{label}: device accepted only the INIT reply" [u0]
+        (passUniquesOfFrames fakeSnap.replies)
+    , checkEq s!"{label}: device closed exactly once" (1 : Nat) fakeSnap.closes
+    , checkEq s!"{label}: final adapter queuedReplies is 0" (0 : Nat)
+        adapterSnap.queuedReplies ]
+
+private def pass10Group (sharedRoute : LeanIn.Task.Item → BaseIO Unit) :
+    LeanIn.Task.Async CheckGroup := do
+  let name := "PASS10 fatal adapter write regressions drop later queued frames"
+  let mut cases : List CheckCase := []
+  cases := cases ++ (← pass10NonNotificationEnoent sharedRoute)
+  cases := cases ++ (← pass10NotificationFatal sharedRoute "notification EIO (-5)"
+    "IoSource.write: a write failed: EIO (-5)" "EIO (-5)")
+  cases := cases ++ (← pass10NotificationFatal sharedRoute "notification io disk gone"
+    "disk gone" "disk gone")
+  pure { name, cases }
+
 -- Main ----------------------------------------------------------------------------------------
 
-private def allGroups : LeanIn.Task.Async (List CheckGroup) := do
+private def allGroups (sharedRoute : LeanIn.Task.Item → BaseIO Unit) :
+    LeanIn.Task.Async (List CheckGroup) := do
   let pass3 ← LeanIn.Task.Async.ofIO pass3GroupIO
   let pass8 ← pass8Group
   let pass1 ← LeanIn.Task.Async.ofIO pass1GroupIO
   let pass2 ← LeanIn.Task.Async.ofIO pass2GroupIO
   let pass4 ← pass4Group
-  pure [pass3, pass8, pass1, pass2, pass4]
+  let pass9 ← pass9Group sharedRoute
+  let pass10 ← pass10Group sharedRoute
+  pure [pass3, pass8, pass1, pass2, pass4, pass9, pass10]
 
 def main : IO UInt32 := do
   let e ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 3
   let outcome : Except String (List CheckGroup) ←
     try
-      let (_, groups) ← LeanIn.Runtime.runCarriersWait e 3 allGroups
+      let sharedRoute := LeanIn.Runtime.sharedPush e
+      let (_, groups) ← LeanIn.Runtime.runCarriersWait e 3 (allGroups sharedRoute)
       pure (.ok groups)
     catch err => pure (.error (toString err))
   let ok ← match outcome with

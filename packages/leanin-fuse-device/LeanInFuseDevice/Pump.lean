@@ -34,7 +34,9 @@ reply; the session answers a missing/settled target with `EAGAIN`.
 On stop, EOF, `DESTROY`/close, read/protocol error, or a write failure, the pump stops admission
 and reading, signals every pending context, awaits all request tasks, flushes the complete reply
 queue (`DESTROY`'s reply included once), closes both sources once, runs the one-shot shutdown hook
-(unmount) once, and returns a typed result.
+(unmount) once, and returns a typed result. A write of a valid kernel notification frame that
+fails with libuv `ENOENT` is suppressed by dropping just that frame; every other write failure
+still aborts the connection.
 -/
 
 namespace LeanInFuseDevice
@@ -683,11 +685,20 @@ private def advanceSession (pump : Pump) (bytes : ByteArray) :
   | none => pure ()
   pure actions
 
+/-- Whether `frame` is a complete, valid, known kernel notification frame accepted by
+`Fuse.decodeNotification`. Malformed and non-notification frames remain fatal on write failure. -/
+private def isNotificationFrame (frame : ByteArray) : Bool :=
+  match Fuse.decodeNotification frame with
+  | .ok _ => true
+  | .error _ => false
+
 /-- The single ordered reply writer. Waits for a queued frame, writes the complete frame in one
 `write` call, accepts only an exact accepted count, and removes the frame and returns its capacity
-permit only after the complete write succeeded. A short write or write failure aborts the
-connection through `abortOnWriteFailure`, clearing all remaining frames with no remainder or
-retry. After drain it exits once the queue is empty and the pump marked writerStop. -/
+permit only after the complete write succeeded. A write failure of a valid notification frame with
+libuv `ENOENT` is suppressed by dropping just that head frame and continuing with later queued
+frames. A short write or any other write failure aborts the connection through
+`abortOnWriteFailure`, clearing all remaining frames with no remainder or retry. After drain it
+exits once the queue is empty and the pump marked writerStop. -/
 private partial def writerLoop (pump : Pump) : LeanIn.Task.Async (Except Error Unit) := do
   let _ ← LeanIn.Task.Sync.Semaphore.acquire pump.replySignal
   let step ← pump.modifyState fun st =>
@@ -698,9 +709,19 @@ private partial def writerLoop (pump : Pump) : LeanIn.Task.Async (Except Error U
   | some frame =>
       match ← pump.fuse.write frame with
       | .error failure =>
-          let err := Error.writeFailed (SourceFailure.describe failure)
-          let recorded ← pump.abortOnWriteFailure err
-          pure (.error recorded)
+          if isNotificationFrame frame && failure.enoent? then
+            pump.modifyState fun st =>
+              let replies :=
+                match st.replies with
+                | _ :: rest => rest
+                | [] => []
+              ((), { st with replies := replies })
+            releaseCount pump.replyCapacity 1
+            writerLoop pump
+          else
+            let err := Error.writeFailed (SourceFailure.describe failure)
+            let recorded ← pump.abortOnWriteFailure err
+            pure (.error recorded)
       | .ok accepted =>
           if accepted == frame.size then
             pump.modifyState fun st =>
