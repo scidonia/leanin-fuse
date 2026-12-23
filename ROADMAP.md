@@ -349,7 +349,7 @@ block is the plan of record:
 ```json
 {
  "version": 2,
- "collector": "dag/dynamic-example",
+ "collector": "dag/notify-enoent",
  "base": "main",
  "merge": "merge",
  "delivery": "branch",
@@ -358,48 +358,51 @@ block is the plan of record:
  "interfaces": [],
  "items": [
   {
-   "id": "E1",
-   "title": "Dynamic cached-projection reference example",
-   "outcome": "An application-shaped dynamic example under examples/dynamic-projection/ composes the public dynamic primitives (Fuse.Provider.Snapshot and StateCell, LeanInFuse.Dynamic StateCell.ofMutex/Refresher/deriveInvalidations/Sink, Pump.toSink/onPump) with one shared request-handler mutex, per-scope snapshot install and refresh, generation-checked cache fills and invalidation, open-handle and backing-resource retirement across refresh, and coexistence of layout-generated metadata paths with versioned synthetic .metadata.json, without adding any new Fuse or adapter API.",
+   "id": "F1",
+   "title": "Suppress kernel ENOENT on notification writes",
+   "outcome": "An ordered writer (LeanInFuseDevice.Pump and LeanInFuse.Adapter) that writes a FUSE notification frame (unique 0) and receives kernel ENOENT (errno 2) drops that frame as a benign suppression and continues writing later queued reply and notification frames without aborting the connection; non-notification reply write failures, notification failures other than ENOENT, short writes, and protocol/framing errors still abort as before. Deterministic contracts in tests/device and tests/passthrough prove continuation after notification ENOENT and unchanged fatal behavior for other failures.",
    "dependsOn": [],
    "ownedPaths": [
-    "examples/dynamic-projection/",
-    "tests/dynamic-example/"
+    "packages/leanin-fuse/LeanInFuse/Adapter.lean",
+    "packages/leanin-fuse-device/LeanInFuseDevice/Pump.lean",
+    "packages/leanin-fuse-device/LeanInFuseDevice/Source.lean",
+    "tests/device/",
+    "tests/passthrough/"
    ],
    "profile": "Standard",
    "workflow": "build-first",
    "delivery": "branch",
-   "branch": "wi/e1",
+   "branch": "wi/f1",
    "evidence": [
-    "dynamic example build and deterministic check executable",
-    "checks for shared-mutex StateCell integration, per-scope refresh, generation-checked cache fills, open-handle retirement, and metadata refresh interaction",
-    "audit showing no library API added outside examples/tests"
+    "red-before-green contract showing a notification write ENOENT no longer aborts the ordered writer and later frames are written",
+    "regression checks proving non-ENOENT and non-notification write failures still abort",
+    "device and passthrough deterministic suites green"
    ],
-   "commit": "Add dynamic cached-projection reference example"
+   "commit": "Treat notification write ENOENT as suppression"
   },
   {
-   "id": "E2",
-   "title": "Document dynamic integration patterns and cut release",
-   "outcome": "Reader-facing documentation explains the shipped dynamic reference example and the integration guidance mapping RefreshReport to external cache/backing invalidation and open-handle retirement, sharing a request-handler mutex with StateCell.ofMutex, and layout-generated metadata versus synthetic .metadata.json across refresh; documented commands and counts match the verified tree.",
+   "id": "F2",
+   "title": "Document notification ENOENT, refresh concurrency, and cache scope",
+   "outcome": "Documentation describes the benign ENOENT notification-write suppression and what remains fatal, the shared busy-flag pattern for concurrent sync/async refresh across channels, and that provider snapshots/metadata are per UserScope while consumer cache keys may need separate roots per UserScope when per-uid content differs; documented commands and counts match the verified tree.",
    "dependsOn": [
-    "E1"
+    "F1"
    ],
    "ownedPaths": [
     "README.md",
     "AGENTS.md",
     "ROADMAP.md",
     "tests/dynamic/README.md",
-    "examples/cached-projection/README.md",
+    "examples/dynamic-projection/README.md",
     "packages/leanin-fuse-device/README.md"
    ],
    "profile": "Focused",
    "workflow": "build-first",
    "delivery": "branch",
-   "branch": "wi/e2",
+   "branch": "wi/f2",
    "evidence": [
     "every documented command and count matches the final tree"
    ],
-   "commit": "Document dynamic integration patterns"
+   "commit": "Document notification suppression and refresh patterns"
   }
  ]
 }
