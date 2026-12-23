@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Read-only scope and absence audit for the mounted cached-projection verification slice.
+# Read-only scope and absence audit for the mounted cached-projection verification suite.
 #
 # Usage:
 #   bash tests/mounted/scope_audit.sh
@@ -14,7 +14,7 @@ set -u
 
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 root="${LEANIN_FUSE_WORKTREE:-$(cd "$script_dir/../.." && pwd)}"
-base="866e99cc10df98b4b535cb930be618dcb96987ed"
+base="a4d164bd0813801ad49b166dcc1ce298289a488d"
 base_spec="${base}^{commit}"
 
 mode="static"
@@ -76,10 +76,23 @@ kv_value() {
   local key="$2"
   printf '%s\n' "$line" | tr ' ' '\n' | sed -n "s/^${key}=//p" | head -n1
 }
+is_owned_path() {
+  case "$1" in
+    packages/leanin-fuse-device/LeanInFuseDevice/*) return 0 ;;
+    packages/leanin-fuse-device/README.md) return 0 ;;
+    packages/leanin-fuse-device/tests/*) return 0 ;;
+    examples/cached-projection/*) return 0 ;;
+    tests/example/*) return 0 ;;
+    tests/device/*) return 0 ;;
+    tests/passthrough/*) return 0 ;;
+    tests/mounted/*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
 
 status_before="$(git -C "$root" status --porcelain=v1 -uall 2>&1 || true)"
 
-# --- 1. base revision and owned-path confinement ---------------------------------------
+# --- 1. base revision and changed-path confinement ------------------------------------
 base_ok=0
 if git -C "$root" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
   if git -C "$root" cat-file -e "$base_spec" 2>/dev/null; then
@@ -102,15 +115,14 @@ if [ "$base_ok" -eq 1 ]; then
   outside=""
   while IFS= read -r path; do
     [ -z "$path" ] && continue
-    case "$path" in
-      tests/mounted/*) ;;
-      *) outside="${outside}${outside:+ }${path}" ;;
-    esac
+    if ! is_owned_path "$path"; then
+      outside="${outside}${outside:+ }${path}"
+    fi
   done < "$changed_file"
   if [ -z "$outside" ]; then
     ok "scope-path-confinement"
   else
-    bad "scope-path-confinement" "changed/untracked paths outside tests/mounted/: $outside"
+    bad "scope-path-confinement" "changed/untracked paths outside the permitted change prefixes: $outside"
   fi
 else
   bad "scope-path-confinement" "base revision unavailable"
@@ -121,24 +133,40 @@ shared_paths=(
   Fuse Fuse.lean packages examples tests README.md AGENTS.md ROADMAP.md
   flake.nix flake.lock lakefile.lean lake-manifest.json lean-toolchain
 )
+owned_excludes=(
+  ':(exclude)packages/leanin-fuse-device/LeanInFuseDevice'
+  ':(exclude)packages/leanin-fuse-device/README.md'
+  ':(exclude)packages/leanin-fuse-device/tests'
+  ':(exclude)examples/cached-projection'
+  ':(exclude)tests/example'
+  ':(exclude)tests/device'
+  ':(exclude)tests/passthrough'
+  ':(exclude)tests/mounted'
+)
 if [ "$base_ok" -eq 1 ]; then
-  if git -C "$root" diff --exit-code "$base" -- "${shared_paths[@]}" ':(exclude)tests/mounted' >/dev/null 2>&1; then
+  if git -C "$root" diff --exit-code "$base" -- "${shared_paths[@]}" "${owned_excludes[@]}" >/dev/null 2>&1; then
     ok "shared-surface-unstaged-unchanged"
   else
-    changed_shared="$(git -C "$root" diff --name-only "$base" -- "${shared_paths[@]}" ':(exclude)tests/mounted' 2>/dev/null | head -n 10 | tr '\n' ' ')"
+    changed_shared="$(git -C "$root" diff --name-only "$base" -- "${shared_paths[@]}" "${owned_excludes[@]}" 2>/dev/null | head -n 10 | tr '\n' ' ')"
     bad "shared-surface-unstaged-unchanged" "changed shared path(s): $changed_shared"
   fi
-  if git -C "$root" diff --cached --exit-code "$base" -- "${shared_paths[@]}" ':(exclude)tests/mounted' >/dev/null 2>&1; then
+  if git -C "$root" diff --cached --exit-code "$base" -- "${shared_paths[@]}" "${owned_excludes[@]}" >/dev/null 2>&1; then
     ok "shared-surface-staged-unchanged"
   else
-    changed_shared="$(git -C "$root" diff --cached --name-only "$base" -- "${shared_paths[@]}" ':(exclude)tests/mounted' 2>/dev/null | head -n 10 | tr '\n' ' ')"
+    changed_shared="$(git -C "$root" diff --cached --name-only "$base" -- "${shared_paths[@]}" "${owned_excludes[@]}" 2>/dev/null | head -n 10 | tr '\n' ' ')"
     bad "shared-surface-staged-unchanged" "staged shared path(s): $changed_shared"
   fi
 else
   bad "shared-surface-unstaged-unchanged" "base revision unavailable"
   bad "shared-surface-staged-unchanged" "base revision unavailable"
 fi
-untracked_outside="$(git -C "$root" ls-files --others --exclude-standard 2>/dev/null | grep -v '^tests/mounted/' || true)"
+untracked_outside=""
+while IFS= read -r path; do
+  [ -z "$path" ] && continue
+  if ! is_owned_path "$path"; then
+    untracked_outside="${untracked_outside}${untracked_outside:+$'\n'}${path}"
+  fi
+done < <(git -C "$root" ls-files --others --exclude-standard 2>/dev/null || true)
 if [ -z "$untracked_outside" ]; then
   ok "shared-no-untracked-outside"
 else
@@ -306,12 +334,57 @@ read_branch="$(awk '
   flag { print }
 ' "$handler" 2>/dev/null)"
 if [ -n "$read_branch" ] \
-   && printf '%s\n' "$read_branch" | grep -q 'CachedProjection\.Bridge\.handle' \
-   && ! printf '%s\n' "$read_branch" | grep -Eq 'openReadOnly|readBinFile|IO\.FS\.readFile|cachePath'; then
-  ok "handler-read-branch-bridge-only"
+   && printf '%s\n' "$read_branch" | grep -q 'CachedProjection\.Service\.handleRequestAsync' \
+   && ! printf '%s\n' "$read_branch" | grep -Eq 'openReadOnly|readBinFile|IO\.FS\.readFile|cachePath|Bridge'; then
+  ok "handler-read-branch-async-service"
 else
-  bad "handler-read-branch-bridge-only" "Handler .read branch is not bridge-only without cache reads"
+  bad "handler-read-branch-async-service" "Handler .read branch does not await Service.handleRequestAsync directly without cache reads"
 fi
+
+composition_files=("${server_lean[@]}")
+for f in \
+  "$root/examples/cached-projection/CachedProjection.lean" \
+  "$root"/examples/cached-projection/CachedProjection/*.lean; do
+  [ -f "$f" ] && composition_files+=("$f")
+done
+absent_tokens=(
+  'CachedProjection.Bridge'
+  'Control.Executor'
+  'Runtime.Handle.submit'
+  'Sched.Executor'
+  'startCarriers'
+)
+absent_patterns=(
+  'CachedProjection\.Bridge'
+  'Control\.Executor'
+  'Runtime\.Handle\.submit'
+  'Sched\.Executor'
+  'startCarriers'
+)
+absent_labels=(
+  cached-projection-bridge
+  control-executor
+  runtime-handle-submit
+  sched-executor
+  start-carriers
+)
+for i in "${!absent_tokens[@]}"; do
+  token="${absent_tokens[$i]}"
+  pattern="${absent_patterns[$i]}"
+  label="${absent_labels[$i]}"
+  printf '%s\n' "$token" > "$tmp/absent-composition-control.lean"
+  if [ -n "$(scan_hits "$pattern" "$tmp/absent-composition-control.lean")" ]; then
+    ok "${label}-detector-positive-control"
+  else
+    bad "${label}-detector-positive-control" "detector missed ${token} in control file"
+  fi
+  composition_hits="$(scan_hits "$pattern" "${composition_files[@]}")"
+  if [ -z "$composition_hits" ]; then
+    ok "no-${label}-in-mounted-server-or-example"
+  else
+    bad "no-${label}-in-mounted-server-or-example" "$(first_hits "$composition_hits")"
+  fi
+done
 
 pkg_fallback_hits="$(scan_hits 'MountedProjection|leanin-fuse-mounted-projection' "${pkg_code[@]}")"
 if [ -z "$pkg_fallback_hits" ]; then

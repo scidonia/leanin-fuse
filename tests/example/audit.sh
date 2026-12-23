@@ -1,22 +1,23 @@
 #!/usr/bin/env bash
-# Read-only CP16 audit for the cached-projection example package and its contract/check files.
-# Verifies owned-path confinement, unchanged non-owned surfaces, package requirements, imports,
-# forbidden source tokens, S1 byte preservation, runner integration, and its own read-only
-# behavior. Prints one `ok CP16/<label>` or `FAIL CP16/<label>: <detail>` line per check and a
-# final `ok CP16 (7 checks)` line when every check passes.
+# Read-only CP16 audit for the cached-projection example package and its deterministic checks.
+# Verifies changed-path confinement and unchanged non-owned surfaces relative to the base revision,
+# package requirements, imports and the module set, forbidden source tokens, absence of the
+# removed bridge and any second executor/carrier set in example sources, direct
+# Service.handleRequestAsync composition with affirmative detector controls, the read-only
+# invariant, runner integration, and its own read-only behavior. Prints one `ok CP16/<label>`
+# or `FAIL CP16/<label>: <detail>` line per check and a final `ok CP16 (7 checks)` line when every
+# check passes.
 
-BASE="1ed21d2d44b39bb5579e5238a89340243de336b8"
-S1="f35f0e77a42a096c60d11a382911fd9c64723fe3"
+BASE="a4d164bd0813801ad49b166dcc1ce298289a488d"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 SELF="$ROOT/tests/example/audit.sh"
 RUNSH="$ROOT/tests/example/run.sh"
-LAKE="$ROOT/examples/cached-projection/lakefile.lean"
-MANIFEST="$ROOT/examples/cached-projection/lake-manifest.json"
-BRIDGE="$ROOT/examples/cached-projection/CachedProjection/Bridge.lean"
-ROOTMOD="$ROOT/examples/cached-projection/CachedProjection.lean"
-CONTRACT="$ROOT/tests/example/cached-projection.contract.md"
 CHECK="$ROOT/tests/example/CachedProjectionCheck.lean"
+EXAMPLE_DIR="$ROOT/examples/cached-projection"
+LAKE="$EXAMPLE_DIR/lakefile.lean"
+MANIFEST="$EXAMPLE_DIR/lake-manifest.json"
+ROOTMOD="$EXAMPLE_DIR/CachedProjection.lean"
 
 TMP_DIR="$(mktemp -d)"
 cleanup() {
@@ -55,50 +56,46 @@ report_fail() {
 
 STATUS_AT_START="$(git -C "$ROOT" status --porcelain)"
 
-# A1 — owned paths and unchanged surfaces
+# A1 — permitted change paths and unchanged non-owned surfaces relative to the base revision
 detail_reset
-a1_unstaged="$(git -C "$ROOT" diff --name-only "$BASE" -- . \
-  ':(exclude)examples/cached-projection' ':(exclude)tests/example' 2>&1 || true)"
-if [ -n "$a1_unstaged" ]; then
-  while IFS= read -r line; do
-    [ -z "$line" ] && continue
-    detail_add "unstaged outside owned: $line"
-  done <<< "$a1_unstaged"
-fi
-a1_cached="$(git -C "$ROOT" diff --cached --name-only "$BASE" -- . \
-  ':(exclude)examples/cached-projection' ':(exclude)tests/example' 2>&1 || true)"
-if [ -n "$a1_cached" ]; then
-  while IFS= read -r line; do
-    [ -z "$line" ] && continue
-    detail_add "staged outside owned: $line"
-  done <<< "$a1_cached"
-fi
-a1_untracked="$(git -C "$ROOT" ls-files --others --exclude-standard -- . \
-  ':(exclude)examples/cached-projection' ':(exclude)tests/example' 2>&1 || true)"
-if [ -n "$a1_untracked" ]; then
-  while IFS= read -r line; do
-    [ -z "$line" ] && continue
-    detail_add "untracked outside owned: $line"
-  done <<< "$a1_untracked"
-fi
-if ! git -C "$ROOT" diff --exit-code "$BASE" -- \
-  Fuse packages README.md ROADMAP.md AGENTS.md flake.nix lakefile.lean \
-  lean-toolchain lake-manifest.json tests ':(exclude)tests/example' \
-  > "$TMP_DIR/a1_surface" 2>&1; then
-  detail_add "unchanged surface diff present"
-fi
+owned_path() {
+  case "$1" in
+    examples/cached-projection/*|tests/example/*|tests/device/*|tests/passthrough/*|\
+    tests/mounted/*|packages/leanin-fuse-device/*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
 a1_paths="$( {
-  git -C "$ROOT" diff --name-only "$BASE" 2>/dev/null
-  git -C "$ROOT" diff --cached --name-only "$BASE" 2>/dev/null
-  git -C "$ROOT" ls-files --others --exclude-standard -- . 2>/dev/null
-} )"
+  git -C "$ROOT" diff --name-only "$BASE" 2>/dev/null || true
+  git -C "$ROOT" diff --cached --name-only "$BASE" 2>/dev/null || true
+  git -C "$ROOT" ls-files --others --exclude-standard -- . 2>/dev/null || true
+} | sort -u )"
 while IFS= read -r path; do
   [ -z "$path" ] && continue
-  case "$path" in
-    examples/cached-projection/*|tests/example/*) ;;
-    *) detail_add "path outside owned prefixes: $path" ;;
-  esac
+  if ! owned_path "$path"; then
+    detail_add "path outside permitted change prefixes: $path"
+  fi
 done <<< "$a1_paths"
+if ! git -C "$ROOT" diff --exit-code "$BASE" -- \
+  Fuse Fuse.lean LICENSE NOTICE README.md ROADMAP.md AGENTS.md .gitignore flake.nix flake.lock \
+  lakefile.lean lake-manifest.json lean-toolchain \
+  examples ':(exclude)examples/cached-projection' \
+  packages ':(exclude)packages/leanin-fuse-device' \
+  tests ':(exclude)tests/example' ':(exclude)tests/device' ':(exclude)tests/passthrough' \
+    ':(exclude)tests/mounted' \
+  > "$TMP_DIR/a1_surface" 2>&1; then
+  detail_add "non-owned surface diff present"
+fi
+if ! git -C "$ROOT" diff --cached --exit-code "$BASE" -- \
+  Fuse Fuse.lean LICENSE NOTICE README.md ROADMAP.md AGENTS.md .gitignore flake.nix flake.lock \
+  lakefile.lean lake-manifest.json lean-toolchain \
+  examples ':(exclude)examples/cached-projection' \
+  packages ':(exclude)packages/leanin-fuse-device' \
+  tests ':(exclude)tests/example' ':(exclude)tests/device' ':(exclude)tests/passthrough' \
+    ':(exclude)tests/mounted' \
+  > "$TMP_DIR/a1_surface_staged" 2>&1; then
+  detail_add "staged non-owned surface diff present"
+fi
 if detail_has; then report_fail A1 "$(detail_text)"; else report_ok A1; fi
 
 # A2 — package requirements
@@ -155,7 +152,7 @@ if grep -qE 'leanin-fuse|LeanInFuseDevice|LeanInFuse' "$LAKE" "$MANIFEST"; then
 fi
 if detail_has; then report_fail A2 "$(detail_text)"; else report_ok A2; fi
 
-# A3 — imports
+# A3 — imports and module set without a bridge
 detail_reset
 while IFS= read -r file; do
   while IFS= read -r line; do
@@ -167,37 +164,39 @@ while IFS= read -r file; do
     esac
   done < <(grep '^import ' "$file" || true)
 done < <( {
-  find "$ROOT/examples/cached-projection" \
+  find "$EXAMPLE_DIR" \
     \( -path '*/.lake' -o -path '*/.lake/*' -o -path "$LAKE" \) -prune \
     -o -type f -name '*.lean' -print
   find "$ROOT/tests/example" -maxdepth 1 -type f -name '*.lean' -print
 } )
-bridge_import_count="$(grep -c '^import ' "$BRIDGE" || true)"
-if [ "$bridge_import_count" != "4" ]; then
-  detail_add "Bridge import count $bridge_import_count expected 4"
+if [ -e "$EXAMPLE_DIR/CachedProjection/Bridge.lean" ]; then
+  detail_add "Bridge.lean present"
 fi
-for expected in CachedProjection.Service LeanIn.Runtime.Basic LeanIn.Sched.Executor LeanIn.Task.Error; do
-  grep -qxF "import $expected" "$BRIDGE" || detail_add "Bridge missing import $expected"
-done
-while IFS= read -r line; do
-  [ -z "$line" ] && continue
-  case "$line" in
-    'import CachedProjection.Service'|'import LeanIn.Runtime.Basic'|\
-    'import LeanIn.Sched.Executor'|'import LeanIn.Task.Error') ;;
-    *) detail_add "Bridge unexpected import: $line" ;;
-  esac
-done <<< "$(grep '^import ' "$BRIDGE" || true)"
 for expected in CachedProjection.Types CachedProjection.Locks CachedProjection.Files \
-  CachedProjection.Service CachedProjection.Bridge; do
+  CachedProjection.Service; do
   grep -qxF "import $expected" "$ROOTMOD" || detail_add "root module missing import $expected"
 done
-root_import_count="$(grep -c '^import ' "$ROOTMOD" || true)"
-if [ "$root_import_count" != "5" ]; then
-  detail_add "root module import count $root_import_count expected 5"
+if grep -q '^import CachedProjection.Bridge' "$ROOTMOD"; then
+  detail_add "root module still imports CachedProjection.Bridge"
 fi
+root_import_count="$(grep -c '^import ' "$ROOTMOD" || true)"
+if [ "$root_import_count" != "4" ]; then
+  detail_add "root module import count $root_import_count expected 4"
+fi
+if [ "$(grep -c '^import ' "$ROOTMOD" || true)" != "4" ]; then
+  detail_add "root module import count mismatch"
+fi
+while IFS= read -r file; do
+  if grep -qE '^import .*(LeanInFuse|LeanInFuseDevice|P3|P4)' "$file"; then
+    detail_add "forbidden module import in $file"
+  fi
+done < <( {
+  find "$EXAMPLE_DIR" -path '*/.lake' -prune -o -type f -name '*.lean' -print
+  find "$ROOT/tests/example" -maxdepth 1 -type f -name '*.lean' -print
+} )
 if detail_has; then report_fail A3 "$(detail_text)"; else report_ok A3; fi
 
-# A4 — forbidden mechanisms in owned Lean sources and run.sh
+# A4 — forbidden mechanisms in owned Lean sources, run.sh, and audit.sh
 detail_reset
 LEAN_FORBIDDEN='IO\.asTask|Thread\.create|pthread_create|\bsorry\b|\bnative_decide\b|\baxiom\b|\bmonoMsNow\b|\bmonotonic\b|\bIO\.sleep\b|\bSystem\.time\b|\bIO\.monoNanosNow\b|/dev/fuse|\bmount\b|\bnetwork\b|\bSocket\b|\bIO\.Process\.(spawn|run|output|check|wait)\b|\bLeanIn\.Net\b|\bIO\.Ref\b'
 while IFS= read -r file; do
@@ -209,7 +208,7 @@ while IFS= read -r file; do
     done <<< "$matches"
   fi
 done < <( {
-  find "$ROOT/examples/cached-projection" \
+  find "$EXAMPLE_DIR" \
     \( -path '*/.lake' -o -path '*/.lake/*' \) -prune \
     -o -type f -name '*.lean' -print
   find "$ROOT/tests/example" -maxdepth 1 -type f -name '*.lean' -print
@@ -221,96 +220,82 @@ if [ -n "$run_bad" ]; then
     detail_add "run.sh forbidden usage: $match"
   done <<< "$run_bad"
 fi
+audit_bad="$(grep -nE '(^|[;&|][[:space:]]*)[[:space:]]*(sleep|timeout|flock|curl|wget|nc)[[:space:]]' "$SELF" || true)"
+if [ -n "$audit_bad" ]; then
+  while IFS= read -r match; do
+    [ -z "$match" ] && continue
+    detail_add "audit.sh forbidden usage: $match"
+  done <<< "$audit_bad"
+fi
 if detail_has; then report_fail A4 "$(detail_text)"; else report_ok A4; fi
 
-# A5 — S1 bytes preserved
+# A5 — no bridge/executor/carrier set, direct Service.handleRequestAsync composition,
+# affirmative controls, and the read-only invariant
 detail_reset
-if git -C "$ROOT" show "$S1:tests/example/run.sh" > "$TMP_DIR/run.s1" 2>"$TMP_DIR/git.err"; then
-  cmp -s "$TMP_DIR/run.s1" "$RUNSH" || detail_add "run.sh differs from S1 bytes"
-else
-  detail_add "git show S1 run.sh failed"
-fi
-hash_matches() {
-  local rel="$1"
-  local expected="$2"
-  local out
-  local actual
-  out="$(sha256sum "$ROOT/$rel" 2>/dev/null || true)"
-  actual="${out%% *}"
-  if [ "$actual" != "$expected" ]; then
-    detail_add "hash mismatch $rel: got $actual expected $expected"
+ABSENT_EXAMPLE='CachedProjection\.Bridge|\bBridge\b|Runtime\.Handle\.submit|\bSched\.Executor\b|startCarriers|\bHandle\.submit\b'
+ABSENT_CHECK='CachedProjection\.Bridge|\bBridge\b|Runtime\.Handle\.submit|startCarriers|\bHandle\.submit\b'
+while IFS= read -r file; do
+  matches="$(grep -nE -- "$ABSENT_EXAMPLE" "$file" || true)"
+  if [ -n "$matches" ]; then
+    while IFS= read -r match; do
+      [ -z "$match" ] && continue
+      detail_add "forbidden example token $file:$match"
+    done <<< "$matches"
   fi
-}
-hash_matches "examples/cached-projection/CachedProjection/Types.lean" \
-  "b1fdddfcdb3c5aafb2b5b30772179dacd6a1230c70c55210b7a471c0cb2ca1a0"
-hash_matches "examples/cached-projection/CachedProjection/Locks.lean" \
-  "056ee9ce123f23ae64a085b57fdd004614a2c8ff841955e4843badc7a70a2137"
-hash_matches "examples/cached-projection/CachedProjection/Files.lean" \
-  "0b1b436544c06732a1ed2af2f1cfb1ae369dfa191495cc60af851a0f57fb76d3"
-hash_matches "examples/cached-projection/CachedProjection/Service.lean" \
-  "616781b885065d1c8b73fb642a0c1953278cca9141f8d2f1de589a7512f5ae49"
-hash_matches "examples/cached-projection/lakefile.lean" \
-  "0f3839e6ef5a0539e8922cd7361f83bcf9b91c1ef8aef20a80697c06f9247a28"
-hash_matches "examples/cached-projection/lake-manifest.json" \
-  "296df3ce81311a739285d9301eebeaaee13f633a522e63b15aacb39f388ca061"
-hash_matches "examples/cached-projection/lean-toolchain" \
-  "ca5f1f601d34c49079e38d7e7041eb0f2a9c227fbc1df0f404820069a052330c"
-root_numstat="$(git -C "$ROOT" diff --numstat "$S1" -- examples/cached-projection/CachedProjection.lean || true)"
-root_added=""
-root_deleted=""
-root_path=""
-IFS=$'\t' read -r root_added root_deleted root_path <<< "$root_numstat"
-if [ "$root_added" != "6" ] || [ "$root_deleted" != "0" ] || \
-  [ "$root_path" != "examples/cached-projection/CachedProjection.lean" ]; then
-  detail_add "root module numstat: $root_numstat"
+done < <(find "$EXAMPLE_DIR" \
+  \( -path '*/.lake' -o -path '*/.lake/*' \) -prune \
+  -o -type f -name '*.lean' -print)
+while IFS= read -r file; do
+  matches="$(grep -nE -- "$ABSENT_CHECK" "$file" || true)"
+  if [ -n "$matches" ]; then
+    while IFS= read -r match; do
+      [ -z "$match" ] && continue
+      detail_add "forbidden check token $file:$match"
+    done <<< "$matches"
+  fi
+done < <(find "$ROOT/tests/example" -maxdepth 1 -type f -name '*.lean' -print)
+executor_count="$(grep -c 'LeanIn\.Sched\.Executor\.new' "$CHECK" || true)"
+if [ "$executor_count" != "1" ]; then
+  detail_add "check harness executor count $executor_count expected 1 (no second executor)"
 fi
-git -C "$ROOT" diff --unified=0 --no-color "$S1" -- \
-  examples/cached-projection/CachedProjection.lean > "$TMP_DIR/root.diff" 2>/dev/null || true
-grep '^+' "$TMP_DIR/root.diff" | grep -v '^+++' > "$TMP_DIR/root.added" || true
-root_removed_lines="$(grep '^-' "$TMP_DIR/root.diff" | grep -v '^---' || true)"
-printf '%s\n' \
-  '+import CachedProjection.Bridge' \
-  '+' \
-  '+`CachedProjection.Bridge` wraps a `Service` in a LeanIn task executor with started carriers and' \
-  '+exposes `Bridge.handle : Fuse.Request → IO (Except Fuse.Errno Fuse.Reply)`, the shape a mounted' \
-  '+pump handler wraps, submitting each request through `Runtime.Handle.submit` with a fresh' \
-  '+per-submission stop task and `Bridge.close` stopping and joining the carriers idempotently.' \
-  > "$TMP_DIR/root.expected"
-if ! cmp -s "$TMP_DIR/root.expected" "$TMP_DIR/root.added"; then
-  detail_add "root added lines: $(<"$TMP_DIR/root.added")"
+if grep -q 'startCarriers' "$CHECK"; then
+  detail_add "check harness starts its own carriers"
 fi
-if [ -n "$root_removed_lines" ]; then
-  detail_add "root removed lines: $root_removed_lines"
+# Affirmative control for the absence detector: the same pattern must match a known-present
+# control file in the temporary directory.
+printf '%s\n' 'CachedProjection.Bridge' 'Runtime.Handle.submit' 'Sched.Executor' 'startCarriers' \
+  > "$TMP_DIR/control.absent"
+if ! grep -qE -- "$ABSENT_EXAMPLE" "$TMP_DIR/control.absent"; then
+  detail_add "absence detector control failed to match known-present tokens"
 fi
-hash_matches "examples/cached-projection/CachedProjection.lean" \
-  "3e9a23d57ca70036e351d0a5bb7d42ceb2030b6b1d362efbc3d416540b589c82"
-if [ ! -f "$BRIDGE" ]; then
-  detail_add "Bridge.lean absent"
+# Direct composition presence with an affirmative control.
+if ! grep -qF 'Service.handleRequestAsync' "$ROOTMOD"; then
+  detail_add "root module doc lacks direct Service.handleRequestAsync composition"
 fi
-if git -C "$ROOT" show "$S1:tests/example/cached-projection.contract.md" > "$TMP_DIR/contract.s1" 2>/dev/null; then
-  s1_size="$(wc -c < "$TMP_DIR/contract.s1")"
-  head -c "$s1_size" "$CONTRACT" > "$TMP_DIR/contract.head"
-  cmp -s "$TMP_DIR/contract.s1" "$TMP_DIR/contract.head" || detail_add "contract.md S1 prefix differs"
-else
-  detail_add "git show S1 contract.md failed"
+if ! grep -qF 'Service.handleRequestAsync' "$CHECK"; then
+  detail_add "check lacks Service.handleRequestAsync composition"
 fi
-git -C "$ROOT" diff --unified=0 --no-color "$S1" -- \
-  tests/example/CachedProjectionCheck.lean > "$TMP_DIR/check.diff" 2>/dev/null || true
-grep '^-' "$TMP_DIR/check.diff" | grep -v '^---' > "$TMP_DIR/check.del" || true
-while IFS= read -r line; do
-  [ -z "$line" ] && continue
-  case "$line" in
-    *"Groups CP1 through CP12"*|*'("CP12", cp12Group)'*) ;;
-    *) detail_add "unexpected deleted line: $line" ;;
-  esac
-done < "$TMP_DIR/check.del"
-grep -q 'Groups CP1 through CP15' "$CHECK" || detail_add "check header group range not updated"
-grep -q '("CP13", cp13Group)' "$CHECK" || detail_add "missing CP13 registration"
-grep -q '("CP14", cp14Group)' "$CHECK" || detail_add "missing CP14 registration"
-grep -q '("CP15", cp15Group)' "$CHECK" || detail_add "missing CP15 registration"
+if ! grep -qF 'def handleRequestAsync' "$EXAMPLE_DIR/CachedProjection/Service.lean"; then
+  detail_add "Service lacks handleRequestAsync definition"
+fi
+printf '%s\n' 'Service.handleRequestAsync' > "$TMP_DIR/control.direct"
+if ! grep -qF 'Service.handleRequestAsync' "$TMP_DIR/control.direct"; then
+  detail_add "presence detector control failed to match known-present token"
+fi
+# Read-only invariant: the root doc states read-only refusal and the check still asserts rofs
+# write-intent refusal and the readOnlyRefusals counter.
+if ! grep -qF 'read-only' "$ROOTMOD"; then
+  detail_add "root module doc lacks read-only invariant"
+fi
+if ! grep -qF 'rofs' "$CHECK"; then
+  detail_add "check lacks rofs write-intent refusal assertions"
+fi
+if ! grep -qF 'readOnlyRefusals' "$CHECK"; then
+  detail_add "check lacks readOnlyRefusals assertions"
+fi
 if detail_has; then report_fail A5 "$(detail_text)"; else report_ok A5; fi
 
-# A6 — runner integration
+# A6 — runner integration and preserved base bytes
 detail_reset
 grep -qF 'pkg="$root/examples/cached-projection"' "$RUNSH" \
   || detail_add "missing package path variable"
@@ -331,10 +316,12 @@ fi
 if grep -qE '(^|[^A-Za-z])flock([^A-Za-z]|$)' "$RUNSH"; then
   detail_add "run.sh uses flock"
 fi
-run_hash_out="$(sha256sum "$RUNSH" 2>/dev/null || true)"
-run_hash="${run_hash_out%% *}"
-if [ "$run_hash" != "1bfe2f0702ab4f07e329c79aedf6c9fa2d15c27bda077a01bad61cdb68950104" ]; then
-  detail_add "run.sh S1 hash mismatch: got $run_hash"
+if git -C "$ROOT" show "$BASE:tests/example/run.sh" > "$TMP_DIR/run.base" 2>"$TMP_DIR/git.err"; then
+  if ! cmp -s "$TMP_DIR/run.base" "$RUNSH"; then
+    detail_add "run.sh differs from base bytes"
+  fi
+else
+  detail_add "git show base run.sh failed"
 fi
 if detail_has; then report_fail A6 "$(detail_text)"; else report_ok A6; fi
 
@@ -351,6 +338,9 @@ grep -q 'FAIL CP16/' "$SELF" || detail_add "script lacks FAIL output"
 grep -q 'ok CP16 (' "$SELF" || detail_add "script lacks final summary output"
 grep -q 'exit 0' "$SELF" || detail_add "script lacks success exit"
 grep -q 'exit 1' "$SELF" || detail_add "script lacks failure exit"
+if [ "$TOTAL" != "7" ]; then
+  detail_add "total check count $TOTAL expected 7"
+fi
 status_now="$(git -C "$ROOT" status --porcelain)"
 if [ "$status_now" != "$STATUS_AT_START" ]; then
   detail_add "worktree status changed during audit"

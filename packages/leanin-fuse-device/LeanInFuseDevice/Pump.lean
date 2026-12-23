@@ -10,9 +10,13 @@ import LeanInFuseDevice.Source
 # `LeanInFuseDevice.Pump`
 
 The FUSE device pump over a pair of `Source`s: the fuse descriptor source and the separate stop
-descriptor source. It owns its own `Fuse.Session.State`, handler callback, interrupt context,
-pending table, and bounded reply queue, and runs every concurrency step as a LeanIn task on the
-carrier loop — no dedicated reader or writer thread and no foreign-thread push.
+descriptor source. It owns its own `Fuse.Session.State`, async handler, interrupt context, pending
+table, and bounded reply queue, and runs every concurrency step as a LeanIn task on the carrier
+loop — no dedicated reader or writer thread and no foreign-thread push. `Handler.handle` and
+`Handler.forget` run over `LeanIn.Task.Async` and are awaited directly by the pump; `Handler.ofIO`
+adapts fast synchronous IO handlers, `Handler.ofBlockingIO` and `runBlocking` offload genuinely
+blocking work to a LeanIn blocking pool held by a `BlockingRunner`, and
+`InterruptContext.awaitSignal` lets a pending handler observe interruption or stop cooperatively.
 
 Per cycle, one in-flight slot is admitted (bounded by `maxInFlight`; when the bound is reached the
 pump parks on the slot or the stop readiness, whichever comes first), then fuse readiness and stop
@@ -30,10 +34,13 @@ concatenated frame per `write` call. A short accepted count aborts the connectio
 error and no retry or remainder. Interrupts signal the matching pending context with no extra
 reply; the session answers a missing/settled target with `EAGAIN`.
 
-On stop, EOF, `DESTROY`/close, read/protocol error, or a write failure, the pump stops admission
-and reading, signals every pending context, awaits all request tasks, flushes the complete reply
-queue (`DESTROY`'s reply included once), closes both sources once, runs the one-shot shutdown hook
-(unmount) once, and returns a typed result.
+Startup validates the configuration, runs `Hooks.onFuseSource`, then awaits the `Hooks.onStart`
+startup hook before the pump loop and reply writer start; a startup failure is recorded as
+`Error.startupFailed` and follows the normal cleanup path. On stop, EOF, `DESTROY`/close,
+read/protocol error, or a write failure, the pump stops admission and reading, signals every
+pending context, awaits all request tasks, flushes the complete reply queue (`DESTROY`'s reply
+included once), closes both sources once, runs the one-shot shutdown hook (unmount) once, and
+returns a typed result.
 -/
 
 namespace LeanInFuseDevice
@@ -76,6 +83,8 @@ inductive Error where
   | shortWrite (expected accepted : Nat)
   /-- A read result was not one complete, self-consistent FUSE request frame. -/
   | protocolError (detail : String)
+  /-- The startup hook failed after configuration validation and before the pump loop started. -/
+  | startupFailed (detail : String)
   /-- Closing a source or running the shutdown hook failed. -/
   | cleanupFailed (detail : String)
   deriving Repr, BEq, Inhabited
@@ -92,6 +101,7 @@ def describe : Error → String
   | .shortWrite expected accepted =>
     s!"short write: wrote {accepted} of {expected} bytes"
   | .protocolError detail => s!"protocol error: {detail}"
+  | .startupFailed detail => s!"startup failed: {detail}"
   | .cleanupFailed detail => s!"cleanup failed: {detail}"
 
 end Error
@@ -110,11 +120,14 @@ structure ProtocolVersion where
   maxStackDepth : UInt32 := 0
   deriving Repr, BEq, Inhabited
 
-/-- The deterministic interruption signal for one pending request. The pump marks it when an
-`INTERRUPT` targets this request; the handler reads it cooperatively. -/
+/-- The cooperative interruption signal for one pending request. The pump marks it when an
+`INTERRUPT` targets this request or when the connection stops; the handler observes it through
+`interrupted` or awaits it through `awaitSignal`. -/
 structure InterruptContext where
   private mk ::
   private signalCell : Std.Mutex Bool
+  private signalJoin : LeanIn.Task.Join Unit
+  private signalPush : LeanIn.Task.Item → BaseIO Unit
 
 namespace InterruptContext
 
@@ -123,22 +136,91 @@ def interrupted (ctx : InterruptContext) : IO Bool :=
   ctx.signalCell.atomically do
     pure (← get)
 
-/-- Mark this request's context interrupted. Idempotent. -/
-def signal (ctx : InterruptContext) : IO Unit :=
+/-- Mark this request's context interrupted. Idempotent; settles the awaitable signal and wakes
+every `awaitSignal` waiter. -/
+def signal (ctx : InterruptContext) : IO Unit := do
   ctx.signalCell.atomically do
     set true
+  LeanIn.Task.Join.resolveFirst ctx.signalJoin ctx.signalPush ()
 
-private def fresh : IO InterruptContext := do
+/-- Wait until this request's context is signaled. Returns immediately when the signal has
+already been settled. -/
+def awaitSignal (ctx : InterruptContext) : LeanIn.Task.Async Unit :=
+  ⟨fun k context => LeanIn.Task.Join.onReady ctx.signalJoin context k⟩
+
+private def fresh (push : LeanIn.Task.Item → BaseIO Unit) : IO InterruptContext := do
   let cell ← Std.Mutex.new false
-  pure ⟨cell⟩
+  let join ← (LeanIn.Task.Join.new : IO (LeanIn.Task.Join Unit))
+  pure ⟨cell, join, push⟩
 
 end InterruptContext
 
+/-- A blocking pool together with the liveness hooks `LeanIn.Runtime.spawnBlockingE` requires. -/
+structure BlockingRunner where
+  pool : LeanIn.Runtime.BlockingPool
+  hooks : LeanIn.Runtime.Hooks
+
+namespace BlockingRunner
+
+/-- Start a blocking pool of `workers` threads and its hooks. -/
+def new (workers : Nat) : IO BlockingRunner := do
+  let pool ← LeanIn.Runtime.BlockingPool.new workers
+  let hooks ← LeanIn.Runtime.Hooks.new
+  pure { pool, hooks }
+
+/-- Shut the blocking pool down and wait until every worker drained its queue and exited. -/
+def shutdown (runner : BlockingRunner) : IO Unit := do
+  LeanIn.Runtime.BlockingPool.shutdownAndWait runner.pool
+
+end BlockingRunner
+
+/-- Run one blocking `IO` action on `pool` through `LeanIn.Runtime.spawnBlockingE`, returning
+its outcome as a value. The continuation resumes on a carrier, not on the pool thread; a thrown
+`IO.Error` is carried as `.error`. -/
+def runBlocking {α : Type} (pool : LeanIn.Runtime.BlockingPool)
+    (hooks : LeanIn.Runtime.Hooks) (act : IO α) :
+    LeanIn.Task.Async (Except IO.Error α) :=
+  LeanIn.Runtime.spawnBlockingE pool hooks act
+
 /-- The injected request handler: `handle` produces one request's result, `forget` receives each
-no-reply forget notification in order. -/
+no-reply forget notification in order. Both run on the pump's LeanIn runtime. -/
 structure Handler where
-  handle : Fuse.Request → InterruptContext → IO (Except Fuse.Errno Fuse.Reply)
-  forget : UInt64 → UInt64 → IO Unit := fun _ _ => pure ()
+  handle : Fuse.Request → InterruptContext →
+    LeanIn.Task.Async (Except Fuse.Errno Fuse.Reply)
+  forget : UInt64 → UInt64 → LeanIn.Task.Async Unit := fun _ _ => pure ()
+
+namespace Handler
+
+/-- Adapt a fast synchronous `IO` handler into a `Task.Async` handler. A typed reply or errno is
+passed unchanged; a thrown `IO.Error` maps to `Fuse.Errno.io`. -/
+def ofIO
+    (handle : Fuse.Request → InterruptContext → IO (Except Fuse.Errno Fuse.Reply))
+    (forget : UInt64 → UInt64 → IO Unit := fun _ _ => pure ()) : Handler :=
+  { handle := fun request context => LeanIn.Task.Async.ofIO <| do
+      try
+        handle request context
+      catch _ =>
+        pure (.error .io)
+    forget := fun nodeid nlookup => LeanIn.Task.Async.ofIO (forget nodeid nlookup) }
+
+/-- Adapt a genuinely blocking synchronous `IO` handler into a `Task.Async` handler whose
+callbacks run on `pool` through `LeanIn.Runtime.spawnBlockingE` with `hooks`. A typed reply or
+errno is passed unchanged; a failed blocking job maps to `Fuse.Errno.io`; a failed forget job is
+rethrown. -/
+def ofBlockingIO (pool : LeanIn.Runtime.BlockingPool)
+    (hooks : LeanIn.Runtime.Hooks)
+    (handle : Fuse.Request → InterruptContext → IO (Except Fuse.Errno Fuse.Reply))
+    (forget : UInt64 → UInt64 → IO Unit := fun _ _ => pure ()) : Handler :=
+  { handle := fun request context => do
+      match ← runBlocking pool hooks (handle request context) with
+      | .ok result => pure result
+      | .error _ => pure (.error .io)
+    forget := fun nodeid nlookup => do
+      match ← runBlocking pool hooks (forget nodeid nlookup) with
+      | .ok () => pure ()
+      | .error err => LeanIn.Task.Async.ofIO (throw err) }
+
+end Handler
 
 /-- Lifecycle hooks for one pump run. -/
 structure Hooks where
@@ -150,8 +232,13 @@ structure Hooks where
   The pump has recorded the version before the hook runs. -/
   onNegotiated : ProtocolVersion → IO Unit := fun _ => pure ()
   /-- Run once after configuration validation and before the pump loop starts, receiving the
-  live fuse source (for example, to capture it for backing-id ioctls). -/
+  live fuse source (for example, to capture it for backing-id ioctls). Runs before `onStart`. -/
   onFuseSource : Source → IO Unit := fun _ => pure ()
+  /-- Run once after configuration validation and `onFuseSource`, and before the pump loop and
+  reply writer start (for example, to register a fixture tree on the pump runtime). A returned
+  failure is recorded as `Error.startupFailed`; the pump then runs the normal cleanup path,
+  closing both sources once and running the shutdown hook once. -/
+  onStart : LeanIn.Task.Async (Except String Unit) := pure (.ok ())
   /-- Run once after the pump has drained and flushed replies, and before either source is
   closed (for example, to close kernel backing ids while the fuse descriptor is still live). A
   returned failure is recorded as `Error.cleanupFailed` when the run has no earlier failure. -/
@@ -317,21 +404,6 @@ private def cancelTask {α : Type} (task : LeanIn.Task.Task α) (value : α) :
     LeanIn.Task.Async Unit := do
   let push ← LeanIn.Task.Async.push
   LeanIn.Task.Async.ofIO (LeanIn.Task.Task.cancel task push value)
-
-/-- Start a LeanIn task on the shared route instead of the calling step's local route, so a
-per-request handler that performs blocking `IO` occupies at most one carrier instead of the pump's
-own carrier queue. The child is an ordinary LeanIn task with its own cancellation token and
-settles through the task protocol on the carrier loop. -/
-private def spawnShared {α : Type} (action : LeanIn.Task.Async α) :
-    LeanIn.Task.Async (LeanIn.Task.Task α) :=
-  ⟨fun k ctx => do
-    let cell ← LeanIn.Task.Join.new
-    let cancel ← LeanIn.Task.Cancel.new
-    let item := LeanIn.Task.Item.ofIndexed (some cancel) (fun i =>
-      action.step (fun v ctx' => LeanIn.Task.settleCompleted ⟨cell, cancel⟩ ctx'.resume v)
-        { ctx.rebind i with cancel := cancel })
-    ctx.resumeShared item
-    k ⟨cell, cancel⟩ ctx⟩
 
 private inductive SlotSignal where
   | slot
@@ -501,7 +573,7 @@ one) atomically with removing the pending handle. The reply correlates to the re
 is emitted at most once. A write-side abort filters the frame out. -/
 private def requestTask (pump : Pump) (request : Fuse.Request) (context : InterruptContext) :
     LeanIn.Task.Async (Except Fuse.Errno Fuse.Reply) := do
-  let result ← LeanIn.Task.Async.ofIO (pump.handler.handle request context)
+  let result ← pump.handler.handle request context
   let _ ← LeanIn.Task.Sync.Semaphore.acquire pump.replyCapacity
   let frames ← pump.modifyState fun st =>
     let step := Fuse.Session.onReply st.session request.header.unique result
@@ -530,12 +602,13 @@ private def performAction (pump : Pump) (action : Fuse.Session.Action) :
     LeanIn.Task.Async ActionEffects := do
   match action with
   | .dispatch request =>
-      let context ← LeanIn.Task.Async.ofIO InterruptContext.fresh
+      let push ← LeanIn.Task.Async.resumeShared
+      let context ← LeanIn.Task.Async.ofIO (InterruptContext.fresh push)
       let handle : PendingRequest :=
         { unique := request.header.unique, context := context }
       pump.modifyState fun st =>
         ((), { st with pending := st.pending ++ [handle] })
-      let task ← spawnShared (pump.requestTask request context)
+      let task ← LeanIn.Task.Async.spawn (pump.requestTask request context)
       pure { tasks := [task] }
   | .reply unique result =>
       let frame := Fuse.encodeReply unique result
@@ -551,11 +624,10 @@ private def performAction (pump : Pump) (action : Fuse.Session.Action) :
         releaseCount pump.replyCapacity 1
       pure {}
   | .forget nodeid nlookup =>
-      LeanIn.Task.Async.ofIO (pump.handler.forget nodeid nlookup)
+      pump.handler.forget nodeid nlookup
       pure {}
   | .batchForget items =>
-      LeanIn.Task.Async.ofIO
-        (items.forM fun item => pump.handler.forget item.nodeid item.nlookup)
+      items.forM fun item => pump.handler.forget item.nodeid item.nlookup
       pure {}
   | .interrupt target =>
       let context? ← pump.modifyState fun st =>
@@ -793,8 +865,14 @@ def runAsync (pump : Pump) : LeanIn.Task.Async (Except Error Unit) := do
     pump.modifyState fun st =>
       ((), { st with minReadBuffer := base, readBufferSize := base })
     LeanIn.Task.Async.ofIO (pump.hooks.onFuseSource pump.fuse)
-    let writer ← LeanIn.Task.Async.spawn (writerLoop pump)
-    pumpLoop pump [] writer
+    match ← pump.hooks.onStart with
+    | .error detail =>
+        pump.recordFailure (.startupFailed detail)
+        let writer ← LeanIn.Task.Async.spawn (writerLoop pump)
+        pump.finish [] writer
+    | .ok () =>
+        let writer ← LeanIn.Task.Async.spawn (writerLoop pump)
+        pumpLoop pump [] writer
 
 /-- Run the pump on a fresh multi-carrier LeanIn runtime and return after the shutdown drain. -/
 def run (pump : Pump) : IO (Except Error Unit) := do
@@ -805,13 +883,12 @@ def run (pump : Pump) : IO (Except Error Unit) := do
 /-- A handler over a shared `Fuse.Mem.State`, for the in-memory reference filesystem. Each handle
 runs `Fuse.Mem.handleRequest` under the state mutex. -/
 def memHandler (state : Std.Mutex Fuse.Mem.State) : Handler :=
-  { handle := fun request _context => do
-      state.atomically do
-        let current ← get
-        let (next, result) := Fuse.Mem.handleRequest current request
-        set next
-        pure result
-    forget := fun _ _ => pure () }
+  Handler.ofIO (fun request _context => do
+    state.atomically do
+      let current ← get
+      let (next, result) := Fuse.Mem.handleRequest current request
+      set next
+      pure result)
 
 /-- Create a fresh in-memory filesystem state and its handler. -/
 def newMemHandler (state : Fuse.Mem.State := Fuse.Mem.empty) :

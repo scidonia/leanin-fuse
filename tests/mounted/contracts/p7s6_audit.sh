@@ -6,7 +6,7 @@
 #
 # The script records `git status --porcelain=v1 -uall`, runs the committed static audit under a
 # bounded watchdog, and asserts its exit status, every required static check label exactly once,
-# the 34-check summary relation, absence of runtime labels and failure/fatal output, and
+# the 44-check summary relation, absence of runtime labels and failure/fatal output, and
 # byte-identical git status before and after. The timeout is only a watchdog; no elapsed time is
 # asserted.
 set -u
@@ -123,7 +123,7 @@ last_line=""
 if [ -s "$out" ]; then
   last_line="$(tail -n 1 "$out")"
 fi
-check_eq "stdout final line" "ok SCOPE (34 checks)" "$last_line"
+check_eq "stdout final line" "ok SCOPE (44 checks)" "$last_line"
 
 fail_scope_out="$(count_regex 'FAIL SCOPE' "$out")"
 fail_scope_err="$(count_regex 'FAIL SCOPE' "$err")"
@@ -154,7 +154,17 @@ static_labels=(
   "openreadonly-no-outside-platform"
   "fallback-detector-positive-control"
   "no-memhandler-or-fallback-handler"
-  "handler-read-branch-bridge-only"
+  "handler-read-branch-async-service"
+  "cached-projection-bridge-detector-positive-control"
+  "no-cached-projection-bridge-in-mounted-server-or-example"
+  "control-executor-detector-positive-control"
+  "no-control-executor-in-mounted-server-or-example"
+  "runtime-handle-submit-detector-positive-control"
+  "no-runtime-handle-submit-in-mounted-server-or-example"
+  "sched-executor-detector-positive-control"
+  "no-sched-executor-in-mounted-server-or-example"
+  "start-carriers-detector-positive-control"
+  "no-start-carriers-in-mounted-server-or-example"
   "packages-examples-no-p7-fallback"
   "eperm-not-masked-blocked-emit"
   "external-lock-detector-positive-control"
@@ -172,7 +182,7 @@ static_labels=(
   "server-composition-anchors"
   "readonly-git-status-unchanged"
 )
-check_num_eq "required static label count" "${#static_labels[@]}" 34
+check_num_eq "required static label count" "${#static_labels[@]}" 44
 
 for label in "${static_labels[@]}"; do
   count="$(count_lines_exact "ok SCOPE/$label" "$out")"
@@ -183,13 +193,37 @@ for label in "${static_labels[@]}"; do
   fi
 done
 
-runtime_label_lines="$(count_regex '^ok SCOPE/runtime-' "$out")"
+runtime_evidence_labels=(
+  "runtime-host-log-present"
+  "runtime-host-outcome"
+  "runtime-guest-log-present"
+  "runtime-guest-kernel-config"
+  "runtime-guest-device-module"
+  "runtime-guest-ready-fields"
+  "runtime-guest-ready-flags2-passthrough-bit"
+  "runtime-guest-stats-safety"
+  "runtime-metrics-control-delta-zero"
+  "runtime-metrics-required-shapes"
+  "runtime-measurement-control-seq"
+  "runtime-guest-done-clean-unmount"
+  "runtime-report-present"
+  "runtime-report-ready-fields"
+  "runtime-report-ready-flags2-passthrough-bit"
+  "runtime-report-stats-safety"
+  "runtime-report-stats-release-balance"
+  "runtime-report-done-clean-unmount"
+)
+runtime_label_lines=0
+for label in "${runtime_evidence_labels[@]}"; do
+  count="$(count_lines_exact "ok SCOPE/$label" "$out")"
+  runtime_label_lines=$((runtime_label_lines + count))
+done
 check_num_eq "static mode runtime label line count" "$runtime_label_lines" 0
 
 all_label_lines="$(count_regex '^ok SCOPE/' "$out")"
 distinct_labels="$(grep '^ok SCOPE/' "$out" 2>/dev/null | sort -u | wc -l | tr -d ' ')"
 summary_checks="$(sed -nE 's/^ok SCOPE \(([0-9]+) checks\)$/\1/p' "$out" 2>/dev/null | tail -n 1)"
-check_num_eq "summary check count" "$summary_checks" 34
+check_num_eq "summary check count" "$summary_checks" 44
 check_eq "distinct ok SCOPE labels equal summary count" "$summary_checks" "$distinct_labels"
 check_eq "ok SCOPE label lines equal distinct labels" "$distinct_labels" "$all_label_lines"
 

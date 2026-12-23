@@ -40,9 +40,9 @@ glob covers every module under `MountedProjection/`. -/
 lean_lib MountedProjection where
   globs := #[.one `MountedProjection, .submodules `MountedProjection]
 
-/-- The mounted cached-projection server executable. It composes `CachedProjection.Service` /
-`CachedProjection.Bridge` with `LeanInFuseDevice.Device.runMounted` / `Pump` / `Backing` / `Shim`
-and links the device shim archive through the package dependency plus LeanIn's native libraries.
+/-- The mounted cached-projection server executable. It composes `CachedProjection.Service`
+directly with `LeanInFuseDevice.Device.runMounted` / `Pump` / `Backing` / `Shim` and links the
+device shim archive through the package dependency plus LeanIn's native libraries.
 Its root module is `ServerMain`, which calls `MountedProjection.Server.main`; it is a default
 target so `lake build` in this package produces both the harness library and the server. -/
 @[default_target]

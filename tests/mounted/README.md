@@ -2,10 +2,11 @@
 
 `tests/mounted/` is a nested Lake package and end-to-end verification suite for the
 user-scoped cached read-only projection served on a real FUSE mount. It composes the public
-`CachedProjection.Service` / `CachedProjection.Bridge` from `examples/cached-projection` with
+`CachedProjection.Service` from `examples/cached-projection` directly with
 `LeanInFuseDevice.Device.runMounted` / `Pump` / `Source` / `Backing.Adapter` / `Shim` from
-`packages/leanin-fuse-device` over a deterministic fixture tree, and proves the mounted path
-twice: honest unprivileged-host blocker evidence for `FUSE_DEV_IOC_BACKING_OPEN` (`EPERM`) and a
+`packages/leanin-fuse-device` over a deterministic fixture tree, awaiting
+`Service.handleRequestAsync` on the single pump runtime, and proves the mounted path twice:
+honest unprivileged-host blocker evidence for `FUSE_DEV_IOC_BACKING_OPEN` (`EPERM`) and a
 privileged NixOS QEMU VM end-to-end pass with kernel FUSE passthrough.
 
 The suite adds no dedicated reader or writer thread, no foreign-thread workaround, and no
@@ -17,14 +18,14 @@ the cached-projection service.
 
 | path | role |
 | --- | --- |
-| `lakefile.lean` | nested package `mounted-projection` requiring root `fuse`, `cached-projection`, and `leanin-fuse-device` by relative path and LeanIn `v0.31.0`; builds `MountedProjection` and the default `leanin-fuse-mounted-projection` executable |
-| `lean-toolchain`, `lake-manifest.json` | pinned Lean `v4.35.0` and manifest with LeanIn `v0.31.0` |
+| `lakefile.lean` | nested package `mounted-projection` requiring root `fuse`, `cached-projection`, and `leanin-fuse-device` by relative path and LeanIn `v0.32.1`; builds `MountedProjection` and the default `leanin-fuse-mounted-projection` executable |
+| `lean-toolchain`, `lake-manifest.json` | pinned Lean `v4.35.0` and manifest with LeanIn `v0.32.1` |
 | `MountedProjection.lean` | root module importing the submodules below |
 | `MountedProjection/Fixture.lean` | deterministic fixture tree, backing id bindings, fetcher, and metadata source |
 | `MountedProjection/Platform.lean` | per-user-scope `Backing.Adapter` registry, backing file open, ioctl transport, negotiation propagation, close-all, and aggregated counters |
-| `MountedProjection/Handler.lean` | thin `Pump.Handler` over `CachedProjection.Bridge.handle`: control lookup, backing-open reply rewrite and rollback, virtual direct-I/O rewrite, release routing, and handler counters |
-| `MountedProjection/Control.lean` | synchronous control-channel executor and command grammar |
-| `MountedProjection/Server.lean`, `ServerMain.lean` | mounted server: mount, signal handling, `Device.runMounted`, report protocol, teardown, and exit status |
+| `MountedProjection/Handler.lean` | thin async `Pump.Handler` over `CachedProjection.Service.handleRequestAsync`: control lookup read on the handler `BlockingRunner`, backing-open reply rewrite and rollback, virtual direct-I/O rewrite, release routing, and handler counters |
+| `MountedProjection/Control.lean` | asynchronous control-channel command grammar and application through public `Service` setup operations awaited on the pump runtime |
+| `MountedProjection/Server.lean`, `ServerMain.lean` | mounted server: mount, signal handling, `Device.runMounted` single pump runtime, fixture setup in `Pump.Hooks.onStart`, report protocol, teardown, and exit status |
 | `c/mounted_abi.c` | header-derived `FOPEN_DIRECT_IO` accessor compiled against the active `<linux/fuse.h>` as `extern_lib mounted_abi` |
 | `client_driver.py` | client verification suite driving the built server over the mount |
 | `host_blocker.sh` | unprivileged-host blocker probe for backing registration |
@@ -32,7 +33,7 @@ the cached-projection service.
 | `vm/flake.nix`, `vm/flake.lock` | nested NixOS QEMU VM flake pinned to root nixpkgs rev `151fa4e8ddfdd8dd25d945ad94ed54a13de9f6e4` |
 | `vm/guest_test.sh` | guest-side runner executed as root inside the VM |
 | `scope_audit.sh` | read-only scope, unchanged-surface, flake-pin, absence-detector, and runtime-evidence audit |
-| `mounted.contract.md`, `contracts/p7s1_*.sh` … `contracts/p7s6_*.sh` | behavior contract and scenario scripts |
+| `mounted.contract.md`, `contracts/p7s1_*.sh` … `contracts/p7s7_*.sh` | behavior contract and scenario scripts, including the P7S7 single-runtime composition and blocking-placement composition check |
 
 ## Running
 
@@ -61,6 +62,7 @@ bash tests/mounted/run.sh
 bash tests/mounted/host_blocker.sh
 bash tests/mounted/scope_audit.sh
 bash tests/mounted/scope_audit.sh --runtime <host-evidence-log> <guest-log> <report>
+bash tests/mounted/contracts/p7s7_composition.sh
 ```
 
 `host_blocker.sh` is only the unprivileged-host path; it fails explicitly when the caller is
@@ -91,9 +93,10 @@ loud `FAIL <label>: ...` diagnostic on any failed assertion or watchdog expiry.
   mountpoint-gone evidence.
 
 The unprivileged blocker result shows the backing-open failure is reported honestly and no
-success is claimed; together with the handler's bridge-only read branch and the absence of
-`memHandler`/`Passthrough.handlerWithStats`, no userspace backing fallback is present, and a
-backing open is never served from userspace when the ioctl fails.
+success is claimed; together with the handler's direct async `Service.handleRequestAsync` path
+and the absence of a `memHandler`/`Passthrough.handlerWithStats` fallback in the mounted server,
+no userspace backing fallback is present, and a backing open is never served from userspace when
+the ioctl fails.
 
 ## Privileged NixOS QEMU VM
 
@@ -146,11 +149,17 @@ report file. It emits:
 - `ERROR phase=<phase> ...` and `ERROR-DETAIL ...` startup/teardown diagnostics.
 
 The server exits `0` only when the pump finished cleanly, the mountpoint is absent from
-`/proc/self/mountinfo`, no blocker was reported, and no recorded error remains. On
-startup it registers the fixture through public `CachedProjection.Service` setup operations,
-starts the `Bridge` (2 workers) and a dedicated control executor (2 carriers), and drives the
-pump with `Device.runMounted` over the passthrough session configuration (`FUSE_INIT_EXT`,
-`FUSE_PASSTHROUGH` in `flags2`, `maxStackDepth = 1`, no writeback cache).
+`/proc/self/mountinfo`, no blocker was reported, and no recorded error remains. On startup it
+creates the `CachedProjection.Service` (2 blocking workers for cache work), the fixture metadata
+store, the per-scope backing registry, a handler-owned `Pump.BlockingRunner` (2 workers), and the
+thin async handler; it registers the fixture through public `Service` setup operations awaited
+on the pump runtime in `Pump.Hooks.onStart` (a failure there is `Pump.Error.startupFailed`), and
+drives the pump with `Device.runMounted` over the passthrough session configuration
+(`FUSE_INIT_EXT`, `FUSE_PASSTHROUGH` in `flags2`, `maxStackDepth = 1`, no writeback cache). No
+`Bridge`, control executor, or second executor/carrier set exists. Control-file reads and
+backing adapter open/ioctl/release callbacks run on the handler's `BlockingRunner`; pure
+bookkeeping and service state steps stay inline. Teardown shuts down the handler blocking runner,
+closes the service idempotently, uninstalls signal handlers, and unmounts.
 
 ## Fixture and control channel
 
@@ -176,10 +185,11 @@ Fetched backing bytes are deterministic for a request scope `(uid, gid)`, storag
 declared size: byte `i` is `(seed + 17*i + 1) % 251`, where `seed` folds the scope and storage
 path label. There is no network, clock-dependent content, or external service.
 
-The synchronous control channel is a host file. A client writes one non-empty command line to
+The control channel is a host file. A client writes one non-empty command line to
 `<control-path>` and then looks up a unique name `.control-apply-<seq>` in the mount root; the
-handler intercepts that lookup, reads the file, applies exactly one command on the dedicated
-executor, emits `CONTROL seq=<n> status=<ok|error> detail=<token>`, and replies `ENOENT`.
+handler intercepts that lookup, reads the file on its blocking pool, applies exactly one command
+through public `Service` setup operations awaited on the pump runtime (no dedicated executor),
+emits `CONTROL seq=<n> status=<ok|error> detail=<token>`, and replies `ENOENT`.
 Commands:
 
 - `policy-allow <path>`, `policy-deny <path> <errno>`, `policy-mode <path>` — replace the open policy override at a logical path through `Service.putPolicy`; `<errno>` is one of the `Fuse.Errno` constructor names;
@@ -287,27 +297,22 @@ only to issue concurrent client opens; the server and device shim create no thre
 
 ## Library gaps recorded by this suite
 
-The suite stays inside `tests/mounted/` and works around five missing or under-specified
+The suite stays inside `tests/mounted/` and works around four missing or under-specified
 public primitives without modifying the library or example packages:
 
-1. **Generic handler over `Bridge`.** `LeanInFuseDevice.Passthrough.handlerWithStats` wraps a
-   `Fuse.Mem.State` and one `Backing.Adapter`; it cannot wrap `CachedProjection.Bridge.handle`
-   or scope backing ids per user. The suite implements its own thin `Pump.Handler` over
-   `Bridge.handle`.
+1. **Generic service handler with per-scope adapters.** `LeanInFuseDevice.Passthrough.handlerWithStats`
+   wraps a `Fuse.Mem.State` and one `Backing.Adapter`; it cannot compose a
+   `CachedProjection.Service` with per-user backing adapters. The suite implements its own thin
+   async `Pump.Handler` over `Service.handleRequestAsync` and a per-scope adapter registry.
 2. **No user-scope dimension in backing adapters.** `Backing.Adapter` keys registrations per
    `nodeId` and `Platform.openBacking` receives only the logical-id key, so the adapter API
    cannot select a per-scope cached file; one adapter per `(uid, gid)` scope plus an fh-to-scope
    map and protocol propagation live in the harness.
-3. **Blocking bridge composition.** `Bridge.handle` blocks the calling thread on a separate
-   LeanIn executor and carriers; `Device.runMounted` drives the pump on a 3-worker executor and
-   the server starts the bridge with 2 workers, so concurrency and latency/throughput
-   measurements include that composition. No dedicated reader/writer thread or foreign-thread
-   workaround is added to improve it.
-4. **No header-derived virtual open-flag accessor.** `Shim.Abi` exposes `fopenPassthrough` but
+3. **No header-derived virtual open-flag accessor.** `Shim.Abi` exposes `fopenPassthrough` but
    not `FOPEN_DIRECT_IO` or a general open-flag set, and virtual opens default to
    `openFlags = 0`; the harness compiles `FOPEN_DIRECT_IO` into `c/mounted_abi.c` against the
    active `<linux/fuse.h>` and sets it in the handler.
-5. **Kernel per-inode backing limitation undocumented in the adapter surface.**
+4. **Kernel per-inode backing limitation undocumented in the adapter surface.**
    `Backing.Adapter` and `Shim.Abi` expose neither the kernel rule that only one active backing
    handle is allowed per FUSE inode nor a scope-selection hook; overlapping different-scope
    backing opens on a held node return `EIO`, which the suite accepts and checks for balance,
@@ -316,22 +321,35 @@ public primitives without modifying the library or example packages:
 ## Scope audit
 
 `scope_audit.sh` is read-only and runs from the worktree root (`bash tests/mounted/scope_audit.sh`).
-Static mode (34 checks) verifies that the base revision `866e99cc10df98b4b535cb930be618dcb96987ed`
-is reachable, every changed or untracked path relative to base is inside `tests/mounted/`, shared
-surfaces (`Fuse/`, `packages/`, `examples/`, root `tests/` outside `tests/mounted/`, `README.md`,
+Static mode (44 checks) verifies that base revision
+`a4d164bd0813801ad49b166dcc1ce298289a488d` is reachable, every changed or untracked path
+relative to base is inside the permitted change prefixes (`packages/leanin-fuse-device/`,
+`examples/cached-projection/`, `tests/example/`, `tests/device/`, `tests/passthrough/`,
+`tests/mounted/`), shared surfaces (`Fuse/`, root `packages/leanin-fuse/`, root `examples/`
+outside `examples/cached-projection/`, root `tests/` outside the permitted change prefixes, `README.md`,
 `AGENTS.md`, `ROADMAP.md`, flake files, Lake files, and toolchain) are byte-unchanged, the nested
 VM flake ref and lock equal the root nixpkgs rev, and symmetric detectors with affirmative
 controls confirm no server/package thread mechanisms, no `memHandler`/`Passthrough.handlerWithStats`
-fallback in the server, no cache reads in the handler read branch, no P7 names in packages or
-examples, no masked `EPERM`, no external lock token in runner scripts, no skip commands, no
-critical `|| true` masking, no `eprintln` in runner scripts, no server sleep or `/dev/fuse`
-access, the guest `/dev/fuse` check, and the server composition anchors. It also confirms
-`git status` is byte-identical before and after the audit.
+fallback in the server, an async `Service.handleRequestAsync` handler read branch with no cache
+reads, no `CachedProjection.Bridge`/control-module executor/`Runtime.Handle.submit`/`Sched.Executor`/
+`startCarriers` in the mounted server or example, no P7 names in packages or examples, no masked
+`EPERM`, no external lock token in runner scripts, no skip commands, no critical `|| true`
+masking, no `eprintln` in runner scripts, no server sleep or `/dev/fuse` access, the guest
+`/dev/fuse` check, and the server composition anchors (`Device.runMounted`/`Pump`/`Source` and
+the async `Service.handleRequestAsync` handler). It also confirms `git status` is byte-identical
+before and after the audit.
 
-`--runtime <host-log> <guest-log> <report>` adds 18 runtime-evidence checks (52 total) against
+`--runtime <host-log> <guest-log> <report>` adds 18 runtime-evidence checks (62 total) against
 the current run's files: host blocker or privileged-host outcome, guest kernel config, guest
 device/module, guest `READY` fields and `flags2` passthrough bit, guest `STATS` safety and
 kernel balance, required `METRIC` record shapes with zero control deltas and unchanged
 measurement control sequence, guest `DONE`/clean-unmount/`GUEST-PASS`, and report `READY`/
 `STATS`/`DONE` fields, safety, and release balance. It exits `0` with `ok SCOPE (<n> checks)`
 only when every check passes and leaves the repository unchanged.
+
+`contracts/p7s7_composition.sh` is the read-only P7S7 composition check. It verifies through
+file scans and affirmative/clean detector controls that the mounted handler, control module, and
+server compose `Service.handleRequestAsync` on the pump runtime with no second executor or carrier
+set, that `Pump.Hooks.onStart` registers the fixture, that control-file reads and backing adapter
+open/ioctl/release run through the handler's `BlockingRunner`, and that the removed
+`CachedProjection.Bridge` and the control-module executor do not appear.

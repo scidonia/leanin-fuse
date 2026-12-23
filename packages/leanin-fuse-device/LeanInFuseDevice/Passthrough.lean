@@ -9,8 +9,11 @@ import LeanInFuseDevice.Pump
 /-!
 # `LeanInFuseDevice.Passthrough`
 
-The mixed-tree request handler over `Fuse.Mem` and `Backing.Adapter`. Every request is handled by
-`Fuse.Mem.handleRequest` under the shared `Fuse.Mem.State` mutex. Only a successful `OPEN` whose
+The async mixed-tree request handler over `Fuse.Mem` and `Backing.Adapter`. The returned
+`Pump.Handler` runs every request through `Fuse.Mem.handleRequest` under the shared
+`Fuse.Mem.State` mutex on the pump's runtime; an optional `Pump.BlockingRunner` routes adapter
+registration and release (platform file open/ioctl/close) onto its blocking pool, while an
+absent runner runs them inline. Only a successful `OPEN` whose
 newly allocated Mem handle carries a `HandlePayload.passthrough` logical id is registered with the
 backing adapter and rewritten to reply `FOPEN_PASSTHROUGH` with the kernel backing id; a virtual
 open, a denied open, and every metadata request leave the Mem reply unchanged. A `RELEASE` lets
@@ -113,28 +116,42 @@ private def rollbackHandle (state : Std.Mutex Fuse.Mem.State) (fh : UInt64) : IO
       handles := Fuse.Projection.HandleTable.releaseHandle current.handles fh }
 
 /-- Create a mixed backing/virtual request handler and its statistics cell. Every request runs
-`Fuse.Mem.handleRequest` under the Mem state mutex. A successful `OPEN` for a handle whose
-payload is `passthrough logicalId` registers `(fh, nodeId, logicalId)` with `adapter` (which
-refuses registration before any file open or ioctl unless passthrough was negotiated) and
-rewrites the reply to `openFlags = abi.fopenPassthrough` with the returned kernel backing id as
-`Int32`. A registration failure removes the allocated Mem handle (the monotonic `nextFh` is not
-rolled back), leaves no adapter entry or descriptor, records the failure, and replies with the
-mapped errno. Virtual and denied opens keep the Mem reply unchanged. A `RELEASE` removes the Mem
-handle and then releases the adapter mapping for `releaseIn.fh`, replying with a mapped error if
-the last backing close fails while the mapping and entry remain removed. All other requests pass
-through unchanged; a backing `READ` keeps the Mem `ENOSYS` refusal and is counted. -/
+`Fuse.Mem.handleRequest` under the Mem state mutex on the pump's LeanIn runtime. A successful
+`OPEN` for a handle whose payload is `passthrough logicalId` registers `(fh, nodeId, logicalId)`
+with `adapter` (which refuses registration before any file open or ioctl unless passthrough was
+negotiated) and rewrites the reply to `openFlags = abi.fopenPassthrough` with the returned kernel
+backing id as `Int32`. When `blocking` is supplied, adapter registration and release run on that
+`BlockingRunner`'s pool; when absent, they run inline. A registration failure removes the
+allocated Mem handle (the monotonic `nextFh` is not rolled back), leaves no adapter entry or
+descriptor, records the failure, and replies with the mapped errno. Virtual and denied opens keep
+the Mem reply unchanged. A `RELEASE` removes the Mem handle and then releases the adapter mapping
+for `releaseIn.fh`, replying with a mapped error if the last backing close fails while the
+mapping and entry remain removed. All other requests pass through unchanged; a backing `READ`
+keeps the Mem `ENOSYS` refusal and is counted. A failed blocking job maps to `Fuse.Errno.io`. -/
 def handlerWithStats (state : Std.Mutex Fuse.Mem.State) (adapter : Backing.Adapter)
-    (abi : Shim.Abi := adapter.abi) : IO (Pump.Handler × StatsCell) := do
+    (abi : Shim.Abi := adapter.abi)
+    (blocking : Option Pump.BlockingRunner := none) : IO (Pump.Handler × StatsCell) := do
   let cell ← Std.Mutex.new ({} : Stats)
   let stats : StatsCell := { cell := cell }
+  let modifyStats (f : Stats → Stats) : LeanIn.Task.Async Unit :=
+    LeanIn.Task.Async.ofIO (StatsCell.modify stats f)
+  let runAdapter {α : Type} (act : IO α) : LeanIn.Task.Async (Except IO.Error α) :=
+    match blocking with
+    | some runner => Pump.runBlocking runner.pool runner.hooks act
+    | none =>
+        LeanIn.Task.Async.ofIO <| do
+          try
+            pure (.ok (← act))
+          catch err =>
+            pure (.error err)
   let handleRequest : Fuse.Request → Pump.InterruptContext →
-      IO (Except Fuse.Errno Fuse.Reply) := fun request _context => do
-    let observed ← runMem state request
+      LeanIn.Task.Async (Except Fuse.Errno Fuse.Reply) := fun request _context => do
+    let observed ← LeanIn.Task.Async.ofIO (runMem state request)
     match request.body with
     | .open _ =>
       match observed.result with
       | .error _ =>
-        StatsCell.modify stats fun current =>
+        modifyStats fun current =>
           { current with deniedOpens := current.deniedOpens + 1 }
         pure observed.result
       | .ok (.open out) =>
@@ -142,25 +159,33 @@ def handlerWithStats (state : Std.Mutex Fuse.Mem.State) (adapter : Backing.Adapt
         | some handle =>
           match handle.payload with
           | .passthrough logicalId =>
-            match ← adapter.register handle.fh handle.nodeId logicalId with
-            | .ok kernelId =>
-              StatsCell.modify stats fun current =>
+            match ← runAdapter (adapter.register handle.fh handle.nodeId logicalId) with
+            | .ok (.ok kernelId) =>
+              modifyStats fun current =>
                 { current with opensBacking := current.opensBacking + 1 }
               pure (.ok (.open
                 { out with
                   openFlags := abi.fopenPassthrough
                   backingId := Int32.ofUInt32 kernelId }))
-            | .error err =>
-              rollbackHandle state out.fh
+            | .ok (.error err) =>
+              LeanIn.Task.Async.ofIO (rollbackHandle state out.fh)
               let rawErrno := Backing.Error.toErrno err
-              StatsCell.modify stats fun current =>
+              modifyStats fun current =>
                 { current with
                   registerFailures := current.registerFailures + 1
                   lastError := some
                     s!"open backing fh={out.fh} node={handle.nodeId}: {Backing.Error.describe err} (errno {rawErrno})" }
               pure (.error (errnoToFuse rawErrno))
+            | .error ioErr =>
+              LeanIn.Task.Async.ofIO (rollbackHandle state out.fh)
+              modifyStats fun current =>
+                { current with
+                  registerFailures := current.registerFailures + 1
+                  lastError := some
+                    s!"open backing fh={out.fh} node={handle.nodeId}: blocking job failed: {toString ioErr}" }
+              pure (.error .io)
           | .virtual _ =>
-            StatsCell.modify stats fun current =>
+            modifyStats fun current =>
               { current with opensVirtual := current.opensVirtual + 1 }
             pure observed.result
         | none => pure observed.result
@@ -170,42 +195,50 @@ def handlerWithStats (state : Std.Mutex Fuse.Mem.State) (adapter : Backing.Adapt
       | some handle =>
         match handle.payload with
         | .passthrough _ =>
-          StatsCell.modify stats fun current =>
+          modifyStats fun current =>
             { current with readsBacking := current.readsBacking + 1 }
         | .virtual _ =>
-          StatsCell.modify stats fun current =>
+          modifyStats fun current =>
             { current with readsVirtual := current.readsVirtual + 1 }
       | none => pure ()
       pure observed.result
     | .release releaseIn =>
-      StatsCell.modify stats fun current =>
+      modifyStats fun current =>
         { current with releases := current.releases + 1 }
-      match ← adapter.release releaseIn.fh with
-      | .ok () => pure observed.result
-      | .error err =>
+      match ← runAdapter (adapter.release releaseIn.fh) with
+      | .ok (.ok ()) => pure observed.result
+      | .ok (.error err) =>
         let rawErrno := Backing.Error.toErrno err
-        StatsCell.modify stats fun current =>
+        modifyStats fun current =>
           { current with
             releaseFailures := current.releaseFailures + 1
             lastError := some
               s!"release fh={releaseIn.fh}: {Backing.Error.describe err} (errno {rawErrno})" }
         pure (.error (errnoToFuse rawErrno))
+      | .error ioErr =>
+        modifyStats fun current =>
+          { current with
+            releaseFailures := current.releaseFailures + 1
+            lastError := some
+              s!"release fh={releaseIn.fh}: blocking job failed: {toString ioErr}" }
+        pure (.error .io)
     | _ =>
-      StatsCell.modify stats fun current =>
+      modifyStats fun current =>
         { current with metadataRequests := current.metadataRequests + 1 }
       pure observed.result
   let handler : Pump.Handler :=
     { handle := handleRequest
       forget := fun _ _ =>
-        StatsCell.modify stats fun current =>
+        modifyStats fun current =>
           { current with metadataRequests := current.metadataRequests + 1 } }
   pure (handler, stats)
 
 /-- Create a mixed backing/virtual request handler over `Fuse.Mem` and `adapter` without exposing
 its statistics cell. -/
 def handler (state : Std.Mutex Fuse.Mem.State) (adapter : Backing.Adapter)
-    (abi : Shim.Abi := adapter.abi) : IO Pump.Handler := do
-  let (handler, _stats) ← handlerWithStats state adapter abi
+    (abi : Shim.Abi := adapter.abi)
+    (blocking : Option Pump.BlockingRunner := none) : IO Pump.Handler := do
+  let (handler, _stats) ← handlerWithStats state adapter abi blocking
   pure handler
 
 end LeanInFuseDevice.Passthrough

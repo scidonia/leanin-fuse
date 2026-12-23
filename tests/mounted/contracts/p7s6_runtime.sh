@@ -6,7 +6,7 @@
 #
 # The script runs `timeout 900 bash tests/mounted/run.sh` from the worktree root, captures
 # stdout and stderr, and asserts gate exit/summary lines, step ordering with the scope audit
-# after the privileged VM step, all 18 runtime and required static audit labels, the 52-check
+# after the privileged VM step, all 18 runtime and required static audit labels, the 62-check
 # summary relation, raw READY/STATS/DONE and guest kernel/device/module/PASS evidence, clean host
 # state, and byte-identical git status before and after. The timeout is only a watchdog; no
 # elapsed time is asserted.
@@ -184,7 +184,7 @@ else
   failed "scope audit step ordering: scope heading=$(printf '%q' "$scope_hline") vm ok=$(printf '%q' "$vm_ok_line")"
 fi
 
-# --- scope audit labels and 52-check summary relation -----------------------------------
+# --- scope audit labels and 62-check summary relation -----------------------------------
 runtime_labels=(
   "runtime-host-log-present"
   "runtime-host-outcome"
@@ -217,9 +217,15 @@ static_required_labels=(
   "run-sh-no-critical-mask"
   "server-composition-anchors"
   "readonly-git-status-unchanged"
+  "handler-read-branch-async-service"
+  "no-cached-projection-bridge-in-mounted-server-or-example"
+  "no-control-executor-in-mounted-server-or-example"
+  "no-runtime-handle-submit-in-mounted-server-or-example"
+  "no-sched-executor-in-mounted-server-or-example"
+  "no-start-carriers-in-mounted-server-or-example"
 )
 check_num_eq "required runtime label count" "${#runtime_labels[@]}" 18
-check_num_eq "required static label count" "${#static_required_labels[@]}" 11
+check_num_eq "required static label count" "${#static_required_labels[@]}" 17
 
 for label in "${runtime_labels[@]}"; do
   count="$(count_lines_exact "ok SCOPE/$label" "$out")"
@@ -240,19 +246,23 @@ done
 
 all_label_lines="$(count_regex '^ok SCOPE/' "$out")"
 distinct_labels="$(grep '^ok SCOPE/' "$out" 2>/dev/null | sort -u | wc -l | tr -d ' ')"
-runtime_label_lines="$(count_regex '^ok SCOPE/runtime-' "$out")"
+runtime_label_lines=0
+for label in "${runtime_labels[@]}"; do
+  count="$(count_lines_exact "ok SCOPE/$label" "$out")"
+  runtime_label_lines=$((runtime_label_lines + count))
+done
 static_label_lines=$((all_label_lines - runtime_label_lines))
-summary_total_count="$(count_lines_exact 'ok SCOPE (52 checks)' "$out")"
+summary_total_count="$(count_lines_exact 'ok SCOPE (62 checks)' "$out")"
 summary_checks="$(sed -nE 's/^ok SCOPE \(([0-9]+) checks\)$/\1/p' "$out" 2>/dev/null | tail -n 1)"
-summary_line="$(line_number_exact 'ok SCOPE (52 checks)' "$out")"
+summary_line="$(line_number_exact 'ok SCOPE (62 checks)' "$out")"
 ok_scope_line="$(line_number_exact 'ok scope audit' "$out")"
 
-check_eq "ok SCOPE (52 checks) summary line count" "1" "$summary_total_count"
-check_num_eq "summary check count" "$summary_checks" 52
+check_eq "ok SCOPE (62 checks) summary line count" "1" "$summary_total_count"
+check_num_eq "summary check count" "$summary_checks" 62
 check_eq "distinct ok SCOPE labels equal summary count" "$summary_checks" "$distinct_labels"
-check_num_eq "ok SCOPE label line count" "$all_label_lines" 52
+check_num_eq "ok SCOPE label line count" "$all_label_lines" 62
 check_num_eq "runtime ok SCOPE label line count" "$runtime_label_lines" 18
-check_num_eq "static ok SCOPE label line count" "$static_label_lines" 34
+check_num_eq "static ok SCOPE label line count" "$static_label_lines" 44
 if [[ "$scope_hline" =~ ^[0-9]+$ ]] && [[ "$summary_line" =~ ^[0-9]+$ ]] \
    && [[ "$ok_scope_line" =~ ^[0-9]+$ ]] \
    && (( scope_hline < summary_line && summary_line < ok_scope_line )); then

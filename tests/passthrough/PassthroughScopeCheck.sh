@@ -9,8 +9,7 @@ set -u
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 root="$(cd "$script_dir/../.." && pwd)"
 
-BASE=368af2cb89b0b1bd7a73f5fa5f77a9f2323bf3ed
-PRIOR=84990a8fe26b9b56d371e02f707857be9920beb6
+BASE=a4d164bd0813801ad49b166dcc1ce298289a488d
 
 tmp="$(mktemp -d "${TMPDIR:-/tmp}/passthrough-scope-check.XXXXXX")" || {
   echo "FAIL scope: mktemp failed" >&2
@@ -28,10 +27,6 @@ if ! git cat-file -e "$BASE^{commit}" 2>/dev/null; then
   fail "scope: base commit $BASE is unavailable"
   exit 1
 fi
-if ! git cat-file -e "$PRIOR^{commit}" 2>/dev/null; then
-  fail "scope: commit $PRIOR is unavailable"
-  exit 1
-fi
 
 # Group 1: changed-path scope and out-of-scope preservation -------------------------------
 
@@ -46,49 +41,60 @@ git status --porcelain=v1 -uall | while IFS= read -r line; do
   printf '%s\n' "$path"
 done >> "$changed_list"
 
+owned_path() {
+  case "$1" in
+    packages/leanin-fuse-device/LeanInFuseDevice/*) return 0 ;;
+    packages/leanin-fuse-device/README.md) return 0 ;;
+    packages/leanin-fuse-device/tests/*) return 0 ;;
+    examples/cached-projection/*) return 0 ;;
+    tests/example/*) return 0 ;;
+    tests/device/*) return 0 ;;
+    tests/passthrough/*) return 0 ;;
+    tests/mounted/*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+owned_excludes=(
+  ':(exclude)packages/leanin-fuse-device/LeanInFuseDevice'
+  ':(exclude)packages/leanin-fuse-device/README.md'
+  ':(exclude)packages/leanin-fuse-device/tests'
+  ':(exclude)examples/cached-projection'
+  ':(exclude)tests/example'
+  ':(exclude)tests/device'
+  ':(exclude)tests/passthrough'
+  ':(exclude)tests/mounted'
+)
+
 scope_clean=1
 changed_count=0
 while IFS= read -r path; do
   [ -n "$path" ] || continue
   changed_count=$((changed_count + 1))
-  case "$path" in
-    packages/leanin-fuse-device/*|tests/passthrough/*) ;;
-    *)
-      fail "scope: out-of-scope changed or untracked path $path"
-      scope_clean=0
-      ;;
-  esac
+  if ! owned_path "$path"; then
+    fail "scope: out-of-scope changed or untracked path $path"
+    scope_clean=0
+  fi
 done < "$changed_list"
 if [ "$changed_count" -eq 0 ]; then
   fail "scope: git diff/status detector found no changed paths"
 elif [ "$scope_clean" -eq 1 ]; then
-  ok "scope: all $changed_count changed/untracked paths stay inside packages/leanin-fuse-device/ or tests/passthrough/"
+  ok "scope: all $changed_count changed/untracked paths stay inside the permitted change prefixes"
 fi
 
-out_paths=(
-  Fuse
-  tests/device
-  packages/leanin-fuse
-  README.md
-  ROADMAP.md
-  AGENTS.md
-  flake.nix
-  docs
-)
-out_diff="$(git diff --name-only "$BASE" -- "${out_paths[@]}")"
+out_diff="$(git diff --name-only "$BASE" -- . "${owned_excludes[@]}")"
 if [ -n "$out_diff" ]; then
-  fail "scope: out-of-scope paths differ from base: $out_diff"
+  fail "scope: paths outside the permitted change prefixes differ from base: $out_diff"
 else
-  ok "scope: no out-of-scope path differs from base"
+  ok "scope: no path outside the permitted change prefixes differs from base"
 fi
-out_status="$(git status --porcelain=v1 -uall -- "${out_paths[@]}")"
+out_status="$(git status --porcelain=v1 -uall -- . "${owned_excludes[@]}")"
 if [ -n "$out_status" ]; then
-  fail "scope: out-of-scope paths appear in status: $out_status"
+  fail "scope: paths outside the permitted change prefixes appear in status: $out_status"
 else
-  ok "scope: no out-of-scope path appears in status"
+  ok "scope: no path outside the permitted change prefixes appears in status"
 fi
 
-control_path=packages/leanin-fuse-device/LeanInFuseDevice/Backing.lean
+control_path=packages/leanin-fuse-device/LeanInFuseDevice/Pump.lean
 control_diff="$(git diff --name-only "$BASE" -- "$control_path")"
 if printf '%s\n' "$control_diff" | grep -qxF "$control_path"; then
   ok "scope: git-diff detector affirmative control matched $control_path"
@@ -98,31 +104,37 @@ fi
 
 # Group 2: preserved bytes and appended contract headings --------------------------------
 
-if [ -f tests/passthrough/PassthroughContractCheck.lean ] &&
-  cmp -s <(git show "$PRIOR:tests/passthrough/PassthroughContractCheck.lean") \
-    tests/passthrough/PassthroughContractCheck.lean; then
-  ok "preserved: PassthroughContractCheck.lean byte-identical to commit 84990a8"
+if [ -f tests/passthrough/passthrough_abi.c ] &&
+  cmp -s <(git show "$BASE:tests/passthrough/passthrough_abi.c") \
+    tests/passthrough/passthrough_abi.c; then
+  ok "preserved: passthrough_abi.c byte-identical to $BASE"
 else
-  fail "preserved: PassthroughContractCheck.lean differs from commit 84990a8"
+  fail "preserved: passthrough_abi.c differs from $BASE"
 fi
 
-if [ -f tests/passthrough/passthrough_abi.c ] &&
-  cmp -s <(git show "$PRIOR:tests/passthrough/passthrough_abi.c") \
-    tests/passthrough/passthrough_abi.c; then
-  ok "preserved: passthrough_abi.c byte-identical to commit 84990a8"
+if [ -f tests/passthrough/PassthroughContractCheck.lean ]; then
+  pass_headings_ok=1
+  for group in PASS1 PASS2 PASS3 PASS4 PASS8 PASS9; do
+    if ! grep -q -- "-- ${group}:" tests/passthrough/PassthroughContractCheck.lean; then
+      pass_headings_ok=0
+      fail "preserved: PassthroughContractCheck.lean lacks ${group} group"
+    fi
+  done
+  if [ "$pass_headings_ok" -eq 1 ]; then
+    ok "preserved: PassthroughContractCheck.lean retains PASS1-PASS4, PASS8, and PASS9 groups"
+  fi
 else
-  fail "preserved: passthrough_abi.c differs from commit 84990a8"
+  fail "preserved: tests/passthrough/PassthroughContractCheck.lean is missing"
 fi
 
 # Changed README paths must be confined to the permitted package README; other README paths are out of scope.
-readme_allowed=packages/leanin-fuse-device/README.md
 readme_classify() {
   local list_path="$1" path rc=0
   while IFS= read -r path; do
     [ -n "$path" ] || continue
     case "$path" in
       README.md|*/README.md)
-        if [ "$path" != "$readme_allowed" ]; then
+        if ! owned_path "$path"; then
           printf '%s\n' "$path"
           rc=1
         fi
@@ -135,22 +147,23 @@ readme_changed_count="$(grep -E '(^|/)README\.md$' "$changed_list" | LC_ALL=C so
 readme_offenders="$(readme_classify "$changed_list")"
 readme_rc=$?
 if [ "$readme_rc" -eq 0 ] && [ -z "$readme_offenders" ]; then
-  ok "scope: all $readme_changed_count changed README paths are confined to packages/leanin-fuse-device/README.md"
+  ok "scope: all $readme_changed_count changed README paths are confined to permitted change prefixes"
 else
-  fail "scope: changed README path outside packages/leanin-fuse-device/README.md: $readme_offenders"
+  fail "scope: changed README path outside permitted change prefixes: $readme_offenders"
 fi
 
 readme_affirm="$tmp/readme.affirm"
 printf '%s\n' 'packages/leanin-fuse-device/README.md' \
+  'examples/cached-projection/README.md' \
   'packages/leanin-fuse-device/LeanInFuseDevice/Backing.lean' > "$readme_affirm"
 readme_neg="$tmp/readme.neg"
 printf '%s\n' 'README.md' > "$readme_neg"
 readme_none="$tmp/readme.none"
 printf '%s\n' 'tests/passthrough/PassthroughScopeCheck.sh' > "$readme_none"
 if readme_classify "$readme_affirm" >/dev/null; then
-  ok "scope: README confinement affirmative control accepted packages/leanin-fuse-device/README.md"
+  ok "scope: README confinement affirmative control accepted allowed README paths"
 else
-  fail "scope: README confinement affirmative control rejected packages/leanin-fuse-device/README.md"
+  fail "scope: README confinement affirmative control rejected allowed README paths"
 fi
 readme_neg_offenders="$(readme_classify "$readme_neg")"
 readme_neg_rc=$?
@@ -169,14 +182,6 @@ contract=tests/passthrough/passthrough.contract.md
 if [ ! -f "$contract" ]; then
   fail "preserved: $contract is missing"
 else
-  prior_contract_bytes="$(git cat-file -s "$PRIOR:$contract")"
-  current_contract_bytes="$(wc -c < "$contract")"
-  if [ "$current_contract_bytes" -ge "$prior_contract_bytes" ] &&
-    cmp -s <(git show "$PRIOR:$contract") <(head -c "$prior_contract_bytes" "$contract"); then
-    ok "preserved: commit 84990a8 contract bytes are a byte-identical prefix"
-  else
-    fail "preserved: commit 84990a8 contract bytes are not a byte-identical prefix"
-  fi
   for heading in '### PASS5 ' '### PASS6 ' '### PASS7 '; do
     heading_count="$(grep -c "^${heading}" "$contract")"
     if [ "$heading_count" -eq 1 ]; then
@@ -194,13 +199,6 @@ else
   else
     fail "preserved: PASS5, PASS6, and PASS7 headings are not present in order"
   fi
-fi
-
-if git diff --quiet "$BASE" -- tests/device &&
-  [ -z "$(git status --porcelain=v1 -uall -- tests/device)" ]; then
-  ok "preserved: tests/device byte-unchanged from base commit 368af2c"
-else
-  fail "preserved: tests/device differs from base commit 368af2c"
 fi
 
 # Group 3: forbidden mechanisms in scanned repository files ------------------------------
@@ -318,7 +316,10 @@ done < <(
   {
     find tests/passthrough -type f -not -path '*/.lake/*' -not -path '*/.git/*'
     while IFS= read -r path; do
-      [ -n "$path" ] && printf '%s\n' "$path"
+      [ -n "$path" ] || continue
+      case "$path" in
+        packages/leanin-fuse-device/*|tests/passthrough/*) printf '%s\n' "$path" ;;
+      esac
     done < "$changed_list"
   } | LC_ALL=C sort -u
 )
@@ -388,6 +389,40 @@ if [ "$clean_rc" -eq 1 ]; then
 else
   fail "container-tool: negative control returned $clean_rc (expected no match)"
 fi
+
+mounted_passthrough=tests/passthrough/MountedPassthrough.lean
+absent_server_fixture="$tmp/absent-server.fixture"
+printf '%s\n' 'CachedProjection.Bridge' 'Control.Executor' 'Runtime.Handle.submit' \
+  'Sched.Executor' 'startCarriers' > "$absent_server_fixture"
+absent_server_clean="$tmp/absent-server.clean"
+printf '%s\n' 'clean fixture with ordinary server identifiers' > "$absent_server_clean"
+for triple in \
+  'CachedProjection\.Bridge|cached-projection-bridge' \
+  'Control\.Executor|control-executor' \
+  'Runtime\.Handle\.submit|runtime-handle-submit' \
+  'Sched\.Executor|sched-executor' \
+  'startCarriers|start-carriers'; do
+  pat="${triple%%|*}"
+  label="${triple##*|}"
+  if grep -qE -e "$pat" "$absent_server_fixture"; then
+    ok "absence: $label affirmative control matched fixture"
+  else
+    fail "absence: $label affirmative control did not match fixture"
+  fi
+  matches="$(grep -nE -e "$pat" "$mounted_passthrough" || true)"
+  if [ -z "$matches" ]; then
+    ok "absence: $label absent from MountedPassthrough.lean"
+  else
+    fail "absence: $label present in MountedPassthrough.lean: $matches"
+  fi
+  grep -qE -e "$pat" "$absent_server_clean"
+  clean_rc=$?
+  if [ "$clean_rc" -eq 1 ]; then
+    ok "absence: $label negative control matched nothing"
+  else
+    fail "absence: $label negative control returned $clean_rc (expected no match)"
+  fi
+done
 
 if [ "$failed" -ne 0 ]; then
   echo "FAIL PASS7 scope/absence audit" >&2
