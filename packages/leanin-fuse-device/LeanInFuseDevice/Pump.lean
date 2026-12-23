@@ -76,6 +76,8 @@ inductive Error where
   | shortWrite (expected accepted : Nat)
   /-- A read result was not one complete, self-consistent FUSE request frame. -/
   | protocolError (detail : String)
+  /-- The startup hook failed after configuration validation and before the pump loop started. -/
+  | startupFailed (detail : String)
   /-- Closing a source or running the shutdown hook failed. -/
   | cleanupFailed (detail : String)
   deriving Repr, BEq, Inhabited
@@ -92,6 +94,7 @@ def describe : Error → String
   | .shortWrite expected accepted =>
     s!"short write: wrote {accepted} of {expected} bytes"
   | .protocolError detail => s!"protocol error: {detail}"
+  | .startupFailed detail => s!"startup failed: {detail}"
   | .cleanupFailed detail => s!"cleanup failed: {detail}"
 
 end Error
@@ -222,8 +225,13 @@ structure Hooks where
   The pump has recorded the version before the hook runs. -/
   onNegotiated : ProtocolVersion → IO Unit := fun _ => pure ()
   /-- Run once after configuration validation and before the pump loop starts, receiving the
-  live fuse source (for example, to capture it for backing-id ioctls). -/
+  live fuse source (for example, to capture it for backing-id ioctls). Runs before `onStart`. -/
   onFuseSource : Source → IO Unit := fun _ => pure ()
+  /-- Run once after configuration validation and `onFuseSource`, and before the pump loop and
+  reply writer start (for example, to register a fixture tree on the pump runtime). A returned
+  failure is recorded as `Error.startupFailed`; the pump then runs the normal cleanup path,
+  closing both sources once and running the shutdown hook once. -/
+  onStart : LeanIn.Task.Async (Except String Unit) := pure (.ok ())
   /-- Run once after the pump has drained and flushed replies, and before either source is
   closed (for example, to close kernel backing ids while the fuse descriptor is still live). A
   returned failure is recorded as `Error.cleanupFailed` when the run has no earlier failure. -/
@@ -850,8 +858,14 @@ def runAsync (pump : Pump) : LeanIn.Task.Async (Except Error Unit) := do
     pump.modifyState fun st =>
       ((), { st with minReadBuffer := base, readBufferSize := base })
     LeanIn.Task.Async.ofIO (pump.hooks.onFuseSource pump.fuse)
-    let writer ← LeanIn.Task.Async.spawn (writerLoop pump)
-    pumpLoop pump [] writer
+    match ← pump.hooks.onStart with
+    | .error detail =>
+        pump.recordFailure (.startupFailed detail)
+        let writer ← LeanIn.Task.Async.spawn (writerLoop pump)
+        pump.finish [] writer
+    | .ok () =>
+        let writer ← LeanIn.Task.Async.spawn (writerLoop pump)
+        pumpLoop pump [] writer
 
 /-- Run the pump on a fresh multi-carrier LeanIn runtime and return after the shutdown drain. -/
 def run (pump : Pump) : IO (Except Error Unit) := do

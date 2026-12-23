@@ -11,7 +11,7 @@ import MountedProjection.Platform
 # `MountedProjection.Server`
 
 The mounted cached-projection server executable. It composes the public
-`CachedProjection.Service` / `CachedProjection.Bridge` over the deterministic fixture with
+`CachedProjection.Service` over the deterministic fixture with
 `LeanInFuseDevice.Device.runMounted` / `Pump` / `Backing.Adapter` / `Shim` and reports the
 machine-readable mounted protocol on stdout and the report file.
 
@@ -31,9 +31,10 @@ Startup and request flow:
 1. create the stop descriptor and install SIGINT/SIGTERM handlers, then mount the mountpoint
    read-only through `Shim.mount` (`fusermount3`); a mount failure reports
    `BLOCKED phase=mount ...` and exits nonzero;
-2. create the dedicated control executor and the cached-projection service, register the fixture
-   tree through public `Service` setup operations, create the `Bridge` over the service, and
-   create the per-scope backing platform registry and thin `Pump.Handler`;
+2. create the cached-projection service, its fixture metadata store, the handler-owned
+   `Pump.BlockingRunner`, the per-scope backing platform registry, and the thin async
+   `Pump.Handler`; register the fixture tree through public `Service` setup operations on the
+   pump runtime in `Pump.Hooks.onStart`, so no second executor or carrier set exists;
 3. serve with `Device.runMounted` and the passthrough session configuration
    (`Backing.passthroughSessionConfig`), capturing the live fuse source in `onFuseSource` and
    propagating the negotiated protocol to the platform registry in `onNegotiated`;
@@ -43,10 +44,11 @@ Startup and request flow:
    was not negotiated, emit `BLOCKED phase=negotiate ...` and signal stop;
 5. in `onBeforeClose`, close every live kernel backing id on every scope adapter while the fuse
    source is still live;
-6. on every exit path, close the control executor, bridge, and service, uninstall the signal
-   handlers, and report `STATS` (handler counters, aggregated per-scope adapter snapshots, and
-   service stats) plus `DONE pid=... status=ok|error cleanUnmount=ok|failed mountTool=...
-   mountToolVersion=... protocol=... mountpoint=...`; exit nonzero unless status is `ok`.
+6. on every exit path, shut down the blocking runner and close the service idempotently,
+   uninstall the signal handlers, and report `STATS` (handler counters, aggregated per-scope
+   adapter snapshots, and service stats) plus `DONE pid=... status=ok|error
+   cleanUnmount=ok|failed mountTool=... mountToolVersion=... protocol=... mountpoint=...`; exit
+   nonzero unless status is `ok`.
 -/
 
 namespace MountedProjection
@@ -82,22 +84,15 @@ private def reportSafe (report : Reporter) (line : String) : IO Unit := do
     IO.eprintln s!"report error: {err}"
 
 private def teardownMounted (mounted : Shim.Mounted) (stop : Shim.StopDescriptor)
-    (controlExec? : Option Control.Executor) (bridge? : Option CachedProjection.Bridge)
+    (blocking? : Option Pump.BlockingRunner)
     (service? : Option CachedProjection.Service) : IO (List String) := do
   let mut errors : List String := []
-  match controlExec? with
-  | some exec =>
+  match blocking? with
+  | some runner =>
     try
-      exec.close
+      Pump.BlockingRunner.shutdown runner
     catch err =>
-      errors := errors ++ [s!"closing control executor: {err}"]
-  | none => pure ()
-  match bridge? with
-  | some bridge =>
-    try
-      bridge.close
-    catch err =>
-      errors := errors ++ [s!"closing bridge: {err}"]
+      errors := errors ++ [s!"shutting down blocking runner: {err}"]
   | none => pure ()
   match service? with
   | some service =>
@@ -118,41 +113,33 @@ private def teardownMounted (mounted : Shim.Mounted) (stop : Shim.StopDescriptor
   pure errors
 
 private def startServices (config : CachedProjection.Config) :
-    IO (Except String (Control.Executor × Fixture.MetadataStore × CachedProjection.Service)) := do
-  let controlResult : Except String Control.Executor ←
+    IO (Except String
+      (Fixture.MetadataStore × CachedProjection.Service × Pump.BlockingRunner)) := do
+  let storeResult : Except String Fixture.MetadataStore ←
     try
-      pure (.ok (← Control.Executor.new 2))
+      pure (.ok (← Fixture.MetadataStore.new))
     catch err =>
       pure (.error s!"startup: {err}")
-  match controlResult with
+  match storeResult with
   | .error detail => pure (.error detail)
-  | .ok controlExec =>
-    let serviceResult : Except String (Fixture.MetadataStore × CachedProjection.Service) ←
+  | .ok metadataStore =>
+    let serviceResult : Except String CachedProjection.Service ←
       try
-        let metadataStore ← Fixture.MetadataStore.new
-        let service ←
-          CachedProjection.Service.new config Fixture.fetcher
-            (Fixture.metadataSource metadataStore)
-        pure (.ok (metadataStore, service))
+        pure (.ok (← CachedProjection.Service.new config Fixture.fetcher
+          (Fixture.metadataSource metadataStore)))
       catch err =>
         pure (.error s!"startup: {err}")
     match serviceResult with
-    | .error detail =>
-      let _ ← controlExec.close
-      pure (.error detail)
-    | .ok (metadataStore, service) =>
-      let setupResult : Except String Unit ←
+    | .error detail => pure (.error detail)
+    | .ok service =>
+      let blockingResult : Except String Pump.BlockingRunner ←
         try
-          match ← controlExec.submit (Fixture.setup service) with
-          | .ok () => pure (.ok ())
-          | .error errno =>
-            pure (.error s!"fixture-setup errno={Control.errnoToken errno}")
+          pure (.ok (← Pump.BlockingRunner.new 2))
         catch err =>
-          pure (.error s!"startup: {err}")
-      match setupResult with
-      | .ok () => pure (.ok (controlExec, metadataStore, service))
+          pure (.error s!"blocking-runner-create: {err}")
+      match blockingResult with
+      | .ok blocking => pure (.ok (metadataStore, service, blocking))
       | .error detail =>
-        let _ ← controlExec.close
         let _ ← service.close
         pure (.error detail)
 
@@ -191,28 +178,13 @@ private def run (mountpoint cacheRoot controlPath reportPath : String) : IO UInt
     let startup ← startServices config
     match startup with
     | .error detail =>
-      let errors ← teardownMounted mounted stop none none none
+      let errors ← teardownMounted mounted stop none none
       reportSafe report
         s!"ERROR phase=startup mountTool={Shim.mountTool} mountpoint={mountpoint} detail={detail}"
       for entry in errors do
         reportSafe report s!"ERROR-DETAIL {entry}"
       pure 1
-    | .ok (controlExec, metadataStore, service) =>
-      let bridgeResult : Except String CachedProjection.Bridge ←
-        try
-          pure (.ok (← CachedProjection.Bridge.new service 2))
-        catch err =>
-          pure (.error s!"bridge-create: {err}")
-      match bridgeResult with
-      | .error detail =>
-        let errors ←
-          teardownMounted mounted stop (some controlExec) none (some service)
-        reportSafe report
-          s!"ERROR phase=bridge-create mountTool={Shim.mountTool} mountpoint={mountpoint} detail={detail}"
-        for entry in errors do
-          reportSafe report s!"ERROR-DETAIL {entry}"
-        pure 1
-      | .ok bridge =>
+    | .ok (metadataStore, service, blocking) =>
         let registry ← Platform.Registry.new config abi
         let protocolRef ← IO.mkRef "unknown"
         let blockedRef ← IO.mkRef (none : Option String)
@@ -222,11 +194,10 @@ private def run (mountpoint cacheRoot controlPath reportPath : String) : IO UInt
         let ctx : Context :=
           { abi := abi
             fopenDirectIo := directIoFlag
-            bridge := bridge
             service := service
             metadataStore := metadataStore
             registry := registry
-            controlExec := controlExec
+            blocking := blocking
             controlFile := controlPath
             report := report
             stop := stop
@@ -244,7 +215,7 @@ private def run (mountpoint cacheRoot controlPath reportPath : String) : IO UInt
         match handlerResult with
         | .error detail =>
           let errors ←
-            teardownMounted mounted stop (some controlExec) (some bridge) (some service)
+            teardownMounted mounted stop (some blocking) (some service)
           reportSafe report
             s!"ERROR phase=handler-create mountTool={Shim.mountTool} mountpoint={mountpoint} detail={detail}"
           for entry in errors do
@@ -252,7 +223,12 @@ private def run (mountpoint cacheRoot controlPath reportPath : String) : IO UInt
           pure 1
         | .ok (handler, stats) =>
           let hooks : Pump.Hooks :=
-            { onFuseSource := fun source =>
+            { onStart := do
+                match ← Fixture.setup service with
+                | .ok () => pure (.ok ())
+                | .error errno =>
+                    pure (.error s!"fixture-setup errno={Control.errnoToken errno}")
+              onFuseSource := fun source =>
                 Platform.Registry.setSource registry source
               onNegotiated := fun protocol => do
                 let text := s!"{protocol.major}.{protocol.minor}"
@@ -303,13 +279,10 @@ private def run (mountpoint cacheRoot controlPath reportPath : String) : IO UInt
           | .error errno =>
             errorsRef.modify fun entries => entries ++ [s!"uninstall signals: errno {errno}"]
           try
-            controlExec.close
+            Pump.BlockingRunner.shutdown blocking
           catch err =>
-            errorsRef.modify fun entries => entries ++ [s!"closing control executor: {err}"]
-          try
-            bridge.close
-          catch err =>
-            errorsRef.modify fun entries => entries ++ [s!"closing bridge: {err}"]
+            errorsRef.modify fun entries =>
+              entries ++ [s!"shutting down blocking runner: {err}"]
           try
             service.close
           catch err =>

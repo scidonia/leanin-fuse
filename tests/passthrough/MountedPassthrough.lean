@@ -16,9 +16,11 @@ The server:
 2. creates the separate stop descriptor and installs SIGINT/SIGTERM handlers on it;
 3. mounts the mountpoint read-only through the native shim (`fusermount3` + `_FUSE_COMMFD` /
    `SCM_RIGHTS`), reporting the exact blocker and exiting nonzero if the mount fails;
-4. serves the tree with `Passthrough.handlerWithStats` and a `Backing.Adapter` whose backing
-   file open uses `Shim.openReadOnly` and whose raw-fd ioctls run through `Source.ioctl` on the
-   live fuse source captured by `Pump.Hooks.onFuseSource`;
+4. serves the tree with `Passthrough.handlerWithStats` over a handler-owned
+   `Pump.BlockingRunner` (so adapter file open, ioctl, and release run on the blocking pool)
+   and a `Backing.Adapter` whose backing file open uses `Shim.openReadOnly` and whose raw-fd
+   ioctls run through `Source.ioctl` on the live fuse source captured by
+   `Pump.Hooks.onFuseSource`;
 5. negotiates the passthrough session (`Backing.passthroughSessionConfig` with `FUSE_INIT_EXT`,
    the header-derived `FUSE_PASSTHROUGH` flags2 bit, and `maxStackDepth = 1`), records the
    negotiated protocol in `onNegotiated`, verifies `Backing.passthroughEnabled`, and reports one
@@ -27,9 +29,10 @@ The server:
    `BLOCKED phase=backing-open errno=<n> detail=<described error> ...` line and signals the stop
    descriptor so the pump drains and unmounts cleanly, never claiming mounted success;
 7. closes every live kernel backing id in `Pump.Hooks.onBeforeClose` while the fuse source is still
-   live, then after the stop descriptor is signaled reports a `STATS` line and a `DONE` line with
-   the clean-unmount status and counters, and exits nonzero unless the unmount completed cleanly,
-   the mountpoint is no longer in `/proc/self/mountinfo`, and no blocker or error was recorded.
+   live, shuts down the blocking runner after the pump and mount teardown complete, then reports a
+   `STATS` line and a `DONE` line with the clean-unmount status and counters, and exits nonzero
+   unless the unmount completed cleanly, the mountpoint is no longer in `/proc/self/mountinfo`,
+   and no blocker or error was recorded.
 
 Usage: `MountedPassthrough <mountpoint> <backing-path> <report-path>`
 -/
@@ -205,7 +208,9 @@ private def run (mountpoint backingPath reportPath : String) : IO UInt32 := do
 
     let adapter ← Backing.Adapter.new platform (negotiated := false)
       (onError := some onAdapterError)
-    let (handler, stats) ← Passthrough.handlerWithStats state adapter abi
+    let blocking ← Pump.BlockingRunner.new 2
+    let (handler, stats) ←
+      Passthrough.handlerWithStats state adapter abi (blocking := some blocking)
 
     let hooks : Pump.Hooks :=
       { onFuseSource := fun source => sourceRef.set (some source)
@@ -255,6 +260,10 @@ private def run (mountpoint backingPath reportPath : String) : IO UInt32 := do
       catch err =>
         pure (.error (.cleanupFailed s!"exception: {err}"))
     let _ ← Shim.uninstallStopSignalHandlers
+    try
+      Pump.BlockingRunner.shutdown blocking
+    catch err =>
+      adapterErrors.modify fun errors => errors ++ [s!"blocking runner shutdown: {err}"]
 
     let listedResult ← mountpointListed mountpoint
     let mut details : List String := []

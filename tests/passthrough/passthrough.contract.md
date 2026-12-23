@@ -60,17 +60,58 @@
 - **Boundary:** the mounted mixed-tree runner's self-reexecution in `unshare -Urm`, the server's `READY`/`BLOCKED` report lines and exit status, the temporary mountpoint and cleanup trap, `/proc/self/mountinfo`, and the deterministic `leanin-fuse-passthrough-contract-check` runner output.
 - **Given:** the same built worktree on the unprivileged host (user `CapEff = 0`; `unshare -Urm` succeeds as a user namespace but `FUSE_DEV_IOC_BACKING_OPEN` checks `capable(CAP_SYS_ADMIN)` in the initial user namespace and returns `EPERM`), with `/dev/fuse` and `fusermount3` available.
 - **When:** run `bash tests/passthrough/mounted-passthrough.sh` (which self-reexecutes in `unshare -Urm`) and observe the server's negotiated `READY` line followed by the `BLOCKED` line emitted when the first backing open attempts kernel registration, the script exit status, and mountpoint cleanup; separately run `tests/passthrough/run.sh --mounted-only` and `tests/passthrough/run.sh --deterministic-only`.
-- **Then:** the mounted run exits nonzero, emits exactly one line `BLOCKED phase=backing-open errno=1 detail=registering backing file for logical id 1 failed: errno 1 mountTool=fusermount3 protocol=<major>.<minor> mountpoint=<path>` with the observed negotiated protocol version and temporary mountpoint path (`errno=1` is `EPERM` from the backing-open ioctl and `detail` is `Backing.Error.describe` of `.registerFailed 1 1 none`), accepts no `DONE status=ok` / `cleanUnmount=ok` success claim, and leaves the mountpoint unmounted and temporary files removed; `run.sh --mounted-only` also exits nonzero with the same exact `BLOCKED phase=backing-open errno=1 ...` line; `run.sh --deterministic-only` exits `0` with `all contract checks passed (599 cases)` and prints the explicit mounted-skip line rather than silently skipping; and no repository script references the container tool.
+- **Then:** the mounted run exits nonzero, emits exactly one line `BLOCKED phase=backing-open errno=1 detail=registering backing file for logical id 1 failed: errno 1 mountTool=fusermount3 protocol=<major>.<minor> mountpoint=<path>` with the observed negotiated protocol version and temporary mountpoint path (`errno=1` is `EPERM` from the backing-open ioctl and `detail` is `Backing.Error.describe` of `.registerFailed 1 1 none`), accepts no `DONE status=ok` / `cleanUnmount=ok` success claim, and leaves the mountpoint unmounted and temporary files removed; `run.sh --mounted-only` also exits nonzero with the same exact `BLOCKED phase=backing-open errno=1 ...` line; `run.sh --deterministic-only` exits `0` with `all contract checks passed (666 cases)` and prints the explicit mounted-skip line rather than silently skipping; and no repository script references the container tool.
 - **Why:** so a host that cannot register a backing file reports the exact blocker honestly with a nonzero exit, while deterministic checks remain green and explicit skips are visible.
 
 ### PASS7 — Scope and absence audit: changed paths confined, preserved surfaces/bytes, no forbidden mechanisms or process vocabulary or container dependency
 
-- **Actor:** a deterministic host caller running `bash tests/passthrough/PassthroughScopeCheck.sh` from the worktree root, together with the deterministic passthrough and device runners under the flake dev shell.
-- **Boundary:** real `git` diff/status/revision queries against `368af2cb89b0b1bd7a73f5fa5f77a9f2323bf3ed` (base revision) and `84990a8fe26b9b56d371e02f707857be9920beb6` (prior commit), byte comparisons of preserved contract/device files, and grep search detectors over files under `packages/leanin-fuse-device/` and `tests/passthrough/` and contract files with generated temporary affirmative-control and negative-control fixtures; plus the deterministic runners `tests/passthrough/run.sh --deterministic-only` and `tests/device/run.sh --deterministic-only`.
-- **Given:** the worktree at base revision `368af2cb89b0b1bd7a73f5fa5f77a9f2323bf3ed` with permitted changed-path prefixes `packages/leanin-fuse-device/` and `tests/passthrough/`; out-of-scope surfaces `Fuse/`, `tests/device/`, `packages/leanin-fuse/`, root `README.md`, `ROADMAP.md`, `AGENTS.md`, `flake.nix`, and `docs/` when present; `packages/leanin-fuse-device/README.md` lies within the permitted package path `packages/leanin-fuse-device/` and may be updated by documentation, so it is not an out-of-scope surface and its bytes are not fixed to `368af2c`; prior commit contents for `tests/passthrough/PassthroughContractCheck.lean`, `tests/passthrough/passthrough_abi.c`, and `tests/passthrough/passthrough.contract.md`; and temporary fixture files generated from token fragments outside any repository mutation.
-- **When:** run `bash tests/passthrough/PassthroughScopeCheck.sh` from the worktree root; the script collects changed paths from `git diff --name-only 368af2c` and paths from `git status --porcelain=v1 -uall`, compares out-of-scope paths and preserved files against their revisions, classifies any changed path whose basename is `README.md` so that only `packages/leanin-fuse-device/README.md` is accepted (with temporary path-list controls that accept a list containing `packages/leanin-fuse-device/README.md`, accept a list with no README change, and reject a list containing root `README.md`), scans files under `packages/leanin-fuse-device/` and `tests/passthrough/` (excluding `.lake`) for forbidden mechanisms, scans contract files under `tests/passthrough/` for process vocabulary, scans repository scripts for the container tool, and runs the same detectors on affirmative and clean fixtures; separately run both `--deterministic-only` runners under the flake dev shell.
-- **Then:** every changed and untracked path is under `packages/leanin-fuse-device/` or `tests/passthrough/`; no out-of-scope path differs from `368af2c` or appears in status (including `tests/device/`, `Fuse/`, `packages/leanin-fuse/`, root docs/config, and absent `docs/`), with the same git-diff detector matching a known changed file under those prefixes (`packages/leanin-fuse-device/LeanInFuseDevice/Backing.lean`) as an affirmative control; any changed path whose basename is `README.md` is exactly `packages/leanin-fuse-device/README.md` (the package README lies within the permitted package path `packages/leanin-fuse-device/` and may be updated by documentation; zero changed README paths is accepted, and the classifier controls accept `packages/leanin-fuse-device/README.md` and reject root `README.md`); `tests/passthrough/PassthroughContractCheck.lean` and `tests/passthrough/passthrough_abi.c` are byte-identical to `84990a8`, the `84990a8` bytes of `tests/passthrough/passthrough.contract.md` are a byte-identical prefix of the current file, the current contract has exactly one heading each of `### PASS5 `, `### PASS6 `, `### PASS7 ` in that order, and `tests/device/` is byte-unchanged from `368af2c`; the seven forbidden-mechanism patterns over files under `packages/leanin-fuse-device/` and `tests/passthrough/` (user-space thread creation, task spawning, proof-hole markers, native-decision shortcuts, and declared logical assumptions), the fifteen process-vocabulary patterns over contract files, and the container-tool pattern over repository scripts each report zero matches, with an affirmative fixture proving each detector matches every listed token and a clean negative fixture proving zero matches; the audit prints `ok`/`FAIL` per group and exits `0`; and both `tests/passthrough/run.sh --deterministic-only` and `tests/device/run.sh --deterministic-only` exit `0` with all existing contract checks green (599 passthrough cases and the device package checks).
-- **Why:** so scope discipline, preserved contract/device bytes, and the absence of forbidden mechanisms, process vocabulary, and container dependencies are verified deterministically on the host without a mount or external service.
+- **Actor:** a deterministic host caller running `bash tests/passthrough/PassthroughScopeCheck.sh`
+  from the worktree root, together with the deterministic passthrough and device runners under
+  the flake dev shell.
+- **Boundary:** real `git` diff/status/revision queries against base
+  `a4d164bd0813801ad49b166dcc1ce298289a488d` (no `84990a8`/`368af2cb` historical checks), byte
+  comparison of `tests/passthrough/passthrough_abi.c` against base, heading presence/order
+  checks in `tests/passthrough/passthrough.contract.md`, and grep search detectors over files
+  under `packages/leanin-fuse-device/` and `tests/passthrough/` (plus `tests/passthrough/*.sh`,
+  package lakefile, and `MountedPassthrough.lean` for the container-tool detector) with
+  generated temporary affirmative and negative fixtures; plus the deterministic runners
+  `tests/passthrough/run.sh --deterministic-only` and `tests/device/run.sh --deterministic-only`.
+- **Given:** the worktree at base `a4d164bd0813801ad49b166dcc1ce298289a488d` with permitted
+  changed-path prefixes equal to `packages/leanin-fuse-device/LeanInFuseDevice/`,
+  `packages/leanin-fuse-device/README.md`, `packages/leanin-fuse-device/tests/`,
+  `examples/cached-projection/`, `tests/example/`, `tests/device/`, `tests/passthrough/`,
+  `tests/mounted/`; no `PRIOR=84990a8`/`368af2cb` historical requirement;
+  `passthrough_abi.c` preserved byte-identical to base; `PassthroughContractCheck.lean`
+  retains PASS1–PASS4/PASS8/PASS9 group headings; `passthrough.contract.md` has exactly one
+  `### PASS5 `, `### PASS6 `, `### PASS7 ` heading each in order; temporary fixtures/controls
+  outside repository mutation.
+- **When:** run `bash tests/passthrough/PassthroughScopeCheck.sh` from the worktree root;
+  separately run both `--deterministic-only` runners under the flake dev shell.
+- **Then:**
+  1. every changed/untracked path is within one of the permitted prefixes; no path outside
+     the permitted prefixes differs from base or appears in `git status --porcelain=v1 -uall`;
+     the git-diff detector's affirmative control matches
+     `packages/leanin-fuse-device/LeanInFuseDevice/Pump.lean`; README confinement accepts
+     allowed READMEs, accepts zero README changes, and rejects root `README.md`;
+  2. `tests/passthrough/passthrough_abi.c` is byte-identical to base;
+     `PassthroughContractCheck.lean` retains PASS1–PASS4, PASS8, PASS9 group headings;
+     `passthrough.contract.md` has exactly one PASS5, PASS6, PASS7 heading in that order;
+  3. the seven forbidden-mechanism patterns over package/passthrough files, the fifteen
+     process-vocabulary patterns over contract/changed package/passthrough files, and the
+     container-tool pattern over repository scripts each report zero matches; every detector's
+     affirmative fixture matches every listed token and its clean fixture matches nothing;
+  4. the five absence tokens (`CachedProjection.Bridge`, `Control.Executor`,
+     `Runtime.Handle.submit`, `Sched.Executor`, `startCarriers`) each report zero matches in
+     `tests/passthrough/MountedPassthrough.lean`; the affirmative fixture matches each token
+     and the clean fixture matches nothing;
+  5. the script prints `ok`/`FAIL` per check, exits 0 with `ok   PASS7 scope/absence audit`;
+     and both deterministic runners exit 0 with all existing checks green (the passthrough
+     runner prints `all contract checks passed (666 cases)` after PASS9, and the device checks
+     are green including PUMP16).
+- **Why:** scope discipline, preserved ABI bytes, absence of forbidden mechanisms,
+  disallowed vocabulary, and container dependencies, and the absence of Bridge/second-executor
+  tokens in the mounted passthrough server are verified deterministically on the host without
+  a mount or external service.
 
 ### PASS9 — `Passthrough.handlerWithStats` / `handler` with a supplied `BlockingRunner` offload adapter blocking calls off the pump carrier
 

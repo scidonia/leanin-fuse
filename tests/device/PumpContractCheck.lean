@@ -28,7 +28,9 @@ public `LeanInFuseDevice` API:
 - PUMP12: `BlockingRunner`/`Handler.ofBlockingIO` off-carrier blocking handlers;
 - PUMP13: `Pump.runBlocking` per-operation offload inside an async handler;
 - PUMP14: cooperative `InterruptContext.awaitSignal` interrupt and stop wakeups;
-- PUMP15: LeanIn `v0.32.1` pin, zero `#311` markers, and zero raw `LeanIn.Task.Cancel` usage audit.
+- PUMP15: LeanIn `v0.32.1` pin, zero `#311` markers, and zero raw `LeanIn.Task.Cancel` usage audit;
+- PUMP16: `Pump.Hooks.onStart` async startup ordering, success, typed failure, cleanup, and error
+  precedence.
 
 Each failing case prints `FAIL` and each group prints `ok` or `FAIL`; the process exits nonzero on
 any failure. No case is skipped silently.
@@ -2515,6 +2517,264 @@ private def pump15Group : IO CheckGroup := do
         "Pump.lean lacks LeanIn.Task.Join or Task.Async" ]
   pure { name, cases }
 
+-- PUMP16: Pump.Hooks.onStart async startup lifecycle ------------------------------------------
+
+private structure Pump16Contact where
+  fuseReads : Nat := 0
+  fuseWrites : Nat := 0
+  fuseCloses : Nat := 0
+  stopReads : Nat := 0
+  stopWrites : Nat := 0
+  stopCloses : Nat := 0
+  deriving Repr, BEq, Inhabited
+
+private def pump16Record (order : Std.Mutex (List String)) (name : String) : IO Unit :=
+  order.atomically do
+    let xs ← get
+    set (xs ++ [name])
+
+private def pump16CountingHandler (calls : Std.Mutex Nat) : Pump.Handler :=
+  { handle := fun _ _ => do
+      LeanIn.Task.Async.ofIO (calls.atomically do
+        let n ← get
+        set (n + 1))
+      pure (.ok .empty) }
+
+private def pump16WithSources {α : Type} (sharedRoute : LeanIn.Task.Item → BaseIO Unit)
+    (config : Pump.Config := {})
+    (handler : Pump.Handler := defaultHandler)
+    (hooksOf : ScriptedSource → ScriptedSource → Pump.Hooks)
+    (body : ScriptedSource → ScriptedSource → Probe → Pump →
+      LeanIn.Task.Task (Except Pump.Error Unit) → LeanIn.Task.Async α) :
+    LeanIn.Task.Async α := do
+  let fuseS ← LeanIn.Task.Async.ofIO (ScriptedSource.new)
+  let stopS ← LeanIn.Task.Async.ofIO (ScriptedSource.new)
+  let probe ← LeanIn.Task.Async.ofIO (Probe.new sharedRoute)
+  let fuse := probe.wrap fuseS.source
+  let stop := stopS.source
+  let (pump, task) ← startPump sharedRoute config fuse stop handler (hooksOf fuseS stopS)
+  body fuseS stopS probe pump task
+
+private def pump16Group (sharedRoute : LeanIn.Task.Item → BaseIO Unit) :
+    LeanIn.Task.Async CheckGroup := do
+  let name := "PUMP16 Pump.Hooks.onStart async startup lifecycle"
+  let mut cases : List CheckCase := []
+
+  -- Success case: onStart suspends on a release join; no source/handler contact while gated.
+  let u0 : UInt64 := 0xF01
+  let u1 : UInt64 := 0xF02
+  let order ← LeanIn.Task.Async.ofIO (Std.Mutex.new ([] : List String))
+  let entryContact ← LeanIn.Task.Async.ofIO (Std.Mutex.new (none : Option Pump16Contact))
+  let entered ← LeanIn.Task.Async.ofIO newJoinUnit
+  let release ← LeanIn.Task.Async.ofIO newJoinUnit
+  let handlerCalls ← LeanIn.Task.Async.ofIO (Std.Mutex.new (0 : Nat))
+  let hooksOf (fuseS stopS : ScriptedSource) : Pump.Hooks :=
+    { onFuseSource := fun _ => pump16Record order "onFuseSource"
+      onStart := do
+        LeanIn.Task.Async.ofIO (pump16Record order "onStart")
+        LeanIn.Task.Async.ofIO do
+          let fs ← fuseS.snapshot
+          let ss ← stopS.snapshot
+          let contact : Pump16Contact := {
+            fuseReads := fs.readCalls.length
+            fuseWrites := fs.writes.length
+            fuseCloses := fs.closeCalls
+            stopReads := ss.readCalls.length
+            stopWrites := ss.writes.length
+            stopCloses := ss.closeCalls }
+          entryContact.atomically do
+            set (some contact)
+        LeanIn.Task.Async.ofIO (LeanIn.Task.Join.resolve entered sharedRoute ())
+        let _ ← awaitJoin release
+        pure (.ok ())
+      onBeforeClose := do
+        pump16Record order "onBeforeClose"
+        pure (.ok ())
+      onShutdown := do
+        pump16Record order "onShutdown"
+        pure (.ok ()) }
+  let successCases ← pump16WithSources sharedRoute
+      { maxInFlight := 4, maxQueuedReplies := 8 } (pump16CountingHandler handlerCalls) hooksOf
+    fun fuseS stopS probe _pump task => do
+      let _ ← awaitJoin entered
+      let fsMid ← LeanIn.Task.Async.ofIO fuseS.snapshot
+      let ssMid ← LeanIn.Task.Async.ofIO stopS.snapshot
+      let entry? ← LeanIn.Task.Async.ofIO (entryContact.atomically do pure (← get))
+      let orderMid ← LeanIn.Task.Async.ofIO (order.atomically do pure (← get))
+      let callsMid ← LeanIn.Task.Async.ofIO (handlerCalls.atomically do pure (← get))
+      LeanIn.Task.Async.ofIO (LeanIn.Task.Join.resolve release sharedRoute ())
+      signalFuseReady fuseS stopS
+      let _ ← fuseS.awaitReadPending
+      pushReadIO fuseS (initRequestFrame u0)
+      let _ ← probe.tracker.awaitAtLeast 1
+      let _ ← fuseS.awaitReadPending
+      pushReadIO fuseS (getattrRequestFrame u1 10 1)
+      let _ ← probe.tracker.awaitAtLeast 2
+      let _ ← fuseS.awaitReadPending
+      pushEofIO fuseS
+      let result ← LeanIn.Task.Async.await task
+      let fs ← LeanIn.Task.Async.ofIO fuseS.snapshot
+      let ss ← LeanIn.Task.Async.ofIO stopS.snapshot
+      let orderFinal ← LeanIn.Task.Async.ofIO (order.atomically do pure (← get))
+      let callsFinal ← LeanIn.Task.Async.ofIO (handlerCalls.atomically do pure (← get))
+      let uniques := uniquesOfFrames fs.writes
+      let initFrame := nth? fs.writes 0 |>.getD ByteArray.empty
+      pure
+        [ checkEq "onFuseSource before onStart and onStart once while gated"
+            ["onFuseSource", "onStart"] orderMid
+        , checkEq "onStart entry sees zero source contact"
+            (some ({} : Pump16Contact)) entry?
+        , checkEq "while onStart gated: zero fuse reads" (0 : Nat) fsMid.readCalls.length
+        , checkEq "while onStart gated: zero writes" (0 : Nat) fsMid.writes.length
+        , checkEq "while onStart gated: zero fuse closes" (0 : Nat) fsMid.closeCalls
+        , checkEq "while onStart gated: zero stop reads" (0 : Nat) ssMid.readCalls.length
+        , checkEq "while onStart gated: zero stop writes" (0 : Nat) ssMid.writes.length
+        , checkEq "while onStart gated: zero stop closes" (0 : Nat) ssMid.closeCalls
+        , checkEq "while onStart gated: zero handler calls" (0 : Nat) callsMid
+        , checkEq "success hooks run once each in order"
+            ["onFuseSource", "onStart", "onBeforeClose", "onShutdown"] orderFinal
+        , checkEq "handler runs once after release" (1 : Nat) callsFinal
+        , checkCond "INIT reply written after release"
+            (match frameHeader? initFrame with
+              | some h => h.unique == u0 && h.error == 0
+              | none => false) (describeOutHeader initFrame)
+        , checkEq "success writes are INIT and request replies" [u0, u1] uniques
+        , checkCond "success pump returns ok" (pumpSucceeded result) (describePumpResult result)
+        , checkEq "success fuse closed once" (1 : Nat) fs.closeCalls
+        , checkEq "success stop closed once" (1 : Nat) ss.closeCalls ]
+  cases := cases ++ successCases
+
+  -- Startup failure: typed startupFailed, full cleanup, zero contact.
+  let orderF1 ← LeanIn.Task.Async.ofIO (Std.Mutex.new ([] : List String))
+  let callsF1 ← LeanIn.Task.Async.ofIO (Std.Mutex.new (0 : Nat))
+  let hooksF1 : Pump.Hooks :=
+    { onFuseSource := fun _ => pump16Record orderF1 "onFuseSource"
+      onStart := do
+        LeanIn.Task.Async.ofIO (pump16Record orderF1 "onStart")
+        pure (.error "fixture-setup")
+      onBeforeClose := do
+        pump16Record orderF1 "onBeforeClose"
+        pure (.ok ())
+      onShutdown := do
+        pump16Record orderF1 "onShutdown"
+        pure (.ok ()) }
+  let failureCases ← withFreshPump sharedRoute { maxInFlight := 4, maxQueuedReplies := 4 }
+      (pump16CountingHandler callsF1) hooksF1 false
+    fun fuseS stopS _probe pump task => do
+      let result ← LeanIn.Task.Async.await task
+      let fs ← LeanIn.Task.Async.ofIO fuseS.snapshot
+      let ss ← LeanIn.Task.Async.ofIO stopS.snapshot
+      let snap ← LeanIn.Task.Async.ofIO pump.snapshot
+      let order ← LeanIn.Task.Async.ofIO (orderF1.atomically do pure (← get))
+      let calls ← LeanIn.Task.Async.ofIO (callsF1.atomically do pure (← get))
+      pure
+        [ checkEq "startup failure result is typed startupFailed"
+            (Except.error (Pump.Error.startupFailed "fixture-setup") :
+              Except Pump.Error Unit) result
+        , checkEq "startup failure runs each hook once in order"
+            ["onFuseSource", "onStart", "onBeforeClose", "onShutdown"] order
+        , checkEq "startup failure closes fuse once" (1 : Nat) fs.closeCalls
+        , checkEq "startup failure closes stop once" (1 : Nat) ss.closeCalls
+        , checkEq "startup failure issues zero fuse reads" (0 : Nat) fs.readCalls.length
+        , checkEq "startup failure issues zero writes" (0 : Nat) fs.writes.length
+        , checkEq "startup failure calls no handler" (0 : Nat) calls
+        , checkEq "startup failure negotiatedProtocol is none"
+            (none : Option Pump.ProtocolVersion) snap.negotiatedProtocol ]
+  cases := cases ++ failureCases
+
+  -- Failure precedence: onShutdown error does not overwrite startupFailed.
+  let orderF2 ← LeanIn.Task.Async.ofIO (Std.Mutex.new ([] : List String))
+  let hooksF2 : Pump.Hooks :=
+    { onFuseSource := fun _ => pump16Record orderF2 "onFuseSource"
+      onStart := do
+        LeanIn.Task.Async.ofIO (pump16Record orderF2 "onStart")
+        pure (.error "fixture-setup")
+      onBeforeClose := do
+        pump16Record orderF2 "onBeforeClose"
+        pure (.ok ())
+      onShutdown := do
+        pump16Record orderF2 "onShutdown"
+        pure (.error "shutdown boom") }
+  let precedenceCases ← withFreshPump sharedRoute { maxInFlight := 4, maxQueuedReplies := 4 }
+      defaultHandler hooksF2 false
+    fun fuseS stopS _probe _pump task => do
+      let result ← LeanIn.Task.Async.await task
+      let fs ← LeanIn.Task.Async.ofIO fuseS.snapshot
+      let ss ← LeanIn.Task.Async.ofIO stopS.snapshot
+      let order ← LeanIn.Task.Async.ofIO (orderF2.atomically do pure (← get))
+      pure
+        [ checkEq "startupFailed is not overwritten by onShutdown error"
+            (Except.error (Pump.Error.startupFailed "fixture-setup") :
+              Except Pump.Error Unit) result
+        , checkEq "precedence runs each hook once in order"
+            ["onFuseSource", "onStart", "onBeforeClose", "onShutdown"] order
+        , checkEq "precedence closes fuse once" (1 : Nat) fs.closeCalls
+        , checkEq "precedence closes stop once" (1 : Nat) ss.closeCalls ]
+  cases := cases ++ precedenceCases
+
+  -- Invalid configuration: typed error before any hook or source contact.
+  let orderI ← LeanIn.Task.Async.ofIO (Std.Mutex.new ([] : List String))
+  let hooksI : Pump.Hooks :=
+    { onFuseSource := fun _ => pump16Record orderI "onFuseSource"
+      onStart := do
+        LeanIn.Task.Async.ofIO (pump16Record orderI "onStart")
+        pure (.ok ())
+      onBeforeClose := do
+        pump16Record orderI "onBeforeClose"
+        pure (.ok ())
+      onShutdown := do
+        pump16Record orderI "onShutdown"
+        pure (.ok ()) }
+  let invalidCases ← withFreshPump sharedRoute { maxInFlight := 0, maxQueuedReplies := 4 }
+      defaultHandler hooksI false
+    fun fuseS stopS _probe _pump task => do
+      let result ← LeanIn.Task.Async.await task
+      let fs ← LeanIn.Task.Async.ofIO fuseS.snapshot
+      let ss ← LeanIn.Task.Async.ofIO stopS.snapshot
+      let order ← LeanIn.Task.Async.ofIO (orderI.atomically do pure (← get))
+      pure
+        [ checkEq "invalid config result before hooks"
+            (Except.error (Pump.Error.invalidConfig 0 4) :
+              Except Pump.Error Unit) result
+        , checkEq "invalid config invokes no hook" ([] : List String) order
+        , checkEq "invalid config fuse wait calls zero" (0 : Nat) fs.waitCalls
+        , checkEq "invalid config fuse reads zero" (0 : Nat) fs.readCalls.length
+        , checkEq "invalid config fuse writes zero" (0 : Nat) fs.writes.length
+        , checkEq "invalid config fuse close zero" (0 : Nat) fs.closeCalls
+        , checkEq "invalid config stop wait calls zero" (0 : Nat) ss.waitCalls
+        , checkEq "invalid config stop reads zero" (0 : Nat) ss.readCalls.length
+        , checkEq "invalid config stop writes zero" (0 : Nat) ss.writes.length
+        , checkEq "invalid config stop close zero" (0 : Nat) ss.closeCalls ]
+  cases := cases ++ invalidCases
+
+  -- Default hooks: no explicit onStart starts normally and reaches the loop.
+  let defaultCases ← withFreshPump sharedRoute { maxInFlight := 4, maxQueuedReplies := 4 }
+      defaultHandler {} false
+    fun fuseS stopS probe _pump task => do
+      signalFuseReady fuseS stopS
+      let _ ← fuseS.awaitReadPending
+      pushReadIO fuseS (initRequestFrame u0)
+      let _ ← probe.tracker.awaitAtLeast 1
+      let _ ← fuseS.awaitReadPending
+      pushEofIO fuseS
+      let result ← LeanIn.Task.Async.await task
+      let fs ← LeanIn.Task.Async.ofIO fuseS.snapshot
+      let ss ← LeanIn.Task.Async.ofIO stopS.snapshot
+      let initFrame := nth? fs.writes 0 |>.getD ByteArray.empty
+      pure
+        [ checkCond "default hooks write INIT reply"
+            (match frameHeader? initFrame with
+              | some h => h.unique == u0 && h.error == 0
+              | none => false) (describeOutHeader initFrame)
+        , checkEq "default hooks write only INIT reply" [u0] (uniquesOfFrames fs.writes)
+        , checkCond "default hooks pump returns ok" (pumpSucceeded result)
+            (describePumpResult result)
+        , checkEq "default hooks fuse closed once" (1 : Nat) fs.closeCalls
+        , checkEq "default hooks stop closed once" (1 : Nat) ss.closeCalls ]
+  cases := cases ++ defaultCases
+
+  pure { name, cases }
+
 -- Main ----------------------------------------------------------------------------------------
 
 private def allPumpGroups (sharedRoute : LeanIn.Task.Item → BaseIO Unit) :
@@ -2533,7 +2793,8 @@ private def allPumpGroups (sharedRoute : LeanIn.Task.Item → BaseIO Unit) :
   let g13 ← pump13Group sharedRoute
   let g14 ← pump14Group sharedRoute
   let g15 ← LeanIn.Task.Async.ofIO pump15Group
-  pure [g1, g2, g3, g4, g5, g6, g7, g8, g10, g11, g12, g13, g14, g15]
+  let g16 ← pump16Group sharedRoute
+  pure [g1, g2, g3, g4, g5, g6, g7, g8, g10, g11, g12, g13, g14, g15, g16]
 
 def main : IO UInt32 := do
   let e ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 3
