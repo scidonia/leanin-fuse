@@ -48,17 +48,30 @@ structure DirHandle where
   nodeId : NodeId
   deriving Repr, BEq, Inhabited
 
-/-- In-memory provider state: the provider model, open handles, directory handles, the stable
-logical-path to node-identifier bindings, and the installed per-scope dynamic snapshots. The root
-path is bound to `rootId` (1); other node identifiers start at 2 and never decrease or get reused.
-When no snapshot is installed for a request's scope the static provider path is used, and a
-snapshot installed for a scope is reconciled with the existing logical-path bindings so unchanged
-survivors keep their identifiers while changed or removed paths retire the old identifier forever.
+/-- One pinned directory stream: the directory handle and the sorted listing (including child node
+identifiers and offsets) captured when the directory was opened. Repeated `readdir` calls on the
+same handle pack this pinned listing, so a later snapshot refresh cannot mix generations or shift
+offsets; `releasedir` removes the stream. -/
+structure DirStream where
+  fh : UInt64
+  nodeId : NodeId
+  entries : List Dirent := []
+  error? : Option Errno := none
+  deriving Repr, BEq, Inhabited
+
+/-- In-memory provider state: the provider model, open handles, directory handles and pinned
+directory streams, the stable logical-path to node-identifier bindings, and the installed
+per-scope dynamic snapshots. The root path is bound to `rootId` (1); other node identifiers start
+at 2 and never decrease or get reused. When no snapshot is installed for a request's scope the
+static provider path is used, and a snapshot installed for a scope is reconciled with the existing
+logical-path bindings so unchanged survivors keep their identifiers while changed or removed paths
+retire the old identifier forever.
 -/
 structure State where
   provider : Provider.State := {}
   handles : HandleTable := {}
   dirHandles : List DirHandle := []
+  dirStreams : List DirStream := []
   nextDirFh : UInt64 := 1
   nodes : List (Provider.Path × NodeId) := []
   nextNodeId : NodeId := 2
@@ -516,9 +529,25 @@ def handleRequest (state : State) (request : Request) :
           | .error errno => (state', .error errno)
           | .ok () =>
             let fh := state'.nextDirFh
+            let listResult :=
+              match snapshot? with
+              | some snapshot => (Provider.Snapshot.list snapshot path).1
+              | none => Provider.list state'.provider path
+            let (stateListed, entries, error?) :=
+              match listResult with
+              | .error errno =>
+                (state', ([] : List Dirent), (some errno : Option Errno))
+              | .ok entries =>
+                let (stateIndexed, indexed) : State × List (Nat × Dirent) :=
+                  buildDirents path entries state'
+                (stateIndexed, indexed.map (fun item : Nat × Dirent => item.2),
+                  (none : Option Errno))
+            let stream : DirStream :=
+              { fh := fh, nodeId := node.id, entries := entries, error? := error? }
             let state'' :=
-              { state' with
-                dirHandles := state'.dirHandles ++ [{ fh := fh, nodeId := node.id }]
+              { stateListed with
+                dirHandles := stateListed.dirHandles ++ [{ fh := fh, nodeId := node.id }]
+                dirStreams := stateListed.dirStreams ++ [stream]
                 nextDirFh := fh + 1 }
             (state'', .ok (.open { fh := fh, openFlags := 0, backingId := 0 }))
         | _ => (state', .error .notdir)
@@ -527,25 +556,24 @@ def handleRequest (state : State) (request : Request) :
   | .readdir readIn =>
     match state.dirHandles.find? (fun handle => handle.fh == readIn.fh) with
     | none => (state, .error .badf)
-    | some dirHandle =>
-      match nodePath? state dirHandle.nodeId with
+    | some _dirHandle =>
+      match state.dirStreams.find? (fun stream => stream.fh == readIn.fh) with
       | none => (state, .error .badf)
-      | some dirPath =>
-        let listResult :=
-          match snapshot? with
-          | some snapshot => (Provider.Snapshot.list snapshot dirPath).1
-          | none => Provider.list state.provider dirPath
-        match listResult with
-        | .error errno => (state, .error errno)
-        | .ok entries =>
-          let (state', indexed) := buildDirents dirPath entries state
+      | some stream =>
+        match stream.error? with
+        | some errno => (state, .error errno)
+        | none =>
+          let indexed :=
+            stream.entries.map (fun dirent => (Fuse.direntSize dirent.name.size, dirent))
           let selected :=
             packDirents readIn.size.toNat 0 (indexed.drop readIn.offset.toNat)
-          (state', .ok (.directory selected))
+          (state, .ok (.directory selected))
   | .releasedir releaseIn =>
     let dirHandles :=
       state.dirHandles.filter (fun handle => handle.fh != releaseIn.fh)
-    ({ state with dirHandles := dirHandles }, .ok .empty)
+    let dirStreams :=
+      state.dirStreams.filter (fun stream => stream.fh != releaseIn.fh)
+    ({ state with dirHandles := dirHandles, dirStreams := dirStreams }, .ok .empty)
   | .access accessIn =>
     match nodePath? state request.header.nodeid with
     | none => (state, .error .noent)

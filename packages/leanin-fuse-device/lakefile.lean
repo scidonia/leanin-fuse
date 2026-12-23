@@ -137,6 +137,17 @@ lean_exe «leanin-fuse-dynamic-slice3-contract-check» where
     "-lnetuv", "-luv"
   ]
 
+/-- The dynamic directory-handle snapshot consistency contract check executable under
+`tests/dynamic/`. -/
+lean_exe «leanin-fuse-dynamic-delta-contract-check» where
+  root := `DeltaDirectoryCheck
+  srcDir := "../../tests/dynamic"
+  moreLinkArgs := #[
+    "-L", ".lake/packages/leanin/.lake/build/lib",
+    "-L", ".lake/packages/leanin/leanin-core/.lake/build/lib",
+    "-lnetuv", "-luv"
+  ]
+
 /-- The passthrough behavior contract check executable under `tests/passthrough/`. -/
 lean_exe «leanin-fuse-passthrough-contract-check» where
   root := `PassthroughContractCheck

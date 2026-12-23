@@ -660,6 +660,8 @@ private def dynad9Program (sharedRoute : LeanIn.Task.Item → BaseIO Unit) :
   let u1 : UInt64 := 0x7102
   let u2 : UInt64 := 0x7103
   let u3 : UInt64 := 0x7104
+  let u4 : UInt64 := 0x7105
+  let u5 : UInt64 := 0x7106
   let dirId := idOr0 initialBoundState ["dir"]
   let openRequest := mkRequest 0x7100 dirId (.opendir { flags := 0, openFlags := 0 })
   let (opendirState, opendirReply) := Fuse.Mem.handleRequest initialBoundState openRequest
@@ -682,21 +684,27 @@ private def dynad9Program (sharedRoute : LeanIn.Task.Item → BaseIO Unit) :
   let restCount ← LeanIn.Task.Async.ofIO (IO.mkRef (0 : Nat))
   let handler : LeanInFuse.Adapter.Handler :=
     { handle := fun request _ => do
-        let n ← enteredCount.modifyGet fun n => (n, n + 1)
-        if n + 1 == 3 then
-          resolveOn allEntered sharedRoute
-        if request.header.unique == u1 then
+        let unique := request.header.unique
+        if unique == u1 then
+          let n ← enteredCount.modifyGet fun n => (n, n + 1)
+          if n + 1 == 3 then
+            resolveOn allEntered sharedRoute
           blockOnJoin firstGate
           let result ← memHandle memMutex request
           resolveOn firstDone sharedRoute
           pure result
-        else
+        else if unique == u2 || unique == u3 then
+          let n ← enteredCount.modifyGet fun n => (n, n + 1)
+          if n + 1 == 3 then
+            resolveOn allEntered sharedRoute
           blockOnJoin restGate
           let result ← memHandle memMutex request
           let done ← restCount.modifyGet fun k => (k + 1, k + 1)
           if done == 2 then
             resolveOn restDone sharedRoute
-          pure result }
+          pure result
+        else
+          memHandle memMutex request }
   let device ← LeanIn.Task.Async.ofIO (gatedDevice fake 4 readGate)
   let adapter ← LeanIn.Task.Async.ofIO
     (LeanInFuse.Adapter.new { maxInFlight := 3, maxQueuedReplies := 16 } device handler)
@@ -717,17 +725,44 @@ private def dynad9Program (sharedRoute : LeanIn.Task.Item → BaseIO Unit) :
   let snapAfter? ← LeanIn.Task.Async.ofIO
     (LeanInFuse.Dynamic.StateCell.snapshotFor? cell scopeA)
   let fakeSnap ← LeanIn.Task.Async.ofIO fake.snapshot
+  let liveState ← LeanIn.Task.Async.ofIO (LeanInFuse.Dynamic.StateCell.state cell)
   LeanIn.Task.Async.ofIO (LeanInFuse.Dynamic.Refresher.close refresher)
+  let freshOpenRequest :=
+    mkRequest u4 dirId (.opendir { flags := 0, openFlags := 0 })
+  let (freshOpened, freshOpenRes) := Fuse.Mem.handleRequest liveState freshOpenRequest
+  let freshFh : UInt64 :=
+    match freshOpenRes with
+    | .ok (.open out) => out.fh
+    | _ => 0
+  let freshReadRequest :=
+    mkRequest u5 0
+      (.readdir { fh := freshFh, offset := 0, size := 4096, readFlags := 0, lockOwner := 0,
+                  flags := 0, padding := 0 })
+  let (_, freshReadRes) := Fuse.Mem.handleRequest freshOpened freshReadRequest
   let frames := fakeSnap.replies
   let oldListing : List String := [".metadata.json", "change", "keep", "remove", "sub"]
   let newListing : List String := [".metadata.json", "added", "change", "keep", "sub"]
-  let listings :=
+  let sameHandleListings :=
     [u1, u2, u3].map fun unique =>
       (frameWithUnique? frames unique).bind decodeDirentFrame?
-  let oldCount := (listings.filter (fun item => item == some oldListing)).length
-  let newCount := (listings.filter (fun item => item == some newListing)).length
-  let listingsWhole :=
-    listings.all fun item => item == some oldListing || item == some newListing
+  let oldCount :=
+    (sameHandleListings.filter (fun item => item == some oldListing)).length
+  let newCount :=
+    (sameHandleListings.filter (fun item => item == some newListing)).length
+  let sameHandleAllOld :=
+    sameHandleListings.all fun item => item == some oldListing
+  let freshListing :=
+    match freshReadRes with
+    | .ok (.directory entries) =>
+      some (entries.map fun dirent =>
+        match String.fromUTF8? dirent.name with
+        | some name => name
+        | none => "")
+    | _ => none
+  let freshOpenOk :=
+    match freshOpenRes with
+    | .ok (.open out) => out.fh != 0 && out.fh != dirFh
+    | _ => false
   let repliesOk :=
     [u1, u2, u3].all fun unique =>
       match frameWithUnique? frames unique with
@@ -756,13 +791,16 @@ private def dynad9Program (sharedRoute : LeanIn.Task.Item → BaseIO Unit) :
           true (midSnapshot.inFlight == 3)
       , checkEq "pending uniques are exactly the three gated READDIR requests"
           ([u1, u2, u3] : List UInt64) midSnapshot.pendingUniques
-      , checkCond "every READDIR reply is a complete success frame for its unique"
+      , checkCond "every adapter reply is a complete success frame for its unique"
           repliesOk s!"observed frames {describeFrames frames}"
-      , checkCond "every READDIR listing is exactly the complete old or new set"
-          listingsWhole s!"observed listings {repr listings}"
-      , checkCond "at least one listing is the old set and at least one is the new set"
-          (oldCount >= 1 && newCount >= 1)
-          s!"old count {oldCount}, new count {newCount}, listings {repr listings}"
+      , checkCond "all same-handle post-refresh READDIRs return the pinned old listing"
+          sameHandleAllOld s!"observed same-handle listings {repr sameHandleListings}"
+      , checkEq "same-handle old listing count is 3" (3 : Nat) oldCount
+      , checkEq "same-handle new listing count is 0" (0 : Nat) newCount
+      , checkCond "fresh OPENDIR after refresh succeeds with a fresh directory handle"
+          freshOpenOk s!"observed fresh open reply {repr freshOpenRes}, old fh {dirFh}"
+      , checkEq "fresh OPENDIR then READDIR returns the exact complete new listing"
+          (some newListing) freshListing
       , checkEq "adapter notification frames decode to derived list in exact order"
           expectedInvalidations notifValues
       , checkCond "every adapter unique-0 frame is a complete notification"

@@ -1363,6 +1363,103 @@ private def dyns13Group : IO CheckGroup := do
     pure { name := "DYNS13 shutdown while refresh is in flight"
            cases := [ failCase "shutdown slice-3 program completes" detail ] }
 
+private def directoryNames? (result : Except Fuse.Errno Fuse.Reply) : Option (List String) :=
+  match result with
+  | .ok (.directory entries) =>
+    some (entries.map (fun dirent => (String.fromUTF8? dirent.name).getD ""))
+  | _ => none
+
+private def dyns14Group : IO CheckGroup := do
+  let d := dirEntry ["d"]
+  let keep := virtualEntry ["d", "keep.txt"] 1 (bytesOf [1])
+  let z := virtualEntry ["d", "z.txt"] 1 (bytesOf [2])
+  let added := virtualEntry ["d", "a.txt"] 1 (bytesOf [3])
+  let base := mkMemState [d, keep, z]
+  let bound := bindPaths base [["d"]]
+  let initial :=
+    Fuse.Mem.installSnapshot bound (Provider.Snapshot.ofState bound.provider scopeA 0)
+  let dirNode := (Fuse.Mem.nodeId? initial ["d"]).getD 0
+  let opendirReq := mkRequest 1 dirNode (.opendir { flags := 0, openFlags := 0 })
+  let (opened, openRes) := Fuse.Mem.handleRequest initial opendirReq
+  let oldFh :=
+    match openRes with
+    | .ok (.open out) => out.fh
+    | _ => 0
+  let firstReq :=
+    mkRequest 2 0
+      (.readdir { fh := oldFh, offset := 0, size := 40, readFlags := 0, lockOwner := 0,
+                  flags := 0, padding := 0 })
+  let (afterFirst, firstRes) := Fuse.Mem.handleRequest opened firstReq
+  let desired := mkProvider [d, keep, z, added]
+  let (refreshed, _) := Fuse.Mem.refreshSnapshot afterFirst scopeA desired
+  let nextReq :=
+    mkRequest 3 0
+      (.readdir { fh := oldFh, offset := 1, size := 4096, readFlags := 0, lockOwner := 0,
+                  flags := 0, padding := 0 })
+  let (_, nextRes) := Fuse.Mem.handleRequest refreshed nextReq
+  let fullReq :=
+    mkRequest 4 0
+      (.readdir { fh := oldFh, offset := 0, size := 4096, readFlags := 0, lockOwner := 0,
+                  flags := 0, padding := 0 })
+  let (_, fullRes) := Fuse.Mem.handleRequest refreshed fullReq
+  let tailReq :=
+    mkRequest 5 0
+      (.readdir { fh := oldFh, offset := 2, size := 4096, readFlags := 0, lockOwner := 0,
+                  flags := 0, padding := 0 })
+  let (_, tailRes) := Fuse.Mem.handleRequest refreshed tailReq
+  let releaseReq :=
+    mkRequest 6 0
+      (.releasedir { fh := oldFh, flags := 0, releaseFlags := 0, lockOwner := 0 })
+  let (released, _releaseRes) := Fuse.Mem.handleRequest refreshed releaseReq
+  let releasedReadReq :=
+    mkRequest 7 0
+      (.readdir { fh := oldFh, offset := 0, size := 4096, readFlags := 0, lockOwner := 0,
+                  flags := 0, padding := 0 })
+  let (_, releasedReadRes) := Fuse.Mem.handleRequest released releasedReadReq
+  let newOpenReq := mkRequest 8 dirNode (.opendir { flags := 0, openFlags := 0 })
+  let (openedNew, newOpenRes) := Fuse.Mem.handleRequest refreshed newOpenReq
+  let newFh :=
+    match newOpenRes with
+    | .ok (.open out) => out.fh
+    | _ => 0
+  let newReadReq :=
+    mkRequest 9 0
+      (.readdir { fh := newFh, offset := 0, size := 4096, readFlags := 0, lockOwner := 0,
+                  flags := 0, padding := 0 })
+  let (_, newReadRes) := Fuse.Mem.handleRequest openedNew newReadReq
+  let oldNames : List String := [".metadata.json", "keep.txt", "z.txt"]
+  let newNames : List String := [".metadata.json", "a.txt", "keep.txt", "z.txt"]
+  let cases :=
+    [ checkEq "old opendir pins one directory stream" (1 : Nat) opened.dirStreams.length
+    , checkEq "bounded first readdir returns only leading metadata entry"
+        (some [".metadata.json"]) (directoryNames? firstRes)
+    , checkEq "readdir on pinned handle after refresh keeps old offset 1 entries"
+        (some ["keep.txt", "z.txt"]) (directoryNames? nextRes)
+    , checkEq "readdir on pinned handle after refresh returns full old listing"
+        (some oldNames) (directoryNames? fullRes)
+    , checkEq "readdir on pinned handle keeps old offset 2 tail"
+        (some ["z.txt"]) (directoryNames? tailRes)
+    , checkEq "refresh advances snapshot generation to 1" (some (1 : UInt64))
+        ((Fuse.Mem.snapshotFor? refreshed scopeA).map (fun snapshot => snapshot.generation))
+    , checkEq "releasedir removes pinned stream" (none : Option Fuse.Mem.DirStream)
+        (released.dirStreams.find? (fun stream => stream.fh == oldFh))
+    , checkCond "releasedir removes directory handle"
+        (released.dirHandles.find? (fun handle => handle.fh == oldFh) == none)
+        "expected old dir handle removed"
+    , checkCond "readdir after releasedir returns badf"
+        (match releasedReadRes with | .error .badf => true | _ => false)
+        "expected badf after releasedir"
+    , checkEq "new opendir after refresh sees new added entry before existing"
+        (some newNames) (directoryNames? newReadRes)
+    , checkCond "new opendir allocates fresh directory fh"
+        (newFh != 0 && newFh != oldFh)
+        "expected fresh directory handle"
+    , checkCond "new opendir pins a new stream"
+        (openedNew.dirStreams.find? (fun stream => stream.fh == newFh) != none)
+        "expected pinned stream for new directory handle"
+    ]
+  pure { name := "DYNS14 pinned directory listing across refresh", cases }
+
 def main : IO UInt32 := do
   let g1 ← dyns1Group
   let g2 ← dyns2Group
@@ -1377,7 +1474,8 @@ def main : IO UInt32 := do
   let g11 ← dyns11Group
   let g12 ← dyns12Group
   let g13 ← dyns13Group
-  let ok ← runGroups [g1, g2, g3, g4, g5, g6, g7, g8, g9, g10, g11, g12, g13]
+  let g14 ← dyns14Group
+  let ok ← runGroups [g1, g2, g3, g4, g5, g6, g7, g8, g9, g10, g11, g12, g13, g14]
   pure (if ok then 0 else 1)
 
 end DeterministicCheck
