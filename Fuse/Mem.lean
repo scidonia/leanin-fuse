@@ -440,6 +440,9 @@ def handleRequest (state : State) (request : Request) :
           padding := 0 } }))
   | .init _ | .forget _ | .batchForget _ _ | .interrupt _ | .destroy | .unknown _ =>
     (state, .error .inval)
+  | .setattr _ | .write _ _ | .create _ _ | .mkdir _ _ | .unlink _ | .rmdir _
+  | .rename _ _ _ | .rename2 _ _ _ | .flush _ | .fsync _ =>
+    (state, .error .nosys)
 
 end Mem
 
