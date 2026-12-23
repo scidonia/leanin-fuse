@@ -1,13 +1,18 @@
 # A FUSE driver for Lean — protocol core, model, and LeanIn adapter
 
-Status: roadmap P1–P7 landed. The pure `Fuse` library provides wire/session codecs, the projection
-and provider model, and the in-memory reference filesystem (`Fuse.Wire`, `Fuse.Op`, `Fuse.Session`,
-`Fuse.Projection`, `Fuse.Provider`, `Fuse.Mem`); `packages/leanin-fuse` provides the
-transport-neutral adapter and fake device; `packages/leanin-fuse-device` provides the native mount
-shim, LeanIn `IoSource` pump, and kernel passthrough backing adapter; `examples/cached-projection`
-is the consumer reference composition; and `tests/mounted/` verifies the unprivileged host blocker
-and the privileged NixOS QEMU guest-root path. This note records what the Linux FUSE kernel
-interface requires, the pure model and its verification, the LeanIn adapter shape, and the
+Status: roadmap P1–P7 and dynamic-filesystem items N1–N4 landed (v0.2.0 documentation cut; the
+filesystem remains read-only with no write support). The pure `Fuse` library provides
+wire/session codecs, the projection and provider model, immutable per-scope dynamic snapshots,
+stable/retired node lifecycle, pinned handles and directory streams, and the in-memory reference
+filesystem (`Fuse.Wire`, `Fuse.Op`, `Fuse.Session`, `Fuse.Projection`, `Fuse.Provider`,
+`Fuse.Mem`); `packages/leanin-fuse` provides the transport-neutral adapter, fake device, and
+`LeanInFuse.Dynamic` state cell/refresher/sink integration; `packages/leanin-fuse-device` provides
+the native mount shim, LeanIn `IoSource` pump with dynamic invalidation emission and zero-validity
+replies, and kernel passthrough backing adapter; `examples/cached-projection` is the consumer
+reference composition; `tests/mounted/` verifies the unprivileged host blocker and the privileged
+NixOS QEMU guest-root path; and `tests/dynamic/` verifies deterministic dynamic contracts and the
+live mounted refresh path (see `tests/dynamic/README.md`). This note records what the Linux FUSE
+kernel interface requires, the pure model and its verification, the LeanIn adapter shape, and the
 delivered roadmap.
 
 End goal: a read-only FUSE filesystem serving a user-scoped file cache, with dynamic permissions
@@ -52,8 +57,12 @@ The hard parts are not the task model:
 
 The pure model deliberately touches no backend and no device. `Fuse.Session`, the projection
 provider model, and `Fuse.Mem` are checked through a fake kernel/transport that exchanges bytes.
-All P1–P7 items have landed: the pure core, LeanIn adapter, native device shim and `IoSource` pump,
-kernel passthrough adapter, consumer reference composition, and mounted host/VM verification.
+All P1–P7 items and the dynamic-filesystem items N1–N4 have landed: the pure core (including
+dynamic snapshots, node lifecycle, and invalidation framing), LeanIn adapter with
+`LeanInFuse.Dynamic`, native device shim and `IoSource` pump with invalidation emission and
+zero-validity staleness policy, kernel passthrough adapter, consumer reference composition,
+mounted host/VM verification, and dynamic deterministic/mounted verification. The repository is
+ready for the v0.2.0 documentation tag and includes no write-support path.
 
 ## 2. What Linux FUSE requires
 
@@ -230,10 +239,12 @@ files are served by userspace `READ`; both kinds coexist on one mount. All opera
 LeanIn tasks; the root package stays FFI-free and backend-free.
 
 Delivered foundations: the pure core (`Fuse.Wire`, `Fuse.Op`, `Fuse.Session`, `Fuse.Projection`,
-`Fuse.Provider`, `Fuse.Mem`), `packages/leanin-fuse` (adapter core and fake device),
-`packages/leanin-fuse-device` (mount shim, `IoSource` pump, passthrough), `examples/cached-projection`
-(reference composition), and `tests/mounted/` (host blocker and privileged VM verification). The
-dependency-ordered items below are the delivery record.
+`Fuse.Provider`, `Fuse.Mem`), `packages/leanin-fuse` (adapter core, fake device, and
+`LeanInFuse.Dynamic` state cell/refresher/sink), `packages/leanin-fuse-device` (mount shim,
+`IoSource` pump, passthrough, dynamic invalidation emission, zero-validity replies),
+`examples/cached-projection` (reference composition), `tests/mounted/` (host blocker and
+privileged VM verification), and `tests/dynamic/` (deterministic contracts and live mounted
+dynamic refresh verification). The dependency-ordered items below are the delivery record.
 
 1. **P1 — Pure projection and authorization model.** Add mixed `Directory`/`Backing`/`Virtual`
    nodes with per-node attributes; virtual content snapshots or versioned sizes; `OpenOutcome`
@@ -278,6 +289,17 @@ Dependency shape: P1 is foundational; P2 and P3 can run in parallel after P1; P4
 P3; P5 follows P1, P2, and P4; P6 follows P2; P7 follows P4, P5, and P6. Write operations, full
 POSIX ACLs, and cache writeback are outside this goal unless they become a measured prerequisite.
 
+Dynamic-follow-on delivery: N1 added immutable per-scope `Fuse.Provider.Snapshot` values,
+indexed lookup/listing, refresh reports, generation-checked cache fills, `Fuse.Mem` snapshot
+reconciliation with stable and never-reused retired node ids, pinned open handles, and pinned
+directory streams; N2 added validated `FUSE_NOTIFY_INVAL_ENTRY`/`FUSE_NOTIFY_INVAL_INODE`
+encoding, session gating (minor ≥ 12), and the zero-validity staleness policy; N3 added
+`LeanInFuse.Dynamic` state cell/invalidation derivation/blocking-pool refresher, adapter and pump
+emission with typed suppressions and active-emitter shutdown flushing, and the deterministic and
+live mounted tests/dynamic verification suite; N4 documents the dynamic snapshot provider,
+per-mount scope model, invalidation and staleness policy, node-id/open-handle semantics, and
+check commands/counts for the v0.2.0 cut without adding write support.
+
 ## 6. Risks and open questions
 
 - **ABI drift and layout errors.** Mitigated by building the header fixture into checks and
@@ -299,8 +321,9 @@ POSIX ACLs, and cache writeback are outside this goal unless they become a measu
 ## 7. Work-DAG manifest for the projection foundation
 
 This manifest covers the whole path from the pure model through the mounted user-scoped cached
-projection; all items P1–P7 have landed. The real device pump uses LeanIn's generic `IoSource`
-support pinned at release/0.31.0 rather than a dedicated reader/writer-thread workaround. The JSON
+projection and dynamic-filesystem verification; all items P1–P7 and N1–N4 have landed. The real
+device pump uses LeanIn's generic `IoSource` support pinned at release/0.31.0 rather than a
+dedicated reader/writer-thread workaround. The JSON
 block is the plan of record:
 
 ```json

@@ -5,7 +5,9 @@ The native Linux FUSE mount and device shim for the `leanin-fuse` package. It pr
 `IoSource` API serving the pure `Fuse` library's `Fuse.Session` protocol state machine and the
 in-memory `Fuse.Mem` provider, and the kernel passthrough backing path: header-derived
 `FUSE_DEV_IOC_BACKING_OPEN`/`CLOSE` wrappers over the raw-fd ioctl hook, a per-node
-reference-counted backing-id adapter, and a mixed backing/virtual request handler over `Fuse.Mem`.
+reference-counted backing-id adapter, a mixed backing/virtual request handler over `Fuse.Mem`,
+and dynamic snapshot invalidation emission with zero-validity reply bounding over
+`LeanInFuse.Dynamic`.
 There are no dedicated reader or writer threads: the C shim creates no threads and never enters
 Lean from a foreign thread, and every concurrency step of the pump is a LeanIn task on the carrier
 loop.
@@ -33,6 +35,7 @@ argument — come from the header rather than hardcoded constants.
 | `tests/ShimCheck.lean`, `tests/shim_abi.c` | focused package check (`leanin-fuse-device-check`) and its header fixture |
 | `../../tests/device/` | shim, pump, and mounted-smoke behavior contracts, check executables, and `run.sh` |
 | `../../tests/passthrough/` | deterministic passthrough contract check and ABI fixture, mounted mixed-tree server and runners, and the scope audit script |
+| `../../tests/dynamic/` | deterministic dynamic contract checks, live mounted dynamic server and driver, blocker probe, and `README.md` describing dynamic snapshots, scope model, invalidation/staleness policy, and check commands/counts |
 
 ## Public API
 
@@ -125,10 +128,18 @@ All modules live under `LeanInFuseDevice`:
   `InterruptContext` (`interrupted`, `signal`), `Hooks` (`onShutdown` once after drain and source
   close; `onNegotiated` on the negotiated `ProtocolVersion`; `onFuseSource` once after
   configuration validation and before the pump loop starts, receiving the live fuse `Source`;
-  `onBeforeClose` once after drain and reply flush and before either source closes),
-  `ProtocolVersion` (`major`, `minor`, plus the negotiated `flags`, `flags2`, and `maxStackDepth`
-  from the `INIT` reply, also exposed as `Snapshot.negotiatedProtocol`), `readBufferSizeFor`, and
-  `memHandler`/`newMemHandler` over `Fuse.Mem`. An invalid configuration is refused with
+  `onBeforeClose` once after drain and reply flush and before either source closes; `onPump` once
+  after configuration validation and `onFuseSource`, receiving the live pump handle for dynamic
+  refresh wiring), `ProtocolVersion` (`major`, `minor`, plus the negotiated `flags`, `flags2`, and
+  `maxStackDepth` from the `INIT` reply, also exposed as `Snapshot.negotiatedProtocol`),
+  `readBufferSizeFor`, `memHandler`/`newMemHandler` over `Fuse.Mem`, `emitInvalidations` (validates
+  through the session and enqueues accepted complete unique-0 frames into the bounded ordered
+  reply queue in input order, returning `LeanInFuse.Dynamic.EmissionSummary` with typed
+  suppressions), and `toSink` (views the pump as a `LeanInFuse.Dynamic.Sink`). Entry and attribute
+  replies are encoded with zero entry and attribute validity (`Fuse.Session.zeroValidityPolicy`)
+  while preserving every other field. Shutdown drains admitted emitters and flushes their queued
+  frames before closing both sources once; post-close emissions are suppressed as `unavailable`
+  and write nothing. An invalid configuration is refused with
   `Error.invalidConfig` before any source operation. Each cycle races separate fuse and stop
   readiness waits, withdraws the losing wait, and issues one read for exactly one complete FUSE
   request frame; the read buffer is at least `max(8192, minReadBuffer)` and, after `INIT`, at
@@ -172,6 +183,23 @@ and provides the kernel passthrough backing path:
   backing and virtual bytes, `readsBacking = 0`, virtual reads, metadata requests, releases,
   closed registrations, and a clean unmount. `tests/passthrough/` also holds the deterministic
   contract check, its independent header fixture, and the scope audit script.
+- **Dynamic refresh and invalidation.** `LeanInFuse.Dynamic` is not in this package; this package
+  consumes `LeanInFuse.Dynamic` from `packages/leanin-fuse`. `Pump.Hooks.onPump` hands the live
+  pump to a server that wires a `LeanInFuse.Dynamic.Refresher` over `Pump.toSink`. Each refresh
+  installs a new per-scope provider snapshot through `Fuse.Mem`, derives the deterministic entry-
+  then-inode invalidation list from old/new bindings, and emits validated unique-0 notification
+  frames through the pump's complete-frame ordered write path when the session is initialized
+  with negotiated protocol minor at least `12`; uninitialized/destroyed sessions, negotiated
+  minors below `12`, and invalid requests are reported as typed suppressions rather than written.
+  Every entry/attribute reply carries zero validity, so kernel caching is bounded even when a
+  notification is unsupported, suppressed, or lost. The mounted dynamic server in
+  `tests/dynamic/DynamicMounted/` exercises this path over a live mount without remount: added,
+  changed, and removed paths, pinned open handles and directory streams, metadata versioning and
+  per-scope retention, generation-checked cache fills, concurrent readers, notification emission,
+  and clean shutdown/unmount. `tests/dynamic/README.md` is the reference for the dynamic snapshot
+  provider, per-mount scope model, invalidation/staleness policy, node-id/open-handle semantics,
+  and exact check commands/counts.
+
 - **Host blocker semantics.** `FUSE_DEV_IOC_BACKING_OPEN` and `FUSE_DEV_IOC_BACKING_CLOSE`
   require `CAP_SYS_ADMIN` in the initial user namespace. An unprivileged host or user namespace
   therefore reports the exact `BLOCKED phase=backing-open errno=1 detail=...` line and exits
@@ -244,15 +272,35 @@ serves the mixed tree, and exits `0` with `READY`, `STATS`, and `DONE` reporting
 and the clean unmount.
 
 `tests/passthrough/PassthroughScopeCheck.sh` is a deterministic host-only scope and absence audit
-run from the worktree root (`bash tests/passthrough/PassthroughScopeCheck.sh`). It verifies that
-changed paths stay inside `packages/leanin-fuse-device/` and `tests/passthrough/`, that the
-out-of-scope surfaces (`Fuse/`, `tests/device/`, `packages/leanin-fuse/`, root `README.md`,
-`ROADMAP.md`, `AGENTS.md`, `flake.nix`, and `docs/` when present) keep their base bytes, that
-`PassthroughContractCheck.lean` and `passthrough_abi.c` keep their earlier bytes and
-`passthrough.contract.md` preserves its earlier prefix plus the PASS5/PASS6/PASS7 headings, that
-only `packages/leanin-fuse-device/README.md` may change among README files, and that the scanned
-files contain no forbidden thread primitives, proof holes, container dependencies, or process
-vocabulary.
+for the passthrough slice against its fixed base commit, run from the worktree root
+(`bash tests/passthrough/PassthroughScopeCheck.sh`). It verifies that changed paths stay inside
+`packages/leanin-fuse-device/` and `tests/passthrough/`, that the out-of-scope surfaces
+(`Fuse/`, `tests/device/`, `packages/leanin-fuse/`, root `README.md`, `ROADMAP.md`, `AGENTS.md`,
+`flake.nix`, and `docs/` when present) keep their base bytes, that `PassthroughContractCheck.lean`
+and `passthrough_abi.c` keep their earlier bytes and `passthrough.contract.md` preserves its
+earlier prefix plus the PASS5/PASS6/PASS7 headings, that only
+`packages/leanin-fuse-device/README.md` may change among README files, and that the scanned files
+contain no forbidden thread primitives, proof holes, container dependencies, or process
+vocabulary. It is scoped to that historical passthrough slice, not to later dynamic-path changes.
+
+The dynamic runner builds `leanin-fuse`, `leanin-fuse-device`, and the nested `tests/dynamic`
+mounted package, runs the deterministic dynamic contract check, and runs the live mounted dynamic
+driver:
+
+```sh
+nix develop "path:$PWD" -c bash tests/dynamic/run.sh
+nix develop "path:$PWD" -c bash tests/dynamic/BlockerCheck.sh   # after run.sh built the server
+```
+
+`tests/dynamic/run.sh` runs, in order: the three package builds, the deterministic
+`leanin-fuse-dynamic-contract-check` (150 cases across groups `DYNS1`–`DYNS14`), and the live
+mounted driver (which reports `READY`/`DONE`, exact bytes, refresh generation and invalidations,
+pinned handles, metadata versioning, cache checks, concurrent listings, and clean unmount). The
+five independent slice contract executables and their exact counts (72, 73, 13, 89, and 18 cases
+for 265 total) are documented in `tests/dynamic/README.md`, along with the deterministic vs live
+split and blocker semantics. Like the other runners, `run.sh` re-executes itself through
+`nix develop` when `lake` is absent and self-wraps in `unshare -Urm` for unprivileged callers;
+a refusal prints an exact `BLOCKED` line and exits nonzero rather than masking a mount failure.
 
 The behavior contracts live with their checks:
 
@@ -282,6 +330,16 @@ The behavior contracts live with their checks:
   `tests/passthrough/PassthroughContractCheck.lean` is the deterministic executable for PASS1–PASS4,
   PASS3, and PASS8 (599 cases) with no mount, clock, sleep, timeout, or network dependence; the
   mounted server and runners live beside it.
+- `../../tests/dynamic/adapter.contract.md` — DYNAD1–DYNAD10 behavioral scenarios for dynamic
+  state-cell refresh, invalidation derivation, generation-checked fills, blocking-pool refresher,
+  adapter/pump emission and suppressions, zero-validity replies, shutdown, and pinned directory
+  handles.
+- `../../tests/dynamic/pump.contract.md` — DYNPUMP1–DYNPUMP6 behavioral scenarios for `onPump`,
+  pump emission through `Source.write`, zero-validity replies, active-emitter shutdown, and
+  end-to-end refresh through `Pump.toSink`.
+- `../../tests/dynamic/mounted.contract.md` — DYNMNT1–DYNMNT8 behavioral scenarios for the live
+  mounted dynamic server, blocker lines, refresh without remount, open-handle pinning, metadata
+  versioning, cache fills, concurrent listings, and notification emission.
 
 The mounted smoke needs `/dev/fuse` and `fusermount3`. `mounted-smoke.sh` re-executes the mount,
 clients, and server inside `unshare -Urm` when the caller is not root or lacks `CAP_SYS_ADMIN`;

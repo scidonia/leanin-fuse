@@ -13,7 +13,8 @@ nix develop "path:$PWD" -c lake build
 
 `path:$PWD` names the flake source explicitly, so an uncommitted tree is exercised. Where the
 flake cannot be built, run the same commands with the toolchain `lean-toolchain` names and say
-which of the two ran.
+which of the two ran. The LeanIn-dependent packages and `tests/dynamic` pin released LeanIn tag
+`v0.34.0` (commit `49e73fd50da0d53ab2f9dbf07b659b24ef84397d`).
 
 ## Build
 
@@ -21,12 +22,15 @@ which of the two ran.
   Packages under `packages/` and `examples/` build on demand from their own directories.
 - `lake build` is compilation evidence only: it proves no kernel exchange, request handling, or
   mount behavior, and opens no device.
-- Status: all roadmap items P1–P7 have landed. The pure core has `Fuse.Wire`, `Fuse.Op`,
-  `Fuse.Session`, `Fuse.Projection`, `Fuse.Provider`, and `Fuse.Mem`; `packages/leanin-fuse`
-  provides the transport-neutral adapter and fake device; `packages/leanin-fuse-device` provides
-  the native mount shim, LeanIn `IoSource` pump, and kernel passthrough backing adapter;
-  `examples/cached-projection` provides the consumer reference composition; and `tests/mounted/`
-  provides mounted host/VM verification.
+- Status: all roadmap items P1–P7 and dynamic-filesystem items N1–N4 have landed (read-only
+  v0.2.0; no write support). The pure core has `Fuse.Wire`, `Fuse.Op`, `Fuse.Session`,
+  `Fuse.Projection`, `Fuse.Provider`, and `Fuse.Mem`; `packages/leanin-fuse` provides the
+  transport-neutral adapter, fake device, and `LeanInFuse.Dynamic` state cell/refresher/sink
+  integration; `packages/leanin-fuse-device` provides the native mount shim, LeanIn `IoSource`
+  pump with dynamic invalidation emission and zero-validity replies, and kernel passthrough
+  backing adapter; `examples/cached-projection` provides the consumer reference composition;
+  `tests/mounted/` provides mounted host/VM verification; and `tests/dynamic/` provides
+  deterministic dynamic contracts and a live mounted refresh suite.
 
 ## Verification and checks
 
@@ -45,12 +49,22 @@ which of the two ran.
   `FUSE_DEV_IOC_BACKING_OPEN` `EPERM` blocker; the privileged passthrough path runs in a NixOS
   QEMU guest root.
 - The runnable root checks are `lake exe fuse-check` (wire codecs against the C ABI fixture,
-  75 cases) and `lake exe fuse-session-check` (the pure session state machine driven through
-  encoded request bytes and captured actions/replies, 211 cases), plus `tests/FuseProjectionCheck.lean`
-  and `tests/FuseMemCheck.lean`. Adapter checks are `packages/leanin-fuse` (`leanin-fuse-check`,
-  266 cases), device checks are `tests/device/run.sh` and `tests/passthrough/run.sh --deterministic-only`,
-  example composition checks are `tests/example/run.sh` (950 cases plus audit), and the mounted
-  end-to-end suite is `tests/mounted/run.sh`.
+  96 cases) and `lake exe fuse-session-check` (the pure session state machine driven through
+  encoded request bytes and captured actions/replies, 235 cases), plus
+  `tests/FuseProjectionCheck.lean` (298 cases), `tests/FuseMemCheck.lean` (1432 cases),
+  `tests/FuseDynamicCheck.lean` (518 cases), and `tests/FuseNotificationCheck.lean` (136 cases).
+  Adapter checks are `packages/leanin-fuse` (`leanin-fuse-check`, 266 cases), device checks are
+  `tests/device/run.sh` and `tests/passthrough/run.sh --deterministic-only`, example composition
+  checks are `tests/example/run.sh` (950 cases plus audit), and the mounted end-to-end suite is
+  `tests/mounted/run.sh`.
+- Dynamic checks are `tests/dynamic/run.sh` (builds packages, runs the deterministic
+  `leanin-fuse-dynamic-contract-check`, 150 cases, then the live mounted dynamic driver requiring
+  `/dev/fuse` and `fusermount3`), `tests/dynamic/BlockerCheck.sh` (5 exact blocker-line probes
+  after `run.sh` has built the server), and the five slice contract executables documented with
+  their exact counts in `tests/dynamic/README.md`. The runner self-wraps in `unshare -Urm` for
+  unprivileged callers and reports an exact `BLOCKED` line and nonzero exit on failure; no mount
+  failure is skipped or masked. Dynamic snapshots, invalidation/staleness policy, node-id/open-
+  handle semantics, and the per-mount scope model are described in `tests/dynamic/README.md`.
 
 ## Proofs
 
@@ -68,12 +82,13 @@ which of the two ran.
 
 - `Fuse` is the root module; `Fuse/` holds the pure protocol core, projection/provider model,
   session model, and in-memory reference filesystem.
-- `packages/` holds the LeanIn runtime adapter (`packages/leanin-fuse`) and native device shim
-  (`packages/leanin-fuse-device`).
+- `packages/` holds the LeanIn runtime adapter (`packages/leanin-fuse`, including
+  `LeanInFuse.Dynamic`) and native device shim (`packages/leanin-fuse-device`).
 - `examples/cached-projection` is the consumer reference composition; it uses public library
   primitives and does not add cache/download/metadata/permission APIs to the `Fuse` library.
-- `tests/` holds executable checks, kernel ABI fixtures, behavior contracts, example checks, and
-  the mounted host/VM verification suite.
+- `tests/` holds executable checks, kernel ABI fixtures, behavior contracts, example checks,
+  the mounted host/VM verification suite, and the dynamic deterministic/mounted suite
+  (`tests/dynamic/`).
 - `ROADMAP.md` records the exploration, decisions, delivery history, and sequencing.
 
 ## Commits
