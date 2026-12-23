@@ -464,3 +464,100 @@ actions, the relation that must hold, and the requirement intent.
   fallback bytes; write-intent opens must fail `EROFS` with content unchanged and no daemon
   open/fetch/passthrough side effects; missing paths return `ENOENT` with no work and leave
   existing paths readable.
+
+### P7S5A
+
+- **Actor:** an unprivileged host user invoking the top-level gate from the worktree root inside
+  the flake dev shell; inside the privileged NixOS VM the guest-root client driver runs the
+  measurement phase with `time.perf_counter_ns`.
+- **Boundary:** `bash tests/mounted/run.sh` stdout/stderr/exit status; parsed guest
+  `ok mounted-vm: measurement phase=started/finished` lines and `ok mounted-vm: METRIC ...`
+  evidence lines; raw report `READY`/`STATS`/`DONE`; mountinfo/process state.
+- **Given:** S5 worktree; worktree root with root flake/lock; accessible `/dev/kvm`; `nix`,
+  `qemu-system-x86_64`, `python3`; unprivileged host; deterministic fixture sizes
+  (`backing.bin` 262144 bytes, `virtual.txt` 32 bytes, A metadata v10 110 bytes); temporary trees
+  under `${TMPDIR:-/tmp}` outside the repository.
+- **When:** the contract script runs `timeout 900 bash tests/mounted/run.sh` from the worktree
+  root under a bounded watchdog.
+- **Then:**
+  1. gate exits 0; `ok tests/mounted/run.sh`, `ok host evidence`, `ok privileged VM passthrough`,
+     `GUEST-PASS mounted-vm`, exactly one raw `READY`/`STATS`/`DONE`; no `FAIL ` line;
+  2. exactly one `measurement phase=started control-seq=<n> method=perf_counter_ns` and one
+     `measurement phase=finished control-seq=<m>` appear with positive numeric `n == m`; the
+     started line precedes every METRIC line, every METRIC line precedes the finished line, and
+     no `ok mounted-vm: control ` line (control lookup) appears between the started and finished
+     lines (phase isolation: no control polling during measurement);
+  3. four `METRIC kind=latency phase=measurement` lines appear exactly once each with numeric
+     `samples=100`, nonnegative `p50_us`/`p95_us`/`mean_us`/`max_us` (3-decimal format),
+     `p95_us >= p50_us >= 0`, numeric `max_us >= p50_us`, and `control-delta=0`:
+     - `target=virtual-operation method=stat path=virtual.txt`;
+     - `target=virtual-userspace method=open-read-close path=virtual.txt bytes=32 exact=1`;
+     - `target=metadata method=open-read-close path=docs/.metadata.json bytes=110 exact=1`;
+     - `target=backing-passthrough method=open-close path=backing.bin`;
+  4. two `METRIC kind=throughput phase=measurement` lines appear exactly once each with
+     `control-delta=0 exact=1`, positive numeric `elapsed_ns > 0`, positive `bytes` and
+     `iterations`, and `bytes == iterations * fixture_size`:
+     - `target=backing-passthrough path=backing.bin iterations=64` and `bytes=16777216`
+       (=64×262144), `method=os.read`;
+     - `target=virtual-userspace path=virtual.txt iterations=2000` and `bytes=64000`
+       (=2000×32), `method=os.read`;
+     each printed `mib_per_sec` (3 decimals) equals
+     `(bytes / (1024*1024)) / (elapsed_ns / 1e9)` within absolute tolerance `0.002` (the printing
+     rounding budget), and is finite/nonnegative; no absolute throughput threshold is asserted;
+  5. two `METRIC kind=control-throughput phase=measurement` lines appear exactly once each with
+     `ops=200`, positive numeric `elapsed_ns > 0`, `method=open-close`, `control-delta=0`, and
+     printed `ops_per_sec` equal to `ops / (elapsed_ns / 1e9)` within absolute tolerance `0.002`:
+     `target=virtual path=virtual.txt` and `target=backing path=backing.bin`;
+  6. all METRIC lines carry `phase=measurement` and no latency/throughput assertion uses an
+     absolute performance threshold (only structure, nonnegativity, quantile ordering, fixture
+     size relations, and arithmetic consistency);
+  7. clean host state (no gate mountinfo entry, no leftover gate/VM process) and no
+     `FAIL vm:`/`ERROR guest` line.
+- **Why:** the report must provide measured control-plane latency and throughput with clear
+  construction and no control-channel pollution; arithmetic consistency binds rates to bytes,
+  iterations, operations, and elapsed time without flaky performance budgets.
+
+### P7S5B
+
+- **Actor:** an unprivileged host user invoking the top-level gate from the worktree root inside
+  the flake dev shell; inside the privileged NixOS VM the guest-root client driver runs the
+  measurement phase and reports its summary.
+- **Boundary:** `bash tests/mounted/run.sh` stdout/stderr/exit status; parsed
+  `ok mounted-vm: measurement-summary ...` line, raw report `READY`/`STATS`/`DONE`, and clean
+  host state.
+- **Given:** S5 worktree; same host/VM prerequisites; deterministic fixture sizes and scope
+  layout.
+- **When:** the contract script runs `timeout 900 bash tests/mounted/run.sh` from the worktree
+  root under a bounded watchdog.
+- **Then:**
+  1. gate exits 0; raw `READY`/`STATS`/`DONE` and `GUEST-PASS mounted-vm`; no `FAIL ` line;
+  2. exactly one `measurement-summary phase=measurement` line parses with:
+     `control-seq-start=<n>` and `control-seq-end=<m>` positive numeric and equal, matching the
+     `measurement phase=started/finished` control-seq values; `control-delta=0`;
+     `fetches-delta=0`, `fetchFailures-delta=0`, `metadataPersists-delta=0`,
+     `registerFailures-delta=0`, `releaseFailures-delta=0`, `closeFailures-delta=0`,
+     `deniedOpens-delta=0`, `readsBacking-delta=0`;
+     `opensBacking-delta=301` (100 backing latency opens + 1 throughput open + 200 control opens),
+     `opensVirtual-delta=401` (100 virtual latency + 100 metadata latency + 1 virtual throughput
+     + 200 control opens), `releases-delta == opensBacking-delta + opensVirtual-delta == 702`,
+     `cacheHits-delta == opensBacking-delta == 301`, `readsVirtual-delta <n>` with numeric
+     `n>=2000`, `kernelOpens-delta=<k>` and `kernelCloses-delta=<c>` numeric with `k==c==301`,
+     `kernel-balanced=1`, `activeEntries=0`, `activeHandles=0`, `fd-leak=0`;
+     `mountTool=fusermount3`, dotted `mountToolVersion`, `protocol=7.<minor>`, numeric `flags`,
+     numeric `flags2` with bit 32 set, `maxStackDepth=1`, `passthrough=negotiated`,
+     `pump=leanin-iosource`, `readsBacking=0`, `backing-bytes=262144`, `virtual-bytes=32`,
+     `exact=1`; the reported `mountTool`/`mountToolVersion`/`protocol`/`flags`/`flags2`/
+     `maxStackDepth`/`passthrough`/`pump` equal the raw `READY` line's values (operands bound to
+     the same run);
+  3. raw final `STATS` parses with numeric fields binding `opensBacking>=324`,
+     `opensVirtual>=435`, `releases == opensBacking + opensVirtual`,
+     `kernelOpens>=316`, `kernelCloses == kernelOpens`, `readsBacking=0`,
+     `scopes=6`, `scopesNegotiated=6`, `fetches=10`, `fetchFailures=3`,
+     `metadataPersists=4`, `deniedOpens>=12`, `cacheHits>=16`, `registerFailures=0`,
+     `releaseFailures=0`, `closeFailures=0`, `activeEntries=0`, `activeHandles=0`;
+  4. raw `DONE` has `status=ok` and `cleanUnmount=ok`; clean host state (no gate mountinfo entry,
+     no leftover gate/VM process).
+- **Why:** the measurement phase must not change fetch/failure/metadata/denial counters, must
+  leave backing inode registrations balanced with no active handles/fd leaks, must report the
+  negotiated mount/protocol/pump and fixture sizes, and final report counters must reconcile
+  with the S4 checkpoint plus measurement deltas.

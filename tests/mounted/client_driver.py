@@ -1737,6 +1737,404 @@ def run_suite(args):
             f"c-scope-absent=1 distinct-scope-content=1 exact=1"
         )
 
+        # --- S4 checkpoint before measurement ---
+        s4_snapshot = channel.counters()
+        require(int(s4_snapshot["fetches"]) == 10,
+                f"S4 checkpoint fetches={s4_snapshot['fetches']} (expected 10)")
+        require(int(s4_snapshot["fetchFailures"]) == 3,
+                f"S4 checkpoint fetchFailures={s4_snapshot['fetchFailures']} (expected 3)")
+        require(int(s4_snapshot["opensBacking"]) == 23,
+                f"S4 checkpoint opensBacking={s4_snapshot['opensBacking']} (expected 23)")
+        require(int(s4_snapshot["releases"]) ==
+                int(s4_snapshot["opensBacking"]) + int(s4_snapshot["opensVirtual"]),
+                f"S4 checkpoint releases={s4_snapshot['releases']} != "
+                f"opensBacking+opensVirtual="
+                f"{int(s4_snapshot['opensBacking']) + int(s4_snapshot['opensVirtual'])}")
+        require(int(s4_snapshot["kernelOpens"]) >= 7,
+                f"S4 checkpoint kernelOpens={s4_snapshot['kernelOpens']} (expected >= 7)")
+        require(int(s4_snapshot["kernelCloses"]) == int(s4_snapshot["kernelOpens"]),
+                f"S4 checkpoint kernelCloses={s4_snapshot['kernelCloses']} != "
+                f"kernelOpens={s4_snapshot['kernelOpens']}")
+        require(int(s4_snapshot["readsBacking"]) == 0,
+                f"S4 checkpoint readsBacking={s4_snapshot['readsBacking']} (expected 0)")
+        require(int(s4_snapshot["scopes"]) == 6,
+                f"S4 checkpoint scopes={s4_snapshot['scopes']} (expected 6)")
+        require(int(s4_snapshot["scopesNegotiated"]) == 6,
+                f"S4 checkpoint scopesNegotiated={s4_snapshot['scopesNegotiated']} (expected 6)")
+        require(int(s4_snapshot["metadataPersists"]) == 4,
+                f"S4 checkpoint metadataPersists={s4_snapshot['metadataPersists']} (expected 4)")
+        require(int(s4_snapshot["deniedOpens"]) >= 12,
+                f"S4 checkpoint deniedOpens={s4_snapshot['deniedOpens']} (expected >= 12)")
+        require(int(s4_snapshot["cacheHits"]) >= 16,
+                f"S4 checkpoint cacheHits={s4_snapshot['cacheHits']} (expected >= 16)")
+        require(int(s4_snapshot["registerFailures"]) == 0
+                and int(s4_snapshot["releaseFailures"]) == 0
+                and int(s4_snapshot["closeFailures"]) == 0,
+                f"S4 checkpoint failure counters nonzero: "
+                f"register={s4_snapshot['registerFailures']} "
+                f"release={s4_snapshot['releaseFailures']} "
+                f"close={s4_snapshot['closeFailures']}")
+        require(int(s4_snapshot["activeEntries"]) == 0
+                and int(s4_snapshot["activeHandles"]) == 0,
+                f"S4 checkpoint active entries/handles nonzero: "
+                f"{s4_snapshot['activeEntries']}/{s4_snapshot['activeHandles']}")
+        print(
+            f"ok {label}: s4-final-relations fetches={s4_snapshot['fetches']} "
+            f"fetchFailures={s4_snapshot['fetchFailures']} "
+            f"opensBacking={s4_snapshot['opensBacking']} "
+            f"releases={s4_snapshot['releases']} "
+            f"kernelOpens={s4_snapshot['kernelOpens']} "
+            f"kernelCloses={s4_snapshot['kernelCloses']} "
+            f"reuses={s4_snapshot['reuses']} "
+            f"readsBacking={s4_snapshot['readsBacking']} "
+            f"scopes={s4_snapshot['scopes']} "
+            f"scopesNegotiated={s4_snapshot['scopesNegotiated']} "
+            f"opensVirtual={s4_snapshot['opensVirtual']} "
+            f"readsVirtual={s4_snapshot['readsVirtual']} "
+            f"metadataLoads={s4_snapshot['metadataLoads']} "
+            f"metadataPersists={s4_snapshot['metadataPersists']} "
+            f"deniedOpens={s4_snapshot['deniedOpens']} "
+            f"cacheHits={s4_snapshot['cacheHits']} "
+            f"registerFailures={s4_snapshot['registerFailures']} "
+            f"releaseFailures={s4_snapshot['releaseFailures']} "
+            f"closeFailures={s4_snapshot['closeFailures']} "
+            f"activeEntries={s4_snapshot['activeEntries']} "
+            f"activeHandles={s4_snapshot['activeHandles']}"
+        )
+
+        # --- S5 dedicated measurement phase: no control lookups during measurement ---
+        STAT_LATENCY_SAMPLES = 100
+        VIRTUAL_OPEN_LATENCY_SAMPLES = 100
+        METADATA_LATENCY_SAMPLES = 100
+        BACKING_OPEN_LATENCY_SAMPLES = 100
+        BACKING_READ_ITERATIONS = 64
+        VIRTUAL_READ_ITERATIONS = 2000
+        CONTROL_THROUGHPUT_OPS = 200
+
+        def latency_stats(samples_ns):
+            require(len(samples_ns) > 0, "S5 latency samples empty")
+            ordered = sorted(samples_ns)
+
+            def percentile_ns(percent):
+                index = ((percent * len(ordered) + 99) // 100) - 1
+                if index < 0:
+                    index = 0
+                if index >= len(ordered):
+                    index = len(ordered) - 1
+                return ordered[index]
+
+            p50 = percentile_ns(50)
+            p95 = percentile_ns(95)
+            require(p95 >= p50 >= 0,
+                    f"S5 latency quantiles invalid: p50={p50} p95={p95}")
+            mean = sum(samples_ns) / len(samples_ns)
+            max_ns = max(samples_ns)
+            require(mean >= 0 and max_ns >= 0,
+                    f"S5 latency summary invalid: mean={mean} max={max_ns}")
+            return p50, p95, mean, max_ns
+
+        def us_text(ns):
+            return f"{ns / 1000.0:.3f}"
+
+        def rate_text(value):
+            text = f"{value:.3f}"
+            require(abs(float(text) - value) <= 0.0005 + 1e-9,
+                    f"S5 rate formatting mismatch: {value!r} -> {text!r}")
+            return text
+
+        def read_exact_fd(fd, expected, description):
+            os.lseek(fd, 0, os.SEEK_SET)
+            chunks = []
+            while True:
+                chunk = os.read(fd, 65536)
+                if not chunk:
+                    break
+                chunks.append(chunk)
+            data = b"".join(chunks)
+            require(data == expected,
+                    f"S5 {description}: expected {len(expected)} bytes, "
+                    f"observed {len(data)} bytes")
+            return data
+
+        def emit_latency(target, method, path, samples, extra_fields=""):
+            p50, p95, mean, max_ns = latency_stats(samples)
+            extra = f"{extra_fields} " if extra_fields else ""
+            print(
+                f"ok {label}: METRIC kind=latency phase=measurement target={target} "
+                f"method={method} path={path} samples={len(samples)} "
+                f"p50_us={us_text(p50)} p95_us={us_text(p95)} "
+                f"mean_us={us_text(mean)} max_us={us_text(max_ns)} "
+                f"{extra}control-delta=0"
+            )
+
+        require(current_fsids() == (root_uid, root_gid),
+                f"S5 measurement must start as root, observed {current_fsids()}")
+        measurement_control_start = channel.seq
+        fd_count_before = len(os.listdir("/proc/self/fd"))
+        print(
+            f"ok {label}: measurement phase=started "
+            f"control-seq={measurement_control_start} method=perf_counter_ns"
+        )
+
+        # (1) virtual getattr/lookup latency via stat.
+        stat_samples = []
+        for _ in range(STAT_LATENCY_SAMPLES):
+            t0 = time.perf_counter_ns()
+            stat_result = os.stat(virtual_path)
+            t1 = time.perf_counter_ns()
+            require(stat_result.st_size == len(VIRTUAL_BYTES),
+                    f"S5 virtual stat size {stat_result.st_size} != {len(VIRTUAL_BYTES)}")
+            stat_samples.append(t1 - t0)
+
+        # (2) virtual open+read+close latency with exact bytes.
+        virtual_open_samples = []
+        for _ in range(VIRTUAL_OPEN_LATENCY_SAMPLES):
+            t0 = time.perf_counter_ns()
+            fd = os.open(virtual_path, os.O_RDONLY)
+            try:
+                data = os.read(fd, len(VIRTUAL_BYTES))
+            finally:
+                os.close(fd)
+            t1 = time.perf_counter_ns()
+            require(data == VIRTUAL_BYTES,
+                    f"S5 virtual open-read-close bytes mismatch: {data!r}")
+            virtual_open_samples.append(t1 - t0)
+
+        # (3) metadata open+read+close latency for user A scope, current version 10.
+        metadata_samples = []
+        with as_user(1000, 100, "S5 metadata latency"):
+            for _ in range(METADATA_LATENCY_SAMPLES):
+                t0 = time.perf_counter_ns()
+                fd = os.open(docs_meta_path, os.O_RDONLY)
+                try:
+                    data = os.read(fd, len(expected_a_v10))
+                finally:
+                    os.close(fd)
+                t1 = time.perf_counter_ns()
+                require(data == expected_a_v10,
+                        f"S5 metadata open-read-close bytes mismatch: len={len(data)}")
+                metadata_samples.append(t1 - t0)
+
+        # (4) backing passthrough open+close latency (sequential handle lifecycle).
+        backing_open_samples = []
+        for _ in range(BACKING_OPEN_LATENCY_SAMPLES):
+            t0 = time.perf_counter_ns()
+            fd = os.open(backing_path, os.O_RDONLY)
+            try:
+                pass
+            finally:
+                os.close(fd)
+            t1 = time.perf_counter_ns()
+            backing_open_samples.append(t1 - t0)
+
+        # (5) backing passthrough read throughput: one cached open, R full reads.
+        backing_bytes_expected = BACKING_SIZE * BACKING_READ_ITERATIONS
+        backing_read_bytes = 0
+        backing_t0 = time.perf_counter_ns()
+        fd = os.open(backing_path, os.O_RDONLY)
+        try:
+            for _ in range(BACKING_READ_ITERATIONS):
+                data = read_exact_fd(fd, root_backing_expected, "backing throughput")
+                backing_read_bytes += len(data)
+        finally:
+            os.close(fd)
+        backing_elapsed_ns = time.perf_counter_ns() - backing_t0
+        require(backing_read_bytes == backing_bytes_expected,
+                f"S5 backing throughput bytes {backing_read_bytes} != {backing_bytes_expected}")
+        require(backing_elapsed_ns > 0,
+                f"S5 backing throughput elapsed_ns={backing_elapsed_ns} not positive")
+        backing_mib_per_sec = (
+            (backing_bytes_expected / (1024.0 * 1024.0))
+            / (backing_elapsed_ns / 1_000_000_000.0)
+        )
+
+        # (6) virtual direct_io read throughput: one open, I exact 32-byte reads.
+        virtual_bytes_expected = len(VIRTUAL_BYTES) * VIRTUAL_READ_ITERATIONS
+        virtual_read_bytes = 0
+        virtual_t0 = time.perf_counter_ns()
+        fd = os.open(virtual_path, os.O_RDONLY)
+        try:
+            for _ in range(VIRTUAL_READ_ITERATIONS):
+                os.lseek(fd, 0, os.SEEK_SET)
+                chunk = os.read(fd, len(VIRTUAL_BYTES))
+                require(chunk == VIRTUAL_BYTES,
+                        f"S5 virtual throughput read mismatch: {chunk!r}")
+                virtual_read_bytes += len(chunk)
+        finally:
+            os.close(fd)
+        virtual_elapsed_ns = time.perf_counter_ns() - virtual_t0
+        require(virtual_read_bytes == virtual_bytes_expected,
+                f"S5 virtual throughput bytes {virtual_read_bytes} != {virtual_bytes_expected}")
+        require(virtual_elapsed_ns > 0,
+                f"S5 virtual throughput elapsed_ns={virtual_elapsed_ns} not positive")
+        virtual_mib_per_sec = (
+            (virtual_bytes_expected / (1024.0 * 1024.0))
+            / (virtual_elapsed_ns / 1_000_000_000.0)
+        )
+
+        # (7) control-plane open+close throughput (virtual and backing).
+        virtual_ops_t0 = time.perf_counter_ns()
+        for _ in range(CONTROL_THROUGHPUT_OPS):
+            fd = os.open(virtual_path, os.O_RDONLY)
+            try:
+                pass
+            finally:
+                os.close(fd)
+        virtual_ops_elapsed_ns = time.perf_counter_ns() - virtual_ops_t0
+        require(virtual_ops_elapsed_ns > 0,
+                f"S5 virtual control-throughput elapsed_ns={virtual_ops_elapsed_ns} not positive")
+        virtual_ops_per_sec = (
+            CONTROL_THROUGHPUT_OPS / (virtual_ops_elapsed_ns / 1_000_000_000.0)
+        )
+
+        backing_ops_t0 = time.perf_counter_ns()
+        for _ in range(CONTROL_THROUGHPUT_OPS):
+            fd = os.open(backing_path, os.O_RDONLY)
+            try:
+                pass
+            finally:
+                os.close(fd)
+        backing_ops_elapsed_ns = time.perf_counter_ns() - backing_ops_t0
+        require(backing_ops_elapsed_ns > 0,
+                f"S5 backing control-throughput elapsed_ns={backing_ops_elapsed_ns} not positive")
+        backing_ops_per_sec = (
+            CONTROL_THROUGHPUT_OPS / (backing_ops_elapsed_ns / 1_000_000_000.0)
+        )
+
+        fd_count_after = len(os.listdir("/proc/self/fd"))
+        require(fd_count_after == fd_count_before,
+                f"S5 measurement leaked file descriptors: "
+                f"before={fd_count_before} after={fd_count_after}")
+        measurement_control_end = channel.seq
+        require(measurement_control_end == measurement_control_start,
+                f"S5 measurement phase changed control seq: "
+                f"{measurement_control_start} -> {measurement_control_end}")
+
+        emit_latency("virtual-operation", "stat", "virtual.txt", stat_samples)
+        emit_latency("virtual-userspace", "open-read-close", "virtual.txt",
+                     virtual_open_samples,
+                     f"bytes={len(VIRTUAL_BYTES)} exact=1")
+        emit_latency("metadata", "open-read-close", "docs/.metadata.json",
+                     metadata_samples,
+                     f"bytes={len(expected_a_v10)} exact=1")
+        emit_latency("backing-passthrough", "open-close", "backing.bin",
+                     backing_open_samples)
+        print(
+            f"ok {label}: METRIC kind=throughput phase=measurement "
+            f"target=backing-passthrough path=backing.bin "
+            f"bytes={backing_read_bytes} iterations={BACKING_READ_ITERATIONS} "
+            f"elapsed_ns={backing_elapsed_ns} "
+            f"mib_per_sec={rate_text(backing_mib_per_sec)} method=os.read "
+            f"control-delta=0 exact=1"
+        )
+        print(
+            f"ok {label}: METRIC kind=throughput phase=measurement "
+            f"target=virtual-userspace path=virtual.txt "
+            f"bytes={virtual_read_bytes} iterations={VIRTUAL_READ_ITERATIONS} "
+            f"elapsed_ns={virtual_elapsed_ns} "
+            f"mib_per_sec={rate_text(virtual_mib_per_sec)} method=os.read "
+            f"control-delta=0 exact=1"
+        )
+        print(
+            f"ok {label}: METRIC kind=control-throughput phase=measurement "
+            f"target=virtual path=virtual.txt ops={CONTROL_THROUGHPUT_OPS} "
+            f"elapsed_ns={virtual_ops_elapsed_ns} "
+            f"ops_per_sec={rate_text(virtual_ops_per_sec)} method=open-close "
+            f"control-delta=0"
+        )
+        print(
+            f"ok {label}: METRIC kind=control-throughput phase=measurement "
+            f"target=backing path=backing.bin ops={CONTROL_THROUGHPUT_OPS} "
+            f"elapsed_ns={backing_ops_elapsed_ns} "
+            f"ops_per_sec={rate_text(backing_ops_per_sec)} method=open-close "
+            f"control-delta=0"
+        )
+        print(
+            f"ok {label}: measurement phase=finished "
+            f"control-seq={measurement_control_end}"
+        )
+
+        measurement_after = channel.counters()
+        measurement_deltas = {
+            key: counter_delta(s4_snapshot, measurement_after, key)
+            for key in (
+                "fetches", "fetchFailures", "opensBacking", "opensVirtual",
+                "releases", "readsBacking", "readsVirtual", "cacheHits",
+                "metadataPersists", "registerFailures", "releaseFailures",
+                "closeFailures", "deniedOpens", "kernelOpens", "kernelCloses",
+            )
+        }
+        for key in ("fetches", "fetchFailures", "registerFailures", "releaseFailures",
+                    "closeFailures", "deniedOpens", "readsBacking", "metadataPersists"):
+            require(measurement_deltas[key] == 0,
+                    f"S5 measurement introduced {key} delta {measurement_deltas[key]} != 0")
+        expected_backing_opens = (
+            BACKING_OPEN_LATENCY_SAMPLES + 1 + CONTROL_THROUGHPUT_OPS
+        )
+        expected_virtual_opens = (
+            VIRTUAL_OPEN_LATENCY_SAMPLES + METADATA_LATENCY_SAMPLES
+            + 1 + CONTROL_THROUGHPUT_OPS
+        )
+        require(measurement_deltas["opensBacking"] == expected_backing_opens,
+                f"S5 measurement opensBacking delta {measurement_deltas['opensBacking']} "
+                f"!= {expected_backing_opens}")
+        require(measurement_deltas["opensVirtual"] == expected_virtual_opens,
+                f"S5 measurement opensVirtual delta {measurement_deltas['opensVirtual']} "
+                f"!= {expected_virtual_opens}")
+        require(measurement_deltas["releases"] ==
+                measurement_deltas["opensBacking"] + measurement_deltas["opensVirtual"],
+                f"S5 measurement releases delta {measurement_deltas['releases']} != "
+                f"opensBacking+opensVirtual="
+                f"{measurement_deltas['opensBacking'] + measurement_deltas['opensVirtual']}")
+        require(measurement_deltas["readsVirtual"] >= VIRTUAL_READ_ITERATIONS,
+                f"S5 measurement readsVirtual delta {measurement_deltas['readsVirtual']} "
+                f"< {VIRTUAL_READ_ITERATIONS}")
+        require(measurement_deltas["cacheHits"] == measurement_deltas["opensBacking"],
+                f"S5 measurement cacheHits delta {measurement_deltas['cacheHits']} != "
+                f"opensBacking delta {measurement_deltas['opensBacking']}")
+        require(int(measurement_after["kernelCloses"]) ==
+                int(measurement_after["kernelOpens"]),
+                f"S5 measurement kernelCloses={measurement_after['kernelCloses']} != "
+                f"kernelOpens={measurement_after['kernelOpens']}")
+        require(int(measurement_after["activeEntries"]) == 0
+                and int(measurement_after["activeHandles"]) == 0,
+                f"S5 measurement active entries/handles nonzero: "
+                f"{measurement_after['activeEntries']}/{measurement_after['activeHandles']}")
+        require(measurement_deltas["opensBacking"] + measurement_deltas["opensVirtual"] > 0,
+                "S5 measurement performed no opens")
+        require(backing_bytes_expected > 0 and virtual_bytes_expected > 0,
+                "S5 measurement throughput bytes must be positive")
+        print(
+            f"ok {label}: measurement-summary phase=measurement "
+            f"control-seq-start={measurement_control_start} "
+            f"control-seq-end={measurement_control_end} control-delta=0 "
+            f"fetches-delta={measurement_deltas['fetches']} "
+            f"fetchFailures-delta={measurement_deltas['fetchFailures']} "
+            f"opensBacking-delta={measurement_deltas['opensBacking']} "
+            f"opensVirtual-delta={measurement_deltas['opensVirtual']} "
+            f"releases-delta={measurement_deltas['releases']} "
+            f"readsBacking-delta={measurement_deltas['readsBacking']} "
+            f"readsVirtual-delta={measurement_deltas['readsVirtual']} "
+            f"cacheHits-delta={measurement_deltas['cacheHits']} "
+            f"metadataPersists-delta={measurement_deltas['metadataPersists']} "
+            f"registerFailures-delta={measurement_deltas['registerFailures']} "
+            f"releaseFailures-delta={measurement_deltas['releaseFailures']} "
+            f"closeFailures-delta={measurement_deltas['closeFailures']} "
+            f"deniedOpens-delta={measurement_deltas['deniedOpens']} "
+            f"kernelOpens-delta={measurement_deltas['kernelOpens']} "
+            f"kernelCloses-delta={measurement_deltas['kernelCloses']} "
+            f"kernel-balanced=1 activeEntries={measurement_after['activeEntries']} "
+            f"activeHandles={measurement_after['activeHandles']} fd-leak=0 "
+            f"mountTool={ready_fields['mountTool']} "
+            f"mountToolVersion={ready_fields['mountToolVersion']} "
+            f"protocol={ready_fields['protocol']} flags={ready_fields['flags']} "
+            f"flags2={ready_fields['flags2']} "
+            f"maxStackDepth={ready_fields['maxStackDepth']} "
+            f"passthrough={ready_fields['passthrough']} "
+            f"pump={ready_fields['pump']} readsBacking=0 "
+            f"backing-bytes={BACKING_SIZE} virtual-bytes={len(VIRTUAL_BYTES)} exact=1"
+        )
+
         proc.send_signal(signal.SIGTERM)
         deadline = time.monotonic() + STOP_TIMEOUT
         while proc.poll() is None and time.monotonic() < deadline:
@@ -1765,20 +2163,37 @@ def run_suite(args):
             f"metadataLoads={stats_fields['metadataLoads']} "
             f"metadataPersists={stats_fields['metadataPersists']}"
         )
+        for key in (
+            "fetches", "fetchFailures", "opensBacking", "opensVirtual", "releases",
+            "readsBacking", "readsVirtual", "cacheHits", "metadataPersists",
+            "deniedOpens", "kernelOpens", "kernelCloses", "reuses",
+            "registerFailures", "releaseFailures", "closeFailures",
+            "activeEntries", "activeHandles",
+        ):
+            require(int(stats_fields[key]) == int(measurement_after[key]),
+                    f"final STATS {key}={stats_fields[key]} != measurement snapshot "
+                    f"{measurement_after[key]}")
         require(int(stats_fields["fetches"]) == 10,
-                f"final STATS fetches={stats_fields['fetches']} (expected 10: S3 fetches plus "
-                f"D miss, E cold, F coalesced miss, A/B two cold scopes, and 3 fail-fetch attempts)")
+                f"final STATS fetches={stats_fields['fetches']} (expected 10)")
         require(int(stats_fields["fetchFailures"]) == 3,
                 f"final STATS fetchFailures={stats_fields['fetchFailures']} (expected 3)")
-        require(int(stats_fields["opensBacking"]) == 23,
-                f"final STATS opensBacking={stats_fields['opensBacking']} (expected 23)")
+        require(int(stats_fields["opensBacking"]) ==
+                int(s4_snapshot["opensBacking"]) + measurement_deltas["opensBacking"],
+                f"final STATS opensBacking={stats_fields['opensBacking']} != "
+                f"S4+measurement={int(s4_snapshot['opensBacking']) + measurement_deltas['opensBacking']}")
+        require(int(stats_fields["opensVirtual"]) ==
+                int(s4_snapshot["opensVirtual"]) + measurement_deltas["opensVirtual"],
+                f"final STATS opensVirtual={stats_fields['opensVirtual']} != "
+                f"S4+measurement="
+                f"{int(s4_snapshot['opensVirtual']) + measurement_deltas['opensVirtual']}")
         require(int(stats_fields["releases"]) ==
                 int(stats_fields["opensBacking"]) + int(stats_fields["opensVirtual"]),
                 f"final STATS releases={stats_fields['releases']} != "
                 f"opensBacking+opensVirtual="
                 f"{int(stats_fields['opensBacking']) + int(stats_fields['opensVirtual'])}")
-        require(int(stats_fields["kernelOpens"]) >= 7,
-                f"final STATS kernelOpens={stats_fields['kernelOpens']} (expected >= 7)")
+        require(int(stats_fields["kernelCloses"]) == int(stats_fields["kernelOpens"]),
+                f"final STATS kernelCloses={stats_fields['kernelCloses']} != "
+                f"kernelOpens={stats_fields['kernelOpens']}")
         require(int(stats_fields["readsBacking"]) == 0,
                 f"final STATS readsBacking={stats_fields['readsBacking']} (expected 0)")
         require(int(stats_fields["scopes"]) == 6,
@@ -1794,31 +2209,14 @@ def run_suite(args):
         require(int(stats_fields["registerFailures"]) == 0
                 and int(stats_fields["releaseFailures"]) == 0
                 and int(stats_fields["closeFailures"]) == 0,
-                f"final STATS failure counters nonzero: register={stats_fields['registerFailures']} "
-                f"release={stats_fields['releaseFailures']} close={stats_fields['closeFailures']}")
-        print(
-            f"ok {label}: s4-final-relations fetches={stats_fields['fetches']} "
-            f"fetchFailures={stats_fields['fetchFailures']} "
-            f"opensBacking={stats_fields['opensBacking']} "
-            f"releases={stats_fields['releases']} "
-            f"kernelOpens={stats_fields['kernelOpens']} "
-            f"kernelCloses={stats_fields['kernelCloses']} "
-            f"reuses={stats_fields['reuses']} "
-            f"readsBacking={stats_fields['readsBacking']} "
-            f"scopes={stats_fields['scopes']} "
-            f"scopesNegotiated={stats_fields['scopesNegotiated']} "
-            f"opensVirtual={stats_fields['opensVirtual']} "
-            f"readsVirtual={stats_fields['readsVirtual']} "
-            f"metadataLoads={stats_fields['metadataLoads']} "
-            f"metadataPersists={stats_fields['metadataPersists']} "
-            f"deniedOpens={stats_fields['deniedOpens']} "
-            f"cacheHits={stats_fields['cacheHits']} "
-            f"registerFailures={stats_fields['registerFailures']} "
-            f"releaseFailures={stats_fields['releaseFailures']} "
-            f"closeFailures={stats_fields['closeFailures']} "
-            f"activeEntries={stats_fields['activeEntries']} "
-            f"activeHandles={stats_fields['activeHandles']}"
-        )
+                f"final STATS failure counters nonzero: "
+                f"register={stats_fields['registerFailures']} "
+                f"release={stats_fields['releaseFailures']} "
+                f"close={stats_fields['closeFailures']}")
+        require(int(stats_fields["activeEntries"]) == 0
+                and int(stats_fields["activeHandles"]) == 0,
+                f"final STATS active entries/handles nonzero: "
+                f"{stats_fields['activeEntries']}/{stats_fields['activeHandles']}")
 
         done_line = find_line(report_lines, "DONE ")
         require(done_line is not None, "server did not report a DONE line")
