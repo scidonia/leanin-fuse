@@ -925,6 +925,11 @@ def openRequest (unique nodeid : UInt64) (uid gid : UInt32) : Request :=
   { header := memHeader unique nodeid uid gid,
     body := .open { flags := 0, openFlags := 0 } }
 
+def openFlagsRequest (unique nodeid : UInt64) (flags : UInt32)
+    (uid gid : UInt32) : Request :=
+  { header := memHeader unique nodeid uid gid,
+    body := .open { flags := flags, openFlags := 0 } }
+
 def readRequest (unique fh offset : UInt64) (size : UInt32) (uid gid : UInt32) : Request :=
   { header := memHeader unique 0 uid gid,
     body := RequestBody.read { fh := fh, offset := offset, size := size, readFlags := 0, lockOwner := 0, flags := 0, padding := 0 } }
@@ -2537,10 +2542,324 @@ def mem11Group : CheckGroup :=
        ]
   { name := "MEM11", cases := cases }
 
+-- MEM12 -----------------------------------------------------------------------------------------
+
+def mem12Group : CheckGroup :=
+  let scopeA : UserScope := { uid := 1000, gid := 2000 }
+  let dataDirAttr := dirAttr 1 1
+  let blobAttr := backingAttr 21 9000 10
+  let noteContent : VirtualContent := { version := 3, data := bytesOf [10, 20, 30, 40, 50] }
+  let noteAttr := backingAttr 23 5 12
+  let state : Fuse.Mem.State :=
+    let s0 := Fuse.Mem.empty
+    let s1 := Fuse.Mem.putBaseEntry s0
+      { path := ["data"], kind := .directory, attr := dataDirAttr }
+    let s2 := Fuse.Mem.putBaseEntry s1
+      { path := ["data", "blob.bin"], kind := .backing 42, attr := blobAttr }
+    Fuse.Mem.putBaseEntry s2
+      { path := ["data", "note.txt"], kind := .virtual noteContent, attr := noteAttr }
+  let initRun := driveInit (initRequest 1)
+  let req2 := lookupRequest 2 1 scopeA.uid scopeA.gid "data"
+  let run2 := driveRequest initRun.session state req2
+  let dataNode := entryNodeIdOf run2.result
+  let req3 := lookupRequest 3 dataNode scopeA.uid scopeA.gid "blob.bin"
+  let run3 := driveRequest run2.session run2.mem req3
+  let blobNode := entryNodeIdOf run3.result
+  let req4 := lookupRequest 4 dataNode scopeA.uid scopeA.gid "note.txt"
+  let run4 := driveRequest run3.session run3.mem req4
+  let noteNode := entryNodeIdOf run4.result
+  let req10 := openFlagsRequest 10 blobNode 0x1 scopeA.uid scopeA.gid
+  let run10 := driveRequest run4.session run4.mem req10
+  let req11 := openFlagsRequest 11 blobNode 0x2 scopeA.uid scopeA.gid
+  let run11 := driveRequest run10.session run10.mem req11
+  let req12 := openFlagsRequest 12 blobNode 0x3 scopeA.uid scopeA.gid
+  let run12 := driveRequest run11.session run11.mem req12
+  let req13 := openFlagsRequest 13 blobNode 0x200 scopeA.uid scopeA.gid
+  let run13 := driveRequest run12.session run12.mem req13
+  let req14 := openFlagsRequest 14 blobNode 0x400 scopeA.uid scopeA.gid
+  let run14 := driveRequest run13.session run13.mem req14
+  let req15 := openFlagsRequest 15 blobNode 0x201 scopeA.uid scopeA.gid
+  let run15 := driveRequest run14.session run14.mem req15
+  let req16 := openFlagsRequest 16 blobNode 0x402 scopeA.uid scopeA.gid
+  let run16 := driveRequest run15.session run15.mem req16
+  let req17 := openFlagsRequest 17 blobNode 0x603 scopeA.uid scopeA.gid
+  let run17 := driveRequest run16.session run16.mem req17
+  let req18 := openFlagsRequest 18 noteNode 0x1 scopeA.uid scopeA.gid
+  let run18 := driveRequest run17.session run17.mem req18
+  let req19 := openFlagsRequest 19 blobNode 0x0 scopeA.uid scopeA.gid
+  let run19 := driveRequest run18.session run18.mem req19
+  let req20 := openFlagsRequest 20 blobNode 0x800 scopeA.uid scopeA.gid
+  let run20 := driveRequest run19.session run19.mem req20
+  let req21 := openFlagsRequest 21 blobNode 0x80000 scopeA.uid scopeA.gid
+  let run21 := driveRequest run20.session run20.mem req21
+  let req22 := openFlagsRequest 22 blobNode 0x80800 scopeA.uid scopeA.gid
+  let run22 := driveRequest run21.session run21.mem req22
+  let req23 := openFlagsRequest 23 noteNode 0x80000 scopeA.uid scopeA.gid
+  let run23 := driveRequest run22.session run22.mem req23
+  let writeChecks (label : String) (unique : UInt64) (run prev : KernelRun) :
+      List CheckCase :=
+    errorReplyChecks label .rofs run.result
+    ++ outHeaderChecks label unique Fuse.outHeaderSize run.result
+    ++ [ checkEq s!"{label} handles unchanged" prev.mem.handles run.mem.handles
+       , checkEq s!"{label} nextFh unchanged" prev.mem.handles.nextFh run.mem.handles.nextFh
+       , checkEq s!"{label} nodes unchanged" prev.mem.nodes run.mem.nodes
+       , checkEq s!"{label} nextNodeId unchanged" prev.mem.nextNodeId run.mem.nextNodeId
+       , checkEq s!"{label} dirHandles unchanged" prev.mem.dirHandles run.mem.dirHandles
+       , checkEq s!"{label} nextDirFh unchanged" prev.mem.nextDirFh run.mem.nextDirFh
+       , checkEq s!"{label} provider unchanged" prev.mem.provider run.mem.provider
+       ]
+  let blobReadChecks (label : String) (unique : UInt64) (expectedFh : UInt64)
+      (run prev : KernelRun) : List CheckCase :=
+    okOpenChecks label run.result (fun openOut =>
+      [ checkEq s!"{label} fh binds expected handle" expectedFh openOut.fh
+      , checkEq s!"{label} fh binds prior nextFh" prev.mem.handles.nextFh openOut.fh
+      , checkEq s!"{label} openFlags zero" (0 : UInt32) openOut.openFlags
+      , checkEq s!"{label} backingId binds entry backing id" (42 : Int32) openOut.backingId
+      ])
+    ++ outHeaderChecks label unique (Fuse.outHeaderSize + Fuse.openOutSize) run.result
+    ++ [ checkEq s!"{label} stored handle binds node and payload"
+           (some { fh := expectedFh, nodeId := blobNode, payload := .passthrough 42 })
+           (run.mem.handles.findHandle? expectedFh)
+       , checkEq s!"{label} nextFh incremented" (expectedFh + 1) run.mem.handles.nextFh
+       , checkEq s!"{label} handle count grows by one"
+           (prev.mem.handles.handles.length + 1) run.mem.handles.handles.length
+       ]
+  let virtualReadChecks (label : String) (unique : UInt64) (expectedFh : UInt64)
+      (run prev : KernelRun) : List CheckCase :=
+    okOpenChecks label run.result (fun openOut =>
+      [ checkEq s!"{label} fh binds expected handle" expectedFh openOut.fh
+      , checkEq s!"{label} fh binds prior nextFh" prev.mem.handles.nextFh openOut.fh
+      , checkEq s!"{label} openFlags zero" (0 : UInt32) openOut.openFlags
+      , checkEq s!"{label} backingId zero" (0 : Int32) openOut.backingId
+      ])
+    ++ outHeaderChecks label unique (Fuse.outHeaderSize + Fuse.openOutSize) run.result
+    ++ [ checkEq s!"{label} stored handle binds node and virtual snapshot"
+           (some { fh := expectedFh, nodeId := noteNode, payload := .virtual noteContent })
+           (run.mem.handles.findHandle? expectedFh)
+       , checkEq s!"{label} nextFh incremented" (expectedFh + 1) run.mem.handles.nextFh
+       , checkEq s!"{label} handle count grows by one"
+           (prev.mem.handles.handles.length + 1) run.mem.handles.handles.length
+       ]
+  let cases : List CheckCase :=
+    [ checkEq "rofs errno encodes -30" (-30 : Int32) Errno.rofs.toInt32
+    , checkEq "lookup data nodeid binds 2" (2 : UInt64) dataNode
+    , checkEq "lookup blob nodeid binds 3" (3 : UInt64) blobNode
+    , checkEq "lookup note nodeid binds 4" (4 : UInt64) noteNode
+    ]
+    ++ initRun.checks ++ run2.checks ++ run3.checks ++ run4.checks
+    ++ run10.checks ++ writeChecks "write open blob O_WRONLY (0x1)" 10 run10 run4
+    ++ run11.checks ++ writeChecks "write open blob O_RDWR (0x2)" 11 run11 run10
+    ++ run12.checks ++ writeChecks "write open blob access 0x3" 12 run12 run11
+    ++ run13.checks ++ writeChecks "write open blob O_TRUNC (0x200)" 13 run13 run12
+    ++ run14.checks ++ writeChecks "write open blob O_APPEND (0x400)" 14 run14 run13
+    ++ run15.checks ++ writeChecks "write open blob O_WRONLY|O_TRUNC (0x201)" 15 run15 run14
+    ++ run16.checks ++ writeChecks "write open blob O_APPEND|O_RDWR (0x402)" 16 run16 run15
+    ++ run17.checks ++ writeChecks "write open blob O_TRUNC|O_APPEND|O_WRONLY (0x603)" 17 run17 run16
+    ++ run18.checks ++ writeChecks "write open note O_WRONLY (0x1)" 18 run18 run17
+    ++ run19.checks ++ blobReadChecks "read open blob O_RDONLY (0x0)" 19 1 run19 run18
+    ++ run20.checks ++ blobReadChecks "read open blob O_NONBLOCK (0x800)" 20 2 run20 run19
+    ++ run21.checks ++ blobReadChecks "read open blob O_CLOEXEC (0x80000)" 21 3 run21 run20
+    ++ run22.checks
+      ++ blobReadChecks "read open blob O_CLOEXEC|O_NONBLOCK (0x80800)" 22 4 run22 run21
+    ++ run23.checks
+      ++ virtualReadChecks "read open note O_CLOEXEC (0x80000)" 23 5 run23 run22
+  { name := "MEM12", cases := cases }
+
+-- MEM13 -----------------------------------------------------------------------------------------
+
+def mem13Group : CheckGroup :=
+  let scopeA : UserScope := { uid := 1000, gid := 2000 }
+  let scopeB : UserScope := { uid := 1001, gid := 2001 }
+  let dataDirAttr := dirAttr 1 1
+  let blobAttr := backingAttr 2 100 10
+  let otherDirAttr := dirAttr 4 1
+  let otherXAttr := backingAttr 5 10 12
+  let metaA : Metadata := { version := 1, entries := [("a", "1")] }
+  let metaB : Metadata := { version := 2, entries := [("b", "2")] }
+  let blobPath : Path := ["data", "blob"]
+  let metaPath : Path := ["data", metadataFileName]
+  let otherXPath : Path := ["other", "x"]
+  let r1 : RemapRule := { source := ["alias"], target := ["data"] }
+  let r2 : RemapRule := { source := ["alias"], target := ["other"] }
+  let r3 : RemapRule := { source := ["logs"], target := ["other"] }
+  let absentRule : RemapRule := { source := ["absent"], target := ["nowhere"] }
+  let base : State :=
+    let s0 := putBaseEntry {}
+      { path := ["data"], kind := .directory, attr := dataDirAttr }
+    let s1 := putBaseEntry s0
+      { path := blobPath, kind := .backing 3, attr := blobAttr }
+    let s2 := putBaseEntry s1
+      { path := ["other"], kind := .directory, attr := otherDirAttr }
+    let s3 := putBaseEntry s2
+      { path := otherXPath, kind := .backing 9, attr := otherXAttr }
+    let s4 := putMetadata s3 scopeA ["data"] metaA
+    let s5 := putMetadata s4 scopeB ["data"] metaB
+    let s6 := putPolicy s5 blobPath (.deny .acces)
+    let s7 := putPolicy s6 metaPath (.deny .perm)
+    let s8 := putPolicy s7 otherXPath .allow
+    let s9 := addRemap s8 r1
+    let s10 := addRemap s9 r2
+    let s11 := addRemap s10 r3
+    addRemap s11 r1
+  let cacheBOther : CacheEntry := { scope := scopeB, path := otherXPath, version := 0 }
+  let cacheAOther : CacheEntry := { scope := scopeA, path := otherXPath, version := 0 }
+  let cacheBMeta : CacheEntry :=
+    { scope := scopeB, path := metaPath, version := metaB.version }
+  let cacheAMeta : CacheEntry :=
+    { scope := scopeA, path := metaPath, version := metaA.version }
+  let cacheBBlob : CacheEntry := { scope := scopeB, path := blobPath, version := 9 }
+  let cacheABlob : CacheEntry := { scope := scopeA, path := blobPath, version := 9 }
+  let cached : State :=
+    let c1 := markCached base scopeA blobPath 9
+    let c2 := markCached c1 scopeB blobPath 9
+    let c3 := markCached c2 scopeA metaPath metaA.version
+    let c4 := markCached c3 scopeB metaPath metaB.version
+    let c5 := markCached c4 scopeA otherXPath 0
+    markCached c5 scopeB otherXPath 0
+  let policyRemoved := removePolicy cached blobPath
+  let policyRemoved2 := removePolicy policyRemoved blobPath
+  let metaRemoved := removeMetadata cached scopeA ["data"]
+  let metaRemoved2 := removeMetadata metaRemoved scopeA ["data"]
+  let ruleRemoved := removeRemap cached r1
+  let ruleRemoved2 := removeRemap ruleRemoved r1
+  let absentRemoved := removeRemap cached absentRule
+  let absentRemoved2 := removeRemap absentRemoved absentRule
+  let cases : List CheckCase :=
+    -- removePolicy blobPath
+    missFetchChecks "removePolicy scopeA blob" blobPath 3 blobAttr.size
+      (resolve policyRemoved scopeA blobPath)
+    ++ foundTargetChecks "removePolicy scopeA blob" (resolve policyRemoved scopeA blobPath)
+      (fun target =>
+        [ checkEq "removePolicy scopeA blob openPolicy restores default mode"
+            OpenPolicy.mode target.openPolicy
+        , checkEq "removePolicy scopeA blob kind binds backing id" (NodeKind.backing 3)
+            target.kind
+        , checkEq "removePolicy scopeA blob attr binds entry" blobAttr target.attr
+        ])
+    ++ missFetchChecks "removePolicy scopeB blob" blobPath 3 blobAttr.size
+      (resolve policyRemoved scopeB blobPath)
+    ++ foundTargetChecks "removePolicy scopeB blob" (resolve policyRemoved scopeB blobPath)
+      (fun target =>
+        [ checkEq "removePolicy scopeB blob openPolicy restores default mode"
+            OpenPolicy.mode target.openPolicy
+        , checkEq "removePolicy scopeB blob kind binds backing id" (NodeKind.backing 3)
+            target.kind
+        ])
+    ++ virtualTargetChecks "removePolicy scopeA metadata" metaA.version
+        (Metadata.renderJson metaA) (resolve policyRemoved scopeA metaPath)
+        (fun content target =>
+          [ checkEq "removePolicy scopeA metadata openPolicy keeps override"
+              (OpenPolicy.deny .perm) target.openPolicy
+          , checkEq "removePolicy scopeA metadata content version" metaA.version
+              content.version
+          ])
+    ++ missNoneChecks "removePolicy scopeA metadata cached"
+        (resolve policyRemoved scopeA metaPath)
+    ++ virtualTargetChecks "removePolicy scopeB metadata" metaB.version
+        (Metadata.renderJson metaB) (resolve policyRemoved scopeB metaPath)
+        (fun content target =>
+          [ checkEq "removePolicy scopeB metadata openPolicy keeps override"
+              (OpenPolicy.deny .perm) target.openPolicy
+          , checkEq "removePolicy scopeB metadata content version" metaB.version
+              content.version
+          ])
+    ++ missNoneChecks "removePolicy scopeB metadata cached"
+        (resolve policyRemoved scopeB metaPath)
+    ++ missNoneChecks "removePolicy scopeA other x cached"
+        (resolve policyRemoved scopeA otherXPath)
+    ++ foundTargetChecks "removePolicy scopeA other x" (resolve policyRemoved scopeA otherXPath)
+        (fun target =>
+          [ checkEq "removePolicy scopeA other x openPolicy keeps allow" OpenPolicy.allow
+              target.openPolicy
+          , checkEq "removePolicy scopeA other x kind" (NodeKind.backing 9) target.kind
+          , checkEq "removePolicy scopeA other x attr" otherXAttr target.attr
+          ])
+    ++ missNoneChecks "removePolicy scopeB other x cached"
+        (resolve policyRemoved scopeB otherXPath)
+    ++ foundTargetChecks "removePolicy scopeB other x" (resolve policyRemoved scopeB otherXPath)
+        (fun target =>
+          [ checkEq "removePolicy scopeB other x openPolicy keeps allow" OpenPolicy.allow
+              target.openPolicy
+          ])
+    ++ [ checkEq "removePolicy drops all cache entries at blob path"
+           ([] : List CacheEntry)
+           (policyRemoved.cache.filter (fun cached => cached.path == blobPath))
+       , checkEq "removePolicy keeps four unrelated cache entries"
+           [cacheBOther, cacheAOther, cacheBMeta, cacheAMeta] policyRemoved.cache
+       , checkEq "removePolicy repeated equals first" policyRemoved policyRemoved2
+       ]
+    -- removeMetadata scopeA ["data"]
+    ++ pendingGenerateChecks "removeMetadata scopeA metadata" scopeA ["data"]
+        (resolve metaRemoved scopeA metaPath)
+    ++ [ checkEq "removeMetadata scopeA record absent" ([] : List MetadataRecord)
+           (metaRemoved.metadata.filter (fun record =>
+             record.scope == scopeA && record.path == ["data"]))
+       , checkEq "removeMetadata keeps scopeB metadata record"
+           [{ scope := scopeB, path := ["data"], metadata := metaB }] metaRemoved.metadata
+       , checkEq "removeMetadata drops only scopeA metadata cache entry"
+           [cacheBOther, cacheAOther, cacheBMeta, cacheBBlob, cacheABlob] metaRemoved.cache
+       , checkEq "removeMetadata repeated equals first" metaRemoved metaRemoved2
+       ]
+    ++ virtualTargetChecks "removeMetadata scopeB metadata" metaB.version
+        (Metadata.renderJson metaB) (resolve metaRemoved scopeB metaPath)
+        (fun content target =>
+          [ checkEq "removeMetadata scopeB metadata openPolicy keeps override"
+              (OpenPolicy.deny .perm) target.openPolicy
+          , checkEq "removeMetadata scopeB metadata content version" metaB.version
+              content.version
+          , checkBytesEq "removeMetadata scopeB metadata content binds rendered metaB"
+              (Metadata.renderJson metaB) content.data
+          ])
+    ++ missNoneChecks "removeMetadata scopeB metadata cached"
+        (resolve metaRemoved scopeB metaPath)
+    ++ missNoneChecks "removeMetadata keeps scopeA blob cached"
+        (resolve metaRemoved scopeA blobPath)
+    ++ missNoneChecks "removeMetadata keeps scopeA other x cached"
+        (resolve metaRemoved scopeA otherXPath)
+    -- removeRemap r1
+    ++ missNoneChecks "removeRemap affirmative control alias blob via r1"
+        (resolve cached scopeA ["alias", "blob"])
+    ++ foundTargetChecks "removeRemap affirmative control alias blob via r1"
+        (resolve cached scopeA ["alias", "blob"])
+        (fun target =>
+          [ checkEq "affirmative control alias blob kind" (NodeKind.backing 3) target.kind
+          , checkEq "affirmative control alias blob attr" blobAttr target.attr
+          , checkEq "affirmative control alias blob openPolicy" (OpenPolicy.deny .acces)
+              target.openPolicy
+          ])
+    ++ [ checkEq "removeRemap drops structurally equal r1 and keeps order"
+           [r2, r3] ruleRemoved.remaps
+       , checkEq "removeRemap clears entire cache" ([] : List CacheEntry) ruleRemoved.cache
+       ]
+    ++ missFetchChecks "removeRemap alias x resolves via r2" otherXPath 9 otherXAttr.size
+        (resolve ruleRemoved scopeA ["alias", "x"])
+    ++ foundTargetChecks "removeRemap alias x resolves via r2"
+        (resolve ruleRemoved scopeA ["alias", "x"])
+        (fun target =>
+          [ checkEq "removeRemap alias x kind binds other x" (NodeKind.backing 9)
+              target.kind
+          , checkEq "removeRemap alias x attr binds other x" otherXAttr target.attr
+          , checkEq "removeRemap alias x openPolicy binds allow" OpenPolicy.allow
+              target.openPolicy
+          ])
+    ++ [ checkEq "removeRemap removed r1 alias blob notFound" Resolution.notFound
+           (resolve ruleRemoved scopeA ["alias", "blob"])
+       ]
+    ++ missFetchChecks "removeRemap clears blob cache" blobPath 3 blobAttr.size
+        (resolve ruleRemoved scopeA blobPath)
+    ++ [ checkEq "absent remap removal keeps remaps" cached.remaps absentRemoved.remaps
+       , checkEq "absent remap removal clears cache" ([] : List CacheEntry)
+           absentRemoved.cache
+       , checkEq "removeRemap repeated equals first" ruleRemoved ruleRemoved2
+       , checkEq "removeRemap absent repeated equals first" absentRemoved absentRemoved2
+       ]
+  { name := "MEM13", cases := cases }
+
 def main : IO Unit := do
   let groups :=
     [ mem1Group, mem2Group, mem3Group, mem4Group, mem5Group, mem6Group,
-      mem7Group, mem8Group, mem9Group, mem10Group, mem11Group ]
+      mem7Group, mem8Group, mem9Group, mem10Group, mem11Group, mem12Group,
+      mem13Group ]
   let ok ← runGroups groups
   if !ok then IO.Process.exit 1
 

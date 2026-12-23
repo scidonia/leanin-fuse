@@ -967,6 +967,10 @@ LEAN_EXPORT uint32_t lf_shim_abi_fopen_passthrough(void) {
     return (uint32_t)FOPEN_PASSTHROUGH;
 }
 
+LEAN_EXPORT uint32_t lf_shim_abi_fopen_direct_io(void) {
+    return (uint32_t)FOPEN_DIRECT_IO;
+}
+
 /* FUSE_PASSTHROUGH is a 64-bit bit in the kernel init flags; bits 32..63 are carried in the
  * 32-bit flags2 word, so shift down by 32 to expose the header-derived flags2 bit. */
 LEAN_EXPORT uint32_t lf_shim_abi_fuse_passthrough_flags2(void) {

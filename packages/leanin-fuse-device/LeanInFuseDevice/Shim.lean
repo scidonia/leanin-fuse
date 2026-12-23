@@ -42,6 +42,8 @@ structure Abi where
   fuseInitExt : UInt32
   /-- `FOPEN_PASSTHROUGH` from `<linux/fuse.h>`. -/
   fopenPassthrough : UInt32
+  /-- `FOPEN_DIRECT_IO` from `<linux/fuse.h>`. -/
+  fopenDirectIo : UInt32
   /-- `FUSE_PASSTHROUGH` shifted into the 32-bit `flags2` word. -/
   fusePassthroughFlags2 : UInt32
   /-- `FUSE_WRITEBACK_CACHE` from `<linux/fuse.h>`. -/
@@ -77,6 +79,7 @@ inductive Error where
 @[extern "lf_shim_abi_fuse_init_out_size"] private opaque abiFuseInitOutSize : BaseIO UInt64
 @[extern "lf_shim_abi_fuse_init_ext"] private opaque abiFuseInitExt : BaseIO UInt32
 @[extern "lf_shim_abi_fopen_passthrough"] private opaque abiFopenPassthrough : BaseIO UInt32
+@[extern "lf_shim_abi_fopen_direct_io"] private opaque abiFopenDirectIo : BaseIO UInt32
 @[extern "lf_shim_abi_fuse_passthrough_flags2"] private opaque abiFusePassthroughFlags2 :
   BaseIO UInt32
 @[extern "lf_shim_abi_fuse_writeback_cache"] private opaque abiFuseWritebackCache : BaseIO UInt32
@@ -99,6 +102,7 @@ def abi : IO Abi := do
   let fuseInitOutSize ← abiFuseInitOutSize
   let fuseInitExt ← abiFuseInitExt
   let fopenPassthrough ← abiFopenPassthrough
+  let fopenDirectIo ← abiFopenDirectIo
   let fusePassthroughFlags2 ← abiFusePassthroughFlags2
   let fuseWritebackCache ← abiFuseWritebackCache
   pure
@@ -117,6 +121,7 @@ def abi : IO Abi := do
       fuseInitOutSize := fuseInitOutSize.toNat
       fuseInitExt := fuseInitExt
       fopenPassthrough := fopenPassthrough
+      fopenDirectIo := fopenDirectIo
       fusePassthroughFlags2 := fusePassthroughFlags2
       fuseWritebackCache := fuseWritebackCache }
 

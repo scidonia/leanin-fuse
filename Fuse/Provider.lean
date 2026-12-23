@@ -13,8 +13,9 @@ takes precedence over a stored entry of the same name at the directory.
 
 Resolution reports the target node kind, attributes, and effective open policy together with the
 cache-miss action the caller must satisfy: fetching a backing file, generating a directory's
-metadata, or nothing when a matching cache entry is already present. Setup operations maintain
-the entry, remap, metadata, policy, and cache lists and drop the cache entries they invalidate.
+metadata, or nothing when a matching cache entry is already present. Setup and removal operations
+maintain the entry, remap, metadata, policy, and cache lists and drop the cache entries they
+invalidate.
 
 The module is pure: it imports only `Fuse.Projection`, performs no `IO`, reads no clock, and
 touches no backend, device, or mount.
@@ -380,6 +381,13 @@ def addRemap (state : State) (rule : RemapRule) : State :=
     remaps := state.remaps ++ [rule]
     cache := [] }
 
+/-- Remove every remap rule equal in value to `rule`, preserving the order of the remaining
+rules, and clear every cache entry since logical-to-storage mapping may have changed. -/
+def removeRemap (state : State) (rule : RemapRule) : State :=
+  { state with
+    remaps := state.remaps.filter (fun existing => existing != rule)
+    cache := [] }
+
 /-- Replace any metadata record for `(scope, dir)` with the supplied metadata appended to the
 metadata list, and drop the cache entry for `(scope, dir ++ [metadataFileName])`. -/
 def putMetadata (state : State) (scope : UserScope) (dir : Path) (metadata : Metadata) :
@@ -393,6 +401,17 @@ def putMetadata (state : State) (scope : UserScope) (dir : Path) (metadata : Met
       state.cache.filter (fun cached =>
         !(cached.scope == scope && cached.path == dir ++ [metadataFileName])) }
 
+/-- Remove every metadata record for `(scope, dir)` and drop only the cache entry for
+`(scope, dir ++ [metadataFileName])`. -/
+def removeMetadata (state : State) (scope : UserScope) (dir : Path) : State :=
+  { state with
+    metadata :=
+      state.metadata.filter (fun existing =>
+        !(existing.scope == scope && existing.path == dir))
+    cache :=
+      state.cache.filter (fun cached =>
+        !(cached.scope == scope && cached.path == dir ++ [metadataFileName])) }
+
 /-- Replace any policy record for `path` with the supplied policy appended to the policy list,
 and drop all cache entries at that path for every scope. -/
 def putPolicy (state : State) (path : Path) (policy : OpenPolicy) : State :=
@@ -400,6 +419,13 @@ def putPolicy (state : State) (path : Path) (policy : OpenPolicy) : State :=
   { state with
     policies :=
       state.policies.filter (fun existing => existing.path != path) ++ [record]
+    cache := state.cache.filter (fun cached => cached.path != path) }
+
+/-- Remove every policy record for `path` and drop all cache entries at that path for every
+scope. -/
+def removePolicy (state : State) (path : Path) : State :=
+  { state with
+    policies := state.policies.filter (fun existing => existing.path != path)
     cache := state.cache.filter (fun cached => cached.path != path) }
 
 /-- Record that `(scope, path)` is cached at `version`, replacing any existing cache entry for

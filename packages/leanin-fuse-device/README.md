@@ -53,12 +53,12 @@ All modules live under `LeanInFuseDevice`:
   `fdIsCloexec`, and `fdIsNonblocking` cover the descriptor operations the checks use. `abi` and
   `Abi` report `kernelVersion`, `kernelMinorVersion`, `minReadBuffer`, `fuseDevIocMagic`, the
   `FUSE_DEV_IOC_*` requests (`iocClone`, `iocBackingOpen`, `iocBackingClose`, `iocSyncInit`), the
-  relevant struct sizes, and the header-derived passthrough values (`fuseInitExt`,
-  `fopenPassthrough`, `fusePassthroughFlags2`, `fuseWritebackCache`). `backingMapNew`,
-  `backingMapFd`, `backingMapFlags`, `backingMapPadding`, and `backingMapFree`, together with
-  `backingU32New`, `backingU32Get`, and `backingU32Free`, build, read, and free native
-  `struct fuse_backing_map` and `uint32_t` argument buffers; `openReadOnly` opens a path read-only
-  with `FD_CLOEXEC` returning a raw descriptor or typed errno, and `closeFd` closes a raw
+  relevant struct sizes, and the header-derived ABI and passthrough values (`fuseInitExt`,
+  `fopenPassthrough`, `fopenDirectIo`, `fusePassthroughFlags2`, `fuseWritebackCache`).
+  `backingMapNew`, `backingMapFd`, `backingMapFlags`, `backingMapPadding`, and `backingMapFree`,
+  together with `backingU32New`, `backingU32Get`, and `backingU32Free`, build, read, and free
+  native `struct fuse_backing_map` and `uint32_t` argument buffers; `openReadOnly` opens a path
+  read-only with `FD_CLOEXEC` returning a raw descriptor or typed errno, and `closeFd` closes a raw
   descriptor.
 - **`Source`** — the descriptor boundary the pump is written against: `waitReadyWithdrawable`,
   one-shot `read`, one `write`, idempotent `close`, `isClosed`, `rawFd?`, plus `Source.ioctl`.
@@ -161,6 +161,13 @@ and provides the kernel passthrough backing path:
   offers `FUSE_INIT_EXT`, the `FUSE_PASSTHROUGH` `flags2` bit, and `maxStackDepth = 1` without
   `FUSE_WRITEBACK_CACHE`, and the adapter refuses registration unless the negotiated `INIT` fields
   enable passthrough.
+- **Kernel backing-handle rule.** The kernel FUSE passthrough path permits only one active
+  backing handle (backing id) per FUSE inode at a time. A competing open of an inode that supplies
+  a different backing handle or backing id while one is already active fails with `EIO` (errno 5),
+  including cross-scope opens on the same node. Same-adapter opens on a node reuse the registered
+  backing id, and a retry after the active handle closes can register anew. The adapter does not
+  mask this behavior with a userspace fallback or lifetime serialization, and the mounted suite
+  asserts this kernel behavior.
 - **Mixed tree.** `LeanInFuseDevice.Passthrough` wraps `Fuse.Mem.handleRequest`: allowed backing
   `OPEN` replies carry `FOPEN_PASSTHROUGH` and the kernel backing id, while virtual files and
   metadata continue to dispatch through `Fuse.Mem` and a backing `READ` remains `ENOSYS` in
@@ -207,8 +214,8 @@ nix develop "path:$PWD" -c tests/device/run.sh
 nix develop "path:$PWD" -c tests/device/run.sh --deterministic-only
 ```
 
-`run.sh` runs, in order: package build, `leanin-fuse-device-check` (78 cases), the shim contract
-check (`leanin-fuse-shim-contract-check`, 56 cases), the pump contract check
+`run.sh` runs, in order: package build, `leanin-fuse-device-check` (79 cases), the shim contract
+check (`leanin-fuse-shim-contract-check`, 57 cases), the pump contract check
 (`leanin-fuse-pump-contract-check`, 208 cases), and the mounted smoke (`leanin-fuse-mounted-smoke`
 driven by `tests/device/mounted-smoke.sh`). Each step prints `ok <step>` or `FAIL <step>`, and the
 runner exits nonzero if any step fails. If `lake` is not on `PATH`, `run.sh` re-executes itself

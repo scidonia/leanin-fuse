@@ -9,8 +9,9 @@ node carries its own transport-neutral attributes and open policy. Opening a nod
 policy against the caller credential and returns a passthrough, virtual, or denied outcome, and a
 granted virtual open pins the node's content as an immutable handle snapshot.
 
-The module is pure: it imports only `Fuse.Op`, performs no `IO`, and contains no backend. No write
-open flags or write policy are modeled here.
+The module is pure: it imports only `Fuse.Op`, performs no `IO`, and contains no backend. The
+POSIX open-flag write-intent predicate (`isWriteIntentOpen`) is modeled; write-authorization
+policy is not modeled here.
 
 ## Credential rule
 
@@ -23,6 +24,13 @@ The model's group permission check uses only the primary `gid` equality.
 namespace Fuse
 
 namespace Projection
+
+/-- Whether POSIX open `flags` request write intent: a writable access mode
+(`O_WRONLY`/`O_RDWR`, access-mode bits `0x3`), `O_TRUNC` (`0x200`), or
+`O_APPEND` (`0x400`). Other flags (including `O_CREAT`, `O_DIRECTORY`,
+`O_CLOEXEC`, `O_NONBLOCK`) do not make an open write-intent by themselves. -/
+def isWriteIntentOpen (flags : UInt32) : Bool :=
+  (flags &&& 0x3) != 0 || (flags &&& 0x200) != 0 || (flags &&& 0x400) != 0
 
 /-- A node identifier, matching `fuse_in_header.nodeid` and `fuse_attr.ino`. -/
 abbrev NodeId := UInt64

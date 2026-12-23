@@ -26,5 +26,6 @@ int main(void) {
     printf("fuse_out_header_size=%zu\n", sizeof(struct fuse_out_header));
     printf("fuse_init_in_size=%zu\n", sizeof(struct fuse_init_in));
     printf("fuse_init_out_size=%zu\n", sizeof(struct fuse_init_out));
+    printf("fopen_direct_io=%u\n", (unsigned)FOPEN_DIRECT_IO);
     return 0;
 }
