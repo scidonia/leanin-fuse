@@ -5,7 +5,10 @@ per-scope provider snapshots, stable and retired node identifiers, pinned open a
 handles, per-path cache invalidation with generation-checked fills, versioned `.metadata.json`
 virtual files, and kernel invalidation notifications with a zero-validity staleness bound. The
 root `fuse` package remains pure and FFI-free; the dynamic runtime integration lives in
-`packages/leanin-fuse` (`LeanInFuse.Dynamic`) and `packages/leanin-fuse-device` (`Pump`).
+`packages/leanin-fuse` (`LeanInFuse.Dynamic`) and `packages/leanin-fuse-device` (`Pump`). The
+application-shaped reference composition of these primitives is `examples/dynamic-projection/`,
+with deterministic checks and a read-only audit in `tests/dynamic-example/`; the integration
+patterns section below gives the downstream-facing guidance.
 
 ## Dynamic snapshot and refresh API
 
@@ -82,6 +85,115 @@ root `fuse` package remains pure and FFI-free; the dynamic runtime integration l
   notification is unsupported, rejected, or lost, cached entries and attributes cannot outlive
   the zero-validity reply, and notifications only shorten how long an entry or attribute is
   visible.
+
+## Integration patterns for a dynamic cached projection
+
+The shipped reference is `examples/dynamic-projection/` (DP1–DP8, 577 cases, plus audit A1–A7;
+see `examples/dynamic-projection/README.md` and `tests/dynamic-example/`). It composes only
+public `Fuse`, `LeanInFuse.Dynamic`, `LeanInFuseDevice`, and LeanIn primitives and adds no `Fuse`
+or adapter API. Three patterns are worth following directly in a service:
+
+### Sharing one request-handler mutex with `StateCell.ofMutex`
+
+- Create one `Std.Mutex Fuse.Mem.State` for a mount or projector, and wrap that exact mutex with
+  `LeanInFuse.Dynamic.StateCell.ofMutex`. Pass the same mutex to the static request handler
+  (`LeanInFuseDevice.Pump.memHandler` or the application handler) and to the `Refresher`.
+- `StateCell.refresh` captures the old and new `Fuse.Mem.State` inside one critical section of
+  that mutex, calls `Fuse.Mem.refreshSnapshot`, installs the result atomically, and derives
+  invalidations from the same old/new pair. `StateCell.fillCache` and request handling take the
+  same mutex, so lookups, opens, releases, fills, and refreshes observe one state. Do not copy
+  the provider state behind a second mutex: a refresh through a different mutex would leave the
+  request handler's node bindings, handles, or cache entries stale.
+- In the example, `Projector.new` creates the mutex and `StateCell.ofMutex` once, and
+  `Server.handlerOf` routes requests through the projector sharing that mutex; DP2 checks
+  cross-visibility between `Pump.memHandler` and `StateCell.refresh`, and DP7/DP8 check the
+  pump seam and two-scope lifecycle.
+
+### Mapping `RefreshReport` and `deriveInvalidations` to external invalidation and retirement
+
+`StateCell.refresh` returns a `RefreshOutcome` carrying the provider `RefreshReport`
+(`generation`, `changed`, `removed`, `rebuiltDirectories`, `copiedEntries`,
+`invalidatedCache`) and the deterministic `deriveInvalidations` list. `Refresher.refresh` runs
+the cell refresh off the carrier loop through the blocking pool, emits that list once through the
+configured `Sink` (`Pump.toSink pump` for a mounted pump), and returns the outcome with the
+`EmissionSummary` (`emitted`, typed `suppressed`). `deriveInvalidations` is deduplicated, emits
+entry invalidations before inode invalidations, derives only from retired/changed old bindings,
+and produces nothing for added paths or a no-op refresh.
+
+A service maps the report onto its own external resources as follows (the reference
+implementation is `Projector.applyRefreshEffects` in
+`examples/dynamic-projection/DynamicProjection/Projector.lean`, with the mapped record
+`RefreshEffects` in `DynamicProjection/Types.lean`):
+
+- **Content cache.** For each path in `report.invalidatedCache`, look up its old snapshot cache
+  entry (`Provider.Snapshot.cacheEntry?`) to recover the cached version, and delete only that
+  scope/path/version content-cache file key (for the example,
+  `<cacheRoot>/users/<uid>/<gid>/content/<encoded...>/<leaf>~v<version>`). Unchanged and other
+  scopes' cache files stay. Cache fills go through `StateCell.fillCache` with the observed
+  generation; a fill after a refresh changed the generation is rejected without changing the
+  snapshot and must not write a file. Fills at `pendingFillGeneration` are accepted; a service
+  that maps `changed` backings to `pendingFills` therefore fetches on the next open or an
+  explicit fill rather than inside refresh itself.
+- **Backing specs.** Changed backing paths come from the new layout's backing specs
+  (`changedBackings`), removed backing paths from the old layout's specs (`removedBackings`);
+  changed backings become versioned pending fill targets at the new generation.
+- **Service-side open-handle retirement.** For every open record in the refreshed scope that is
+  not already retired and whose storage path is in `report.changed ++ report.removed`, mark the
+  record retired and report its file handle once (`retiredHandles`). If that record acquired an
+  external backing resource, call `BackingResources.retire` exactly once and mark the record's
+  resource retired (`retiredBackings`); a later release of that handle retires nothing again.
+  Do not force the underlying OS descriptor closed as part of the mark: a virtual handle that
+  pinned content, such as a `.metadata.json` open, keeps reading its pinned snapshot until
+  release, while a new lookup/open of a changed path allocates a fresh non-reused node id and a
+  removed path returns `NOENT` on new lookup/open. Kernel visibility is shortened by the
+  derived unique-0 entry/inode notifications through the pump when the session is initialized
+  at minor ≥ 12, and bounded by the pump's zero-validity replies when notifications are
+  suppressed or lost.
+- DP3–DP5 check per-scope cache deletion, pending fills, retirement, pinned reads, and
+  exactly-once resource retirement; DP7–DP8 check the pump sink and notification frames; the
+  live mounted counterpart is the `tests/dynamic/` suite.
+
+### Layout-generated metadata paths versus synthetic `.metadata.json`
+
+- A layout declares directories and per-directory metadata records; `Layout.metadataPaths`
+  derives `dir ++ [".metadata.json"]` for every directory, and `ProviderPlan.ofLayout` emits no
+  stored `.metadata.json` base entry. The provider resolves the metadata record for the request
+  `(scope, dir)` into the synthetic virtual file: its bytes are
+  `Provider.Metadata.renderJson`, its size is the rendered length, `mtime` is the metadata
+  version, and its mode is read-only (`0x8124`, regular file `0444`). Listing the directory
+  includes that entry without loading a metadata source.
+- Across a refresh, a changed, removed, or reloaded directory metadata record appears in
+  `report.changed`/`removed` as `dir ++ [".metadata.json"]`. The service classifies that path
+  (`metadataChanged`, `metadataUpdated` from the new metadata spec, `metadataRemoved` when the
+  new layout has no spec) and excludes it from backing specs, so metadata acquires no external
+  backing resource and writes no content-cache file. Metadata returned as `none` by the
+  `MetadataSource` leaves installed metadata unchanged; a differing version or field set
+  updates only that scope's layout metadata spec, and the next refresh reports the synthetic
+  metadata path as changed even when the version is unchanged and the fields differ. An
+  unrelated refresh leaves unchanged directories' metadata versions, attributes, and node ids
+  intact.
+- Existing metadata handles pin their rendered bytes and version across refresh; a new open
+  after refresh observes the new rendered bytes and version under a fresh node id, and other
+  scopes retain their metadata version. DP5, DP6, and DP8 check pinned metadata reads, reloads,
+  same-version field changes, and cross-scope retention.
+
+### Running the dynamic example checks
+
+From the worktree root through the flake dev shell (wrap heavy series in
+`flock /tmp/maren-heavy-build.lock ...` on a shared host):
+
+```sh
+nix develop "path:$PWD" -c bash tests/dynamic-example/run.sh
+```
+
+`run.sh` builds the `dynamic-projection` package and its `dynamic-projection-check` target,
+creates a temporary cache root for `DYNAMIC_PROJECTION_CACHE_ROOT`, runs the deterministic check
+(groups DP1–DP8, 577 cases total), runs the read-only `tests/dynamic-example/audit.sh` (checks
+A1–A7, final line `ok DP8 (7 checks)`), and cleans up on every exit path. The audit permits only
+the example's owned tree plus the six documentation paths updated for this release to differ
+from the example's base revision, and confirms the rest of the repository is unchanged. The
+example check uses no network, clock, sleep, timeout, mount, `/dev/fuse`, process spawn, or
+thread; pump frames come from `ScriptedSource`.
 
 ## Node-id, open-handle, and per-mount scope semantics
 

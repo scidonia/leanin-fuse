@@ -98,19 +98,28 @@ a1_paths="$( {
 while IFS= read -r path; do
   [ -z "$path" ] && continue
   case "$path" in
-    examples/dynamic-projection/*|tests/dynamic-example/*) ;;
+    examples/dynamic-projection/*|tests/dynamic-example/*|\
+    README.md|AGENTS.md|ROADMAP.md|tests/dynamic/README.md|\
+    examples/cached-projection/README.md|packages/leanin-fuse-device/README.md) ;;
     *) detail_add "path outside owned prefixes: $path" ;;
   esac
 done <<< "$a1_paths"
 if ! git -C "$ROOT" diff --exit-code "$BASE" -- \
   Fuse Fuse.lean packages examples/cached-projection tests/example tests/dynamic tests/mounted \
-  README.md ROADMAP.md AGENTS.md LICENSE NOTICE .gitignore flake.nix flake.lock \
+  LICENSE NOTICE .gitignore flake.nix flake.lock \
   lakefile.lean lean-toolchain lake-manifest.json \
+  ':(exclude)packages/leanin-fuse-device/README.md' \
+  ':(exclude)examples/cached-projection/README.md' \
+  ':(exclude)tests/dynamic/README.md' \
   > "$TMP_DIR/a1_surface" 2>&1; then
   detail_add "direct diff of unchanged surfaces is non-empty"
 fi
 if ! git -C "$ROOT" diff --exit-code "$BASE" -- . \
   ':(exclude)examples/dynamic-projection' ':(exclude)tests/dynamic-example' \
+  ':(exclude)README.md' ':(exclude)AGENTS.md' ':(exclude)ROADMAP.md' \
+  ':(exclude)tests/dynamic/README.md' \
+  ':(exclude)examples/cached-projection/README.md' \
+  ':(exclude)packages/leanin-fuse-device/README.md' \
   > "$TMP_DIR/a1_outside" 2>&1; then
   detail_add "tracked changes outside owned prefixes present"
 fi

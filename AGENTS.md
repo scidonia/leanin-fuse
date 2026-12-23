@@ -22,15 +22,19 @@ which of the two ran. The LeanIn-dependent packages and `tests/dynamic` pin rele
   Packages under `packages/` and `examples/` build on demand from their own directories.
 - `lake build` is compilation evidence only: it proves no kernel exchange, request handling, or
   mount behavior, and opens no device.
-- Status: all roadmap items P1–P7 and dynamic-filesystem items N1–N4 have landed (read-only
-  v0.2.0; no write support). The pure core has `Fuse.Wire`, `Fuse.Op`, `Fuse.Session`,
-  `Fuse.Projection`, `Fuse.Provider`, and `Fuse.Mem`; `packages/leanin-fuse` provides the
-  transport-neutral adapter, fake device, and `LeanInFuse.Dynamic` state cell/refresher/sink
-  integration; `packages/leanin-fuse-device` provides the native mount shim, LeanIn `IoSource`
-  pump with dynamic invalidation emission and zero-validity replies, and kernel passthrough
-  backing adapter; `examples/cached-projection` provides the consumer reference composition;
-  `tests/mounted/` provides mounted host/VM verification; and `tests/dynamic/` provides
-  deterministic dynamic contracts and a live mounted refresh suite.
+- Status: all roadmap items P1–P7 and dynamic-filesystem items N1–N4 have landed and are tagged
+  `v0.2.0` (read-only; no write support). The follow-up `dag/dynamic-example` branch adds the
+  dynamic reference example and integration documentation, targeting `v0.3.0`. The pure core has
+  `Fuse.Wire`, `Fuse.Op`, `Fuse.Session`, `Fuse.Projection`, `Fuse.Provider`, and `Fuse.Mem`;
+  `packages/leanin-fuse` provides the transport-neutral adapter, fake device, and
+  `LeanInFuse.Dynamic` state cell/refresher/sink integration; `packages/leanin-fuse-device`
+  provides the native mount shim, LeanIn `IoSource` pump with dynamic invalidation emission and
+  zero-validity replies, and kernel passthrough backing adapter; `examples/cached-projection`
+  provides the static consumer reference composition; `examples/dynamic-projection` provides the
+  dynamic refresh reference composition over the shared state-cell primitives; `tests/mounted/`
+  provides mounted host/VM verification; `tests/dynamic/` provides deterministic dynamic
+  contracts and a live mounted refresh suite; and `tests/dynamic-example/` provides the dynamic
+  example's deterministic check and read-only audit.
 
 ## Verification and checks
 
@@ -61,10 +65,15 @@ which of the two ran. The LeanIn-dependent packages and `tests/dynamic` pin rele
   `leanin-fuse-dynamic-contract-check`, 150 cases, then the live mounted dynamic driver requiring
   `/dev/fuse` and `fusermount3`), `tests/dynamic/BlockerCheck.sh` (5 exact blocker-line probes
   after `run.sh` has built the server), and the five slice contract executables documented with
-  their exact counts in `tests/dynamic/README.md`. The runner self-wraps in `unshare -Urm` for
-  unprivileged callers and reports an exact `BLOCKED` line and nonzero exit on failure; no mount
-  failure is skipped or masked. Dynamic snapshots, invalidation/staleness policy, node-id/open-
-  handle semantics, and the per-mount scope model are described in `tests/dynamic/README.md`.
+  their exact counts in `tests/dynamic/README.md`. The dynamic example check is
+  `tests/dynamic-example/run.sh`: it builds `examples/dynamic-projection`, runs
+  `dynamic-projection-check` (577 cases across groups DP1–DP8), then runs the read-only audit
+  (7 checks A1–A7) and prints `ok`/`FAIL` per step. The dynamic runner self-wraps in
+  `unshare -Urm` for unprivileged callers and reports an exact `BLOCKED` line and nonzero exit on
+  failure; no mount failure is skipped or masked. Dynamic snapshots, invalidation/staleness
+  policy, node-id/open-handle semantics, per-mount scope model, and the dynamic integration
+  patterns (shared handler mutex, `RefreshReport` mapping, layout metadata) are described in
+  `tests/dynamic/README.md`.
 
 ## Proofs
 
@@ -84,11 +93,16 @@ which of the two ran. The LeanIn-dependent packages and `tests/dynamic` pin rele
   session model, and in-memory reference filesystem.
 - `packages/` holds the LeanIn runtime adapter (`packages/leanin-fuse`, including
   `LeanInFuse.Dynamic`) and native device shim (`packages/leanin-fuse-device`).
-- `examples/cached-projection` is the consumer reference composition; it uses public library
-  primitives and does not add cache/download/metadata/permission APIs to the `Fuse` library.
+- `examples/cached-projection` is the static consumer reference composition; it uses public
+  library primitives and does not add cache/download/metadata/permission APIs to the `Fuse`
+  library.
+- `examples/dynamic-projection` is the dynamic consumer reference composition; it adds no `Fuse`
+  or adapter API and demonstrates the shared-mutex state cell, refresh-report mapping to
+  external cache/backing invalidation and open-handle retirement, and layout-generated
+  `.metadata.json` paths.
 - `tests/` holds executable checks, kernel ABI fixtures, behavior contracts, example checks,
-  the mounted host/VM verification suite, and the dynamic deterministic/mounted suite
-  (`tests/dynamic/`).
+  the mounted host/VM verification suite, the dynamic deterministic/mounted suite
+  (`tests/dynamic/`), and the dynamic example check and audit (`tests/dynamic-example/`).
 - `ROADMAP.md` records the exploration, decisions, delivery history, and sequencing.
 
 ## Commits
