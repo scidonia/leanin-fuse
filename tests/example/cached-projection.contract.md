@@ -532,3 +532,333 @@ the outcome that must hold, and the requirement intent. Check groups use the sam
   `CachedProjection`, public `Fuse` modules, and public `LeanIn` modules.
 - **Why:** the check must run deterministically from a temporary cache root, report every group,
   propagate failures, and leave the repository's existing surfaces untouched.
+
+### CP13
+
+- **Actor:** a caller of the public `CachedProjection.Bridge` API (`Bridge.new`,
+  `Bridge.handle`, `Bridge.close`) and the public `CachedProjection.Service` API, plus the
+  deterministic fake-kernel harness that constructs public `Fuse.Request` values and compares
+  bridge replies with direct `Service.handleRequestAsync` replies.
+- **Boundary:** `CachedProjection.Bridge`, `Bridge.new`, `Bridge.handle : Fuse.Request → IO
+  (Except Fuse.Errno Fuse.Reply)`, `Bridge.close`, the closure/typecheckable handler shape
+  `Fuse.Request → IO (Except Fuse.Errno Fuse.Reply)` (`mountedHandlerShape`), and
+  `Service.handleRequestAsync` as the direct reference path.
+- **Given:** fresh temporary subdirectories `CACHED_PROJECTION_CACHE_ROOT/CP13/bridge` and
+  `CACHED_PROJECTION_CACHE_ROOT/CP13/direct`; scope `A = { uid := 1000, gid := 1000 }`; directory
+  `["dir"]` mode `0o755`, uid `0`, gid `0`; backing `["dir","file"]` declared size `N = 5`,
+  `backingId = 7`, mode `0o444`, uid `1000`, gid `1000`; deterministic fake `Fetcher` returning
+  exactly five `0x61` bytes for `(A, ["dir","file"], 5)` and recording every `(scope, path, size)`
+  call; deterministic fake `MetadataSource` returning `metadataV1 = { version := 1, entries :=
+  [("k","v")] }` for `(A, ["dir"])` and recording calls; two fresh `Service` instances over the two
+  subdirectories with `blockingWorkers := 2`, each set up with the same directory/backing entries
+  via awaited `Service.putBaseEntry`; a fresh `Bridge` over each service with `Bridge.new service
+  2` (explicit workers `2`), with the handler shape helper `mountedHandlerShape bridge :=
+  Bridge.handle bridge` invoked in the bridge sequence.
+- **When (identical sequence on both services, bridge side via `Bridge.handle bridge` /
+  `mountedHandlerShape bridge`, direct side via `Service.handleRequestAsync service` awaited on
+  the check's executor):**
+  1. LOOKUP `"dir"` under root nodeid `1`, record the directory nodeid; LOOKUP `"file"` under that
+     directory nodeid, record the file nodeid.
+  2. OPEN directory nodeid flags `0`; OPEN file nodeid flags `0` (allowed backing open, record `fh`
+     and reply).
+  3. GETATTR file nodeid; READ the granted backing `fh` offset `0` size `5`; RELEASE the granted
+     backing `fh`.
+  4. LOOKUP `".metadata.json"` under the directory nodeid, record the metadata nodeid; GETATTR
+     that metadata nodeid; OPEN metadata nodeid flags `0`, record metadata `fh`; READ metadata
+     `fh` offset `0` size `4096`; RELEASE metadata `fh`.
+  5. OPEN file nodeid flags `1` (`O_WRONLY`); OPEN metadata nodeid flags `0x201`
+     (`O_WRONLY | O_TRUNC`).
+  6. LOOKUP `"."`, `".."`, `"a/b"`, and `"missing"` under the directory nodeid; ACCESS file nodeid
+     read mask `4`; ACCESS file nodeid write mask `2`; STATFS; OPENDIR directory nodeid flags `0`
+     (record directory handle); READDIR that handle offset `0` size `4096`; RELEASEDIR that
+     handle; RELEASE unknown handle `999`; GETATTR unknown nodeid `99999`.
+  7. Call `Service.putPolicy ["dir","file"] (.deny .perm)` on each service (awaited setup
+     operation), then OPEN file nodeid flags `0` through the handler.
+  8. Close both bridges with `Bridge.close` twice and close both services with `Service.close`
+     twice.
+- **Then:** the `mountedHandlerShape` definition compiles as exactly `Bridge → Fuse.Request → IO
+  (Except Fuse.Errno Fuse.Reply)` and invoking it is observationally identical to `Bridge.handle`;
+  no `Pump.Handler` or P3/P4 import appears. For every request in the sequence, the bridge reply
+  and the direct `Service.handleRequestAsync` reply are exactly equal as `Except Fuse.Errno
+  Fuse.Reply` values (same error tag or same `Reply` constructor and all fields, including node
+  IDs, attrs, `fh`, `backingId`, direct entries, and statfs values). In addition:
+  - LOOKUP `"dir"`/`"file"` return `.ok (.entry …)` with identical node IDs on both paths; OPEN
+    directory returns `.error .isdir`.
+  - Allowed OPEN of `["dir","file"]` returns `.ok (.open …)` with `backingId = 7`,
+    `openFlags = 0`, first granted handle `fh = 1`; the fetcher is called exactly once with `(A,
+    ["dir","file"], 5)`; the cache file at `cachePath? config A ["dir","file"]` exists with exact
+    five `0x61` bytes; READ of the backing handle returns `.error .nosys`; RELEASE returns `.ok
+    .empty`.
+  - Metadata LOOKUP returns `.ok (.entry …)`; GETATTR returns the metadata node's attr; OPEN
+    returns `.ok (.open …)` with `backingId = 0`; READ returns exactly
+    `Provider.Metadata.renderJson metadataV1` bytes; the metadata cache file at `cachePath? config
+    A ["dir", ".metadata.json"]` exists with exact rendered bytes; `metadataLoads = 3` (the
+    metadata lookup, getattr, and open each load once; READ does not load), `metadataPersists = 1`
+    (written once on the first metadata resolution, unchanged bytes not rewritten), and RELEASE
+    returns `.ok .empty`.
+  - Write-intent opens (file flags `1`, metadata flags `0x201`) return `.error .rofs`, increment
+    `readOnlyRefusals` to `2`, perform no metadata load for the metadata write-intent open, and
+    perform no fetch or cache read; the backing fetcher call count remains `1` and the metadata
+    source call list remains the three entries for `(A, ["dir"])`.
+  - LOOKUP `"."`, `".."`, `"a/b"` return `.error .inval`; LOOKUP `"missing"` returns `.error
+    .noent`; ACCESS read mask `4` returns `.ok .empty`; ACCESS write mask `2` returns `.error
+    .rofs`; STATFS returns `.ok (.statfs …)` matching direct; OPENDIR/READDIR/RELEASEDIR succeed
+    and READDIR includes the `.metadata.json` dirent (type `8`) as in the direct service; RELEASE
+    unknown handle `999` returns `.ok .empty`; GETATTR unknown nodeid `99999` returns `.error
+    .noent`.
+  - After `putPolicy ["dir","file"] (.deny .perm)`, the handler OPEN file flags `0` returns
+    `.error .perm` on both paths, performs no fetcher call and no cache read, and does not recreate
+    the A cache file at `cachePath? config A ["dir","file"]`; the direct and bridge replies remain
+    equal.
+  - After the full sequence, both services report identical final `Stats`: `fetches = 1`,
+    `cacheHits = 0`, `fetchFailures = 0`, `metadataLoads = 3`, `metadataPersists = 1`,
+    `readOnlyRefusals = 2`; fetcher call ledgers are exactly the single call `(A, ["dir","file"],
+    5)` and metadata source call ledgers are exactly three calls for `(A, ["dir"])`; the file set
+    under each group subroot contains only the expected scope-A cache files before the policy
+    clearing step (backing cache file absent after the policy clearing and denied open), no
+    `.~tmp` file exists anywhere under the group root, and no file is created outside the group
+    root or outside scope A's directory; the bridge adds no duplicate fetch, metadata load,
+    persistence, or file work relative to the direct handler; both bridge closes and both service
+    closes complete without error.
+- **Why:** the mounted-handler bridge must expose the same request/reply behavior and resource use
+  as the direct asynchronous service entry point.
+
+### CP14
+
+- **Actor:** a caller of `Bridge.new`, `Bridge.handle`, `Bridge.close`, `Service.close`, and
+  setup/request APIs, constructing and setting up a Service on the check's LeanIn executor and on
+  a second LeanIn executor.
+- **Boundary:** `Bridge.new` worker validation exact message, `Bridge.close` idempotency and
+  service lifetime independence, `Bridge.handle` after close, multiple bridges over one Service,
+  requests over a closed Service, and shared Service state/locks across LeanIn executors.
+- **Given:** fresh temporary subdirectories under `CACHED_PROJECTION_CACHE_ROOT/CP14/<subcase>`
+  for `validate`, `close`, `reuse`, `closedservice`, `closedservice2`, and `crossexec`; scope `A =
+  { uid := 1000, gid := 1000 }`; directory `["dir"]` mode `0o755`, uid `0`, gid `0`; backing
+  `["dir","file"]` declared size `N = 4`, `backingId = 8`, mode `0o444`, uid `0`, gid `0`;
+  deterministic fake `Fetcher` returning exactly four `0x62` bytes and recording calls;
+  deterministic fake `MetadataSource` returning `metadataV1 = { version := 1, entries :=
+  [("k","v")] }` for `(A, ["dir"])` and recording calls; each subcase constructs its own fresh
+  Service with `blockingWorkers := 2` and registers directory/backing entries via awaited setup
+  operations.
+- **When:**
+  - **(a) Zero-worker validation (`validate`):** call `Bridge.new service 0`, catch the thrown
+    `IO.Error`, read `Service.stats`, fake call counts, and file set under the subroot; then call
+    `Bridge.new service 2`, handle LOOKUP `"dir"`, close the bridge twice, and close the service
+    twice.
+  - **(b) Idempotent close and post-close gate (`close`):** create a bridge with workers `2`;
+    handle an allowed backing OPEN flags `0` (record reply, stats snapshot, call counts, file set);
+    call `Bridge.close bridge` twice; then handle an allowed backing OPEN flags `0`, a metadata
+    LOOKUP `".metadata.json"`, and a write-intent OPEN flags `1` through `bridge.handle`; inspect
+    stats, call counts, and file set; call `Service.close` twice.
+  - **(c) Service independence, two live bridges, direct service use (`reuse`):** create `bridge1`
+    and `bridge2` over one Service with workers `2`; handle OPEN file flags `0` via `bridge1`
+    (`fh = 1`), OPEN file flags `0` via `bridge2` (`fh = 2`), LOOKUP `"missing"` via `bridge2`;
+    close `bridge1` twice; handle OPEN file flags `0` via `bridge1` and via `bridge2`; close
+    `bridge2` twice; call `Service.handleRequestAsync` for OPEN file flags `0` directly (awaited
+    on the check executor); call `Service.close` twice.
+  - **(d) Closed Service through a bridge (`closedservice`, `closedservice2`):** in
+    `closedservice`, create the Service and setup, call `Service.close` twice, then create a
+    bridge with workers `2` and handle an allowed backing OPEN flags `0` and a LOOKUP `"dir"`;
+    call `Bridge.close` twice. In `closedservice2`, create the bridge first, close the Service
+    twice, then handle an allowed backing OPEN flags `0`, then close the bridge twice.
+  - **(e) Cross-executor Service construction/setup and handling (`crossexec`):** create a second
+    LeanIn executor `e2 ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 2` and run Service
+    construction and setup (directory/backing `putBaseEntry`, each awaited) on `e2`'s carriers
+    through `LeanIn.Runtime.runCarriersWait e2 2`, returning the Service after `e2`'s carriers are
+    stopped and joined. Create a bridge with workers `2` (its own carriers); handle LOOKUP
+    `"dir"`, LOOKUP `"file"`, OPEN file flags `0`, LOOKUP `".metadata.json"` under the directory
+    node, GETATTR the metadata node, OPEN metadata flags `0`, READ the metadata handle offset `0`
+    size `4096`, RELEASE the metadata handle, and RELEASE the backing handle; close the bridge
+    twice; issue direct Service OPEN file flags `0` awaited on the check executor; close the
+    Service twice.
+- **Then:**
+  - **(a)** The thrown error matches `IO.Error.userError "CachedProjection: invalid configuration:
+    bridge workers must be positive (got 0)"` exactly (pattern match `.userError m => m ==
+    "CachedProjection: invalid configuration: bridge workers must be positive (got 0)"`);
+    `Service.stats` is all zero; fetcher/metadata call counts are `0`; the file set under the
+    subroot is empty; the Service remains usable (`Bridge.new service 2` succeeds and LOOKUP
+    returns `.ok (.entry …)`); both bridge closes and both service closes complete without
+    exception or hang.
+  - **(b)** First allowed OPEN returns `.ok (.open …)` with `backingId = 8` and `fh = 1`,
+    `fetches = 1`, the cache file at `cachePath? config A ["dir","file"]` has exact four `0x62`
+    bytes, and no `.~tmp` exists; both `Bridge.close` calls succeed (second is a no-op) without
+    exception or hang; all three post-close `Bridge.handle` calls return `.error .io` (including
+    the write-intent open, refused before Service handling); `Service.stats` equals the pre-close
+    snapshot exactly; fetcher call count remains `1` and metadata source call count remains `0`;
+    the file set under the subroot equals the pre-close file set; `Service.close` is idempotent.
+  - **(c)** First two opens succeed with `backingId = 8`, `fh` values `1` and `2`,
+    `fetches = 1`, `cacheHits = 1`; missing lookup returns `.error .noent`; after closing
+    `bridge1`, a handle via `bridge1` returns `.error .io` while `bridge2` OPEN succeeds with `fh
+    = 3` and `cacheHits = 2`; after closing both bridges, the direct Service OPEN succeeds with
+    `fh = 4` and `cacheHits = 3`; final `Stats` has `fetches = 1`, `cacheHits = 3`,
+    `fetchFailures = 0`, `metadataLoads = 0`, `metadataPersists = 0`, `readOnlyRefusals = 0`;
+    closing a bridge never closes the Service; all closes complete without exception or hang;
+    the backing cache file has exact four `0x62` bytes and no `.~tmp` exists.
+  - **(d)** `Bridge.new` over an already-closed Service succeeds; every handled request returns
+    `.error .io`; `Service.stats` remains all zero with no counter increment; fetcher and metadata
+    source call counts are `0`; no cache file or `.~tmp` is created under either subroot;
+    `Bridge.close` succeeds twice in both orders.
+  - **(e)** The cross-executor-constructed/setup Service handles bridge requests with the same
+    replies and stats as a Service constructed on the check executor: allowed backing OPEN returns
+    `.ok (.open …)` with `backingId = 8` and `fh = 1`, `fetches = 1`, file bytes exact four
+    `0x62`; metadata LOOKUP returns `.ok (.entry …)`, GETATTR returns the metadata attr, OPEN
+    returns `.ok (.open …)` with `backingId = 0` and `fh = 2`, READ returns exactly
+    `Provider.Metadata.renderJson metadataV1` bytes, the metadata cache file at `cachePath? config
+    A ["dir", ".metadata.json"]` contains exact rendered bytes, `metadataLoads = 3`,
+    `metadataPersists = 1`, and both releases return `.ok .empty` without reusing handles (so
+    `nextFh` stays at `3`); fetcher/metadata source ledgers are exactly the single fetch call `(A,
+    ["dir","file"], 4)` and three metadata-source calls for `(A, ["dir"])`; the direct subsequent
+    OPEN returns `.ok (.open …)` with `backingId = 8`, `fh = 3`, and increments `cacheHits` by `1`
+    without a second fetch (`fetches = 1`); all state counters and files are consistent across the
+    two LeanIn executors; no `.~tmp` and no file outside the subroot's scope A path; no exception
+    or hang.
+- **Why:** bridge validation, close, and Service lifetime boundaries must be predictable and
+  independent across live bridges and LeanIn executors.
+
+### CP15
+
+- **Actor:** a caller invoking multiple sequential `Bridge.handle` requests across several Bridge
+  instances created and closed over one Service, observing replies, clean close returns, stats,
+  files, and final Service close.
+- **Boundary:** `Bridge.new`/`Bridge.handle`/`Bridge.close` repeated lifecycle, carrier
+  start/stop/join behavior over multiple cycles (worker counts `2`, `1`, `3`, `2`),
+  `Service.stats` and files, and deterministic completion without clock, sleep, or timeout.
+- **Given:** fresh temporary subdirectory `CACHED_PROJECTION_CACHE_ROOT/CP15`; scope `A = { uid
+  := 1000, gid := 1000 }`; directory `["dir"]` mode `0o755`, uid `0`, gid `0`; backing
+  `["dir","file"]` declared size `N = 4`, `backingId = 8`, mode `0o444`, uid `0`, gid `0`;
+  deterministic fake `Fetcher` returning exactly four `0x63` bytes and recording calls;
+  deterministic fake `MetadataSource` returning `.ok none` and recording calls; one fresh Service
+  over the subdirectory with `blockingWorkers := 2` and directory/backing entries registered via
+  awaited setup operations; planned worker counts `[2, 1, 3, 2]`.
+- **When:** for each cycle with workers `w` from `[2, 1, 3, 2]`: create `bridge ← Bridge.new
+  service w` over the same Service; handle LOOKUP `"dir"`, LOOKUP `"file"` under the directory
+  nodeid, OPEN file flags `0` (record reply and granted `fh`), READ the granted `fh` offset `0`
+  size `4`, RELEASE the granted `fh`, STATFS, and LOOKUP `"missing"` sequentially through
+  `bridge.handle`; call `Bridge.close bridge` twice; then call `bridge.handle` for OPEN file
+  flags `0` and LOOKUP `"dir"`; record replies, stats, and file snapshot. After all cycles, read
+  `Service.stats`, fetcher call ledger, file set under the subdirectory, and check no `.~tmp`;
+  call `Service.close` twice and call `Service.handleRequestAsync` for OPEN file flags `0`; call
+  `Bridge.new service 2`/handle after Service close and close that bridge twice.
+- **Then:** every cycle's `Bridge.new` with worker counts `2`, `1`, `3`, `2` succeeds; all
+  sequential `Bridge.handle` calls return without hang or exception; every allowed OPEN returns
+  `.ok (.open …)` with `backingId = 8` and a new strictly increasing `fh` value (`1`, `2`, `3`,
+  `4` across the four cycles); READ returns `.error .nosys`; RELEASE returns `.ok .empty`; STATFS
+  returns `.ok (.statfs …)`; LOOKUP `"missing"` returns `.error .noent`; each cycle's
+  `Bridge.close` succeeds twice (second no-op) without exception or hang; every post-close
+  `bridge.handle` returns `.error .io`. Across the four cycles `fetches = 1`, `cacheHits = 3`,
+  `fetchFailures = 0`, `metadataLoads = 0`, `metadataPersists = 0`, `readOnlyRefusals = 0`; the
+  fetcher call ledger has exactly one entry `(A, ["dir","file"], 4)`; the cache file at
+  `cachePath? config A ["dir","file"]` has exact four `0x63` bytes; the file set under the
+  subdirectory contains only that scope-A file (no `.~tmp`, no file for another scope, no file
+  outside the subdirectory); every post-close request and stats snapshot shows no counter or file
+  change. After the cycles, `Service.close` succeeds twice; a direct request after Service close
+  and a request through a new bridge over the closed Service both return `.error .io` without
+  adding fetcher/metadata calls or files; the final bridge closes twice without exception or hang;
+  the group returns normally and the executable exits `0` only if all assertions pass; no clock,
+  sleep, timeout, watchdog, or foreign-thread mechanism is used, so normal completion of all
+  cycles and `Bridge.close` calls is the deterministic carrier stop/join and no-leak evidence.
+- **Why:** repeated bridge lifecycles must start and cleanly stop their carriers without leaking
+  state, work, or handles across cycles.
+
+### CP16
+
+- **Actor:** a caller invoking `tests/example/audit.sh` from the worktree inside the flake dev
+  shell.
+- **Boundary:** worktree Git state relative to base
+  `1ed21d2d44b39bb5579e5238a89340243de336b8` and S1 commit
+  `f35f0e77a42a096c60d11a382911fd9c64723fe3`; owned prefixes `examples/cached-projection/` and
+  `tests/example/`; example `lakefile.lean`/`lake-manifest.json`; owned Lean source tokens and
+  imports; S1 contract/production byte preservation; `tests/example/run.sh` integration
+  properties; `tests/example/audit.sh` behavior.
+- **Given:** the worktree with S1 committed at
+  `f35f0e77a42a096c60d11a382911fd9c64723fe3`, base
+  `1ed21d2d44b39bb5579e5238a89340243de336b8`, and S2 changes present under owned paths (new
+  `Bridge.lean`, modified root `CachedProjection.lean` import, appended CP13–CP15 contract/check
+  content, new `audit.sh`, byte-identical `run.sh`); no fixture files.
+- **When:** run `bash tests/example/audit.sh` (no files written inside the worktree; temporary
+  comparison files under `mktemp -d` with EXIT trap cleanup). The script performs and reports
+  each check with a distinct label:
+  - **A1 owned paths and unchanged surfaces:** `git diff --name-only
+    1ed21d2d44b39bb5579e5238a89340243de336b8 -- . ':(exclude)examples/cached-projection'
+    ':(exclude)tests/example'` and the `--cached` form are empty; `git ls-files --others
+    --exclude-standard -- . ':(exclude)examples/cached-projection' ':(exclude)tests/example'` is
+    empty; `git diff --exit-code 1ed21d2d44b39bb5579e5238a89340243de336b8 -- Fuse packages
+    README.md ROADMAP.md AGENTS.md flake.nix lakefile.lean lean-toolchain lake-manifest.json tests
+    ':(exclude)tests/example'` exits `0`; every changed/added path shown by `git diff --name-only
+    1ed21d2` and non-ignored untracked files matches `^(examples/cached-projection/|tests/example/)`.
+  - **A2 package requirements:** `examples/cached-projection/lakefile.lean` has exactly two
+    `^require ` lines matching `require leanin from git "https://github.com/scidonia/leanin" @
+    "v0.31.0"` and `require fuse from "../.."` (no other `require`); `lake-manifest.json` has
+    exactly packages `fuse` (type `path`, dir `../..`), `leanin` (type `git`, url
+    `https://github.com/scidonia/leanin`, rev `3eac1a15a77ece901ddb66cbfc07e9f195114cba`, inputRev
+    `v0.31.0`), and inherited `«leanin-core»` (dir `.lake/packages/leanin/leanin-core`); no other
+    package url/rev/path and no `leanin-fuse`/`LeanInFuseDevice`/`LeanInFuse` reference.
+  - **A3 imports:** every `^import ` line in `examples/cached-projection/**/*.lean` (excluding
+    `.lake` and `examples/cached-projection/lakefile.lean`) and `tests/example/*.lean` is one of
+    the allowed public modules (`Std`, `LeanIn`, `LeanIn.*`, `CachedProjection`,
+    `CachedProjection.*`, `Fuse`, `Fuse.*`); `examples/cached-projection/lakefile.lean` is the
+    S1-pinned Lake build file whose bytes are enforced by A5 and whose package requirements are
+    enforced by A2; no `LeanInFuse`/`LeanInFuseDevice`/P3/P4 module import;
+    `CachedProjection/Bridge.lean` has exactly the four imports `CachedProjection.Service`,
+    `LeanIn.Runtime.Basic`, `LeanIn.Sched.Executor`, `LeanIn.Task.Error`; `CachedProjection.lean`
+    imports `CachedProjection.Bridge` in addition to the S1 submodules.
+  - **A4 forbidden mechanisms in owned Lean sources:** over `examples/cached-projection/**/*.lean`
+    (excluding `.lake`) and `tests/example/*.lean`, a case-sensitive grep for
+    `IO\.asTask|Thread\.create|pthread_create|\bsorry\b|\bnative_decide\b|\baxiom\b|\bmonoMsNow\b|\bmonotonic\b|\bIO\.sleep\b|\bSystem\.time\b|\bIO\.monoNanosNow\b|/dev/fuse|\bmount\b|\bnetwork\b|\bSocket\b|\bIO\.Process\.(spawn|run|output|check|wait)\b|\bLeanIn\.Net\b|\bIO\.Ref\b`
+    returns no matches (`IO.Process.exit` in the check `main` is allowed for exit status);
+    `tests/example/run.sh` contains no `sleep`, `timeout`, `flock`, `curl`, `wget`, `nc`, or
+    `/dev/fuse` command usage; `audit.sh` itself uses only read-only Git and
+    coreutils/grep/cmp/find/mktemp/rm/sha256sum, no network/sleep/timeout/flock, and does not
+    modify the worktree.
+  - **A5 S1 bytes preserved:** `git show
+    f35f0e77a42a096c60d11a382911fd9c64723fe3:tests/example/run.sh` is byte-identical to
+    `tests/example/run.sh`; the S1 production files other than root `CachedProjection.lean` match
+    their S1 SHA-256 hashes (`Types.lean`
+    `b1fdddfcdb3c5aafb2b5b30772179dacd6a1230c70c55210b7a471c0cb2ca1a0`, `Locks.lean`
+    `056ee9ce123f23ae64a085b57fdd004614a2c8ff841955e4843badc7a70a2137`, `Files.lean`
+    `0b1b436544c06732a1ed2af2f1cfb1ae369dfa191495cc60af851a0f57fb76d3`, `Service.lean`
+    `616781b885065d1c8b73fb642a0c1953278cca9141f8d2f1de589a7512f5ae49`, `lakefile.lean`
+    `0f3839e6ef5a0539e8922cd7361f83bcf9b91c1ef8aef20a80697c06f9247a28`, `lake-manifest.json`
+    `296df3ce81311a739285d9301eebeaaee13f633a522e63b15aacb39f388ca061`, `lean-toolchain`
+    `ca5f1f601d34c49079e38d7e7041eb0f2a9c227fbc1df0f404820069a052330c`);
+    `CachedProjection.lean` differs from the S1 commit with numstat `6 0`, no removed lines, and
+    exactly the six added lines in order (current line 5, blank line 19, and the four-line
+    `Bridge` module-doc paragraph on lines 20–23):
+    ```text
+    +import CachedProjection.Bridge
+    +
+    +`CachedProjection.Bridge` wraps a `Service` in a LeanIn task executor with started carriers and
+    +exposes `Bridge.handle : Fuse.Request → IO (Except Fuse.Errno Fuse.Reply)`, the shape a mounted
+    +pump handler wraps, submitting each request through `Runtime.Handle.submit` with a fresh
+    +per-submission stop task and `Bridge.close` stopping and joining the carriers idempotently.
+    ```
+    its full-file SHA-256 is
+    `3e9a23d57ca70036e351d0a5bb7d42ceb2030b6b1d362efbc3d416540b589c82`;
+    `CachedProjection/Bridge.lean` exists; `tests/example/cached-projection.contract.md` has the S1
+    file bytes as an exact prefix (`head -c` of the S1 size compared with `git show
+    f35f0e77...`); `tests/example/CachedProjectionCheck.lean` differs from the S1 commit only in
+    the module doc comment group-range wording, appended CP13–CP15 definitions, and the
+    `groupBuilders` registration extended with `("CP13", cp13Group)`, `("CP14", cp14Group)`,
+    `("CP15", cp15Group)`, verified by `git diff --unified=0
+    f35f0e77a42a096c60d11a382911fd9c64723fe3 -- tests/example/CachedProjectionCheck.lean` where
+    every deleted line (excluding `---`) is one of the S1 header comment line containing `Groups
+    CP1 through CP12` or the S1 `groupBuilders` line containing `("CP12", cp12Group)`, and all
+    CP1–CP12 definitions/case labels remain present and unchanged.
+  - **A6 runner integration:** `tests/example/run.sh` contains the package build (`lake build`
+    in `examples/cached-projection`), check-target build (`lake build cached-projection-check`),
+    `mktemp -d`, an EXIT cleanup trap, `CACHED_PROJECTION_CACHE_ROOT` export, check executable
+    invocation (`lake exe cached-projection-check`), nonzero failure propagation, and no `flock`;
+    no silent skip path; its S1 hash equals
+    `1bfe2f0702ab4f07e329c79aedf6c9fa2d15c27bda077a01bad61cdb68950104`.
+  - **A7 audit script behavior:** `audit.sh` prints one `ok CP16/<label>` per check and a final
+    `ok CP16 (<count> checks)` or `FAIL CP16/<label>: <detail>` line, exits `0` only when every
+    check passes, creates and removes its temporary directory under `mktemp -d` with an EXIT trap,
+    and leaves the worktree unchanged.
+- **Then:** `tests/example/audit.sh` exits `0`, printing `ok CP16/A1` through `ok CP16/A7` and a
+  final `ok CP16 (7 checks)`; any violation prints a `FAIL CP16/<label>: <detail>` line and exits
+  nonzero; all A1–A7 expectations hold on the S2 worktree bytes with the S1 CP1–CP12 bytes
+  preserved; the audit is a deterministic read-only check, uses no network, clock, sleep,
+  timeout, or flock, and never modifies repository files.
+- **Why:** owned-path confinement, unchanged library/package/docs surfaces, self-contained
+  package requirements, forbidden-mechanism absence, S1 byte preservation, and runner integration
+  must be mechanically verifiable on the final tree.
