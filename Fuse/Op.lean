@@ -417,10 +417,12 @@ private def notificationPayload (invalidation : Invalidation) : ByteArray :=
   | .entry parent name =>
     let header := encodeInvalEntryOut
       { parent, namelen := UInt32.ofNat name.size, flags := 0 }
-    header.append name
+    header.append (name.append (ByteArray.mk #[(0 : UInt8)]))
 
 /-- Encode a validated invalidation as one unique-0 notification frame: the out-header carries
-`len = 16 + payload size`, the positive notification code in `error`, and `unique = 0`. -/
+`len = 16 + payload size`, the positive notification code in `error`, and `unique = 0`. An entry
+notification payload is the `fuse_notify_inval_entry_out` struct, the raw name bytes, and one
+trailing NUL terminator (`16 + namelen + 1` bytes), matching the kernel ABI. -/
 def encodeValidatedNotification (validated : ValidatedInvalidation) : ByteArray :=
   let invalidation := validated.invalidation
   let payload := notificationPayload invalidation
@@ -454,19 +456,25 @@ private def decodeEntryNotification (bytes : ByteArray) : Except DecodeError Inv
   | .error err => .error err
   | .ok payload =>
     let nameLen := payload.namelen.toNat
-    let expected := outHeaderSize + invalEntryOutSize + nameLen
+    let nameStart := outHeaderSize + invalEntryOutSize
+    let expected := nameStart + nameLen + 1
     if bytes.size < expected then
       .error (.truncated expected bytes.size)
     else if bytes.size > expected then
       .error (.malformed
-        s!"inval_entry namelen {nameLen} does not match payload size {bytes.size - outHeaderSize - invalEntryOutSize}")
+        s!"inval_entry namelen {nameLen} does not match payload size {bytes.size - outHeaderSize - invalEntryOutSize} (expected {invalEntryOutSize + nameLen + 1} with NUL terminator)")
     else
-      let name := bytes.extract (outHeaderSize + invalEntryOutSize) expected
-      .ok (.entry payload.parent name)
+      let name := bytes.extract nameStart (nameStart + nameLen)
+      let terminator := bytes.extract (nameStart + nameLen) expected
+      if terminator != ByteArray.mk #[(0 : UInt8)] then
+        .error (.malformed "inval_entry name is not NUL-terminated")
+      else
+        .ok (.entry payload.parent name)
 
 /-- Decode one notification frame. The out-header must declare exactly the buffer length, carry
 `unique = 0`, and name a known notification code; the payload must fill the remainder exactly,
-with an entry's name length bound to the bytes after the fixed header. -/
+with an entry's `namelen` bytes followed by one required trailing NUL terminator after the fixed
+struct, and the decoded invalidation name excludes that terminator. -/
 def decodeNotification (bytes : ByteArray) : Except DecodeError Invalidation :=
   match decodeOutHeader bytes 0 with
   | .error err => .error err

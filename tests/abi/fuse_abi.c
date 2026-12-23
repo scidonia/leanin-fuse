@@ -363,15 +363,15 @@ int main(void) {
         .flags = 0u,
     };
     struct fuse_out_header frame_entry_header = {
-        .len = (uint32_t)(sizeof(struct fuse_out_header) + sizeof(frame_entry_payload) + 3),
+        .len = (uint32_t)(sizeof(struct fuse_out_header) + sizeof(frame_entry_payload) + 3 + 1),
         .error = FUSE_NOTIFY_INVAL_ENTRY,
         .unique = 0,
     };
-    unsigned char entry_frame[sizeof(struct fuse_out_header) + sizeof(frame_entry_payload) + 3];
+    unsigned char entry_frame[sizeof(struct fuse_out_header) + sizeof(frame_entry_payload) + 3 + 1];
     memcpy(entry_frame, &frame_entry_header, sizeof(frame_entry_header));
     memcpy(entry_frame + sizeof(frame_entry_header), &frame_entry_payload,
            sizeof(frame_entry_payload));
-    memcpy(entry_frame + sizeof(frame_entry_header) + sizeof(frame_entry_payload), "abc", 3);
+    memcpy(entry_frame + sizeof(frame_entry_header) + sizeof(frame_entry_payload), "abc\0", 4);
     print_hex("fuse_notify_inval_entry_frame", entry_frame, sizeof(entry_frame));
 
     return 0;
