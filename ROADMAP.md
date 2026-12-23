@@ -373,12 +373,12 @@ block is the plan of record:
       ]
     }
   ],
-  "collector": "dag/pure-projection",
-  "base": "main",
+  "collector": "dag/dynamic-directories",
+  "base": "v0.1.0",
   "merge": "merge",
   "delivery": "branch",
   "ci": "advisory",
-  "gate": "nix develop \"path:$PWD\" -c bash -c 'set -e; lake build; lake build fuse-check; lake exe fuse-check; lake build fuse-session-check; lake exe fuse-session-check; for f in tests/FuseProjectionCheck.lean tests/FuseMemCheck.lean; do if [ -f \"$f\" ]; then lake env lean --run \"$f\"; fi; done; if [ -d packages/leanin-fuse ]; then (cd packages/leanin-fuse && lake build && lake exe leanin-fuse-check); fi; if [ -d packages/leanin-fuse-device ]; then (cd packages/leanin-fuse-device && lake build); fi; if [ -d examples/cached-projection ]; then (cd examples/cached-projection && lake build); fi; if [ -f tests/example/run.sh ]; then bash tests/example/run.sh; fi; if [ -f tests/mounted/run.sh ]; then bash tests/mounted/run.sh; fi'",
+  "gate": "nix develop \"path:$PWD\" -c bash -c 'set -e; lake build; lake build fuse-check; lake exe fuse-check; lake build fuse-session-check; lake exe fuse-session-check; for f in tests/FuseProjectionCheck.lean tests/FuseMemCheck.lean tests/FuseDynamicCheck.lean; do if [ -f \"$f\" ]; then lake env lean --run \"$f\"; fi; done; if [ -d packages/leanin-fuse ]; then (cd packages/leanin-fuse && lake build && lake exe leanin-fuse-check); fi; if [ -d packages/leanin-fuse-device ]; then (cd packages/leanin-fuse-device && lake build); fi; if [ -d examples/cached-projection ]; then (cd examples/cached-projection && lake build); fi; if [ -f tests/example/run.sh ]; then bash tests/example/run.sh; fi; if [ -d tests/mounted ]; then (cd tests/mounted && lake build); fi; if [ -f tests/dynamic/run.sh ]; then bash tests/dynamic/run.sh; fi'",
   "interfaces": [
     {
       "id": "PRJ",
@@ -386,6 +386,26 @@ block is the plan of record:
       "owner": "P1",
       "surface": [
         "Fuse/Projection.lean",
+        "Fuse/Op.lean",
+        "Fuse/Session.lean"
+      ]
+    },
+    {
+      "id": "SNAP",
+      "name": "dynamic snapshot provider and stable node lifecycle",
+      "owner": "N1",
+      "surface": [
+        "Fuse/Provider.lean",
+        "Fuse/Projection.lean",
+        "Fuse/Mem.lean"
+      ]
+    },
+    {
+      "id": "KINVAL",
+      "name": "kernel invalidation notification codec and session action",
+      "owner": "N2",
+      "surface": [
+        "Fuse/Wire.lean",
         "Fuse/Op.lean",
         "Fuse/Session.lean"
       ]
@@ -556,6 +576,120 @@ block is the plan of record:
         "reported mount tool, negotiated FUSE protocol version, and no dedicated reader/writer or foreign-thread workaround"
       ],
       "commit": "Verify mounted cached projection end to end"
+    },
+    {
+      "id": "N1",
+      "title": "Pure dynamic snapshots and stable node lifecycle",
+      "outcome": "The pure Fuse.Provider and Fuse.Mem layers support long-lived read-only dynamic projections: an immutable per-scope snapshot with a generation and per-path content versions can be installed atomically while requests observe one snapshot; lookup and directory listing resolve from a per-directory index without scanning all entries, preserve deterministic sorted listings and synthetic .metadata.json, and do not copy the whole tree on an unchanged refresh; surviving unchanged paths keep stable node ids, changed or removed paths retire their ids without reuse, existing open handles keep their pinned content until release while removed paths fail new lookup/open, and per-path cache entries are invalidated only for changed or removed paths with generation-checked fills; static setup and read-only behavior remain intact, and the pure module imports no LeanIn, Std.Async, or IO.",
+      "dependsOn": [
+        "P2"
+      ],
+      "ownedPaths": [
+        "Fuse.lean",
+        "Fuse/Provider.lean",
+        "Fuse/Projection.lean",
+        "Fuse/Mem.lean",
+        "tests/FuseProjectionCheck.lean",
+        "tests/FuseMemCheck.lean",
+        "tests/FuseDynamicCheck.lean",
+        "tests/projection.contract.md",
+        "tests/mem.contract.md",
+        "tests/dynamic.contract.md"
+      ],
+      "profile": "Assurance",
+      "workflow": "build-first",
+      "delivery": "branch",
+      "evidence": [
+        "pure fake-kernel contracts for add/remove/content-version refresh, atomic snapshot observation, stable and never-reused node ids, removed-path open-handle semantics, per-path cache invalidation, generation-checked fills, and versioned .metadata.json content",
+        "per-directory listing/lookup and scale checks over a large snapshot showing no whole-entry scan per lookup and no whole-tree copy on an unchanged refresh",
+        "existing wire, session, projection, and mem checks pass; the pure library imports no LeanIn, Std.Async, or IO",
+        "a pinned behavioral contract or a recorded new-surface/focused-alternative classification for each ledger outcome"
+      ],
+      "commit": "Add pure dynamic snapshots and stable node lifecycle"
+    },
+    {
+      "id": "N2",
+      "title": "Kernel invalidation notifications",
+      "outcome": "The pure wire, operation, and session layers support outbound FUSE kernel invalidation notifications (FUSE_NOTIFY_INVAL_ENTRY and FUSE_NOTIFY_INVAL_INODE as applicable for the negotiated ABI) as unique-0 messages with ABI-conformant encoding verified against the independent C fixture; an adapter-facing notification API accepts validated invalidation requests (parent/name or ino/offset/length) and defines the kernel-visible staleness policy, using zero entry/attribute validity as the fallback bound; existing request/reply and session behavior remain intact.",
+      "dependsOn": [
+        "P1"
+      ],
+      "ownedPaths": [
+        "Fuse/Wire.lean",
+        "Fuse/Op.lean",
+        "Fuse/Session.lean",
+        "tests/FuseCheck.lean",
+        "tests/FuseSessionCheck.lean",
+        "tests/FuseNotificationCheck.lean",
+        "tests/wire.contract.md",
+        "tests/session.contract.md",
+        "tests/notification.contract.md",
+        "tests/abi/fuse_abi.c"
+      ],
+      "profile": "Assurance",
+      "workflow": "build-first",
+      "delivery": "branch",
+      "evidence": [
+        "independent C fixture layout and sample-byte checks plus pure codec round-trip and malformed-input checks for invalidation notification messages",
+        "deterministic notification API/contract checks covering validated parent/name and ino/range requests, unique-0 framing, and the zero-validity staleness policy",
+        "existing wire and session checks pass unchanged in behavior",
+        "a pinned behavioral contract or a recorded new-surface/focused-alternative classification for each ledger outcome"
+      ],
+      "commit": "Add kernel invalidation notification support"
+    },
+    {
+      "id": "N3",
+      "title": "Dynamic refresh adapter and mounted verification",
+      "outcome": "The LeanIn device adapter integrates dynamic snapshots and kernel invalidation: a refresh installs a new provider snapshot off the carrier loop, emits validated invalidation notifications through the IoSource write path, preserves bounded in-flight work and clean shutdown, and keeps existing open handles pinned; a mounted test suite under tests/dynamic verifies without remount that added paths appear, removed paths disappear and fail new opens while existing handles continue, changed content versions rebind to new node ids, per-path cache invalidation and generation-checked fills hold, metadata virtual files update on new opens, concurrent readers see no torn listing, and the unprivileged host reports any exact privilege blocker rather than masking it.",
+      "dependsOn": [
+        "N1",
+        "N2",
+        "P4"
+      ],
+      "consumes": [
+        "SNAP",
+        "KINVAL"
+      ],
+      "ownedPaths": [
+        "packages/leanin-fuse/",
+        "packages/leanin-fuse-device/",
+        "tests/dynamic/",
+        "tests/device/",
+        "tests/passthrough/"
+      ],
+      "profile": "Assurance",
+      "workflow": "build-first",
+      "delivery": "branch",
+      "evidence": [
+        "deterministic adapter/pump contracts for snapshot refresh, invalidation notification writes, bounded in-flight work, concurrent requests, and clean shutdown",
+        "mounted dynamic projection checks over a live mount for add/remove/content replacement, open-handle pinning, cache invalidation, generation-checked fills, .metadata.json versioning, and concurrent readers; report mount tool, protocol version, and any exact privilege blocker",
+        "existing device, passthrough, and mounted package builds and checks remain green",
+        "a pinned behavioral contract or a recorded new-surface/focused-alternative classification for each ledger outcome"
+      ],
+      "commit": "Add dynamic refresh adapter and mounted verification"
+    },
+    {
+      "id": "N4",
+      "title": "Document dynamic snapshot support for v0.2.0",
+      "outcome": "Root documentation and the dynamic verification README accurately describe the dynamic snapshot provider, per-mount scope model, invalidation and staleness policy, node-id/open-handle semantics, and how to run the dynamic checks; documented commands and check counts match the final tree and the branch is ready to tag v0.2.0 without pulling in write-support work.",
+      "dependsOn": [
+        "N3"
+      ],
+      "ownedPaths": [
+        "README.md",
+        "AGENTS.md",
+        "ROADMAP.md",
+        "tests/dynamic/README.md",
+        "packages/leanin-fuse-device/README.md"
+      ],
+      "profile": "Focused",
+      "workflow": "build-first",
+      "delivery": "branch",
+      "evidence": [
+        "every documented dynamic snapshot, staleness, scope, and check-command claim matches the final tree",
+        "no documentation advertises behavior or a privilege path the dynamic checks do not verify"
+      ],
+      "commit": "Document dynamic snapshot support for v0.2.0"
     }
   ]
 }
