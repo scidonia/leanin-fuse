@@ -118,3 +118,94 @@ actions, the relation that must hold, and the requirement intent.
 - **Why:** the host blocker alone does not exercise the mounted cached-projection fixture, control
   lookup channel, or no-fallback client error; this scenario pins those observable boundaries on
   the unprivileged host without requiring privileged kernel backing-open success.
+
+### P7S2A
+
+- **Actor:** an unprivileged host user (uid 1000, no initial-namespace `CAP_SYS_ADMIN`, with
+  accessible `/dev/kvm`, `nix`, and `qemu-system-x86_64`) invoking the committed top-level gate
+  from the worktree root inside the flake dev shell.
+- **Boundary:** `bash tests/mounted/run.sh` — its stdout/stderr and exit status, including the
+  printed host-evidence block, guest evidence lines, raw server report lines
+  (`READY`/`STATS`/`DONE`), `/proc/self/mountinfo`, and leftover process checks. The nested VM
+  flake build/boot, `fusermount3` mount, `/dev/fuse`, and guest kernel are real OS/Nix
+  interfaces; fixture bytes and metadata remain deterministic.
+- **Given:** the committed `tests/mounted/` runner, `client_driver.py`, and nested VM flake
+  files; a worktree root with `flake.nix`/`flake.lock`; host `/dev/kvm` accessible; `nix` and
+  `python3` available; the target host unprivileged in the initial namespace; temporary
+  gate/VM trees created under `${TMPDIR:-/tmp}` outside the repository; nested VM flake pinned
+  in `tests/mounted/vm/flake.lock` to nixpkgs rev `151fa4e8ddfdd8dd25d945ad94ed54a13de9f6e4`.
+- **When:** the contract script runs `timeout 900 bash tests/mounted/run.sh` from the worktree
+  root inside the flake dev shell, capturing stdout and stderr under a bounded watchdog.
+- **Then:**
+  1. **gate exit:** exit status is `0`; stdout ends with `ok tests/mounted/run.sh`; stdout
+     contains `ok host evidence` and `ok privileged VM passthrough`; no line beginning `FAIL `
+     and no `FAIL tests/mounted/run.sh` appears in stdout or stderr; no `FAIL vm:`/`ERROR guest`
+     line appears;
+  2. **host evidence (target unprivileged host):** stdout contains exactly one parsed
+     `host-blocker:` summary with `mountTool=fusermount3`, dotted-numeric `mountToolVersion`,
+     `protocol=7.<minor>`, numeric `flags` and `flags2` with `(flags2 & 32) != 0`,
+     `maxStackDepth=1`, `passthrough=negotiated`, and a mountpoint matching
+     `${TMPDIR:-/tmp}/leanin-fuse-mounted-blocker.*/mnt` outside the repository; one
+     `ok host-blocker: BLOCKED phase=backing-open errno=1 detail=registering backing file for
+     logical id 1 failed: errno 1 mountTool=fusermount3 protocol=<summary.protocol>
+     mountpoint=<summary.mountpoint>`; one `ok host-blocker: DONE status=error cleanUnmount=ok
+     ...` whose `mountTool`/`mountToolVersion`/`protocol`/`mountpoint` equal the summary; and
+     one `ok host-blocker: STATS opensBacking=0 registerFailures=1 kernelOpens=0`. If the host
+     is privileged (root with `CAP_SYS_ADMIN`), stdout instead contains the privileged-host
+     evidence block (`ok mounted-host: READY ...`, `STATS ... readsBacking=0 ...
+     activeEntries=0 activeHandles=0`, `DONE status=ok cleanUnmount=ok ...`,
+     `clean-unmount mountpoint=... gone=1`) with the same READY/DONE field bindings as below;
+     the target environment exercises the unprivileged blocker branch;
+  3. **guest kernel/device proof:** stdout guest evidence contains one
+     `GUEST-KERNEL-CONFIG CONFIG_FUSE_FS=m|y`, `GUEST-KERNEL-CONFIG CONFIG_FUSE_PASSTHROUGH=y`,
+     `GUEST-DEVICE /dev/fuse char=1`, `GUEST-MODULE fuse loaded=1`, and `GUEST-PASS mounted-vm`;
+  4. **raw report READY/STATS/DONE:** stdout report evidence contains exactly one raw `READY`,
+     one raw `STATS`, and one raw `DONE` line from the guest server report, parsed by key=value:
+     READY has `mountTool=fusermount3`, dotted `mountToolVersion`, `protocol=7.<minor>`, numeric
+     `flags`, numeric `flags2` with bit `32` set, `maxStackDepth=1`, `passthrough=negotiated`,
+     `pump=leanin-iosource`, numeric `pid`, and a `/tmp/...` `mountpoint`; STATS has numeric
+     fields binding `readsBacking=0`, `opensBacking>=1`, `opensVirtual>=1`, `readsVirtual>=1`,
+     `kernelOpens>=1`, `kernelCloses == kernelOpens`, `activeEntries=0`, `activeHandles=0`,
+     `registerFailures=0`, `releaseFailures=0`, `closeFailures=0`, `scopes>=1`,
+     `scopesNegotiated>=1`, `fetches>=1`, `metadataLoads>=1`, `metadataPersists>=1`; DONE has
+     `status=ok`, `cleanUnmount=ok`, `pid` equal to READY's, and `mountTool`, `mountToolVersion`,
+     `protocol`, and `mountpoint` equal to READY's;
+  5. **guest mounted content evidence:** stdout guest evidence carries exactly one of each
+     client driver `ok mounted-vm:` line binding exact fixture observations: listing with root
+     entries `10`, docs entries `2`, alias entries `2`; `backing path=backing.bin bytes=262144
+     exact=1`; `virtual path=virtual.txt bytes=32 exact=1`; `shadow path=shadowed.txt bytes=25
+     exact=1`; `readme path=docs/readme.txt bytes=31 exact=1`; `remap path=alias/readme.txt
+     bytes=31 exact=1`; `metadata path=docs/.metadata.json version=1
+     generated-for=uid=0,gid=0 exact=1`; `metadata-remap path=alias/.metadata.json version=1
+     exact=1`; guest `ok mounted-vm: READY` fields agree with the raw READY line on
+     `mountTool`, `mountToolVersion`, `protocol`, `flags`, `flags2`, `maxStackDepth`,
+     `passthrough`, `pump`, and `mountpoint`; guest `ok mounted-vm: DONE` agrees with raw DONE
+     on `status=ok`, `cleanUnmount=ok`, `mountTool`, `mountToolVersion`, `protocol`, and
+     `mountpoint`; `ok mounted-vm: clean-unmount mountpoint=<READY.mountpoint> gone=1`; and
+     `ok mounted-vm: suite complete`;
+  6. **clean host state:** after the gate returns, no `/proc/self/mountinfo` entry contains
+     `/leanin-fuse-mounted-gate.`, no host process command line references that prefix or a
+     still-running nested VM runner, and no `FAIL vm:`/`ERROR guest` line appears.
+- **Why:** the deliverable is a reproducible privileged NixOS QEMU VM pass over the reference
+  composition while preserving honest unprivileged-host blocker evidence; the top-level gate
+  must prove both without skipping or falling back.
+
+### P7S2B
+
+- **Actor:** a worktree user invoking the top-level gate in an environment where neither `lake`
+  nor `nix` is on `PATH`.
+- **Boundary:** `bash tests/mounted/run.sh` with an isolated `PATH`; stderr/stdout and exit
+  status.
+- **Given:** an isolated temporary `PATH` directory containing only a `dirname` link (enough for
+  the script to derive its root) and no `lake` or `nix` command; no other change to the script.
+- **When:** the contract script runs the current shell's bash on `tests/mounted/run.sh` from the
+  worktree root with `env -i PATH=<isolated-dir>` under a bounded watchdog.
+- **Then:**
+  1. the invocation exits nonzero;
+  2. stderr contains exactly the line
+     `FAIL tests/mounted/run.sh: lake is unavailable and nix is unavailable`;
+  3. stdout contains no `ok tests/mounted/run.sh`, no `READY `, no `DONE `, no `GUEST-PASS`,
+     and no `ok host evidence`/`ok privileged VM passthrough` claim;
+  4. no temporary gate directory/mount or VM process is left behind.
+- **Why:** missing tools or an unavailable VM path must fail honestly, never skip or claim
+  success; this pins the no-silent-skip boundary at the top-level gate.
