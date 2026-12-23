@@ -160,6 +160,7 @@ private def run (mountpoint cacheRoot controlPath reportPath : String) : IO UInt
   let report ← Reporter.new reportPath
   let pid ← IO.Process.getPID
   let abi ← Shim.abi
+  let directIoFlag ← fopenDirectIo
   let stop ←
     match ← Shim.StopDescriptor.create with
     | .ok stop => pure stop
@@ -220,6 +221,7 @@ private def run (mountpoint cacheRoot controlPath reportPath : String) : IO UInt
         let errorsRef ← IO.mkRef ([] : List String)
         let ctx : Context :=
           { abi := abi
+            fopenDirectIo := directIoFlag
             bridge := bridge
             service := service
             metadataStore := metadataStore
@@ -345,7 +347,7 @@ private def run (mountpoint cacheRoot controlPath reportPath : String) : IO UInt
           let cleanText := if unmountClean then "ok" else "failed"
           let protocol ← protocolRef.get
           report.emit
-            s!"STATS pid={pid} opensBacking={handled.opensBacking} opensVirtual={handled.opensVirtual} readsBacking={handled.readsBacking} readsVirtual={handled.readsVirtual} metadataRequests={handled.metadataRequests} releases={handled.releases} deniedOpens={handled.deniedOpens} registerFailures={handled.registerFailures} releaseFailures={handled.releaseFailures} controlApplied={handled.controlApplied} scopes={aggregate.scopes} scopesNegotiated={aggregate.negotiatedScopes} kernelOpens={aggregate.kernelOpens} reuses={aggregate.reuses} kernelCloses={aggregate.kernelCloses} closeFailures={aggregate.closeFailures} adapterRegisterFailures={aggregate.adapterRegisterFailures} adapterReleases={aggregate.adapterReleases} activeEntries={aggregate.activeEntries} activeHandles={aggregate.activeHandles} fetches={serviceSnap.fetches} cacheHits={serviceSnap.cacheHits} fetchFailures={serviceSnap.fetchFailures} metadataLoads={serviceSnap.metadataLoads} metadataPersists={serviceSnap.metadataPersists} readOnlyRefusals={serviceSnap.readOnlyRefusals}"
+            s!"STATS pid={pid} {counterFields handled serviceSnap aggregate}"
           report.emit
             s!"DONE pid={pid} status={status} cleanUnmount={cleanText} mountTool={Shim.mountTool} mountToolVersion={toolVersion} protocol={protocol} mountpoint={mountpoint}"
           for detail in details do

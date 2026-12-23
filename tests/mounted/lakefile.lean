@@ -26,6 +26,14 @@ require fuse from "../.."
 require «cached-projection» from "../../examples/cached-projection"
 require «leanin-fuse-device» from "../../packages/leanin-fuse-device"
 
+/-- Header-derived kernel FUSE constants used by the mounted harness, compiled against the
+active `<linux/fuse.h>` rather than duplicated as Lean literals. -/
+extern_lib mounted_abi pkg := do
+  let srcJob ← inputFile (pkg.dir / "c" / "mounted_abi.c") true
+  let oJob ← buildO (pkg.buildDir / "c" / "mounted_abi.o") srcJob
+    #["-fPIC", "-std=c11", "-Wall", "-Wextra"] #["-O2"]
+  buildStaticLib (pkg.buildDir / "lib" / nameToStaticLib "mounted_abi") #[oJob]
+
 /-- The mounted-projection harness library. Its root module is `MountedProjection`; the submodule
 glob covers every module under `MountedProjection/`. -/
 @[default_target]

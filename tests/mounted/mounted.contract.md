@@ -209,3 +209,136 @@ actions, the relation that must hold, and the requirement intent.
   4. no temporary gate directory/mount or VM process is left behind.
 - **Why:** missing tools or an unavailable VM path must fail honestly, never skip or claim
   success; this pins the no-silent-skip boundary at the top-level gate.
+
+### P7S3A
+
+- **Actor:** an unprivileged host user invoking the top-level gate from the worktree root inside
+  the flake dev shell; inside the privileged NixOS VM the guest-root client driver acts as users
+  A `(1000,100)`, B `(2000,200)`, and C `(3001,3001)` through `setfsuid`/`setfsgid` and verifies
+  the effective fsuid/fsgid through `/proc/self/status`.
+- **Boundary:** `bash tests/mounted/run.sh` stdout/stderr and exit status, including host evidence,
+  guest kernel/device/module markers, raw report `READY`/`STATS`/`DONE`, guest `ok mounted-vm:`
+  lines, `GUEST-PASS`, and clean host state. The VM, kernel FUSE device, `fusermount3`, and
+  control lookup channel are real; fixture bytes and metadata are deterministic.
+- **Given:** a worktree root with root flake/lock; accessible `/dev/kvm`; `nix`,
+  `qemu-system-x86_64`, `python3`; an unprivileged host user; temporary trees under
+  `${TMPDIR:-/tmp}` outside the repository; deterministic fixture content and per-user metadata
+  content.
+- **When:** the contract script runs `timeout 900 bash tests/mounted/run.sh` from the worktree
+  root.
+- **Then:**
+  1. the gate exits `0`; `ok tests/mounted/run.sh`, `ok host evidence`,
+     `ok privileged VM passthrough`, `GUEST-PASS mounted-vm`, and raw `READY`/`STATS`/`DONE`
+     lines appear; no `FAIL ` line appears in stdout or stderr;
+  2. exactly three credential lines parse and bind `user`, declared `uid`/`gid`, and observed
+     `fsuid`/`fsgid` equal:
+     `ok mounted-vm: credentials user={a,b,c} uid={1000,2000,3001} gid={100,200,3001}
+     fsuid={same uid} fsgid={same gid}`;
+  3. nine `user-perm` lines bind the permission transition on `perm.txt` exactly:
+     stage `base`: A `result=allowed bytes=38 exact=1`, B `result=denied errno=13`, C
+     `result=denied errno=13`; stage `owner-b`, after `shadow-perm perm.txt 256 2000 200`:
+     A `result=denied errno=13`, B `result=allowed bytes=38 exact=1`, C `result=denied errno=13`;
+     stage `restored`, after `shadow-perm perm.txt a`: A `result=allowed bytes=38 exact=1`, B
+     `result=denied errno=13`, C `result=denied errno=13`; each line carries the matching user
+     `uid`/`gid` and no duplicate stage/user pair;
+  4. parsed `ok mounted-vm: control seq=<n> status=ok detail=<detail>` lines carry positive,
+     strictly increasing seq values and at least the required detail counts: `shadow-perm` 2,
+     `policy-deny` 2, `policy-mode` 2, `counters` 6; exact seq numbers are not pinned;
+  5. policy deny/allow on `docs/readme.txt`: A and B lines
+     `policy path=docs/readme.txt stage=deny user={a,b} result=denied errno=1`; the summary line
+     `policy-deny path=docs/readme.txt fetch-delta=0 metadata-load-delta=0
+     metadata-persist-delta=0 opensVirtual-delta=0 deniedOpens-delta=2`; after `policy-mode`, A
+     and B lines `policy path=docs/readme.txt stage=mode user={a,b} result=allowed bytes=31
+     exact=1`;
+  6. policy deny/allow on `small.bin`: A line
+     `policy-backing path=small.bin stage=deny user=a result=denied errno=1`; summary
+     `policy-backing-deny path=small.bin fetch-delta=0 opensBacking-delta=0 kernelOpens-delta=0
+     metadata-load-delta=0 deniedOpens-delta=1`; after `policy-mode`, A line
+     `policy-backing path=small.bin stage=mode user=a result=allowed bytes=64 exact=1`; summary
+     `policy-backing-allow path=small.bin fetch-delta=1 opensBacking-delta=1 kernelOpens-delta=1
+     metadata-load-delta=0`; and cache line `user-cache user=a uid=1000 gid=100 path=small.bin
+     bytes=64 exact=1`;
+  7. the final-relations line parses numeric fields binding `fetches=2`, `opensBacking=2`,
+     `kernelOpens=2`, `kernelCloses=2`, `readsBacking=0`, `scopes>=2`, `scopesNegotiated>=2`,
+     `metadataPersists>=4`, `deniedOpens>=9`, and `kernelCloses == kernelOpens`.
+- **Why:** changing per-open authorization must affect the next open per credential without
+  restart, and denied opens must not fetch, load metadata, persist metadata, or dispatch opens
+  (no side effects or cross-user data exposure).
+
+### P7S3B
+
+- **Actor:** an unprivileged host user invoking the top-level gate from the worktree root inside
+  the flake dev shell; inside the privileged NixOS VM the guest-root client driver acts as users
+  A `(1000,100)` and B `(2000,200)` reading `docs/.metadata.json` and `alias/.metadata.json`.
+- **Boundary:** `bash tests/mounted/run.sh` stdout/stderr and exit status; parsed guest evidence
+  lines and report/control lines; the real mounted filesystem and direct-I/O virtual opens.
+- **Given:** a worktree root with root flake/lock; accessible `/dev/kvm`; `nix`,
+  `qemu-system-x86_64`, `python3`; an unprivileged host user; deterministic per-scope metadata
+  rendering and persistent per-user cache root; temporary trees under `${TMPDIR:-/tmp}` outside
+  the repository.
+- **When:** the contract script runs `timeout 900 bash tests/mounted/run.sh` from the worktree
+  root.
+- **Then:**
+  1. the gate exits `0`; raw `READY`/`STATS`/`DONE` and `GUEST-PASS mounted-vm` are present; no
+     `FAIL ` line appears in stdout or stderr;
+  2. per-user initial metadata: `user-metadata` lines bind A
+     `uid=1000 gid=100 path=docs/.metadata.json version=1 generated-for=uid=1000,gid=100
+     bytes=108 exact=1` and B `uid=2000 gid=200 path=docs/.metadata.json version=1
+     generated-for=uid=2000,gid=200 bytes=108 exact=1`; `user-metadata-remap` lines bind A/B
+     `path=alias/.metadata.json version=1 bytes=108 exact=1`; A and B content differ in
+     `generated-for` as bound; no A/B line reports the other user's uid/gid;
+  3. held-handle isolation before update: `metadata-isolation-fd user=a uid=1000 gid=100
+     after-user=b pinned=1 bytes=108 exact=1`, binding A's still-open fd read after B's read to
+     A's v1 bytes;
+  4. the control `metadata` acknowledgment is present; after `metadata 1000 100 docs 10`:
+     `user-metadata user=a uid=1000 gid=100 path=docs/.metadata.json version=10
+     generated-for=uid=1000,gid=100 bytes=110 exact=1`, `user-metadata-remap user=a uid=1000
+     gid=100 path=alias/.metadata.json version=10 bytes=110 exact=1`, while B's
+     `user-metadata` and `user-metadata-remap` lines still bind `version=1 bytes=108` with B's
+     uid/gid;
+  5. the pinned snapshot relation line binds all operands:
+     `metadata-snapshot user=a old-version=1 old-bytes=108 after-control=1 after-new-open=1
+     after-user-b=1 new-version=10 new-bytes=110 b-version=1 b-bytes=108 pinned=1`;
+  6. per-user persistent metadata cache lines bind A/B cache paths via
+     `user-cache user=a uid=1000 gid=100 path=docs/.metadata.json version=1 bytes=108 exact=1`,
+     B version 1 bytes 108, A version 10 bytes 110 after the update, and B unchanged version 1
+     bytes 108;
+  7. no assertion inspects old-fd `fstat` size attributes; data reads are the pinned-snapshot
+     relation.
+- **Why:** per-user metadata must never leak across user scopes, and an already-open virtual
+  handle must keep its content snapshot after control updates, new opens, and other-user reads.
+
+### P7S3C
+
+- **Actor:** an unprivileged host user invoking the top-level gate from the worktree root inside
+  the flake dev shell; inside the privileged NixOS VM the guest-root client driver acts as users
+  A, B, and C reading `shadowed.txt` and `alias/readme.txt`, and the cache root is inspected.
+- **Boundary:** `bash tests/mounted/run.sh` stdout/stderr and exit status; parsed guest
+  `user-shadow`, `user-remap`, `userspace-content`, `userspace-counters`, `cache-isolation`, and
+  `cache-content` lines, plus raw `STATS` and `final-relations`.
+- **Given:** a worktree root with root flake/lock; accessible `/dev/kvm`; `nix`,
+  `qemu-system-x86_64`, `python3`; an unprivileged host user; deterministic fixture shadow/remap
+  content and per-scope cache layout; temporary trees under `${TMPDIR:-/tmp}` outside the
+  repository.
+- **When:** the contract script runs `timeout 900 bash tests/mounted/run.sh` from the worktree
+  root.
+- **Then:**
+  1. the gate exits `0`; raw `READY`/`STATS`/`DONE` and `GUEST-PASS mounted-vm` are present; no
+     `FAIL ` line appears in stdout or stderr;
+  2. `user-shadow` lines for A/B/C bind `path=shadowed.txt bytes=25 exact=1` and matching
+     `uid`/`gid`; `user-remap` lines for A/B/C bind `path=alias/readme.txt bytes=31 exact=1` and
+     matching `uid`/`gid`;
+  3. `userspace-content shadow-identical=1 remap-identical=1 users=3` is present;
+  4. `userspace-counters opensVirtual-delta=6 readsVirtual-delta=<n>` with numeric `n>=6`,
+     `opensBacking-delta=0`, `readsBacking-delta=0`, `kernelOpens-delta=0`, `fetches-delta=0`,
+     `metadata-load-delta=0` (shadowed/remapped reads stay userspace and do no backing/fetch/
+     metadata work);
+  5. `cache-isolation files=<n>` with numeric `n>=4`, `shadow-files=0`, `alias-files=0`,
+     `c-scope-absent=1`, `exact=1`; `cache-content root-metadata-v1=1 a-metadata-v10=1
+     b-metadata-v1=1 a-small-exact=1 root-backing-exact=1`;
+  6. raw `STATS` and `final-relations` bind `readsBacking=0`, `kernelCloses == kernelOpens`,
+     `scopes>=2`, `scopesNegotiated>=2`, and raw `STATS` binds `activeEntries=0`,
+     `activeHandles=0`, `registerFailures=0`, `releaseFailures=0`, `closeFailures=0`.
+- **Why:** shadowed and remapped virtual entries must be served by the userspace projection (not
+  backing passthrough/fetch), and per-user cache trees must not gain files for shadowed/remapped
+  paths or a scope that never fetched.

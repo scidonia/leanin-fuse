@@ -38,6 +38,8 @@ with `/` separators; the root path is written `/`. Every command applies a singl
   deterministic per-scope metadata record at the decimal `<version>`.
 * `invalidate <uid> <gid> <path>` — `Service.invalidate {uid,gid} <path>`.
 * `invalidate-scope <uid> <gid>` — `Service.invalidateScope {uid,gid}`.
+* `counters` — emit a `COUNTERS seq=<n> ...` report snapshot of the handler, per-scope adapter,
+  and service counters. This applies no setup operation and does not increment `controlApplied`.
 
 The `shadow-perm` path must be one of the fixture's virtual paths (`virtual.txt`,
 `docs/readme.txt`, `shadowed.txt`, `perm.txt`); attributes are replaced while the fixture virtual
@@ -131,6 +133,7 @@ inductive Command where
   | metadataUpdate (scope : UserScope) (dir : Provider.Path) (version : UInt64)
   | invalidate (scope : UserScope) (path : Provider.Path)
   | invalidateScope (scope : UserScope)
+  | counters
 
 /-- The command name used in the `CONTROL ... detail=<name>` success token. -/
 def Command.name : Command → String
@@ -141,6 +144,7 @@ def Command.name : Command → String
   | .metadataUpdate _ _ _ => "metadata"
   | .invalidate _ _ => "invalidate"
   | .invalidateScope _ => "invalidate-scope"
+  | .counters => "counters"
 
 private def trimToken (s : String) : String :=
   let isSpace (c : Char) : Bool := c == ' ' || c == '\n' || c == '\r' || c == '\t'
@@ -279,11 +283,12 @@ def parseCommand (line : String) : Except String Command :=
       match parseScope uidToken gidToken with
       | some scope => .ok (.invalidateScope scope)
       | none => .error "bad-argument"
+    | ["counters"] => .ok .counters
     | [] => .error "empty-command"
     | commandToken :: _ =>
       match commandToken with
       | "policy-allow" | "policy-deny" | "policy-mode" | "shadow-perm" | "metadata"
-      | "invalidate" | "invalidate-scope" => .error "wrong-arity"
+      | "invalidate" | "invalidate-scope" | "counters" => .error "wrong-arity"
       | _ => .error "unknown-command"
 
 private def submitUnit (exec : Executor) (task : LeanIn.Task.Async (Except Fuse.Errno Unit)) :
@@ -317,6 +322,8 @@ def applyCommand (store : Fixture.MetadataStore) (service : CachedProjection.Ser
     submitUnit exec (CachedProjection.Service.invalidate service scope path)
   | .invalidateScope scope =>
     submitUnit exec (CachedProjection.Service.invalidateScope service scope)
+  | .counters =>
+    pure (.ok ())
 
 /-- Parse and apply one control file line; on success returns the command name in `detail`. -/
 def applyLine (store : Fixture.MetadataStore) (service : CachedProjection.Service)

@@ -29,12 +29,18 @@ mounted harness concerns the library handler cannot express over a `CachedProjec
   `BLOCKED phase=backing-open errno=<n> detail=<...> mountTool=... protocol=... mountpoint=...`
   line and signals the stop descriptor so the unprivileged host exits honestly without claiming
   mounted success. No backing bytes are ever served in userspace.
+* **Virtual direct-I/O open rewrite.** A successful virtual `.open` reply (`backingId == 0`)
+  replies with `openFlags = FOPEN_DIRECT_IO`, read from `<linux/fuse.h>` through the local
+  `mounted_abi` extern fixture. Direct I/O bypasses the shared kernel page cache so each user's
+  `.metadata.json` content and each open handle's pinned virtual snapshot are read through the
+  Service handle rather than through an inode page cache shared across users or opens.
 * **Release routing.** `RELEASE` delegates to `Bridge.handle` and then releases the adapter
   mapping for `fh` (the fh→scope/backing table is held here), removing the mapping even when the
   adapter's close fails.
 * **Statistics.** Handler counters (`opensBacking`, `opensVirtual`, `readsBacking`,
   `readsVirtual`, `metadataRequests`, `releases`, `deniedOpens`, `registerFailures`,
-  `releaseFailures`, `controlApplied`, plus `lastError`) are reported in `STATS`.
+  `releaseFailures`, `controlApplied`, plus `lastError`) are reported in `STATS`; the `counters`
+  control command emits the same fields as a `COUNTERS seq=<n> ...` snapshot.
 
 All other requests delegate to `Bridge.handle` unchanged. The errno mapping is the local
 `Backing.Error.toErrno` / `Passthrough.errnoToFuse` idiom (`1→perm`, `2→noent`, `21→isdir`,
@@ -74,8 +80,9 @@ def emit (reporter : Reporter) (line : String) : IO Unit :=
 end Reporter
 
 /-- Observable handler counters reported in `STATS`. `controlApplied` counts successfully applied
-control commands; `metadataRequests` counts all non-open/read/release requests including directory
-operations and forget notifications. -/
+setup control commands (the `counters` snapshot command does not increment it);
+`metadataRequests` counts all non-open/read/release requests including directory operations and
+forget notifications. -/
 structure Stats where
   opensBacking : Nat := 0
   opensVirtual : Nat := 0
@@ -109,6 +116,18 @@ private def modify (stats : StatsCell) (f : Stats → Stats) : IO Unit :=
 
 end StatsCell
 
+/-- `FOPEN_DIRECT_IO` from `<linux/fuse.h>`, supplied by the local `mounted_abi` C fixture. -/
+@[extern "mounted_fopen_direct_io"] private opaque fopenDirectIoRaw : BaseIO UInt32
+
+/-- The header-derived `FOPEN_DIRECT_IO` flag used for successful virtual opens. -/
+def fopenDirectIo : IO UInt32 := fopenDirectIoRaw
+
+/-- Format the handler, per-scope adapter aggregate, and service counters shared by the final
+`STATS` report line and the `COUNTERS` control snapshot. -/
+def counterFields (handled : Stats) (serviceSnap : CachedProjection.Stats)
+    (aggregate : Platform.Aggregate) : String :=
+  s!"opensBacking={handled.opensBacking} opensVirtual={handled.opensVirtual} readsBacking={handled.readsBacking} readsVirtual={handled.readsVirtual} metadataRequests={handled.metadataRequests} releases={handled.releases} deniedOpens={handled.deniedOpens} registerFailures={handled.registerFailures} releaseFailures={handled.releaseFailures} controlApplied={handled.controlApplied} scopes={aggregate.scopes} scopesNegotiated={aggregate.negotiatedScopes} kernelOpens={aggregate.kernelOpens} reuses={aggregate.reuses} kernelCloses={aggregate.kernelCloses} closeFailures={aggregate.closeFailures} adapterRegisterFailures={aggregate.adapterRegisterFailures} adapterReleases={aggregate.adapterReleases} activeEntries={aggregate.activeEntries} activeHandles={aggregate.activeHandles} fetches={serviceSnap.fetches} cacheHits={serviceSnap.cacheHits} fetchFailures={serviceSnap.fetchFailures} metadataLoads={serviceSnap.metadataLoads} metadataPersists={serviceSnap.metadataPersists} readOnlyRefusals={serviceSnap.readOnlyRefusals}"
+
 /-- The local read-only errno mapping matching the existing `Passthrough.errnoToFuse` idiom. -/
 private def errnoToFuse (errno : Int32) : Fuse.Errno :=
   match errno with
@@ -132,6 +151,7 @@ private def isRegistrationError : Backing.Error → Bool
 /-- The shared state and callbacks the thin handler needs from the running server. -/
 structure Context where
   abi : Shim.Abi
+  fopenDirectIo : UInt32
   bridge : CachedProjection.Bridge
   service : CachedProjection.Service
   metadataStore : Fixture.MetadataStore
@@ -193,6 +213,13 @@ private def reportControlLine (ctx : Context) (line : String) : IO Unit := do
 
 private def emitControl (ctx : Context) (seq : Nat) (status detail : String) : IO Unit :=
   reportControlLine ctx s!"CONTROL seq={seq} status={status} detail={detail}"
+
+private def emitCounters (ctx : Context) (stats : StatsCell) (seq : Nat) : IO Unit := do
+  let handled ← StatsCell.snapshot stats
+  let serviceSnap ← CachedProjection.Service.stats ctx.service
+  let aggregate ← Platform.Registry.aggregate ctx.registry
+  reportControlLine ctx
+    s!"COUNTERS seq={seq} {counterFields handled serviceSnap aggregate}"
 
 /-- Emit one exact `BLOCKED phase=backing-open ...` line and signal stop the first time an
 initial-namespace `CAP_SYS_ADMIN` (EPERM) refusal occurs; later failures are recorded as details. -/
@@ -262,10 +289,15 @@ private def handleControlLookup (ctx : Context) (stats : StatsCell) (seq : Nat) 
   | .ok line =>
     match ← Control.applyLine ctx.metadataStore ctx.service ctx.controlExec line with
     | .ok commandName =>
-      StatsCell.modify stats fun current =>
-        { current with controlApplied := current.controlApplied + 1 }
-      emitControl ctx seq "ok" commandName
-      pure (.error .noent)
+      if commandName == "counters" then
+        emitCounters ctx stats seq
+        emitControl ctx seq "ok" commandName
+        pure (.error .noent)
+      else
+        StatsCell.modify stats fun current =>
+          { current with controlApplied := current.controlApplied + 1 }
+        emitControl ctx seq "ok" commandName
+        pure (.error .noent)
     | .error detail =>
       emitControl ctx seq "error" detail
       pure (.error .noent)
@@ -314,7 +346,7 @@ private def handleNormal (ctx : Context) (stats : StatsCell)
         putHandle handles { fh := out.fh, kind := .virtual, adapter := none }
         StatsCell.modify stats fun current =>
           { current with opensVirtual := current.opensVirtual + 1 }
-        pure (.ok (.open out))
+        pure (.ok (.open { out with openFlags := ctx.fopenDirectIo }))
     | .ok other => pure (.ok other)
   | .read readIn =>
     let kind? ← handleKind? handles readIn.fh
