@@ -1,0 +1,448 @@
+import LeanIn
+import LeanIn.Runtime.Blocking
+import Fuse
+import Fuse.Op
+import Fuse.Session
+import Fuse.Mem
+import LeanInFuse.Dynamic
+
+/-!
+# `leanin-fuse-dynamic-contract-check`
+
+Deterministic in-process checks for `LeanInFuse.Dynamic`: `StateCell` atomic refresh and
+generation-checked cache fills, pure invalidation derivation from logical bindings and the
+refresh report, open handle pinning across refresh, and `Refresher` off-carrier orchestration
+through `BlockingPool` and a `Sink`. No case uses a clock, sleep, timeout, network, or mount.
+Each failing case prints `FAIL` and each group prints `ok` or `FAIL`; the process exits nonzero
+on any failure.
+-/
+
+namespace DeterministicCheck
+
+open Fuse
+open Fuse.Projection
+open Fuse.Provider
+open LeanInFuse.Dynamic
+
+structure CheckCase where
+  label : String
+  passed : Bool
+  detail : String
+
+structure CheckGroup where
+  name : String
+  cases : List CheckCase
+
+private def okCase (label : String) : CheckCase :=
+  { label, passed := true, detail := "" }
+
+private def failCase (label : String) (detail : String) : CheckCase :=
+  { label, passed := false, detail }
+
+private def checkEq [BEq α] [Repr α] (label : String) (expected observed : α) : CheckCase :=
+  if expected == observed then okCase label
+  else failCase label s!"expected {repr expected}, observed {repr observed}"
+
+private def checkCond (label : String) (condition : Bool) (detail : String) : CheckCase :=
+  if condition then okCase label else failCase label detail
+
+private def checkContent (label : String) (expected observed : Option (UInt64 × ByteArray)) :
+    CheckCase :=
+  if expected == observed then okCase label
+  else
+    let describe (value : Option (UInt64 × ByteArray)) : String :=
+      match value with
+      | none => "none"
+      | some (version, data) =>
+        s!"some ({version}, {repr (data.data.toList.map fun b => b.toNat)})"
+    failCase label s!"expected {describe expected}, observed {describe observed}"
+
+private def runGroups (groups : List CheckGroup) : IO Bool := do
+  let mut total := 0
+  let mut failures := 0
+  for group in groups do
+    let mut groupFailures := 0
+    for c in group.cases do
+      total := total + 1
+      if !c.passed then
+        failures := failures + 1
+        groupFailures := groupFailures + 1
+        IO.println s!"FAIL {group.name}/{c.label}: {c.detail}"
+    let count := group.cases.length
+    if count == 0 then
+      IO.println s!"FAIL {group.name} (no cases ran)"
+    else if groupFailures == 0 then
+      IO.println s!"ok   {group.name} ({count} cases)"
+    else
+      IO.println s!"FAIL {group.name} ({groupFailures}/{count} cases failed)"
+  if failures == 0 then
+    IO.println s!"all contract checks passed ({total} cases)"
+    pure true
+  else
+    IO.println s!"{failures} of {total} contract checks failed"
+    pure false
+
+private def bytesOf (xs : List Nat) : ByteArray :=
+  ByteArray.mk (xs.map (fun n => UInt8.ofNat n)).toArray
+
+private def scopeA : UserScope := { uid := 1000, gid := 2000 }
+private def scopeB : UserScope := { uid := 1001, gid := 2001 }
+private def credA : Credential := { uid := 1000, gid := 2000, pid := 0 }
+
+private def rootEntry : Entry :=
+  { path := []
+    kind := .directory
+    attr :=
+      { ino := 1
+        size := 0
+        mode := 0x1ed
+        nlink := 2
+        uid := 0
+        gid := 0
+        mtime := 0
+        mtimeNsec := 0 }
+    openPolicy := .mode }
+
+private def dirEntry (path : Path) : Entry :=
+  { path := path
+    kind := .directory
+    attr :=
+      { ino := 0
+        size := 0
+        mode := 0x1ed
+        nlink := 2
+        uid := 1000
+        gid := 2000
+        mtime := 0
+        mtimeNsec := 0 }
+    openPolicy := .allow }
+
+private def virtualEntry (path : Path) (version : UInt64) (data : ByteArray) : Entry :=
+  { path := path
+    kind := .virtual { version := version, data := data }
+    attr :=
+      { ino := 0
+        size := UInt64.ofNat data.size
+        mode := 0x124
+        nlink := 1
+        uid := 1000
+        gid := 2000
+        mtime := 0
+        mtimeNsec := 0 }
+    openPolicy := .allow }
+
+private def bytesKeep : ByteArray := bytesOf [1, 2, 3]
+private def bytesChangeV1 : ByteArray := bytesOf [10, 11, 12]
+private def bytesChangeV2 : ByteArray := bytesOf [40, 41, 42, 43]
+private def bytesRemove : ByteArray := bytesOf [20, 21, 22]
+private def bytesDeep : ByteArray := bytesOf [30]
+private def bytesAdded : ByteArray := bytesOf [50, 51]
+
+private def dirDir : Entry := dirEntry ["dir"]
+private def subDir : Entry := dirEntry ["dir", "sub"]
+private def keepEntry : Entry := virtualEntry ["dir", "keep"] 1 bytesKeep
+private def changeEntryV1 : Entry := virtualEntry ["dir", "change"] 1 bytesChangeV1
+private def changeEntryV2 : Entry := virtualEntry ["dir", "change"] 2 bytesChangeV2
+private def removeEntry : Entry := virtualEntry ["dir", "remove"] 1 bytesRemove
+private def deepEntry : Entry := virtualEntry ["dir", "sub", "deep"] 1 bytesDeep
+private def baseEntries : List Entry :=
+  [dirDir, subDir, keepEntry, changeEntryV1, removeEntry, deepEntry]
+
+private def mkProvider (entries : List Entry) : Provider.State :=
+  { baseEntries := rootEntry :: entries }
+
+private def mkMemState (entries : List Entry) : Fuse.Mem.State :=
+  entries.foldl (fun st entry => Fuse.Mem.putBaseEntry st entry) Fuse.Mem.empty
+
+private def bindPaths (state : Fuse.Mem.State) (paths : List Path) : Fuse.Mem.State :=
+  paths.foldl (fun st path => (Fuse.Mem.resolveNode st scopeA path).1) state
+
+private def initialProvider : Provider.State := mkProvider baseEntries
+
+private def initialBoundState : Fuse.Mem.State :=
+  let st := mkMemState baseEntries
+  let st :=
+    bindPaths st
+      [["dir"], ["dir", "keep"], ["dir", "change"], ["dir", "remove"], ["dir", "sub"],
+        ["dir", "sub", "deep"]]
+  Fuse.Mem.installSnapshot st (Provider.Snapshot.ofState st.provider scopeA 0)
+
+private def initialOpen : Fuse.Mem.OpenResult :=
+  Fuse.Mem.openPath initialBoundState scopeA credA ["dir", "change"]
+
+private def initialCellState : Fuse.Mem.State := initialOpen.state
+
+private def initialHandleFh : UInt64 := initialOpen.fh.getD 0
+
+private def changedProvider : Provider.State :=
+  mkProvider [dirDir, subDir, keepEntry, changeEntryV2]
+
+private def expectedInvalidations : List Fuse.Invalidation :=
+  [ .entry 2 "change".toUTF8
+  , .entry 2 "remove".toUTF8
+  , .entry 6 "deep".toUTF8
+  , .inode 2 0 0
+  , .inode 4 0 0
+  , .inode 5 0 0
+  , .inode 6 0 0
+  , .inode 7 0 0 ]
+
+private def foundNodeId? : Fuse.Mem.ResolveResult → Option NodeId
+  | .found node _ => some node.id
+  | _ => none
+
+private def handleContent? (handle : Handle) : Option (UInt64 × ByteArray) :=
+  match handle.payload with
+  | .virtual content => some (content.version, content.data)
+  | .passthrough _ => none
+
+private def openContent? (result : Fuse.Mem.OpenResult) : Option (UInt64 × ByteArray) :=
+  match result.outcome with
+  | .virtual content => some (content.version, content.data)
+  | _ => none
+
+private def newCell (state : Fuse.Mem.State) : IO StateCell := do
+  let mutex ← Std.Mutex.new state
+  pure (StateCell.ofMutex mutex)
+
+-- DYNS1: refresh generation/report, stable and retired node ids, pinned handles -----------------
+
+private def dyns1Group : IO CheckGroup := do
+  let cell ← newCell initialCellState
+  let outcome ← StateCell.refresh cell scopeA changedProvider
+  let after ← StateCell.state cell
+  let snapshot? ← StateCell.snapshotFor? cell scopeA
+  let keptHandle := after.handles.findHandle? initialHandleFh
+  let newOpen := Fuse.Mem.openPath after scopeA credA ["dir", "change"]
+  let (_, keepRes) := Fuse.Mem.resolveNode after scopeA ["dir", "keep"]
+  let (_, changeRes) := Fuse.Mem.resolveNode after scopeA ["dir", "change"]
+  let (_, removeRes) := Fuse.Mem.resolveNode after scopeA ["dir", "remove"]
+  let newChangeId? := foundNodeId? changeRes
+  let cases :=
+    [ checkEq "initial handle granted with fh 1" (1 : UInt64) initialHandleFh
+    , checkEq "changed refresh advances generation to 1" (1 : UInt64) outcome.report.generation
+    , checkEq "changed refresh reports changed path"
+        ([["dir", "change"]] : List Path) outcome.report.changed
+    , checkEq "changed refresh reports removed paths"
+        ([["dir", "remove"], ["dir", "sub", "deep"]] : List Path) outcome.report.removed
+    , checkEq "installed snapshot carries generation 1" (some (1 : UInt64))
+        (snapshot?.map (fun snapshot => snapshot.generation))
+    , checkEq "stable directory node id preserved" (some (2 : NodeId))
+        (Fuse.Mem.nodeId? after ["dir"])
+    , checkEq "stable file node id preserved" (some (3 : NodeId))
+        (Fuse.Mem.nodeId? after ["dir", "keep"])
+    , checkEq "stable nested directory node id preserved" (some (6 : NodeId))
+        (Fuse.Mem.nodeId? after ["dir", "sub"])
+    , checkCond "changed node id 4 retired forever" (Fuse.Mem.isRetiredNodeId after 4)
+        "expected node id 4 retired"
+    , checkCond "removed node id 5 retired forever" (Fuse.Mem.isRetiredNodeId after 5)
+        "expected node id 5 retired"
+    , checkCond "removed nested node id 7 retired forever" (Fuse.Mem.isRetiredNodeId after 7)
+        "expected node id 7 retired"
+    , checkEq "changed path binding dropped" (none : Option NodeId)
+        (Fuse.Mem.nodeId? after ["dir", "change"])
+    , checkEq "removed path binding dropped" (none : Option NodeId)
+        (Fuse.Mem.nodeId? after ["dir", "remove"])
+    , checkEq "removed nested path binding dropped" (none : Option NodeId)
+        (Fuse.Mem.nodeId? after ["dir", "sub", "deep"])
+    , checkContent "old open handle remains pinned to old content version and bytes"
+        (some ((1 : UInt64), bytesChangeV1))
+        (keptHandle.bind handleContent?)
+    , checkContent "new open after refresh sees new content version and bytes"
+        (some ((2 : UInt64), bytesChangeV2)) (openContent? newOpen)
+    , checkEq "new open of changed path allocates fresh node id 8"
+        (some (8 : NodeId)) newChangeId?
+    , checkCond "fresh node id differs from retired id" (newChangeId? != some 4)
+        "expected fresh node id distinct from retired 4"
+    , checkEq "stable path resolves to preserved node id" (some (3 : NodeId))
+        (foundNodeId? keepRes)
+    , checkEq "removed path no longer resolves" true
+        (match removeRes with | .notFound => true | _ => false)
+    ]
+  pure { name := "DYNS1 StateCell refresh generation, ids, pinned handles", cases }
+
+-- DYNS2: deterministic deduplicated entry/inode derivation --------------------------------
+
+private def dyns2Group : IO CheckGroup := do
+  let cell ← newCell initialBoundState
+  let outcome ← StateCell.refresh cell scopeA changedProvider
+  let (nextState, report) := Fuse.Mem.refreshSnapshot initialBoundState scopeA changedProvider
+  let cases :=
+    [ checkEq "derived invalidations are sorted, deduplicated entries then inodes"
+        expectedInvalidations outcome.invalidations
+    , checkEq "entries sorted by parent id then name"
+        [ .entry 2 "change".toUTF8, .entry 2 "remove".toUTF8, .entry 6 "deep".toUTF8 ]
+        (outcome.invalidations.filter (fun invalidation =>
+          match invalidation with | .entry _ _ => true | _ => false))
+    , checkEq "inodes ascending with parent deduplicated"
+        [ .inode 2 0 0, .inode 4 0 0, .inode 5 0 0, .inode 6 0 0, .inode 7 0 0 ]
+        (outcome.invalidations.filter (fun invalidation =>
+          match invalidation with | .inode _ _ _ => true | _ => false))
+    , checkEq "direct pure derivation matches StateCell refresh"
+        outcome.invalidations
+        (deriveInvalidations initialBoundState nextState report)
+    ]
+  pure { name := "DYNS2 deterministic deduplicated derivation", cases }
+
+-- DYNS3: empty invalidation for no-op and add-only refresh --------------------------------
+
+private def dyns3Group : IO CheckGroup := do
+  let noopCell ← newCell initialBoundState
+  let noop ← StateCell.refresh noopCell scopeA initialProvider
+  let addOnlyProvider :=
+    mkProvider (baseEntries ++ [virtualEntry ["dir", "added"] 1 bytesAdded])
+  let addCell ← newCell initialBoundState
+  let addOnly ← StateCell.refresh addCell scopeA addOnlyProvider
+  let afterAdd ← StateCell.state addCell
+  let cases :=
+    [ checkEq "no-op refresh keeps generation 0" (0 : UInt64) noop.report.generation
+    , checkEq "no-op refresh reports no changed paths" ([] : List Path) noop.report.changed
+    , checkEq "no-op refresh reports no removed paths" ([] : List Path) noop.report.removed
+    , checkEq "no-op refresh derives no invalidations" ([] : List Fuse.Invalidation)
+        noop.invalidations
+    , checkEq "add-only refresh advances generation to 1" (1 : UInt64)
+        addOnly.report.generation
+    , checkEq "add-only refresh reports added path as changed"
+        ([["dir", "added"]] : List Path) addOnly.report.changed
+    , checkEq "add-only refresh reports nothing removed" ([] : List Path)
+        addOnly.report.removed
+    , checkEq "add-only refresh derives no invalidations" ([] : List Fuse.Invalidation)
+        addOnly.invalidations
+    , checkEq "add-only refresh keeps existing bindings" (some (3 : NodeId))
+        (Fuse.Mem.nodeId? afterAdd ["dir", "keep"])
+    , checkEq "add-only refresh does not bind the new path" (none : Option NodeId)
+        (Fuse.Mem.nodeId? afterAdd ["dir", "added"])
+    ]
+  pure { name := "DYNS3 empty invalidations for no-op and add-only refresh", cases }
+
+-- DYNS4: stale-generation cache fill refusal ----------------------------------------------
+
+private def dyns4Group : IO CheckGroup := do
+  let cell ← newCell initialBoundState
+  let staleBefore ← StateCell.fillCache cell scopeA 5 ["dir", "keep"] 1
+  let accepted0 ← StateCell.fillCache cell scopeA 0 ["dir", "keep"] 1
+  let snap0? ← StateCell.snapshotFor? cell scopeA
+  let _ ← StateCell.refresh cell scopeA changedProvider
+  let staleAfter ← StateCell.fillCache cell scopeA 0 ["dir", "keep"] 1
+  let snapAfterStale? ← StateCell.snapshotFor? cell scopeA
+  let accepted1 ← StateCell.fillCache cell scopeA 1 ["dir", "change"] 2
+  let snapAfterFill? ← StateCell.snapshotFor? cell scopeA
+  let noSnapshot ← StateCell.fillCache cell scopeB 0 ["dir", "keep"] 1
+  let cases :=
+    [ checkEq "fill before refresh at mismatched generation rejected" true
+        (!staleBefore.accepted && staleBefore.generation == 0)
+    , checkEq "fill at current generation 0 accepted" true
+        (accepted0.accepted && accepted0.generation == 0)
+    , checkEq "accepted generation-0 fill records cache entry"
+        (some { scope := scopeA, path := ["dir", "keep"], version := 1, generation := 0 :
+          CacheEntry })
+        (match snap0? with
+         | some snapshot => Provider.Snapshot.cacheEntry? snapshot ["dir", "keep"]
+         | none => none)
+    , checkEq "stale generation-0 fill after refresh to generation 1 rejected" true
+        (!staleAfter.accepted && staleAfter.generation == 1)
+    , checkEq "stale fill leaves snapshot cache unchanged"
+        (some { scope := scopeA, path := ["dir", "keep"], version := 1, generation := 0 :
+          CacheEntry })
+        (match snapAfterStale? with
+         | some snapshot => Provider.Snapshot.cacheEntry? snapshot ["dir", "keep"]
+         | none => none)
+    , checkEq "current generation-1 fill accepted" true
+        (accepted1.accepted && accepted1.generation == 1)
+    , checkEq "accepted generation-1 fill records cache entry at generation 1"
+        (some { scope := scopeA, path := ["dir", "change"], version := 2, generation := 1 :
+          CacheEntry })
+        (match snapAfterFill? with
+         | some snapshot => Provider.Snapshot.cacheEntry? snapshot ["dir", "change"]
+         | none => none)
+    , checkEq "fill with no installed snapshot refused" true
+        (!noSnapshot.accepted)
+    ]
+  pure { name := "DYNS4 generation-checked cache fills", cases }
+
+-- DYNS5: Refresher blocking-pool orchestration, sink emission, serialization ---------------
+
+private def dyns5Group : IO CheckGroup := do
+  let cell ← newCell initialBoundState
+  let calls ← IO.mkRef ([] : List (List Fuse.Invalidation))
+  let sink : Sink :=
+    { emit := fun invalidations => do
+        calls.modify (fun xs => xs ++ [invalidations])
+        pure { emitted := invalidations.length, suppressed := [] } }
+  let refresher ← Refresher.new cell sink 1
+  let e ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 2
+  let (_, result) ← LeanIn.Runtime.runCarriersWait e 2 do
+    Refresher.refresh refresher scopeA changedProvider
+  Refresher.close refresher
+  let recorded ← calls.get
+  let outcomeCases :=
+    match result with
+    | .error err =>
+      [ failCase "Refresher refresh succeeds" s!"observed error {repr err}" ]
+    | .ok outcome =>
+      [ checkEq "Refresher refresh advances generation to 1" (1 : UInt64)
+          outcome.report.generation
+      , checkEq "Refresher refresh derives expected invalidations"
+          expectedInvalidations outcome.invalidations
+      , checkEq "Refresher sink emission summary counts emitted frames"
+          expectedInvalidations.length outcome.emission.emitted
+      , checkEq "Refresher sink emission summary has no suppressions"
+          ([] : List Suppression) outcome.emission.suppressed
+      , checkEq "Refresher sink received derived invalidation list once"
+          [expectedInvalidations] recorded
+      ]
+
+  -- Two concurrent refreshes against the same desired state serialize: the first installs
+  -- generation 1, the second observes it as a no-op at generation 1.
+  let cell2 ← newCell initialBoundState
+  let calls2 ← IO.mkRef ([] : List (List Fuse.Invalidation))
+  let sink2 : Sink :=
+    { emit := fun invalidations => do
+        calls2.modify (fun xs => xs ++ [invalidations])
+        pure { emitted := invalidations.length, suppressed := [] } }
+  let refresher2 ← Refresher.new cell2 sink2 2
+  let e2 ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 2
+  let (_, pair) ← LeanIn.Runtime.runCarriersWait e2 2 do
+    let task1 ← LeanIn.Task.Async.spawn (Refresher.refresh refresher2 scopeA changedProvider)
+    let task2 ← LeanIn.Task.Async.spawn (Refresher.refresh refresher2 scopeA changedProvider)
+    let r1 ← LeanIn.Task.Async.await task1
+    let r2 ← LeanIn.Task.Async.await task2
+    pure (r1, r2)
+  Refresher.close refresher2
+  let finalSnap? ← StateCell.snapshotFor? cell2 scopeA
+  let recorded2 ← calls2.get
+  let concurrentCases :=
+    let (r1, r2) := pair
+    match r1, r2 with
+    | .ok a, .ok b =>
+      let results := [a, b]
+      let gens := results.map (fun (r : RefreshOutcome) => r.report.generation)
+      let invalidationLists := results.map (fun (r : RefreshOutcome) => r.invalidations)
+      let allInvalidations := invalidationLists.foldl (· ++ ·) []
+      [ checkEq "concurrent refreshes both observe generation 1" [1, 1] gens
+      , checkEq "exactly one concurrent refresh derived invalidations"
+          expectedInvalidations
+          (allInvalidations)
+      , checkEq "one concurrent refresh was a no-op" true
+          (invalidationLists.any (fun xs => xs.isEmpty))
+      , checkEq "final snapshot generation is 1" (some (1 : UInt64))
+          (finalSnap?.map (fun snapshot => snapshot.generation))
+      , checkEq "sink recorded both refresh emissions" true
+          (recorded2.length == 2)
+      ]
+    | _, _ => [ failCase "both concurrent refreshes succeed" s!"observed {repr pair}" ]
+  let cases := outcomeCases ++ concurrentCases
+  pure { name := "DYNS5 Refresher blocking-pool refresh, sink emission, serialization", cases }
+
+def main : IO UInt32 := do
+  let g1 ← dyns1Group
+  let g2 ← dyns2Group
+  let g3 ← dyns3Group
+  let g4 ← dyns4Group
+  let g5 ← dyns5Group
+  let ok ← runGroups [g1, g2, g3, g4, g5]
+  pure (if ok then 0 else 1)
+
+end DeterministicCheck
+
+def main : IO UInt32 := DeterministicCheck.main
