@@ -79,6 +79,18 @@ patterns section below gives the downstream-facing guidance.
   and flushes their frames before closing sources/device once; post-close emissions are
   suppressed as `unavailable` and write nothing. Writes use the same complete-frame ordered path
   as ordinary replies, and a short write still aborts without a remainder.
+- A valid kernel notification frame (unique `0`, accepted by `Fuse.decodeNotification`) whose
+  ordered write fails with libuv `ENOENT` (errno `2`, typed as `SourceFailure.ioErrno 2 _` and
+  recognized by `SourceFailure.enoent?` from the terminal libuv status report, never from
+  arbitrary message text) is a benign suppression: `LeanInFuse.Adapter` and
+  `LeanInFuseDevice.Pump` drop just that frame, release its capacity permit, leave the
+  connection un-aborted, and continue with later queued replies and
+  notifications in FIFO order. Non-notification replies (including `ENOENT`), notification
+  failures with any other errno or unclassified `.io` failure, short or over-accepted writes,
+  malformed or non-notification framing, and protocol errors remain fatal and abort with later
+  queued frames dropped. `SourceFailure` carries `ioErrno (errno : Int32) (message : String)` for
+  the libuv errno parsed from a LeanIn `IoSource` OS-failure report. The device pump contract
+  verifies this in PUMP10/PUMP11 (14 + 39 cases) and the adapter in PASS9/PASS10 (18 + 32 cases).
 - The pump encodes `EntryOut` and `AttrOut` replies with `Fuse.Session.zeroValidityPolicy`,
   setting `entryValid`, `entryValidNsec`, `attrValid`, and `attrValidNsec` to `0` while
   preserving all other fields. This is the kernel-visible staleness bound: even when a
@@ -91,7 +103,9 @@ patterns section below gives the downstream-facing guidance.
 The shipped reference is `examples/dynamic-projection/` (DP1–DP8, 577 cases, plus audit A1–A7;
 see `examples/dynamic-projection/README.md` and `tests/dynamic-example/`). It composes only
 public `Fuse`, `LeanInFuse.Dynamic`, `LeanInFuseDevice`, and LeanIn primitives and adds no `Fuse`
-or adapter API. Three patterns are worth following directly in a service:
+or adapter API. Three patterns are implemented and checked in the example; two further
+consumer-side guidelines (refresh concurrency across channels and cache-root scope) follow them
+and are not exercised by the example checks:
 
 ### Sharing one request-handler mutex with `StateCell.ofMutex`
 
@@ -108,6 +122,40 @@ or adapter API. Three patterns are worth following directly in a service:
   `Server.handlerOf` routes requests through the projector sharing that mutex; DP2 checks
   cross-visibility between `Pump.memHandler` and `StateCell.refresh`, and DP7/DP8 check the
   pump seam and two-scope lifecycle.
+
+### Serializing sync and async refresh across channels with a shared busy flag
+
+A service can expose refresh through two channels: a synchronous `Service` refresh that runs
+directly and an asynchronous `Refresher` refresh that runs off the carrier loop through a
+blocking pool. Each channel has its own mutex, so per-channel locking does not prevent one
+channel from starting a refresh while the other channel's refresh is in flight. When refreshes
+must not overlap across channels, add one shared busy flag (for example an `IO.Ref Bool` or an
+awaitable mutex-guarded flag claimed atomically) checked and set by both channels before
+starting. A channel that finds the flag set fails fast with a typed error (such as
+`refreshInProgress`) rather than waiting or interleaving; the other channel clears the flag
+only after its snapshot install and any invalidation emission or failure handling completes.
+On the async exception path, release both the busy flag and the channel mutex in a cleanup
+handler (`try ... finally` equivalent or an explicit catch that releases both before
+propagating), so a thrown blocking-pool or sink failure cannot leave the flag stuck set or the
+mutex held. This is consumer-side guidance: the shipped example's `Projector.refreshScope`
+routes refresh through `Refresher` only and does not implement a cross-channel busy flag, so a
+service adding a synchronous channel should cover its busy rejection and exception cleanup with
+its own checks.
+
+### Cache key scope versus per-`UserScope` state
+
+Provider snapshots, node bindings, metadata records, and generation-checked snapshot cache
+entries are all keyed per `UserScope` `(uid, gid)`; refreshing one scope leaves other scopes
+intact (checked by the two-scope groups and the mounted `STATE` report). The same rule applies
+to consumer page spans or buffered page caches derived from provider state. A consumer cache may
+be keyed more coarsely than `UserScope` — for example by authorization scope plus resource —
+when the cached bytes are identical for every uid in that authorization scope. If per-uid
+content can differ (per-user projection, per-user permissions affecting rendered bytes, or
+per-user backing versions), do not share one cache root across uids: use a separate cache root
+per `UserScope` (or include `(uid, gid)` in every cache key). The shipped example already writes
+content cache files under a per-scope directory (`<cacheRoot>/users/<uid>/<gid>/content/...` via
+`CacheKey.encode`), which DP3/DP4 check; a coarser consumer-side key scheme is not verified by
+the example and must keep per-uid content isolated itself.
 
 ### Mapping `RefreshReport` and `deriveInvalidations` to external invalidation and retirement
 

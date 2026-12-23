@@ -23,8 +23,10 @@ which of the two ran. The LeanIn-dependent packages and `tests/dynamic` pin rele
 - `lake build` is compilation evidence only: it proves no kernel exchange, request handling, or
   mount behavior, and opens no device.
 - Status: all roadmap items P1–P7 and dynamic-filesystem items N1–N4 have landed and are tagged
-  `v0.2.0` (read-only; no write support). The follow-up `dag/dynamic-example` branch adds the
-  dynamic reference example and integration documentation, targeting `v0.3.0`. The pure core has
+  `v0.2.0` (read-only; no write support). The follow-up `dag/dynamic-example` delivery (dynamic
+  reference example and integration documentation) is landed and tagged `v0.3.0`. The follow-up
+  DAG `dag/notify-enoent` adds benign `ENOENT` notification-write suppression in the adapter and
+  pump ordered writers plus its documentation, targeting `v0.3.1`. The pure core has
   `Fuse.Wire`, `Fuse.Op`, `Fuse.Session`, `Fuse.Projection`, `Fuse.Provider`, and `Fuse.Mem`;
   `packages/leanin-fuse` provides the transport-neutral adapter, fake device, and
   `LeanInFuse.Dynamic` state cell/refresher/sink integration; `packages/leanin-fuse-device`
@@ -58,8 +60,12 @@ which of the two ran. The LeanIn-dependent packages and `tests/dynamic` pin rele
   `tests/FuseProjectionCheck.lean` (298 cases), `tests/FuseMemCheck.lean` (1432 cases),
   `tests/FuseDynamicCheck.lean` (518 cases), and `tests/FuseNotificationCheck.lean` (136 cases).
   Adapter checks are `packages/leanin-fuse` (`leanin-fuse-check`, 266 cases), device checks are
-  `tests/device/run.sh` and `tests/passthrough/run.sh --deterministic-only`, example composition
-  checks are `tests/example/run.sh` (950 cases plus audit), and the mounted end-to-end suite is
+  `tests/device/run.sh` (78 device, 56 shim, and 261 pump contract cases across PUMP1–PUMP11:
+  PUMP10 14 and PUMP11 39; the pump's notification-`ENOENT` suppression and fatal regressions are
+  PUMP10/PUMP11) and `tests/passthrough/run.sh --deterministic-only` (649 contract cases across
+  PASS1–PASS4, PASS8, PASS9, and PASS10: PASS9 18 and PASS10 32 cover the adapter's
+  notification-`ENOENT` suppression and fatal regressions), example composition checks are
+  `tests/example/run.sh` (950 cases plus audit), and the mounted end-to-end suite is
   `tests/mounted/run.sh`.
 - Dynamic checks are `tests/dynamic/run.sh` (builds packages, runs the deterministic
   `leanin-fuse-dynamic-contract-check`, 150 cases, then the live mounted dynamic driver requiring
@@ -72,8 +78,9 @@ which of the two ran. The LeanIn-dependent packages and `tests/dynamic` pin rele
   `unshare -Urm` for unprivileged callers and reports an exact `BLOCKED` line and nonzero exit on
   failure; no mount failure is skipped or masked. Dynamic snapshots, invalidation/staleness
   policy, node-id/open-handle semantics, per-mount scope model, and the dynamic integration
-  patterns (shared handler mutex, `RefreshReport` mapping, layout metadata) are described in
-  `tests/dynamic/README.md`.
+  patterns (shared handler mutex, `RefreshReport` mapping, layout metadata, the shared busy-flag
+  guidance for concurrent sync/async refresh across channels, and per-`UserScope` cache-root
+  guidance) are described in `tests/dynamic/README.md`.
 
 ## Proofs
 
