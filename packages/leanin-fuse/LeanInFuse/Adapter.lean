@@ -21,7 +21,9 @@ On input stop/EOF or a protocol `DESTROY` close, the adapter stops admitting and
 admitted request tasks (signaling pending request contexts on `DESTROY` so handlers finish
 cooperatively), flushes queued replies, clears the pending table, closes the device exactly once,
 and returns a typed result. A `writeReply` failure aborts the connection the same way without
-writing any remaining queued frames and returns `Error.writeFailed`.
+writing any remaining queued frames and returns `Error.writeFailed`, except that writing a valid
+kernel notification frame that fails with libuv `ENOENT` drops just that head frame and continues
+with later queued frames.
 
 The shared state is a short non-awaiting record guarded by a `Std.Mutex` (the same pattern the
 deterministic fake device uses for its IO state); every waiting and wakeup is a LeanIn task,
@@ -305,10 +307,76 @@ private def performActions (adapter : Adapter) (actions : List Fuse.Session.Acti
         stop := effects.stop || next.stop }
   pure effects
 
+/-- Parse the terminal libuv status report present in an OS-failure `IO.Error.userError` message:
+a terminal `<NAME> (<negative status>)` such as `ENOENT (-2)`, optionally preceded by a prefix
+ending in a space, converted to the positive errno. Returns `none` for any message without that
+exact terminal shape. -/
+private def parseLibuvErrno (message : String) : Option Int32 :=
+  let chars := message.toList.reverse
+  let rec dropSpaces : List Char → List Char
+    | c :: cs => if c == ' ' then dropSpaces cs else c :: cs
+    | [] => []
+  let rec takeDigits (cs : List Char) (acc : Nat) : Nat × List Char :=
+    match cs with
+    | c :: cs' =>
+        if c >= '0' && c <= '9' then
+          takeDigits cs' (acc * 10 + (c.toNat - '0'.toNat))
+        else (acc, cs)
+    | [] => (acc, [])
+  let rec takeName (cs : List Char) (acc : List Char) : List Char × List Char :=
+    match cs with
+    | c :: cs' =>
+        if (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' then
+          takeName cs' (c :: acc)
+        else (acc, cs)
+    | [] => (acc, [])
+  match chars with
+  | ')' :: rest =>
+    let rest := dropSpaces rest
+    let (status, rest) := takeDigits rest 0
+    match rest with
+    | '-' :: rest =>
+      let rest := dropSpaces rest
+      match rest with
+      | '(' :: rest =>
+        match rest with
+        | ' ' :: rest =>
+          let rest := dropSpaces rest
+          let (name, rest) := takeName rest []
+          let atBoundary :=
+            rest.isEmpty || (match rest with | ' ' :: _ => true | _ => false)
+          match name with
+          | 'E' :: _ =>
+            if atBoundary && status > 0 && status <= 2147483647 then
+              some (Int32.ofNat status)
+            else none
+          | _ => none
+        | _ => none
+      | _ => none
+    | _ => none
+  | _ => none
+
+/-- Whether `error` is a libuv `ENOENT` classified from the terminal status report of a
+`userError` message, never from arbitrary message text. -/
+private def isEnoentError (error : IO.Error) : Bool :=
+  match error with
+  | .userError message => parseLibuvErrno message == some 2
+  | _ => false
+
+/-- Whether `frame` is a complete, valid, known kernel notification frame accepted by
+`Fuse.decodeNotification`. Malformed and non-notification frames remain fatal on write failure. -/
+private def isNotificationFrame (frame : ByteArray) : Bool :=
+  match Fuse.decodeNotification frame with
+  | .ok _ => true
+  | .error _ => false
+
 /-- The reply writer: waits for a queued frame, awaits cooperative write readiness, and writes one
 complete reply frame per `writeReply` call. The head frame stays queued (and its reserved capacity
 stays held) until the whole frame has been written, then it is removed and the capacity permit is
-returned. It drains every queued frame before exiting after the pump marks the writer stopped. -/
+returned. A `writeReply` exception for a valid notification frame classified as libuv `ENOENT`
+suppresses just that head frame and continues with later queued frames; any other exception
+aborts the connection with the existing error detail. It drains every queued frame before exiting
+after the pump marks the writer stopped. -/
 private partial def writerLoop (adapter : Adapter) : LeanIn.Task.Async (Except Error Unit) := do
   let _ ← LeanIn.Task.Sync.Semaphore.acquire adapter.replySignal
   let step ← adapter.modifyState fun st =>
@@ -318,13 +386,13 @@ private partial def writerLoop (adapter : Adapter) : LeanIn.Task.Async (Except E
   match step with
   | some frame =>
     let _ ← adapter.device.writeReady
-    let failure? ← LeanIn.Task.Async.ofIO
+    let caught? ← LeanIn.Task.Async.ofIO
       (try
         adapter.device.writeReply frame
-        pure (none : Option String)
+        pure (none : Option IO.Error)
       catch e =>
-        pure (some (toString e)))
-    match failure? with
+        pure (some e))
+    match caught? with
     | none =>
       adapter.modifyState fun st =>
         let replies :=
@@ -334,9 +402,19 @@ private partial def writerLoop (adapter : Adapter) : LeanIn.Task.Async (Except E
         ((), { st with replies := replies })
       releaseCapacity adapter.replyCapacity
       writerLoop adapter
-    | some detail =>
-      let err ← adapter.abortOnWriteFailure detail
-      pure (.error err)
+    | some error =>
+      if isNotificationFrame frame && isEnoentError error then
+        adapter.modifyState fun st =>
+          let replies :=
+            match st.replies with
+            | _ :: rest => rest
+            | [] => []
+          ((), { st with replies := replies })
+        releaseCapacity adapter.replyCapacity
+        writerLoop adapter
+      else
+        let err ← adapter.abortOnWriteFailure (toString error)
+        pure (.error err)
   | none =>
     let stopped ← adapter.modifyState fun st => (st.writerStop, st)
     if stopped then pure (.ok ()) else writerLoop adapter

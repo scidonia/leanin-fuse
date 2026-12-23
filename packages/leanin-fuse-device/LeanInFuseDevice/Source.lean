@@ -35,8 +35,9 @@ structure Ready where
   prioritized : Bool := false
   deriving Repr, BEq, Inhabited
 
-/-- A typed source failure. The production adapter maps `IO.Error` into these cases; the
-deterministic scripted source reports them directly. -/
+/-- A typed source failure. The production adapter maps `IO.Error` into these cases, including
+the positive libuv errno reported by LeanIn's `IoSource` on OS failures; the deterministic
+scripted source reports them directly. -/
 inductive SourceFailure where
   /-- The source is closed. -/
   | closed
@@ -46,6 +47,8 @@ inductive SourceFailure where
   | invalidArgument (message : String)
   /-- A system or I/O operation failed. -/
   | io (message : String)
+  /-- An OS failure carrying the positive libuv errno parsed from the LeanIn error report. -/
+  | ioErrno (errno : Int32) (message : String)
   deriving Repr, BEq, Inhabited
 
 namespace SourceFailure
@@ -56,9 +59,66 @@ def describe : SourceFailure → String
   | .busy => "source is busy with another operation"
   | .invalidArgument message => s!"invalid argument: {message}"
   | .io message => message
+  | .ioErrno _ message => message
+
+/-- Whether this failure is a libuv `ENOENT` (errno 2), recognized only from the typed libuv
+classification and never by inspecting `.io` message text. -/
+def enoent? : SourceFailure → Bool
+  | .ioErrno 2 _ => true
+  | _ => false
+
+/-- Parse the terminal libuv status report LeanIn's `IoSource` includes in an OS-failure
+`IO.Error.userError` message: a terminal `<NAME> (<negative status>)` such as `ENOENT (-2)`,
+optionally preceded by a prefix ending in a space, converted to the positive errno. Returns
+`none` for any message without that exact terminal shape. -/
+private def parseLibuvErrno (message : String) : Option Int32 :=
+  let chars := message.toList.reverse
+  let rec dropSpaces : List Char → List Char
+    | c :: cs => if c == ' ' then dropSpaces cs else c :: cs
+    | [] => []
+  let rec takeDigits (cs : List Char) (acc : Nat) : Nat × List Char :=
+    match cs with
+    | c :: cs' =>
+        if c >= '0' && c <= '9' then
+          takeDigits cs' (acc * 10 + (c.toNat - '0'.toNat))
+        else (acc, cs)
+    | [] => (acc, [])
+  let rec takeName (cs : List Char) (acc : List Char) : List Char × List Char :=
+    match cs with
+    | c :: cs' =>
+        if (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' then
+          takeName cs' (c :: acc)
+        else (acc, cs)
+    | [] => (acc, [])
+  match chars with
+  | ')' :: rest =>
+    let rest := dropSpaces rest
+    let (status, rest) := takeDigits rest 0
+    match rest with
+    | '-' :: rest =>
+      let rest := dropSpaces rest
+      match rest with
+      | '(' :: rest =>
+        match rest with
+        | ' ' :: rest =>
+          let rest := dropSpaces rest
+          let (name, rest) := takeName rest []
+          let atBoundary :=
+            rest.isEmpty || (match rest with | ' ' :: _ => true | _ => false)
+          match name with
+          | 'E' :: _ =>
+            if atBoundary && status > 0 && status <= 2147483647 then
+              some (Int32.ofNat status)
+            else none
+          | _ => none
+        | _ => none
+      | _ => none
+    | _ => none
+  | _ => none
 
 /-- Map a LeanIn `IO.Error` to the typed source failure, preserving the stable closed/busy
-classifications `IoSource` reports. -/
+classifications `IoSource` reports and classifying the libuv status reported by an OS failure as
+`.ioErrno`. -/
 def ofIOError (error : IO.Error) : SourceFailure :=
   if LeanIn.Runtime.Io.isIoSourceClosed error then
     .closed
@@ -67,7 +127,12 @@ def ofIOError (error : IO.Error) : SourceFailure :=
   else if LeanIn.Runtime.Io.isIoSourceClosedBeforeCompletion error then
     .closed
   else
-    .io (toString error)
+    match error with
+    | .userError message =>
+        match parseLibuvErrno message with
+        | some errno => .ioErrno errno message
+        | none => .io (toString error)
+    | _ => .io (toString error)
 
 end SourceFailure
 

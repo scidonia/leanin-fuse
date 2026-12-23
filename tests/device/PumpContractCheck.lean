@@ -10,7 +10,7 @@ import LeanInFuseDevice
 # `leanin-fuse-pump-contract-check`
 
 Executable behavior contract for the device pump, its generic `Source` boundary, the deterministic
-`ScriptedSource`, and the real LeanIn `IoSource` bridge. Groups PUMP1 through PUMP9 exercise the
+`ScriptedSource`, and the real LeanIn `IoSource` bridge. Groups PUMP1 through PUMP11 exercise the
 public `LeanInFuseDevice` API:
 
 - PUMP1: invalid configuration refused before source or handler contact;
@@ -21,7 +21,11 @@ public `LeanInFuseDevice` API:
 - PUMP6: concurrent per-request tasks, out-of-order reply correlation, and forget callbacks;
 - PUMP7: interrupt target signaling and absent-target `EAGAIN`;
 - PUMP8: shutdown drain across stop/EOF/read-failure/DESTROY/write-failure and cleanup errors;
-- PUMP9: real descriptor `IoSource` bridge under `Runtime.withCarrierLoop`/`runOn`.
+- PUMP9: real descriptor `IoSource` bridge under `Runtime.withCarrierLoop`/`runOn`;
+- PUMP10: a valid notification write failing with libuv `ENOENT` is suppressed while later frames
+  are delivered, and the pump continues;
+- PUMP11: fatal regressions — a non-notification `ENOENT` reply failure, a notification failure
+  with a non-`ENOENT` failure, and a notification short write abort with queued frames dropped.
 
 Each failing case prints `FAIL` and each group prints `ok` or `FAIL`; the process exits nonzero on
 any failure. No case is skipped silently.
@@ -1440,6 +1444,306 @@ private def pump8Group (sharedRoute : LeanIn.Task.Item → BaseIO Unit) :
   cases := cases ++ precedenceCases
   pure { name, cases }
 
+-- PUMP10/PUMP11 helpers -----------------------------------------------------------------------
+
+private structure WriteGate where
+  attempts : Std.Mutex Nat
+  gateAt : Nat
+  entered : LeanIn.Task.Join Unit
+  release : LeanIn.Task.Join Unit
+  push : LeanIn.Task.Item → BaseIO Unit
+
+private def WriteGate.new (push : LeanIn.Task.Item → BaseIO Unit) (gateAt : Nat) :
+    IO WriteGate := do
+  let attempts ← Std.Mutex.new (0 : Nat)
+  let entered ← newJoinUnit
+  let release ← newJoinUnit
+  pure { attempts, gateAt, entered, release, push }
+
+private def WriteGate.wrap (g : WriteGate) (base : Source) : Source :=
+  { base with
+    write := fun bytes => do
+      let n ← LeanIn.Task.Async.ofIO (g.attempts.atomically do
+        let n ← get
+        set (n + 1)
+        pure n)
+      if n == g.gateAt then
+        LeanIn.Task.Async.ofIO (LeanIn.Task.Join.resolveFirst g.entered g.push ())
+        let _ ← awaitJoin g.release
+        pure ()
+      base.write bytes }
+
+private def libuvEnoentFailure : SourceFailure :=
+  SourceFailure.ofIOError (IO.userError "IoSource.write: a write failed: ENOENT (-2)")
+
+private def libuvEioFailure : SourceFailure :=
+  SourceFailure.ofIOError (IO.userError "IoSource.write: a write failed: EIO (-5)")
+
+private def decodeNotificationOf? (frame : ByteArray) : Option Fuse.Invalidation :=
+  match Fuse.decodeNotification frame with
+  | .ok invalidation => some invalidation
+  | .error _ => none
+
+private structure RawPumpHarness where
+  fuseS : ScriptedSource
+  stopS : ScriptedSource
+  probe : Probe
+  gate : WriteGate
+  pump : Pump
+  task : LeanIn.Task.Task (Except Pump.Error Unit)
+
+private def startGatedPump (sharedRoute : LeanIn.Task.Item → BaseIO Unit)
+    (config : Pump.Config) (gateAt : Nat) (handler : Pump.Handler) :
+    LeanIn.Task.Async RawPumpHarness := do
+  let fuseS ← LeanIn.Task.Async.ofIO ScriptedSource.new
+  let stopS ← LeanIn.Task.Async.ofIO ScriptedSource.new
+  let probe ← LeanIn.Task.Async.ofIO (Probe.new sharedRoute)
+  let gate ← LeanIn.Task.Async.ofIO (WriteGate.new sharedRoute gateAt)
+  let fuse := probe.wrap (WriteGate.wrap gate fuseS.source)
+  let stop := stopS.source
+  let (pump, task) ← startPump sharedRoute config fuse stop handler
+  pure { fuseS, stopS, probe, gate, pump, task }
+
+private def pump10Group (sharedRoute : LeanIn.Task.Item → BaseIO Unit) :
+    LeanIn.Task.Async CheckGroup := do
+  let name := "PUMP10 notification ENOENT suppression continues later frames"
+  let u0 : UInt64 := 0xA01
+  let u1 : UInt64 := 0xA02
+  let inv1 : Fuse.Invalidation := .inode 41 0 0
+  let inv2 : Fuse.Invalidation := .entry 42 "late".toUTF8
+  let enteredU1 ← LeanIn.Task.Async.ofIO newJoinUnit
+  let releaseU1 ← LeanIn.Task.Async.ofIO newJoinUnit
+  let handler : Pump.Handler :=
+    { handle := fun req _ => do
+        if req.header.unique == u1 then
+          LeanIn.Task.Join.resolve enteredU1 sharedRoute ()
+          joinWaitIO releaseU1
+          pure (.ok .empty)
+        else
+          pure (.ok .empty) }
+  let h ← startGatedPump sharedRoute { maxInFlight := 4, maxQueuedReplies := 8 } 999 handler
+  let fuseS := h.fuseS
+  let pump := h.pump
+  signalFuseReady fuseS h.stopS
+  let _ ← fuseS.awaitReadPending
+  pushReadIO fuseS (initRequestFrame u0)
+  let _ ← h.probe.tracker.awaitAtLeast 1
+  let _ ← fuseS.awaitReadPending
+  pushReadIO fuseS (getattrRequestFrame u1 10 1)
+  let _ ← awaitJoin enteredU1
+  LeanIn.Task.Async.ofIO (fuseS.pushWriteFailure libuvEnoentFailure)
+  let summary1 ← Pump.emitInvalidations pump [inv1]
+  let _ ← h.probe.tracker.awaitAtLeast 2
+  LeanIn.Task.Async.ofIO (LeanIn.Task.Join.resolve releaseU1 sharedRoute ())
+  let hWrite ← LeanIn.Task.Async.spawn
+    (sharedSpawnRoute sharedRoute (do
+      let _ ← h.probe.tracker.awaitAtLeast 3
+      pure ()))
+  let hDone ← LeanIn.Task.Async.spawn
+    (sharedSpawnRoute sharedRoute (do
+      let _ ← LeanIn.Task.Async.await h.task
+      pure ()))
+  let (winner, _) ← LeanIn.Task.select hWrite [hDone]
+  if winner == 0 then
+    LeanIn.Task.Async.ofIO (LeanIn.Task.Task.cancel hDone sharedRoute ())
+  else
+    LeanIn.Task.Async.ofIO (LeanIn.Task.Task.cancel hWrite sharedRoute ())
+  let summary2 ← Pump.emitInvalidations pump [inv2]
+  LeanIn.Task.Async.ofIO h.stopS.signalReadable
+  pushEofIO fuseS
+  let result ← LeanIn.Task.Async.await h.task
+  let fs ← LeanIn.Task.Async.ofIO fuseS.snapshot
+  let ss ← LeanIn.Task.Async.ofIO h.stopS.snapshot
+  let pSnap ← LeanIn.Task.Async.ofIO pump.snapshot
+  let writesAfter ← h.probe.writesAfterCloseCount
+  let writes := fs.writes
+  let uniques := uniquesOfFrames writes
+  let frame1 := nth? writes 1 |>.getD ByteArray.empty
+  let frame3 := nth? writes 3 |>.getD ByteArray.empty
+  let frame2 := nth? writes 2 |>.getD ByteArray.empty
+  let header2? := match Fuse.decodeOutHeader frame2 with
+    | .ok h => some h | .error _ => none
+  let firstNotifAttempts := writes.foldl (fun n f =>
+    n + (match Fuse.decodeNotification f with
+      | .ok inv => if inv == inv1 then 1 else 0
+      | .error _ => 0)) 0
+  pure
+    { name := name
+      cases :=
+        [ checkCond "pump returns ok after suppressed notification ENOENT and drain"
+            (pumpSucceeded result) (describePumpResult result)
+        , checkEq "pump snapshot records no abort" (none : Option Pump.Error) pSnap.abort
+        , checkEq "write attempts are INIT, notif1, U1 reply, notif2 in order"
+            [u0, 0, u1, 0] uniques
+        , checkEq "exactly four write attempts were made" (4 : Nat) writes.length
+        , checkEq "first notification frame decodes to the supplied invalidation"
+            (some inv1) (decodeNotificationOf? frame1)
+        , checkEq "first notification was attempted exactly once and dropped"
+            (1 : Nat) firstNotifAttempts
+        , checkCond "U1 reply frame binds unique=u1 with success header"
+            (match header2? with
+              | some hdr => hdr.unique == u1 && hdr.error == 0 &&
+                  hdr.len.toNat == frame2.size
+              | none => false)
+            (describeOutHeader frame2)
+        , checkEq "second notification frame decodes to the supplied invalidation"
+            (some inv2) (decodeNotificationOf? frame3)
+        , checkEq "first emission reported one emitted frame" (1 : Nat) summary1.emitted
+        , checkEq "second emission reported one emitted frame" (1 : Nat) summary2.emitted
+        , checkEq "final queuedReplies is 0" (0 : Nat) pSnap.queuedReplies
+        , checkEq "fuse source closed once" (1 : Nat) fs.closeCalls
+        , checkEq "stop source closed once" (1 : Nat) ss.closeCalls
+        , checkEq "no write after close" (0 : Nat) writesAfter ] }
+
+private def pump11NonNotificationEnoent (sharedRoute : LeanIn.Task.Item → BaseIO Unit) :
+    LeanIn.Task.Async (List CheckCase) := do
+  let u0 : UInt64 := 0xB01
+  let u1 : UInt64 := 0xB02
+  let inv1 : Fuse.Invalidation := .inode 51 0 0
+  let h ← startGatedPump sharedRoute { maxInFlight := 4, maxQueuedReplies := 8 } 1 defaultHandler
+  let fuseS := h.fuseS
+  signalFuseReady fuseS h.stopS
+  let _ ← fuseS.awaitReadPending
+  pushReadIO fuseS (initRequestFrame u0)
+  let _ ← h.probe.tracker.awaitAtLeast 1
+  LeanIn.Task.Async.ofIO (fuseS.pushWriteFailure libuvEnoentFailure)
+  let _ ← fuseS.awaitReadPending
+  pushReadIO fuseS (getattrRequestFrame u1 10 1)
+  let _ ← awaitJoin h.gate.entered
+  let summary ← Pump.emitInvalidations h.pump [inv1]
+  let midQueued ← LeanIn.Task.Async.ofIO h.pump.snapshot
+  LeanIn.Task.Async.ofIO (LeanIn.Task.Join.resolve h.gate.release sharedRoute ())
+  let result ← LeanIn.Task.Async.await h.task
+  let fs ← LeanIn.Task.Async.ofIO fuseS.snapshot
+  let ss ← LeanIn.Task.Async.ofIO h.stopS.snapshot
+  let writesAfter ← h.probe.writesAfterCloseCount
+  let writes := fs.writes
+  let uniques := uniquesOfFrames writes
+  let detailOk := match result with
+    | .error (.writeFailed detail) => detail.contains "ENOENT (-2)"
+    | _ => false
+  pure
+    [ checkCond "non-notification U1 ENOENT reply failure returns typed writeFailed"
+        detailOk (describePumpResult result)
+    , checkEq "failing U1 reply frame attempted exactly once" [u0, u1] uniques
+    , checkEq "later queued notification frame was present before the failing write"
+        (2 : Nat) midQueued.queuedReplies
+    , checkEq "first emission reported one queued frame" (1 : Nat) summary.emitted
+    , checkEq "later queued frame was not written (only INIT and U1 attempted)"
+        (2 : Nat) writes.length
+    , checkEq "no notification frame attempted" (0 : Nat)
+        (writes.foldl (fun n f => n + (if frameUnique? f == some 0 then 1 else 0)) 0)
+    , checkEq "fuse source closed once" (1 : Nat) fs.closeCalls
+    , checkEq "stop source closed once" (1 : Nat) ss.closeCalls
+    , checkEq "no write after close" (0 : Nat) writesAfter ]
+
+private def pump11NotificationFailure (sharedRoute : LeanIn.Task.Item → BaseIO Unit)
+    (label : String) (message : String) (expectDetail : String) :
+    LeanIn.Task.Async (List CheckCase) := do
+  let u0 : UInt64 := 0xB11
+  let inv1 : Fuse.Invalidation := .inode 61 0 0
+  let inv2 : Fuse.Invalidation := .inode 62 0 0
+  let h ← startGatedPump sharedRoute { maxInFlight := 4, maxQueuedReplies := 8 } 1 defaultHandler
+  let fuseS := h.fuseS
+  signalFuseReady fuseS h.stopS
+  let _ ← fuseS.awaitReadPending
+  pushReadIO fuseS (initRequestFrame u0)
+  let _ ← h.probe.tracker.awaitAtLeast 1
+  LeanIn.Task.Async.ofIO
+    (fuseS.pushWriteFailure (SourceFailure.ofIOError (IO.userError message)))
+  let summary1 ← Pump.emitInvalidations h.pump [inv1]
+  let _ ← awaitJoin h.gate.entered
+  let summary2 ← Pump.emitInvalidations h.pump [inv2]
+  let midQueued ← LeanIn.Task.Async.ofIO h.pump.snapshot
+  LeanIn.Task.Async.ofIO (LeanIn.Task.Join.resolve h.gate.release sharedRoute ())
+  let result ← LeanIn.Task.Async.await h.task
+  let fs ← LeanIn.Task.Async.ofIO fuseS.snapshot
+  let ss ← LeanIn.Task.Async.ofIO h.stopS.snapshot
+  let writesAfter ← h.probe.writesAfterCloseCount
+  let writes := fs.writes
+  let detailOk := match result with
+    | .error (.writeFailed detail) => detail.contains expectDetail
+    | _ => false
+  let frame1 := nth? writes 1 |>.getD ByteArray.empty
+  pure
+    [ checkCond s!"{label}: typed writeFailed with the non-ENOENT detail"
+        detailOk (describePumpResult result)
+    , checkEq s!"{label}: both notifications were queued before the failing write"
+        (2 : Nat) midQueued.queuedReplies
+    , checkEq s!"{label}: first emission reported one queued frame" (1 : Nat) summary1.emitted
+    , checkEq s!"{label}: second emission reported one queued frame" (1 : Nat) summary2.emitted
+    , checkEq s!"{label}: only INIT and the failing notification were attempted"
+        (2 : Nat) writes.length
+    , checkEq s!"{label}: failing notification decoded to the supplied invalidation"
+        (some inv1) (decodeNotificationOf? frame1)
+    , checkEq s!"{label}: second notification was never written"
+        (0 : Nat) (writes.foldl (fun n f =>
+          n + (match Fuse.decodeNotification f with
+            | .ok inv => if inv == inv2 then 1 else 0
+            | .error _ => 0)) 0)
+    , checkEq s!"{label}: fuse source closed once" (1 : Nat) fs.closeCalls
+    , checkEq s!"{label}: stop source closed once" (1 : Nat) ss.closeCalls
+    , checkEq s!"{label}: no write after close" (0 : Nat) writesAfter ]
+
+private def pump11ShortWrite (sharedRoute : LeanIn.Task.Item → BaseIO Unit) :
+    LeanIn.Task.Async (List CheckCase) := do
+  let u0 : UInt64 := 0xB21
+  let inv1 : Fuse.Invalidation := .inode 71 0 0
+  let inv2 : Fuse.Invalidation := .inode 72 0 0
+  let h ← startGatedPump sharedRoute { maxInFlight := 4, maxQueuedReplies := 8 } 1 defaultHandler
+  let fuseS := h.fuseS
+  signalFuseReady fuseS h.stopS
+  let _ ← fuseS.awaitReadPending
+  pushReadIO fuseS (initRequestFrame u0)
+  let _ ← h.probe.tracker.awaitAtLeast 1
+  LeanIn.Task.Async.ofIO (fuseS.pushShortWrite 7)
+  let summary1 ← Pump.emitInvalidations h.pump [inv1]
+  let _ ← awaitJoin h.gate.entered
+  let summary2 ← Pump.emitInvalidations h.pump [inv2]
+  let midQueued ← LeanIn.Task.Async.ofIO h.pump.snapshot
+  LeanIn.Task.Async.ofIO (LeanIn.Task.Join.resolve h.gate.release sharedRoute ())
+  let result ← LeanIn.Task.Async.await h.task
+  let fs ← LeanIn.Task.Async.ofIO fuseS.snapshot
+  let ss ← LeanIn.Task.Async.ofIO h.stopS.snapshot
+  let writesAfter ← h.probe.writesAfterCloseCount
+  let writes := fs.writes
+  let frame1 := nth? writes 1 |>.getD ByteArray.empty
+  let shortOk := match result with
+    | .error (.shortWrite expected accepted) =>
+        expected == frame1.size && accepted == 7
+    | _ => false
+  pure
+    [ checkCond "notification short write returns typed shortWrite expected=frame.size accepted=7"
+        shortOk (describePumpResult result)
+    , checkEq "both notifications were queued before the short write"
+        (2 : Nat) midQueued.queuedReplies
+    , checkEq "first emission reported one queued frame" (1 : Nat) summary1.emitted
+    , checkEq "second emission reported one queued frame" (1 : Nat) summary2.emitted
+    , checkEq "only INIT and the short-written notification were attempted"
+        (2 : Nat) writes.length
+    , checkEq "short-written notification decoded to the supplied invalidation"
+        (some inv1) (decodeNotificationOf? frame1)
+    , checkEq "second notification was never written" (0 : Nat)
+        (writes.foldl (fun n f =>
+          n + (match Fuse.decodeNotification f with
+            | .ok inv => if inv == inv2 then 1 else 0
+            | .error _ => 0)) 0)
+    , checkEq "fuse source closed once" (1 : Nat) fs.closeCalls
+    , checkEq "stop source closed once" (1 : Nat) ss.closeCalls
+    , checkEq "no write after close" (0 : Nat) writesAfter ]
+
+private def pump11Group (sharedRoute : LeanIn.Task.Item → BaseIO Unit) :
+    LeanIn.Task.Async CheckGroup := do
+  let name := "PUMP11 fatal write regressions drop later queued frames"
+  let mut cases : List CheckCase := []
+  cases := cases ++ (← pump11NonNotificationEnoent sharedRoute)
+  cases := cases ++ (← pump11NotificationFailure sharedRoute "notification EIO (-5)"
+    "IoSource.write: a write failed: EIO (-5)" "EIO (-5)")
+  cases := cases ++ (← pump11NotificationFailure sharedRoute "notification io disk gone"
+    "disk gone" "disk gone")
+  cases := cases ++ (← pump11ShortWrite sharedRoute)
+  pure { name, cases }
+
 -- PUMP9: real LeanIn IoSource bridge over real descriptors ------------------------------------
 
 private def pump9Program : LeanIn.Task.Async (List CheckCase) := do
@@ -1655,7 +1959,9 @@ private def allPumpGroups (sharedRoute : LeanIn.Task.Item → BaseIO Unit) :
   let g6 ← pump6Group sharedRoute
   let g7 ← pump7Group sharedRoute
   let g8 ← pump8Group sharedRoute
-  pure [g1, g2, g3, g4, g5, g6, g7, g8]
+  let g10 ← pump10Group sharedRoute
+  let g11 ← pump11Group sharedRoute
+  pure [g1, g2, g3, g4, g5, g6, g7, g8, g10, g11]
 
 def main : IO UInt32 := do
   let e ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 3
