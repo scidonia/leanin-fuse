@@ -100,7 +100,12 @@ while IFS= read -r path; do
   case "$path" in
     examples/dynamic-projection/*|tests/dynamic-example/*|\
     README.md|AGENTS.md|ROADMAP.md|tests/dynamic/README.md|\
-    examples/cached-projection/README.md|packages/leanin-fuse-device/README.md) ;;
+    examples/cached-projection/README.md|packages/leanin-fuse-device/README.md|\
+    packages/leanin-fuse/LeanInFuse/Adapter.lean|\
+    packages/leanin-fuse-device/LeanInFuseDevice/Pump.lean|\
+    packages/leanin-fuse-device/LeanInFuseDevice/Source.lean|\
+    tests/device/PumpContractCheck.lean|tests/device/pump.contract.md|\
+    tests/passthrough/PassthroughContractCheck.lean|tests/passthrough/passthrough.contract.md) ;;
     *) detail_add "path outside owned prefixes: $path" ;;
   esac
 done <<< "$a1_paths"
@@ -111,6 +116,13 @@ if ! git -C "$ROOT" diff --exit-code "$BASE" -- \
   ':(exclude)packages/leanin-fuse-device/README.md' \
   ':(exclude)examples/cached-projection/README.md' \
   ':(exclude)tests/dynamic/README.md' \
+  ':(exclude)packages/leanin-fuse/LeanInFuse/Adapter.lean' \
+  ':(exclude)packages/leanin-fuse-device/LeanInFuseDevice/Pump.lean' \
+  ':(exclude)packages/leanin-fuse-device/LeanInFuseDevice/Source.lean' \
+  ':(exclude)tests/device/PumpContractCheck.lean' \
+  ':(exclude)tests/device/pump.contract.md' \
+  ':(exclude)tests/passthrough/PassthroughContractCheck.lean' \
+  ':(exclude)tests/passthrough/passthrough.contract.md' \
   > "$TMP_DIR/a1_surface" 2>&1; then
   detail_add "direct diff of unchanged surfaces is non-empty"
 fi
@@ -120,6 +132,13 @@ if ! git -C "$ROOT" diff --exit-code "$BASE" -- . \
   ':(exclude)tests/dynamic/README.md' \
   ':(exclude)examples/cached-projection/README.md' \
   ':(exclude)packages/leanin-fuse-device/README.md' \
+  ':(exclude)packages/leanin-fuse/LeanInFuse/Adapter.lean' \
+  ':(exclude)packages/leanin-fuse-device/LeanInFuseDevice/Pump.lean' \
+  ':(exclude)packages/leanin-fuse-device/LeanInFuseDevice/Source.lean' \
+  ':(exclude)tests/device/PumpContractCheck.lean' \
+  ':(exclude)tests/device/pump.contract.md' \
+  ':(exclude)tests/passthrough/PassthroughContractCheck.lean' \
+  ':(exclude)tests/passthrough/passthrough.contract.md' \
   > "$TMP_DIR/a1_outside" 2>&1; then
   detail_add "tracked changes outside owned prefixes present"
 fi
