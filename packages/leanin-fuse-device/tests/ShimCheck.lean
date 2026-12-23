@@ -109,7 +109,8 @@ private def abiGroupIO (pairs : List (String × String)) (abi : Abi) : CheckGrou
     , ("fuse_init_ext", toString abi.fuseInitExt)
     , ("fopen_passthrough", toString abi.fopenPassthrough)
     , ("fuse_passthrough_flags2", toString abi.fusePassthroughFlags2)
-    , ("fuse_writeback_cache", toString abi.fuseWritebackCache) ]
+    , ("fuse_writeback_cache", toString abi.fuseWritebackCache)
+    , ("fopen_direct_io", toString abi.fopenDirectIo) ]
   let cases := expectations.map fun (key, shimValue) =>
     match fixtureValue pairs key with
     | none => failCase key s!"fixture produced no value for {key}"

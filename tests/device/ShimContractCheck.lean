@@ -130,7 +130,8 @@ private def shim1Group (pairs : List (String × String)) : IO CheckGroup := do
     , ("fuseInHeaderSize", "fuse_in_header_size", a.fuseInHeaderSize)
     , ("fuseOutHeaderSize", "fuse_out_header_size", a.fuseOutHeaderSize)
     , ("fuseInitInSize", "fuse_init_in_size", a.fuseInitInSize)
-    , ("fuseInitOutSize", "fuse_init_out_size", a.fuseInitOutSize) ]
+    , ("fuseInitOutSize", "fuse_init_out_size", a.fuseInitOutSize)
+    , ("fopenDirectIo", "fopen_direct_io", a.fopenDirectIo.toNat) ]
   let fieldCases := fields.map fun (shimField, fixtureKey, shimValue) =>
     match fixtureNat? pairs fixtureKey with
     | none => failCase s!"{shimField} equals <linux/fuse.h> {fixtureKey}"

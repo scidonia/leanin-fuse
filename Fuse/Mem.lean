@@ -18,7 +18,9 @@ evaluates the freshly resolved node's policy against the request credential thro
 projection handle table, so a policy or attribute change is visible on the next open while an
 open handle keeps its pinned virtual content snapshot. The request handler serves the read-only
 Session-dispatched operations: lookup, getattr, open, read, release, opendir, readdir, releasedir,
-access, and statfs. Virtual reads are bounded by the pinned snapshot; passthrough reads answer
+access, and statfs. A file open whose POSIX flags request write intent is refused with `EROFS`
+before path resolution or state mutation, while read opens preserve policy evaluation and handle
+allocation; virtual reads are bounded by the pinned snapshot; passthrough reads answer
 `ENOSYS` because backing data is read kernel-side; directory opens check the POSIX read bit with
 owner, group, and other precedence; access refuses writes with `EROFS` and checks read and execute
 bits; statfs reports fixed read-only constants.
@@ -337,27 +339,30 @@ def handleRequest (state : State) (request : Request) :
             attr := wireAttr node }))
       | (state', .pending _) => (state', .error .noent)
       | (state', .notFound) => (state', .error .noent)
-  | .open _openIn =>
-    match nodePath? state request.header.nodeid with
-    | none => (state, .error .noent)
-    | some path =>
-      let result := openPath state scope cred path
-      match result.outcome with
-      | .denied errno => (result.state, .error errno)
-      | .passthrough backingId =>
-        let fh :=
-          match result.fh with
-          | some value => value
-          | none => 0
-        (result.state, .ok (.open
-          { fh := fh, openFlags := 0, backingId := backingId }))
-      | .virtual _ =>
-        let fh :=
-          match result.fh with
-          | some value => value
-          | none => 0
-        (result.state, .ok (.open
-          { fh := fh, openFlags := 0, backingId := 0 }))
+  | .open openIn =>
+    if isWriteIntentOpen openIn.flags then
+      (state, .error .rofs)
+    else
+      match nodePath? state request.header.nodeid with
+      | none => (state, .error .noent)
+      | some path =>
+        let result := openPath state scope cred path
+        match result.outcome with
+        | .denied errno => (result.state, .error errno)
+        | .passthrough backingId =>
+          let fh :=
+            match result.fh with
+            | some value => value
+            | none => 0
+          (result.state, .ok (.open
+            { fh := fh, openFlags := 0, backingId := backingId }))
+        | .virtual _ =>
+          let fh :=
+            match result.fh with
+            | some value => value
+            | none => 0
+          (result.state, .ok (.open
+            { fh := fh, openFlags := 0, backingId := 0 }))
   | .read readIn =>
     match state.handles.findHandle? readIn.fh with
     | none => (state, .error .badf)
