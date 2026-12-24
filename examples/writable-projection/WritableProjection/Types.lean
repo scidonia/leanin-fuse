@@ -84,10 +84,12 @@ def metadataStoragePath (dir : Provider.Path) : Provider.Path :=
   dir ++ [Provider.metadataFileName]
 
 /-- An injected remote storage keyed by `(UserScope, storage path)`. The methods are the only
-remote operations the service performs: a backing miss fetches bytes, a changed virtual file is
-written through to `put`, a removed file is deleted by `delete`, and a rename moves the key by
-`move`. Implementations perform no external I/O in the deterministic checks; an implementation may
-return a typed `Fuse.Errno` failure or throw an `IO` error. -/
+remote operations the service performs: a backing miss fetches bytes, a changed content-bearing
+virtual path (regular file bytes or raw symlink target bytes) is written through to `put`, a
+removed file is deleted by `delete`, and a rename moves the key by `move`. Metadata-only changes
+such as xattrs, `nlink`, `ctime`, or a `linkGroup` update do not call `put`. Implementations
+perform no external I/O in the deterministic checks; an implementation may return a typed
+`Fuse.Errno` failure or throw an `IO` error. -/
 structure RemoteStorage where
   /-- Fetch the bytes for a backing path and its declared size. -/
   fetch : UserScope → Provider.Path → UInt64 → IO (Except Fuse.Errno ByteArray)
@@ -113,18 +115,22 @@ mutex.
   whose bytes already match.
 * `fetchFailures` counts fetch attempts that did not produce valid bytes (remote error, block
   failure, or declared-size mismatch).
-* `writeThroughs` counts successful write-through operations to the remote/cache pair for a
-  changed virtual file, removed file, or moved file.
+* `writeThroughs` counts successful content write-through operations to the remote/cache pair for
+  an added or content-changed regular virtual file or symlink, each changed hard-link path, an
+  added empty `MKNOD` file, a `FALLOCATE` or `COPY_FILE_RANGE` destination, and removed or moved
+  files. Metadata-only changes (xattrs, `linkGroup`, `nlink`, `ctime`, timestamps) do not
+  increment it.
 * `writeThroughFailures` counts write-through attempts that failed at the remote or the persistent
   cache, leaving the typed error for the caller.
 * `metadataLoads` counts calls made to `MetadataSource.load`, including failed attempts.
 * `metadataPersists` counts successful atomic writes of metadata cache files.
 * `invalidations` counts cache invalidations that cleared model or persistent cache state
   (explicit `invalidate`/`invalidateScope` and model-driven setup replacements).
-* `permissionRefusals` counts open, write, namespace, or metadata requests refused by policy or
-  mode authorization.
+* `permissionRefusals` counts open, write, namespace, metadata, or extended-operation requests
+  refused by policy or mode authorization, including delegated `.acces`, `.perm`, and `.rofs`
+  refusals.
 * `metadataRefusals` counts write-intent opens of a `.metadata.json` target refused with `EROFS`
-  before metadata work. -/
+  before metadata work (this counter does not include other metadata request refusals). -/
 structure Stats where
   fetches : Nat := 0
   cacheHits : Nat := 0

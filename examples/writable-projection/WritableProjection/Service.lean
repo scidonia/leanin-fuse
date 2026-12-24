@@ -15,7 +15,8 @@ The composed writable-projection service over public `Fuse.Provider`, `Fuse.Mem`
 Every request follows the order: closed check, metadata-target resolution for `.metadata.json`
 targets (with write-intent refusal `EROFS` before metadata work, policy override check, fresh
 `MetadataSource` load, render and persist under `cacheRoot/users/<uid>/<gid>/...`, and per-open
-snapshot pinning), write-intent-open promotion on a backing path (fresh write authorization,
+snapshot pinning; reached by `LOOKUP`, attribute queries including `STATX`, `OPEN`, `OPENDIR`,
+and read `ACCESS`), write-intent-open promotion on a backing path (fresh write authorization,
 download-on-miss through `RemoteStorage.fetch` when needed, persistence of the per-user cache file,
 and installation of a writable virtual shadow entry), delegation to `Fuse.Mem.handleRequest`, and
 write-through reconciliation of changed provider entries to `RemoteStorage` and the persistent cache
@@ -328,7 +329,7 @@ private def metadataRequestTarget? (state : Fuse.Mem.State) (request : Fuse.Requ
           | .directory => metadataStorageInfo? provider (parentPath ++ [childName])
           | _ => none
         | _ => none
-  | .getattr _ | .open _ | .opendir _ =>
+  | .getattr _ | .open _ | .opendir _ | .statx _ =>
     match Fuse.Mem.nodePath? state request.header.nodeid with
     | none => none
     | some path => metadataStorageInfo? provider path
@@ -772,7 +773,10 @@ private def promoteBackingForWrite (service : Service) (request : Fuse.Request)
                           kind := .virtual content
                           attr := attr
                           openPolicy := stored.openPolicy
-                          writable := true }
+                          writable := true
+                          symlinkTarget := stored.symlinkTarget
+                          xattrs := stored.xattrs
+                          linkGroup := stored.linkGroup }
                       let _ ← service.modifyState fun st =>
                         let mem := Fuse.Mem.putShadowEntry st.mem entry
                         let mem := Fuse.Mem.markCached mem scope storagePath 0
@@ -951,23 +955,47 @@ private def writeThroughMoveMetadata (service : Service) (scope : Provider.UserS
         pure (.error errno)
       | .ok () => pure (.ok ())
 
+private inductive ContentProjection where
+  | regular (bytes : ByteArray)
+  | symlink (bytes : ByteArray)
+  deriving BEq
+
+private def contentProjection (entry : Provider.Entry) : Option ContentProjection :=
+  match entry.kind, entry.symlinkTarget with
+  | .virtual content, none => some (.regular content.data)
+  | .virtual _, some target => some (.symlink target)
+  | _, _ => none
+
+private def contentProjectionBytes : ContentProjection → ByteArray
+  | .regular bytes => bytes
+  | .symlink bytes => bytes
+
+private def contentProjectionChanged (prior : Option Provider.Entry) (next : Provider.Entry) : Bool :=
+  match contentProjection next with
+  | none => false
+  | some nextProjection =>
+    match prior with
+    | none => true
+    | some old =>
+      match contentProjection old with
+      | none => true
+      | some oldProjection => oldProjection != nextProjection
+
 private def reconcileAdded (service : Service) (scope : Provider.UserScope)
     (pre : Provider.State) (entries : List Provider.Entry) :
     LeanIn.Task.Async (Except Fuse.Errno Unit) := do
   match entries with
   | [] => pure (.ok ())
   | entry :: rest =>
-    let prior := Provider.findEntry? pre entry.path
-    let changed :=
-      match prior with
-      | some old => old != entry
-      | none => true
-    match changed, entry.kind with
-    | true, .virtual content =>
-      match ← writeThroughPut service scope entry.path content.data with
-      | .error errno => pure (.error errno)
-      | .ok () => reconcileAdded service scope pre rest
-    | _, _ => reconcileAdded service scope pre rest
+    if contentProjectionChanged (Provider.findEntry? pre entry.path) entry then
+      match contentProjection entry with
+      | none => reconcileAdded service scope pre rest
+      | some projection =>
+        match ← writeThroughPut service scope entry.path (contentProjectionBytes projection) with
+        | .error errno => pure (.error errno)
+        | .ok () => reconcileAdded service scope pre rest
+    else
+      reconcileAdded service scope pre rest
 
 private def reconcileRemovedFiles (service : Service) (scope : Provider.UserScope)
     (post : Provider.State) (entries : List Provider.Entry) :
@@ -1123,6 +1151,13 @@ private def isMutatingBody : RequestBody → Bool
   | .rmdir _ => true
   | .rename _ _ _ => true
   | .rename2 _ _ _ => true
+  | .symlink _ _ => true
+  | .link _ _ => true
+  | .mknod _ _ => true
+  | .setxattr _ _ _ => true
+  | .removexattr _ => true
+  | .fallocate _ => true
+  | .copyFileRange _ => true
   | _ => false
 
 private def reconcileRequest (service : Service) (request : Fuse.Request)
