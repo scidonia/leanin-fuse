@@ -1,7 +1,7 @@
 /-!
 # `Fuse.Wire`
 
-Pure, FFI-free Linux FUSE kernel wire codecs for the read-only and core write protocol subsets.
+Pure, FFI-free Linux FUSE kernel wire codecs for the supported protocol surface.
 Every structure is encoded little-endian at the fixed offsets defined by `<linux/fuse.h>`; every
 decoder checks
 the input length before reading a field and returns a typed `DecodeError` on a short buffer.
