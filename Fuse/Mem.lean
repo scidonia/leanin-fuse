@@ -11,17 +11,24 @@ the provider model (`Fuse.Provider.State`) and any installed per-scope immutable
 binding from logical paths to kernel node identifiers. Node identifiers start at `rootId` for the
 root path and at 2 for every other logical path, are allocated on the first successful resolution
 of a logical path, and are never reused; remapping changes the storage target without changing the
-logical path's node identifier.
+logical path's node identifier. Hard-linked logical paths share one node identifier: a resolved
+target carrying a provider link group reuses an existing live binding whose resolved target has
+that same link group, and otherwise allocates a fresh identifier that the group's other paths
+then share.
 
 Installing or refreshing a scope snapshot reconciles the logical-path bindings with the new
-snapshot: unchanged surviving paths keep their node identifiers, changed or removed paths drop
-their binding and permanently retire the old identifier, and a changed path allocates a fresh
-identifier on its next found resolution without ever reusing a retired one. When a snapshot is
-installed for a request's scope, one request-handler call captures that snapshot once at entry and
-uses it for every resolution and listing in that request (lookup, getattr, open, opendir, readdir,
-and access); when no snapshot is installed for the scope, the static provider state is used as
-before. A removed path fails new lookup and open with `.noent`, while an already-open handle keeps
-reading its pinned virtual content snapshot until release.
+snapshot: unchanged surviving paths keep their node identifiers, while a changed or removed path
+drops its binding; an old identifier is retired permanently only when no kept binding still uses
+it, so an identifier shared by surviving hard links stays live while any linked path using it is
+kept, and a dropped path allocates a fresh identifier on its next found resolution without ever
+reusing a retired one. When a snapshot is installed for a request's scope, one request-handler
+call captures that snapshot once at entry and uses it for request-level resolutions (lookup,
+getattr, read-intent open, opendir, access, readlink, getxattr, listxattr, and statx), while
+write-intent opens resolve the live provider for promotion; directory reads (readdir and
+readdirplus) serve the pinned directory stream captured at opendir. When no snapshot is installed
+for the scope, the static provider state is used as before. A removed path fails new lookup and
+open with `.noent`, while an already-open handle keeps reading its pinned virtual content
+snapshot until release.
 
 Setup operations delegate to the provider model and preserve handles, node bindings, and
 directory handles. Resolution reports the resolved node and cache-miss action, and opening
@@ -32,9 +39,93 @@ provider's live content.
 
 The request handler serves both read and write operations dispatched by the session: LOOKUP,
 GETATTR, read-intent OPEN, write-intent OPEN, READ (pinned read-only virtual snapshot and live
-writable content), WRITE, RELEASE, OPENDIR, READDIR, RELEASEDIR, SETATTR, CREATE, MKDIR, UNLINK,
-RMDIR, RENAME, RENAME2, FLUSH, FSYNC, ACCESS (read and execute bits plus write authorization),
-and STATFS.
+writable content), WRITE, RELEASE, OPENDIR, READDIR, READDIRPLUS, RELEASEDIR, SETATTR, CREATE,
+MKDIR, SYMLINK, READLINK, MKNOD, LINK, UNLINK, RMDIR, RENAME, RENAME2, FLUSH, FSYNC, FSYNCDIR,
+LSEEK, STATX, ACCESS (read and execute bits plus write authorization), STATFS, SETXATTR, GETXATTR,
+LISTXATTR, REMOVEXATTR, FALLOCATE, and COPY_FILE_RANGE.
+SYMLINK creates a non-writable virtual entry
+carrying its target bytes and attributes whose size is the target length and whose mode is
+`0o777`; READLINK returns the raw target bytes for a bound symbolic link and refuses non-symlinks
+with `EINVAL`; MKNOD creates a writable empty virtual regular file and refuses non-regular special
+type bits with `EOPNOTSUPP`. Symbolic-link nodes report `S_IFLNK` type bits in wire attributes
+and dirent type 10 in directory listings, and deny read and write opens with `ELOOP`.
+
+LINK creates a second logical path to an existing node under an authorized parent directory: the
+new entry copies the source entry's kind, attributes, policy, writability, content version,
+symbolic-link target, and link group, both paths join a shared link group and bind to the same
+node identifier, every entry in the group gains one link count with its `ctime` stamped at the
+advanced logical clock while content and `mtime` stay unchanged, and the reply carries the shared
+node identifier and the new link count. Namespace and content mutations keep grouped entries
+synchronized through the provider's link-group update: WRITE, SETATTR, and truncating write-intent
+OPEN update every entry in the group together. UNLINK of a grouped entry removes its storage
+entry and logical-path binding; if other entries remain in the group their link count drops by
+one with a stamped `ctime` at the advanced clock and the shared node identifier stays live, while
+removing the last link retires the shared identifier (unless still bound) and leaves open handles
+pinned until release. RENAME and RENAME2 move a grouped entry with its group and identifier, and
+replacing a grouped target adjusts the target group's remaining link count (or retires its shared
+identifier when it was the last link) before the move; non-grouped single-link UNLINK and RENAME
+binding behavior is unchanged. Snapshot reconciliation preserves a shared identifier while any
+linked binding is kept and retires only identifiers no kept binding uses.
+
+Extended attributes live on the node as raw byte name/value pairs kept sorted ascending by
+byte-lexicographic name with unique names; names are non-empty, NUL-free, and at most 255 bytes
+(`EINVAL` for empty or NUL-carrying names, `ENAMETOOLONG` above 255 bytes), while values are
+arbitrary bytes. SETXATTR requires a live writable stored entry and write authorization under the
+entry's effective live policy, refuses the synthetic `.metadata.json` target with `EROFS`,
+validates the declared value size, non-zero `setxattrFlags` hints (`EOPNOTSUPP`), create/replace
+flags (`0`, `XATTR_CREATE`, `XATTR_REPLACE`, else `EINVAL`), and the name rules, then stores the
+value across the link group while stamping `ctime` at the advanced clock and leaving `mtime`,
+content, and content version unchanged. REMOVEXATTR follows the same node resolution, synthetic
+metadata refusal, and write authorization, and treats an absent stored entry or absent attribute
+name as `ENODATA`. GETXATTR and LISTXATTR resolve through the captured scope snapshot when
+installed and otherwise the live provider, authorize read access under the target policy, and
+query the stored attributes: a zero request size returns the required byte count, an undersized
+buffer returns `ERANGE`, and otherwise the exact value bytes or the sorted NUL-terminated name
+list are returned; the synthetic `.metadata.json` target yields `ENODATA` for GETXATTR and an
+empty list for LISTXATTR. Every xattr refusal leaves the whole state unchanged.
+
+OPENDIR captures one pinned listing generation: for each listed child it binds a link-group-aware
+node identifier and records both the `Dirent` list served by READDIR and the aligned `DirentPlus`
+records served by READDIRPLUS, whose `entry` carries the child node identifier with zero validity
+fields and the wire attributes of the resolved child (including the synthetic `.metadata.json`
+target and symlink type bits). A child whose resolution is pending uses a zero-attribute virtual
+placeholder node while keeping the same identifier and `Dirent`. READDIRPLUS shares the directory
+handle and stream lookup and error behavior of READDIR, drops the leading `offset` records, and
+packs consecutive aligned `DirentPlus` records while their accumulated `direntPlusSize` fits the
+request size. FSYNCDIR accepts a directory handle and flags `0` or `FUSE_FSYNC_FDATASYNC` and
+replies empty without state change. LSEEK resolves a handle's content size from its pinned
+snapshot or live writable entry, interprets the offset as a signed 64-bit value, and answers
+SEEK_SET, SEEK_CUR, SEEK_END (with signed-overflow and negative checks), SEEK_DATA, and SEEK_HOLE
+(refusing with `ENODATA` outside the data range); passthrough handles answer `ENOSYS` and unknown
+or invalid handles answer `EBADF`. STATX validates the getattr flags and optional
+`FUSE_GETATTR_FH` handle identity, resolves the node through the captured snapshot or live
+provider, and replies with a fixed `STATX_BASIC_STATS` mask, mode type bits, ownership, link
+count, inode, size, and signed-second timestamps. These read-side operations leave state unchanged.
+
+FALLOCATE operates on an open writable virtual handle's live stored content: after validating the
+handle payload, mode, node binding, stored entry, writability, and effective live write policy,
+it applies allocate (`0`), keep-size (`KEEP_SIZE`), punch-hole (`PUNCH_HOLE|KEEP_SIZE`),
+zero-range (`ZERO_RANGE`), and keep-size zero-range (`ZERO_RANGE|KEEP_SIZE`) semantics to the
+dense content. Punch-hole without keep-size is `EINVAL` and any unsupported bit or combination is
+`EOPNOTSUPP`. A zero length is an empty no-op and an overflowing offset plus length is `EFBIG`.
+Allocate extends zero-filled content and size only past the current end; keep-size changes
+nothing; punch-hole and keep-size zero-range clear the in-range bytes without changing the size
+and change nothing when the range starts at or past the end; zero-range clears the whole range
+and zero-extends past the end. Accepted mutations bump the content version, stamp `mtime`/`ctime`
+at the advanced logical clock, update the link group when present, keep the attribute size equal
+to the content size, and reply empty; refusals and no-ops leave the whole state unchanged.
+
+COPY_FILE_RANGE copies up to `len` bytes from a source handle's pinned snapshot or live writable
+content at `offIn` into a writable virtual destination's live content at `offOut` when the
+destination handle belongs to `nodeidOut`. Non-zero flags and a destination node id that does
+not match the destination handle are `EINVAL`; passthrough handles answer `ENOSYS`; a snapshot
+destination handle and a missing, non-virtual, or non-writable source live entry are `EBADF`; a
+non-writable or non-virtual destination is `EROFS` before the destination's effective live write
+policy is authorized. The source slice is captured before the destination is written so
+overlapping copies are deterministic; a zero-byte copy replies a zero-length write with no state
+change, an overflowing destination offset is `EFBIG`, and an accepted copy zero-fills gaps,
+bumps the destination content version and clock, stamps `mtime`/`ctime`, updates the link group
+when present, and replies the copied byte count.
 
 A write-intent open resolves the target, refuses directories with `EISDIR`, backing nodes and
 non-writable virtual nodes with `EROFS`, and authorizes a writable virtual node against its write
@@ -75,14 +166,16 @@ structure DirHandle where
   deriving Repr, BEq, Inhabited
 
 /-- One pinned directory stream: the directory handle and the sorted listing (including child node
-identifiers and offsets) captured when the directory was opened. Repeated `readdir` calls on the
-same handle pack this pinned listing, so a later snapshot refresh cannot mix generations or shift
-offsets; `releasedir` removes the stream. -/
+identifiers and offsets) captured when the directory was opened, together with the aligned
+`READDIRPLUS` records from that same listing generation. Repeated `readdir` and `readdirplus`
+calls on the same handle pack this pinned listing, so a later snapshot refresh cannot mix
+generations or shift offsets; `releasedir` removes the stream. -/
 structure DirStream where
   fh : UInt64
   nodeId : NodeId
   entries : List Dirent := []
   error? : Option Errno := none
+  plusEntries : List DirentPlus := []
   deriving Repr, BEq, Inhabited
 
 /-- In-memory provider state: the provider model, open handles, directory handles and pinned
@@ -90,8 +183,9 @@ directory streams, the stable logical-path to node-identifier bindings, and the 
 per-scope dynamic snapshots. The root path is bound to `rootId` (1); other node identifiers start
 at 2 and never decrease or get reused. When no snapshot is installed for a request's scope the
 static provider path is used, and a snapshot installed for a scope is reconciled with the existing
-logical-path bindings so unchanged survivors keep their identifiers while changed or removed paths
-retire the old identifier forever.
+logical-path bindings so unchanged survivors keep their identifiers while changed or removed
+paths retire the old identifier forever; a shared identifier stays live while any linked path
+using it is kept, and only an identifier no kept binding uses is retired.
 -/
 structure State where
   provider : Provider.State := {}
@@ -207,6 +301,20 @@ def ensureNodeId (state : State) (path : Provider.Path) : State × NodeId :=
        nodes := state.nodes ++ [(path, nodeId)]
        nextNodeId := nodeId + 1 }, nodeId)
 
+/-- Bind `path` to an existing node identifier, dropping any prior binding for that path first so
+each logical path keeps at most one binding. -/
+private def bindNodeId (state : State) (path : Provider.Path) (nodeId : NodeId) : State :=
+  { state with
+    nodes := state.nodes.filter (fun binding => binding.1 != path) ++ [(path, nodeId)] }
+
+/-- Retire `nodeId` permanently when no live binding still uses it and it is not already retired. -/
+private def retireNodeIdIfUnused (state : State) (nodeId : NodeId) : State :=
+  if state.nodes.any (fun binding => binding.2 == nodeId) ||
+      state.retiredNodeIds.any (fun retired => retired == nodeId) then
+    state
+  else
+    { state with retiredNodeIds := state.retiredNodeIds ++ [nodeId] }
+
 /-- The result of resolving a logical path for the in-memory provider: a resolved node with its
 cache-miss action, a pending resolution with its required action, or no target. -/
 inductive ResolveResult where
@@ -226,10 +334,12 @@ private def metadataParent? (storagePath : Provider.Path) : Option Provider.Path
 
 /-- A comparable fingerprint of what a snapshot resolves for one logical path: either the
 resolved target of a synthetic `.metadata.json` path (whose kind carries the versioned content) or
-the stored entry's kind, attributes, policy, and effective content version. A path with no
-resolvable target has fingerprint `none`. -/
+the stored entry's kind, attributes, policy, writability, symbolic-link target, extended
+attributes, link group, and effective content version. A path with no resolvable target has
+fingerprint `none`. -/
 private def pathFingerprint (snap : Provider.Snapshot) (logicalPath : Provider.Path) :
-    Option (NodeKind × NodeAttr × OpenPolicy × Bool × Option UInt64) :=
+    Option (NodeKind × NodeAttr × OpenPolicy × Bool × Option ByteArray ×
+      List (ByteArray × ByteArray) × Option UInt64 × Option UInt64) :=
   if !Provider.Path.isNormal logicalPath then
     none
   else
@@ -243,8 +353,48 @@ private def pathFingerprint (snap : Provider.Snapshot) (logicalPath : Provider.P
           match (Provider.Snapshot.lookup snap logicalPath).1 with
           | some entry => some entry.effectiveVersion
           | none => none
-      some (target.kind, target.attr, target.openPolicy, target.writable, version?)
+      some (target.kind, target.attr, target.openPolicy, target.writable,
+        target.symlinkTarget, target.xattrs, target.linkGroup, version?)
     | _ => none
+
+/-- Resolve a logical path through a captured snapshot when one is installed, else through the
+live provider state, without allocating or binding node identifiers. -/
+private def resolutionAt (state : State) (snapshot? : Option Provider.Snapshot)
+    (scope : Provider.UserScope) (path : Provider.Path) : Provider.Resolution :=
+  match snapshot? with
+  | some snapshot => (Provider.Snapshot.resolve snapshot path).1
+  | none => Provider.resolve state.provider scope path
+
+/-- Find the first live binding whose resolved target carries `linkGroup`. -/
+private def findLinkGroupBinding? (state : State) (snapshot? : Option Provider.Snapshot)
+    (scope : Provider.UserScope) (linkGroup : UInt64) : Option NodeId :=
+  let rec go : List (Provider.Path × NodeId) → Option NodeId
+    | [] => none
+    | (path, nodeId) :: rest =>
+      if state.retiredNodeIds.any (fun retired => retired == nodeId) then
+        go rest
+      else
+        match resolutionAt state snapshot? scope path with
+        | .found target _ =>
+          if target.linkGroup == some linkGroup then some nodeId else go rest
+        | _ => go rest
+  go state.nodes
+
+/-- Bind a logical path to the shared node identifier for `linkGroup?`: an existing path binding
+is kept, otherwise an existing live binding whose resolved target carries the same link group is
+reused, and otherwise a fresh identifier is allocated. -/
+private def ensureSharedNodeId (state : State) (snapshot? : Option Provider.Snapshot)
+    (scope : Provider.UserScope) (path : Provider.Path)
+    (linkGroup? : Option UInt64) : State × NodeId :=
+  match nodeId? state path with
+  | some nodeId => (state, nodeId)
+  | none =>
+    match linkGroup? with
+    | some linkGroup =>
+      match findLinkGroupBinding? state snapshot? scope linkGroup with
+      | some nodeId => (bindNodeId state path nodeId, nodeId)
+      | none => ensureNodeId state path
+    | none => ensureNodeId state path
 
 private def baselineSnapshot (state : State) (scope : Provider.UserScope)
     (generation : UInt64) : Provider.Snapshot :=
@@ -252,24 +402,33 @@ private def baselineSnapshot (state : State) (scope : Provider.UserScope)
   | some existing => existing
   | none => Provider.Snapshot.ofState state.provider scope generation
 
-private def reconcileBindings (oldSnap newSnap : Provider.Snapshot) :
+private def partitionBindings (oldSnap newSnap : Provider.Snapshot) :
     List (Provider.Path × NodeId) → List (Provider.Path × NodeId) × List NodeId
   | [] => ([], [])
   | (path, nodeId) :: rest =>
-    let (kept, retired) := reconcileBindings oldSnap newSnap rest
+    let (kept, dropped) := partitionBindings oldSnap newSnap rest
     if path.isEmpty || pathFingerprint oldSnap path == pathFingerprint newSnap path then
-      ((path, nodeId) :: kept, retired)
+      ((path, nodeId) :: kept, dropped)
     else
-      (kept, nodeId :: retired)
+      (kept, nodeId :: dropped)
+
+private def reconcileBindings (oldSnap newSnap : Provider.Snapshot)
+    (bindings : List (Provider.Path × NodeId)) :
+    List (Provider.Path × NodeId) × List NodeId :=
+  let (kept, dropped) := partitionBindings oldSnap newSnap bindings
+  let retired :=
+    dropped.filter (fun nodeId => !kept.any (fun binding => binding.2 == nodeId))
+  (kept, retired)
 
 private def addUniqueBindings (existing : List NodeId) (added : List NodeId) : List NodeId :=
   added.foldl (fun acc nodeId =>
     if acc.any (fun present => present == nodeId) then acc else acc ++ [nodeId]) existing
 
 /-- Atomically install `snapshot` for its scope. Bindings for unchanged surviving logical paths
-keep their node identifiers; bindings for changed or removed paths are dropped and their old node
-identifiers are recorded permanently retired, so they are never reused and a changed path
-allocates a fresh identifier on its next found resolution. The root path's binding is preserved.
+keep their node identifiers; bindings for changed or removed paths are dropped, and an old node
+identifier is recorded permanently retired only when no kept binding still uses it, so an
+identifier shared by surviving hard links stays live and a dropped path allocates a fresh
+identifier on its next found resolution. The root path's binding is preserved.
 -/
 def installSnapshot (state : State) (snapshot : Provider.Snapshot) : State :=
   let scope := snapshot.scope
@@ -295,17 +454,20 @@ def refreshSnapshot (state : State) (scope : Provider.UserScope)
     let snapshot := Provider.Snapshot.ofState desired scope 0
     (installSnapshot state snapshot, { generation := snapshot.generation })
 
-private def resolveSnapshotResult (state : State) (path : Provider.Path)
+private def resolveSnapshotResult (state : State) (snapshot? : Option Provider.Snapshot)
+    (scope : Provider.UserScope) (path : Provider.Path)
     (result : Provider.Resolution) : State × ResolveResult :=
   match result with
   | .found target miss =>
-    let (state', nodeId) := ensureNodeId state path
+    let (state', nodeId) :=
+      ensureSharedNodeId state snapshot? scope path target.linkGroup
     let node : Node :=
       { id := nodeId
         kind := target.kind
         attr := target.attr
         openPolicy := target.openPolicy
-        writable := target.writable }
+        writable := target.writable
+        symlinkTarget := target.symlinkTarget }
     (state', .found node miss)
   | .pending miss => (state, .pending miss)
   | .notFound => (state, .notFound)
@@ -314,9 +476,11 @@ private def resolveNodeWithSnapshot (state : State) (snapshot? : Option Provider
     (scope : Provider.UserScope) (path : Provider.Path) : State × ResolveResult :=
   match snapshot? with
   | some snapshot =>
-    resolveSnapshotResult state path (Provider.Snapshot.resolve snapshot path).1
+    resolveSnapshotResult state (some snapshot) scope path
+      (Provider.Snapshot.resolve snapshot path).1
   | none =>
-    resolveSnapshotResult state path (Provider.resolve state.provider scope path)
+    resolveSnapshotResult state none scope path
+      (Provider.resolve state.provider scope path)
 
 /-- Resolve a logical path for a user scope using the installed snapshot for that scope when one
 is present, else the static provider state, allocating or reusing the stable node identifier on a
@@ -328,7 +492,8 @@ def resolveNode (state : State) (scope : Provider.UserScope) (path : Provider.Pa
 /-- Resolve a logical path against the live provider state, ignoring any installed snapshot. -/
 private def resolveLiveNode (state : State) (scope : Provider.UserScope) (path : Provider.Path) :
     State × ResolveResult :=
-  resolveSnapshotResult state path (Provider.resolve state.provider scope path)
+  resolveSnapshotResult state none scope path
+    (Provider.resolve state.provider scope path)
 
 /-- The result of opening a logical path: the next state, the authorization outcome, the
 cache-miss action, and the granted file handle value when the open succeeded. -/
@@ -379,14 +544,18 @@ def openPath (state : State) (scope : Provider.UserScope) (cred : Credential)
     (path : Provider.Path) : OpenResult :=
   openPathWithSnapshot state (snapshotFor? state scope) scope cred path
 
-private def kindTypeBits : NodeKind → UInt32
-  | .directory => 0x4000
-  | .backing _ => 0x8000
-  | .virtual _ => 0x8000
+private def kindTypeBits (node : Node) : UInt32 :=
+  if node.symlinkTarget.isSome then
+    0xA000
+  else
+    match node.kind with
+    | .directory => 0x4000
+    | .backing _ => 0x8000
+    | .virtual _ => 0x8000
 
 /-- Project a projection node into a wire attribute: inode is the node identifier, the file type
-bits encode directory or regular file, and validity/timeout fields not carried by the model are
-zero. -/
+bits encode directory, regular file, or symbolic link, and validity/timeout fields not carried by
+the model are zero. -/
 def wireAttr (node : Node) : Attr :=
   { ino := node.id
     size := node.attr.size
@@ -397,7 +566,7 @@ def wireAttr (node : Node) : Attr :=
     atimensec := node.attr.atimeNsec
     mtimensec := node.attr.mtimeNsec
     ctimensec := node.attr.ctimeNsec
-    mode := node.attr.mode ||| kindTypeBits node.kind
+    mode := node.attr.mode ||| kindTypeBits node
     nlink := node.attr.nlink
     uid := node.attr.uid
     gid := node.attr.gid
@@ -446,6 +615,29 @@ private def authorizeWrite (policy : OpenPolicy) (attr : NodeAttr)
       .ok ()
     else
       .error .acces
+
+/-- Authorize read permission against a policy and the owner/group/other read bit: an explicit
+deny returns its error, `.allow` permits, and `.mode` requires the selected read bit. -/
+private def authorizeRead (policy : OpenPolicy) (attr : NodeAttr)
+    (cred : Credential) : Except Errno Unit :=
+  match policy with
+  | .allow => .ok ()
+  | .deny errno => .error errno
+  | .mode =>
+    if (attr.mode &&& readBit attr cred) != 0 then
+      .ok ()
+    else
+      .error .acces
+
+/-- Validate an extended-attribute name: non-empty and free of NUL bytes, at most 255 bytes
+long. Empty or NUL-carrying names are `EINVAL`; over-long names are `ENAMETOOLONG`. -/
+private def validateXattrName (name : ByteArray) : Except Errno Unit :=
+  if name.size == 0 || name.toList.any (fun byte => byte == 0) then
+    .error .inval
+  else if name.size > 255 then
+    .error .nametoolong
+  else
+    .ok ()
 
 /-- Authorize a namespace mutation of a directory: the node must be writable first (a
 non-writable node refuses with `EROFS`), then the policy is evaluated (`.deny errno` returns its
@@ -532,7 +724,8 @@ private def nodeFromEntry (nodeId : NodeId) (entry : Provider.Entry) : Node :=
     kind := entry.kind
     attr := entry.attr
     openPolicy := entry.openPolicy
-    writable := entry.writable }
+    writable := entry.writable
+    symlinkTarget := entry.symlinkTarget }
 
 private def entryOutOf (node : Node) : EntryOut :=
   { nodeid := node.id
@@ -545,6 +738,30 @@ private def entryOutOf (node : Node) : EntryOut :=
 
 /-- `FUSE_FSYNC_FDATASYNC` from `<linux/fuse.h>`: the only fsync flag bit accepted besides `0`. -/
 private def fsyncDataSyncFlag : UInt32 := 1
+
+/-- `FALLOC_FL_KEEP_SIZE`, `FALLOC_FL_PUNCH_HOLE`, and `FALLOC_FL_ZERO_RANGE` from
+`<linux/falloc.h>`. -/
+private def fallocKeepSize : UInt32 := 1
+private def fallocPunchHole : UInt32 := 2
+private def fallocZeroRange : UInt32 := 16
+
+/-- Validate a FALLOCATE mode: bits outside the modeled set are `EOPNOTSUPP`; `PUNCH_HOLE`
+without `KEEP_SIZE` is `EINVAL`; the combination of `PUNCH_HOLE` and `ZERO_RANGE` is
+`EOPNOTSUPP`; the remaining modes are the accepted allocate, keep-size, punch-hole, zero-range,
+and keep-size zero-range forms. -/
+private def validateFallocateMode (mode : UInt32) : Except Errno Unit :=
+  if (mode &&& 0xffffffec) != 0 then
+    .error .notsupp
+  else if (mode &&& fallocPunchHole) != 0 && (mode &&& fallocKeepSize) == 0 then
+    .error .inval
+  else if (mode &&& fallocPunchHole) != 0 && (mode &&& fallocZeroRange) != 0 then
+    .error .notsupp
+  else
+    .ok ()
+
+/-- Bounds of a signed 64-bit integer, used to detect `SEEK_END` overflow. -/
+private def int64Min : Int := -9223372036854775808
+private def int64Max : Int := 9223372036854775807
 
 private def setattrSupportedMask : UInt32 :=
   fattrSize ||| fattrAtime ||| fattrMtime ||| fattrCtime ||| fattrAtimeNow |||
@@ -693,7 +910,13 @@ private def handleSetattr (state : State) (scope : Provider.UserScope)
                           | some content' => NodeKind.virtual content'
                           | none => entry.kind
                         let entry' := { entry with kind := kind', attr := attrFinal }
-                        let provider' := Provider.updateEntry state1.provider entry'
+                        let provider' :=
+                          match entry.linkGroup with
+                          | some linkGroup =>
+                            Provider.updateLinkGroup state1.provider linkGroup
+                              (fun existing =>
+                                { existing with kind := kind', attr := attrFinal })
+                          | none => Provider.updateEntry state1.provider entry'
                         let state2 :=
                           { state1 with provider := provider', clock := now }
                         let node' := { node with kind := kind', attr := attrFinal }
@@ -708,7 +931,13 @@ private def handleSetattr (state : State) (scope : Provider.UserScope)
                         (state1, .ok (setattrReply node))
                       else
                         let entry' := { entry with attr := attrFinal }
-                        let provider' := Provider.updateEntry state1.provider entry'
+                        let provider' :=
+                          match entry.linkGroup with
+                          | some linkGroup =>
+                            Provider.updateLinkGroup state1.provider linkGroup
+                              (fun existing =>
+                                { existing with attr := attrFinal })
+                          | none => Provider.updateEntry state1.provider entry'
                         let state2 :=
                           { state1 with provider := provider', clock := now }
                         let node' := { node with attr := attrFinal }
@@ -737,7 +966,8 @@ private def writeIntentOpen (state : State) (scope : Provider.UserScope)
           kind := target.kind
           attr := target.attr
           openPolicy := target.openPolicy
-          writable := target.writable }
+          writable := target.writable
+          symlinkTarget := target.symlinkTarget }
       let priorNextFh := state.handles.nextFh
       let (handles', outcome) :=
         HandleTable.openNodeWritable state.handles node cred truncate append
@@ -760,8 +990,15 @@ private def writeIntentOpen (state : State) (scope : Provider.UserScope)
                   mtimeNsec := 0
                   ctimeNsec := 0 }
               let entry' := { entry with kind := .virtual content', attr := attr' }
+              let provider' :=
+                match entry.linkGroup with
+                | some linkGroup =>
+                  Provider.updateLinkGroup state2.provider linkGroup
+                    (fun existing =>
+                      { existing with kind := .virtual content', attr := attr' })
+                | none => Provider.updateEntry state2.provider entry'
               { state2 with
-                provider := Provider.updateEntry state2.provider entry'
+                provider := provider'
                 clock := newClock }
             | none => state2
           else state2
@@ -885,6 +1122,14 @@ private def handleMkdir (state : State) (scope : Provider.UserScope)
             let node := nodeFromEntry nodeId entry
             (state2, .ok (.entry (entryOutOf node)))
 
+/-- Whether any effective stored entry in `provider` belongs to `linkGroup`. -/
+private def hasGroupMember (provider : Provider.State) (linkGroup : UInt64) : Bool :=
+  let shadowPaths := provider.shadowEntries.map (fun entry => entry.path)
+  provider.shadowEntries.any (fun entry => entry.linkGroup == some linkGroup) ||
+    provider.baseEntries.any (fun entry =>
+      entry.linkGroup == some linkGroup &&
+        !shadowPaths.any (fun path => path == entry.path))
+
 private def handleUnlink (state : State) (scope : Provider.UserScope)
     (cred : Credential) (header : InHeader) (name : ByteArray) :
     State × Except Errno Reply :=
@@ -909,8 +1154,34 @@ private def handleUnlink (state : State) (scope : Provider.UserScope)
             if isDirectoryNodeKind entry.kind then
               (state, .error .isdir)
             else
-              let provider' := Provider.removeEntry state.provider storagePath
-              ({ state with provider := provider' }, .ok .empty)
+              match entry.linkGroup with
+              | none =>
+                let provider' := Provider.removeEntry state.provider storagePath
+                ({ state with provider := provider' }, .ok .empty)
+              | some linkGroup =>
+                let removedNodeId? := nodeId? state childPath
+                let provider1 := Provider.removeEntry state.provider storagePath
+                let state1 :=
+                  { state with
+                    provider := provider1
+                    nodes := state.nodes.filter (fun binding => binding.1 != childPath) }
+                if hasGroupMember provider1 linkGroup then
+                  let newClock := state1.clock + 1
+                  let provider2 :=
+                    Provider.updateLinkGroup provider1 linkGroup (fun member =>
+                      { member with
+                        attr :=
+                          { member.attr with
+                            nlink := member.attr.nlink - 1
+                            ctime := newClock
+                            ctimeNsec := 0 } })
+                  ({ state1 with provider := provider2, clock := newClock }, .ok .empty)
+                else
+                  let state2 :=
+                    match removedNodeId? with
+                    | some nodeId => retireNodeIdIfUnused state1 nodeId
+                    | none => retireNodeIdIfUnused state1 linkGroup
+                  (state2, .ok .empty)
 
 private def handleRmdir (state : State) (scope : Provider.UserScope)
     (cred : Credential) (header : InHeader) (name : ByteArray) :
@@ -1009,16 +1280,500 @@ private def handleRename (state : State) (scope : Provider.UserScope)
                         else if targetIsDir && hasStoredDescendant state newStorage then
                           (state, .error .notempty)
                         else
-                          let provider1 :=
+                          let targetNodeId? := nodeId? state newLogical
+                          let providerBase :=
                             if targetIsDir then
                               Provider.removeSubtree state.provider newStorage
                             else
                               Provider.removeEntry state.provider newStorage
-                          let provider2 :=
-                            Provider.movePath provider1 oldStorage newStorage
-                          let state2 := rebindMovedSubtree
-                            { state with provider := provider2 } oldLogical newLogical
-                          (state2, .ok .empty)
+                          match targetEntry.linkGroup with
+                          | some targetGroup =>
+                            if hasGroupMember providerBase targetGroup then
+                              let newClock := state.clock + 1
+                              let providerAdjusted :=
+                                Provider.updateLinkGroup providerBase targetGroup
+                                  (fun member =>
+                                    { member with
+                                      attr :=
+                                        { member.attr with
+                                          nlink := member.attr.nlink - 1
+                                          ctime := newClock
+                                          ctimeNsec := 0 } })
+                              let provider2 :=
+                                Provider.movePath providerAdjusted oldStorage newStorage
+                              let state2 := rebindMovedSubtree
+                                { state with provider := provider2, clock := newClock }
+                                oldLogical newLogical
+                              (state2, .ok .empty)
+                            else
+                              let provider2 :=
+                                Provider.movePath providerBase oldStorage newStorage
+                              let state2 := rebindMovedSubtree
+                                { state with provider := provider2 } oldLogical newLogical
+                              let state3 :=
+                                match targetNodeId? with
+                                | some nodeId => retireNodeIdIfUnused state2 nodeId
+                                | none => retireNodeIdIfUnused state2 targetGroup
+                              (state3, .ok .empty)
+                          | none =>
+                            let provider2 :=
+                              Provider.movePath providerBase oldStorage newStorage
+                            let state2 := rebindMovedSubtree
+                              { state with provider := provider2 } oldLogical newLogical
+                            (state2, .ok .empty)
+
+/-- Create a symbolic link under the request's parent directory. The parent directory is
+resolved and authorized for mutation, the child name is validated, the synthetic metadata name
+and any existing storage child are refused with `EEXIST`, and the link target bytes must be
+non-empty (else `EINVAL`) and at most 4095 bytes (else `ENAMETOOLONG`). The created entry is a
+non-writable virtual node with empty content, storing the target bytes, size equal to the target
+length, mode `0o777`, caller ownership, and the advanced logical clock on `mtime`, `atime`, and
+`ctime`; the logical path is bound to a fresh node identifier and the reply carries the new
+entry with `S_IFLNK` wire type bits. A refusal leaves state unchanged. -/
+private def handleSymlink (state : State) (scope : Provider.UserScope)
+    (cred : Credential) (header : InHeader) (name target : ByteArray) :
+    State × Except Errno Reply :=
+  match resolveDirectoryParent state scope header.nodeid with
+  | .error errno => (state, .error errno)
+  | .ok (parentPath, parentTarget) =>
+    match authorizeDirectoryMutation parentTarget.writable parentTarget.openPolicy
+        parentTarget.attr cred with
+    | .error errno => (state, .error errno)
+    | .ok () =>
+      match decodeMutationName name with
+      | .error errno => (state, .error errno)
+      | .ok childName =>
+        if childName == Provider.metadataFileName then
+          (state, .error .exist)
+        else
+          let childPath := parentPath ++ [childName]
+          let storagePath := Provider.applyRemap state.provider.remaps childPath
+          match Provider.findEntry? state.provider storagePath with
+          | some _ => (state, .error .exist)
+          | none =>
+            if target.size == 0 then
+              (state, .error .inval)
+            else if target.size > 4095 then
+              (state, .error .nametoolong)
+            else
+              let newClock := state.clock + 1
+              let (state1, nodeId) := allocateFreshNodeId state childPath
+              let content : VirtualContent :=
+                { version := 1, data := ByteArray.mk #[] }
+              let attr : NodeAttr :=
+                { ino := nodeId
+                  size := UInt64.ofNat target.size
+                  mode := 0o777
+                  nlink := 1
+                  uid := header.uid
+                  gid := header.gid
+                  mtime := newClock
+                  mtimeNsec := 0
+                  atime := newClock
+                  atimeNsec := 0
+                  ctime := newClock
+                  ctimeNsec := 0 }
+              let entry : Provider.Entry :=
+                { path := storagePath
+                  kind := .virtual content
+                  attr := attr
+                  openPolicy := .mode
+                  writable := false
+                  symlinkTarget := some target }
+              let provider' := Provider.createEntry state1.provider entry
+              let state2 :=
+                { state1 with provider := provider', clock := newClock }
+              let node := nodeFromEntry nodeId entry
+              (state2, .ok (.entry (entryOutOf node)))
+
+/-- Resolve a path for an extended-attribute read through the captured snapshot when one is
+installed, else the live provider. `none` means the path is unbound, pending, or not found;
+`some (target, none)` is the synthetic `.metadata.json` target (no stored attributes); `some
+(target, some xattrs)` carries the effective stored entry's extended attributes. -/
+private def xattrReadView (state : State) (scope : Provider.UserScope)
+    (snapshot? : Option Provider.Snapshot) (path : Provider.Path) :
+    Option (Provider.ResolvedTarget × Option (List (ByteArray × ByteArray))) :=
+  match snapshot? with
+  | some snapshot =>
+    match (Provider.Snapshot.resolve snapshot path).1 with
+    | .found target _ =>
+      if Provider.Snapshot.isMetadataTarget snapshot path then
+        some (target, none)
+      else
+        some (target, (Provider.Snapshot.lookup snapshot path).1.map
+          (fun entry => entry.xattrs))
+    | _ => none
+  | none =>
+    match Provider.resolve state.provider scope path with
+    | .found target _ =>
+      if Provider.isMetadataTarget state.provider path then
+        some (target, none)
+      else
+        let storagePath := Provider.applyRemap state.provider.remaps path
+        some (target, (Provider.findEntry? state.provider storagePath).map
+          (fun entry => entry.xattrs))
+    | _ => none
+
+/-- Set one extended attribute on the live stored entry bound to the request's node identifier
+(or refuse the synthetic `.metadata.json` target with `EROFS`). The entry must be writable and
+authorize write access under its effective live policy; the declared value size must match the
+value, non-zero `setxattrFlags` hints are unsupported, flags must be `0`/`XATTR_CREATE`/
+`XATTR_REPLACE`, and the name is validated. With `XATTR_CREATE` an existing name is `EEXIST`;
+with `XATTR_REPLACE` an absent name is `ENODATA`. On success the value is stored across the link
+group with `ctime` stamped at the advanced logical clock and `mtime`, content, and version
+unchanged; a refusal leaves state unchanged. -/
+private def handleSetxattr (state : State) (scope : Provider.UserScope)
+    (cred : Credential) (nodeid : UInt64) (setxattr : SetxattrIn)
+    (name value : ByteArray) : State × Except Errno Reply :=
+  match nodePath? state nodeid with
+  | none => (state, .error .noent)
+  | some path =>
+    if Provider.isMetadataTarget state.provider path then
+      (state, .error .rofs)
+    else
+      let storagePath := Provider.applyRemap state.provider.remaps path
+      match Provider.findEntry? state.provider storagePath with
+      | none => (state, .error .noent)
+      | some entry =>
+        if !entry.writable then
+          (state, .error .rofs)
+        else
+          let policy :=
+            match Provider.resolve state.provider scope path with
+            | .found target _ => target.openPolicy
+            | _ => entry.openPolicy
+          match authorizeWrite policy entry.attr cred with
+          | .error errno => (state, .error errno)
+          | .ok () =>
+            if setxattr.size.toNat != value.size then
+              (state, .error .inval)
+            else if setxattr.setxattrFlags != 0 then
+              (state, .error .notsupp)
+            else if setxattr.flags != 0 && setxattr.flags != 1 && setxattr.flags != 2 then
+              (state, .error .inval)
+            else
+              match validateXattrName name with
+              | .error errno => (state, .error errno)
+              | .ok () =>
+                let existing := Provider.xattrLookup? entry.xattrs name
+                if setxattr.flags == 1 && existing.isSome then
+                  (state, .error .exist)
+                else if setxattr.flags == 2 && existing.isNone then
+                  (state, .error .nodata)
+                else
+                  let newClock := state.clock + 1
+                  let provider' :=
+                    match entry.linkGroup with
+                    | some linkGroup =>
+                      Provider.updateLinkGroup state.provider linkGroup
+                        (fun member =>
+                          { member with
+                            attr :=
+                              { member.attr with ctime := newClock, ctimeNsec := 0 }
+                            xattrs := Provider.xattrSet member.xattrs name value })
+                    | none =>
+                      Provider.updateEntry state.provider
+                        { entry with
+                          attr := { entry.attr with ctime := newClock, ctimeNsec := 0 }
+                          xattrs := Provider.xattrSet entry.xattrs name value }
+                  ({ state with provider := provider', clock := newClock }, .ok .empty)
+
+/-- Remove one extended attribute from the live stored entry bound to the request's node
+identifier. Resolution, synthetic `.metadata.json` refusal (`EROFS`), write authorization, and
+name validation match `SETXATTR`; an absent stored entry or absent attribute name is `ENODATA`.
+On success the name is removed across the link group with `ctime` stamped at the advanced logical
+clock and `mtime`, content, and version unchanged; a refusal leaves state unchanged. -/
+private def handleRemovexattr (state : State) (scope : Provider.UserScope)
+    (cred : Credential) (nodeid : UInt64) (name : ByteArray) :
+    State × Except Errno Reply :=
+  match nodePath? state nodeid with
+  | none => (state, .error .noent)
+  | some path =>
+    if Provider.isMetadataTarget state.provider path then
+      (state, .error .rofs)
+    else
+      let storagePath := Provider.applyRemap state.provider.remaps path
+      match Provider.findEntry? state.provider storagePath with
+      | none => (state, .error .nodata)
+      | some entry =>
+        if !entry.writable then
+          (state, .error .rofs)
+        else
+          let policy :=
+            match Provider.resolve state.provider scope path with
+            | .found target _ => target.openPolicy
+            | _ => entry.openPolicy
+          match authorizeWrite policy entry.attr cred with
+          | .error errno => (state, .error errno)
+          | .ok () =>
+            match validateXattrName name with
+            | .error errno => (state, .error errno)
+            | .ok () =>
+              match Provider.xattrLookup? entry.xattrs name with
+              | none => (state, .error .nodata)
+              | some _ =>
+                let newClock := state.clock + 1
+                let provider' :=
+                  match entry.linkGroup with
+                  | some linkGroup =>
+                    Provider.updateLinkGroup state.provider linkGroup
+                      (fun member =>
+                        { member with
+                          attr :=
+                            { member.attr with ctime := newClock, ctimeNsec := 0 }
+                          xattrs := Provider.xattrRemove member.xattrs name })
+                  | none =>
+                    Provider.updateEntry state.provider
+                      { entry with
+                        attr := { entry.attr with ctime := newClock, ctimeNsec := 0 }
+                        xattrs := Provider.xattrRemove entry.xattrs name }
+                ({ state with provider := provider', clock := newClock }, .ok .empty)
+
+/-- Read one extended attribute of the node bound to the request's node identifier. The target
+is resolved through the captured snapshot when installed, else the live provider, and read
+authorization and name validation apply. The synthetic `.metadata.json` target and an absent
+attribute name are `ENODATA`. A zero request size returns the value size; a buffer smaller than
+the value is `ERANGE`; otherwise the reply carries the exact value bytes. State is unchanged. -/
+private def handleGetxattr (state : State) (scope : Provider.UserScope)
+    (cred : Credential) (snapshot? : Option Provider.Snapshot) (nodeid : UInt64)
+    (getxattr : GetxattrIn) (name : ByteArray) : State × Except Errno Reply :=
+  match nodePath? state nodeid with
+  | none => (state, .error .noent)
+  | some path =>
+    match xattrReadView state scope snapshot? path with
+    | none => (state, .error .noent)
+    | some (target, xattrs?) =>
+      match authorizeRead target.openPolicy target.attr cred with
+      | .error errno => (state, .error errno)
+      | .ok () =>
+        match validateXattrName name with
+        | .error errno => (state, .error errno)
+        | .ok () =>
+          match xattrs? with
+          | none => (state, .error .nodata)
+          | some xattrs =>
+            match Provider.xattrLookup? xattrs name with
+            | none => (state, .error .nodata)
+            | some value =>
+              if getxattr.size == 0 then
+                (state, .ok (.xattrSize
+                  { size := UInt32.ofNat value.size, padding := 0 }))
+              else if value.size > getxattr.size.toNat then
+                (state, .error .range)
+              else
+                (state, .ok (.data value))
+
+/-- List the extended-attribute names of the node bound to the request's node identifier. The
+target is resolved through the captured snapshot when installed, else the live provider, and
+read authorization applies. The synthetic `.metadata.json` target lists no attributes. Names are
+sorted by byte-lexicographic order and each followed by one NUL byte; a zero request size
+returns the total payload size, a buffer smaller than that payload is `ERANGE`, and otherwise the
+reply carries the payload bytes. State is unchanged. -/
+private def handleListxattr (state : State) (scope : Provider.UserScope)
+    (cred : Credential) (snapshot? : Option Provider.Snapshot) (nodeid : UInt64)
+    (getxattr : GetxattrIn) : State × Except Errno Reply :=
+  match nodePath? state nodeid with
+  | none => (state, .error .noent)
+  | some path =>
+    match xattrReadView state scope snapshot? path with
+    | none => (state, .error .noent)
+    | some (target, xattrs?) =>
+      match authorizeRead target.openPolicy target.attr cred with
+      | .error errno => (state, .error errno)
+      | .ok () =>
+        let xattrs :=
+          match xattrs? with
+          | some xattrs => Provider.normalizeXattrs xattrs
+          | none => []
+        let names := xattrs.map (fun pair => pair.1)
+        let total := names.foldl (fun acc name => acc + name.size + 1) 0
+        let payload :=
+          names.foldl (fun acc name =>
+            acc.append (name.append (ByteArray.mk #[(0 : UInt8)])))
+            (ByteArray.mk #[])
+        if getxattr.size == 0 then
+          (state, .ok (.xattrSize { size := UInt32.ofNat total, padding := 0 }))
+        else if total > getxattr.size.toNat then
+          (state, .error .range)
+        else
+          (state, .ok (.data payload))
+
+/-- Read the target of a symbolic link bound to the request's node identifier. The path is
+resolved through the captured snapshot when one is installed, else the live provider, and a
+bound node resolving to a stored target returns the raw target bytes; a non-symlink target
+returns `EINVAL`. No policy or mode check is performed and state is unchanged. -/
+private def handleReadlink (state : State) (scope : Provider.UserScope)
+    (snapshot? : Option Provider.Snapshot) (nodeid : UInt64) :
+    State × Except Errno Reply :=
+  match nodePath? state nodeid with
+  | none => (state, .error .noent)
+  | some path =>
+    match resolveNodeWithSnapshot state snapshot? scope path with
+    | (state1, .found node _) =>
+      match node.symlinkTarget with
+      | some target => (state1, .ok (.data target))
+      | none => (state1, .error .inval)
+    | (state1, .pending _) => (state1, .error .noent)
+    | (state1, .notFound) => (state1, .error .noent)
+
+/-- Create a node under the request's parent directory. The parent directory is resolved and
+authorized for mutation, the child name is validated, and the synthetic metadata name and any
+existing storage child are refused with `EEXIST`. Type bits `0` or `S_IFREG` (`0x8000`) create a
+writable empty virtual regular file with mode `(mode &&& 0o7777) &&& ~~~umask`, caller ownership,
+and the advanced logical clock on `mtime`, `atime`, and `ctime`; any other type bits are refused
+with `EOPNOTSUPP` and no state mutation. The logical path is bound to a fresh node identifier and
+the reply carries the new entry without allocating a file handle. -/
+private def handleMknod (state : State) (scope : Provider.UserScope)
+    (cred : Credential) (header : InHeader) (mknod : MknodIn) (name : ByteArray) :
+    State × Except Errno Reply :=
+  match resolveDirectoryParent state scope header.nodeid with
+  | .error errno => (state, .error errno)
+  | .ok (parentPath, parentTarget) =>
+    match authorizeDirectoryMutation parentTarget.writable parentTarget.openPolicy
+        parentTarget.attr cred with
+    | .error errno => (state, .error errno)
+    | .ok () =>
+      match decodeMutationName name with
+      | .error errno => (state, .error errno)
+      | .ok childName =>
+        if childName == Provider.metadataFileName then
+          (state, .error .exist)
+        else
+          let childPath := parentPath ++ [childName]
+          let storagePath := Provider.applyRemap state.provider.remaps childPath
+          match Provider.findEntry? state.provider storagePath with
+          | some _ => (state, .error .exist)
+          | none =>
+            let typeBits := mknod.mode &&& 0xF000
+            if typeBits != 0 && typeBits != 0x8000 then
+              (state, .error .notsupp)
+            else
+              let newClock := state.clock + 1
+              let (state1, nodeId) := allocateFreshNodeId state childPath
+              let mode := (mknod.mode &&& 0o7777) &&& ~~~mknod.umask
+              let content : VirtualContent :=
+                { version := 1, data := ByteArray.mk #[] }
+              let attr : NodeAttr :=
+                { ino := nodeId
+                  size := 0
+                  mode := mode
+                  nlink := 1
+                  uid := header.uid
+                  gid := header.gid
+                  mtime := newClock
+                  mtimeNsec := 0
+                  atime := newClock
+                  atimeNsec := 0
+                  ctime := newClock
+                  ctimeNsec := 0 }
+              let entry : Provider.Entry :=
+                { path := storagePath
+                  kind := .virtual content
+                  attr := attr
+                  openPolicy := .mode
+                  writable := true }
+              let provider' := Provider.createEntry state1.provider entry
+              let state2 :=
+                { state1 with provider := provider', clock := newClock }
+              let node := nodeFromEntry nodeId entry
+              (state2, .ok (.entry (entryOutOf node)))
+
+/-- Create a hard link under the request's parent directory to the existing node identifier
+`linkIn.oldnodeid`. The parent directory is resolved and authorized for mutation, the child name
+is validated, the synthetic metadata name and any existing storage child are refused with
+`EEXIST`, and the source node must be bound to a logical path, resolve in the live provider
+(synthetic metadata source refuses `EROFS`, directory source refuses `EPERM`). The new entry
+copies the source entry's kind, attributes, policy, writability, content version, and symbolic
+link target; both source and new entry join a shared link group, every entry in the group gains
+one link count with its `ctime` stamped at the advanced logical clock while content and `mtime`
+stay unchanged, and the new logical path binds to the same node identifier. The reply carries the
+shared node identifier and the updated attributes. A refusal leaves state unchanged. -/
+private def handleLink (state : State) (scope : Provider.UserScope)
+    (cred : Credential) (header : InHeader) (linkIn : LinkIn) (name : ByteArray) :
+    State × Except Errno Reply :=
+  match resolveDirectoryParent state scope header.nodeid with
+  | .error errno => (state, .error errno)
+  | .ok (parentPath, parentTarget) =>
+    match authorizeDirectoryMutation parentTarget.writable parentTarget.openPolicy
+        parentTarget.attr cred with
+    | .error errno => (state, .error errno)
+    | .ok () =>
+      match decodeMutationName name with
+      | .error errno => (state, .error errno)
+      | .ok childName =>
+        if childName == Provider.metadataFileName then
+          (state, .error .exist)
+        else
+          let childPath := parentPath ++ [childName]
+          let storagePath := Provider.applyRemap state.provider.remaps childPath
+          match Provider.findEntry? state.provider storagePath with
+          | some _ => (state, .error .exist)
+          | none =>
+            match nodePath? state linkIn.oldnodeid with
+            | none => (state, .error .noent)
+            | some sourceLogical =>
+              let sourceStorage :=
+                Provider.applyRemap state.provider.remaps sourceLogical
+              let syntheticSource :=
+                match metadataParent? sourceStorage with
+                | some parent =>
+                  match Provider.findEntry? state.provider parent with
+                  | some parentEntry => isDirectoryNodeKind parentEntry.kind
+                  | none => false
+                | none => false
+              if syntheticSource then
+                (state, .error .rofs)
+              else
+                match Provider.resolve state.provider scope sourceLogical with
+                | .notFound => (state, .error .noent)
+                | .pending _ => (state, .error .noent)
+                | .found target _ =>
+                  if isDirectoryNodeKind target.kind then
+                    (state, .error .perm)
+                  else
+                    match Provider.findEntry? state.provider sourceStorage with
+                    | none => (state, .error .noent)
+                    | some sourceEntry =>
+                      let groupId : UInt64 :=
+                        match sourceEntry.linkGroup with
+                        | some existing => existing
+                        | none => linkIn.oldnodeid
+                      let newEntry : Provider.Entry :=
+                        { sourceEntry with
+                          path := storagePath
+                          xattrs := sourceEntry.xattrs
+                          linkGroup := some groupId }
+                      let provider1 := Provider.createEntry state.provider newEntry
+                      let provider2 :=
+                        match sourceEntry.linkGroup with
+                        | some _ => provider1
+                        | none =>
+                          match Provider.findEntry? provider1 sourceStorage with
+                          | some current =>
+                            Provider.updateEntry provider1
+                              { current with linkGroup := some groupId }
+                          | none => provider1
+                      let newClock := state.clock + 1
+                      let provider3 :=
+                        Provider.updateLinkGroup provider2 groupId (fun entry =>
+                          { entry with
+                            attr :=
+                              { entry.attr with
+                                nlink := entry.attr.nlink + 1
+                                ctime := newClock
+                                ctimeNsec := 0 } })
+                      let updatedEntry :=
+                        match Provider.findEntry? provider3 storagePath with
+                        | some entry => entry
+                        | none => newEntry
+                      let state1 :=
+                        { state with
+                          provider := provider3
+                          clock := newClock }
+                      let state2 :=
+                        bindNodeId state1 childPath linkIn.oldnodeid
+                      let node := nodeFromEntry linkIn.oldnodeid updatedEntry
+                      (state2, .ok (.entry (entryOutOf node)))
 
 private def decodeLookupName (name : ByteArray) : Except Errno String :=
   match String.fromUTF8? name with
@@ -1034,22 +1789,70 @@ private def direntTypeOf : Provider.EntryKind → UInt32
   | .directory => 4
   | .backing => 8
   | .virtual => 8
+  | .symlink => 10
+
+/-- The node built for a listed directory child at OPENDIR: the resolved snapshot or live target
+with the allocated child identifier, or a zero-attribute virtual placeholder when the child
+resolution is pending (the synthetic `.metadata.json` without installed metadata) or absent. -/
+private def listingChildNode (childId : NodeId) (resolution : Provider.Resolution) : Node :=
+  match resolution with
+  | .found target _ =>
+    { id := childId
+      kind := target.kind
+      attr := target.attr
+      openPolicy := target.openPolicy
+      writable := target.writable
+      symlinkTarget := target.symlinkTarget }
+  | _ =>
+    { id := childId
+      kind := .virtual { version := 1, data := ByteArray.mk #[] }
+      attr :=
+        { ino := 0
+          size := 0
+          mode := 0
+          nlink := 0
+          uid := 0
+          gid := 0
+          mtime := 0
+          mtimeNsec := 0 }
+      openPolicy := .mode
+      writable := false
+      symlinkTarget := none }
+
+/-- The dirent and aligned plus-entry lists captured for one directory listing generation. -/
+private structure ListingScan where
+  state : State
+  entries : List Dirent
+  plusEntries : List DirentPlus
 
 private def buildDirents (dirPath : Provider.Path) (entries : List Provider.DirEntry)
-    (state : State) : State × List (Nat × Dirent) :=
-  let rec go (index : Nat) (st : State) (acc : List (Nat × Dirent)) :
-      List Provider.DirEntry → State × List (Nat × Dirent)
-    | [] => (st, acc.reverse)
+    (snapshot? : Option Provider.Snapshot) (scope : Provider.UserScope)
+    (state : State) : ListingScan :=
+  let rec go (index : Nat) (st : State) (accD : List Dirent) (accP : List DirentPlus) :
+      List Provider.DirEntry → ListingScan
+    | [] => { state := st, entries := accD.reverse, plusEntries := accP.reverse }
     | entry :: rest =>
-      let (st', childId) := ensureNodeId st (dirPath ++ [entry.name])
+      let childPath := dirPath ++ [entry.name]
+      let resolution := resolutionAt st snapshot? scope childPath
+      let linkGroup? :=
+        match resolution with
+        | .found target _ => target.linkGroup
+        | _ => none
+      let (st', childId) := ensureSharedNodeId st snapshot? scope childPath linkGroup?
       let bytes := entry.name.toUTF8
       let dirent : Dirent :=
         { ino := childId
           off := UInt64.ofNat (index + 1)
           direntType := direntTypeOf entry.kind
           name := bytes }
-      go (index + 1) st' ((Fuse.direntSize bytes.size, dirent) :: acc) rest
-  go 0 state [] entries
+      let plus : DirentPlus :=
+        { entry := entryOutOf (listingChildNode childId resolution)
+          ino := childId
+          off := UInt64.ofNat (index + 1)
+          direntType := direntTypeOf entry.kind
+          name := bytes }
+      go (index + 1) st' (dirent :: accD) (plus :: accP) rest
+  go 0 state [] [] entries
 
 private def packDirents (limit : Nat) : Nat → List (Nat × Dirent) → List Dirent
   | _, [] => []
@@ -1058,6 +1861,380 @@ private def packDirents (limit : Nat) : Nat → List (Nat × Dirent) → List Di
       dirent :: packDirents limit (used + size) rest
     else
       []
+
+private def packDirentsPlus (limit : Nat) : Nat → List (Nat × DirentPlus) → List DirentPlus
+  | _, [] => []
+  | used, (size, record) :: rest =>
+    if used + size ≤ limit then
+      record :: packDirentsPlus limit (used + size) rest
+    else
+      []
+
+/-- Handle one FSYNCDIR request: the handle must name an open directory handle and the flags must
+be `0` or `FUSE_FSYNC_FDATASYNC`; success replies empty and state is unchanged. -/
+private def handleFsyncdir (state : State) (fsync : FsyncIn) : State × Except Errno Reply :=
+  match state.dirHandles.find? (fun handle => handle.fh == fsync.fh) with
+  | none => (state, .error .badf)
+  | some _ =>
+    if fsync.fsyncFlags != 0 && fsync.fsyncFlags != fsyncDataSyncFlag then
+      (state, .error .inval)
+    else
+      (state, .ok .empty)
+
+/-- Handle one READDIRPLUS request: the handle and stream lookup and stored error behavior match
+READDIR; the leading `offset` records are dropped and consecutive aligned `DirentPlus` records
+are packed while their accumulated `direntPlusSize` fits the requested size. -/
+private def handleReaddirplus (state : State) (readIn : ReadIn) :
+    State × Except Errno Reply :=
+  match state.dirHandles.find? (fun handle => handle.fh == readIn.fh) with
+  | none => (state, .error .badf)
+  | some _dirHandle =>
+    match state.dirStreams.find? (fun stream => stream.fh == readIn.fh) with
+    | none => (state, .error .badf)
+    | some stream =>
+      match stream.error? with
+      | some errno => (state, .error errno)
+      | none =>
+        let indexed :=
+          stream.plusEntries.map (fun record =>
+            (Fuse.direntPlusSize record.name.size, record))
+        let selected :=
+          packDirentsPlus readIn.size.toNat 0 (indexed.drop readIn.offset.toNat)
+        (state, .ok (.readdirplus selected))
+
+/-- Handle one LSEEK request. A passthrough handle answers `ENOSYS`; a pinned virtual snapshot
+handle uses its snapshot size and a writable virtual handle uses the live stored entry's content
+size (`EBADF` when that entry is missing or not a writable virtual entry). The offset is a signed
+64-bit value: `SEEK_SET` and `SEEK_CUR` return a non-negative supplied position, `SEEK_END` adds
+the signed offset to the size with signed-overflow (`EOVERFLOW`) and negative (`EINVAL`) checks,
+`SEEK_DATA` returns an offset before the size or `ENODATA` at or past it, `SEEK_HOLE` returns the
+size at or before it or `ENODATA` beyond it, and any other whence is `EINVAL`. State is unchanged. -/
+private def handleLseek (state : State) (lseekIn : LseekIn) : State × Except Errno Reply :=
+  match state.handles.findHandle? lseekIn.fh with
+  | none => (state, .error .badf)
+  | some handle =>
+    let sizeResult : Except Errno UInt64 :=
+      match handle.payload with
+      | .passthrough _ => .error .nosys
+      | .virtual snapshot => .ok snapshot.size
+      | .writableVirtual _ =>
+        match nodePath? state handle.nodeId with
+        | none => .error .badf
+        | some path =>
+          let storagePath := Provider.applyRemap state.provider.remaps path
+          match Provider.findEntry? state.provider storagePath with
+          | none => .error .badf
+          | some entry =>
+            match entry.kind with
+            | .virtual content =>
+              if entry.writable then .ok content.size else .error .badf
+            | _ => .error .badf
+    match sizeResult with
+    | .error errno => (state, .error errno)
+    | .ok size =>
+      let offset := (Int64.ofUInt64 lseekIn.offset).toInt
+      let sizeInt : Int := Int.ofNat size.toNat
+      let finish : Except Errno Int → State × Except Errno Reply := fun result =>
+        match result with
+        | .error errno => (state, .error errno)
+        | .ok value => (state, .ok (.lseek { offset := UInt64.ofNat value.toNat }))
+      -- `fuse_lseek_in.whence`: SEEK_SET 0, SEEK_CUR 1, SEEK_END 2, SEEK_DATA 3, SEEK_HOLE 4.
+      match lseekIn.whence with
+      | 0 =>
+        if offset < 0 then (state, .error .inval) else finish (.ok offset)
+      | 1 =>
+        if offset < 0 then (state, .error .inval) else finish (.ok offset)
+      | 2 =>
+        let sum := sizeInt + offset
+        if sum > int64Max || sum < int64Min then
+          (state, .error .overflow)
+        else if sum < 0 then
+          (state, .error .inval)
+        else
+          finish (.ok sum)
+      | 3 =>
+        if offset < 0 then
+          (state, .error .inval)
+        else if offset < sizeInt then
+          finish (.ok offset)
+        else
+          (state, .error .nodata)
+      | 4 =>
+        if offset < 0 then
+          (state, .error .inval)
+        else if offset <= sizeInt then
+          finish (.ok sizeInt)
+        else
+          (state, .error .nodata)
+      | _ => (state, .error .inval)
+
+/-- Build the `STATX` reply for one node: fixed `STATX_BASIC_STATS` mask `0x7ff`, `blksize` 4096,
+zero attributes/blocks/device numbers, the wire mode with type bits, ownership, link count, inode,
+size, and atime/mtime/ctime `SxTime` values with a zero btime. -/
+private def statxOutOf (node : Node) : StatxOut :=
+  let attr := wireAttr node
+  let stat : Statx :=
+    { mask := 0x7ff
+      blksize := 4096
+      attributes := 0
+      nlink := attr.nlink
+      uid := attr.uid
+      gid := attr.gid
+      mode := UInt16.ofNat attr.mode.toNat
+      spare0 := 0
+      ino := node.id
+      size := attr.size
+      blocks := 0
+      attributesMask := 0
+      atime :=
+        { sec := Int64.ofUInt64 node.attr.atime
+          nsec := node.attr.atimeNsec
+          reserved := 0 }
+      btime := { sec := 0, nsec := 0, reserved := 0 }
+      ctime :=
+        { sec := Int64.ofUInt64 node.attr.ctime
+          nsec := node.attr.ctimeNsec
+          reserved := 0 }
+      mtime :=
+        { sec := Int64.ofUInt64 node.attr.mtime
+          nsec := node.attr.mtimeNsec
+          reserved := 0 }
+      rdevMajor := 0
+      rdevMinor := 0
+      devMajor := 0
+      devMinor := 0 }
+  { attrValid := 0, attrValidNsec := 0, flags := 0, spare := (0, 0), stat := stat }
+
+/-- Handle one STATX request: `getattrFlags` must be `0` or `FUSE_GETATTR_FH` (`1`); the header
+node id must be bound; with `FUSE_GETATTR_FH` and a non-zero `fh` the handle must exist and belong
+to that node; the node resolves through the captured snapshot or live provider. The reply carries
+zero validity/flags/spare and the fixed stat attributes; state is unchanged. -/
+private def handleStatx (state : State) (scope : Provider.UserScope)
+    (snapshot? : Option Provider.Snapshot) (nodeid : UInt64) (statx : StatxIn) :
+    State × Except Errno Reply :=
+  if statx.getattrFlags != 0 && statx.getattrFlags != 1 then
+    (state, .error .inval)
+  else
+    match nodePath? state nodeid with
+    | none => (state, .error .noent)
+    | some path =>
+      let handleCheck : Except Errno Unit :=
+        if (statx.getattrFlags &&& 1) != 0 && statx.fh != 0 then
+          match state.handles.findHandle? statx.fh with
+          | none => .error .badf
+          | some handle =>
+            if handle.nodeId == nodeid then .ok () else .error .inval
+        else
+          .ok ()
+      match handleCheck with
+      | .error errno => (state, .error errno)
+      | .ok () =>
+        match resolveNodeWithSnapshot state snapshot? scope path with
+        | (_, .found node _) => (state, .ok (.statx (statxOutOf node)))
+        | (_, .pending _) => (state, .error .noent)
+        | (_, .notFound) => (state, .error .noent)
+
+/-- Handle one FALLOCATE request on an open writable virtual handle. An unknown handle is
+`EBADF`, a passthrough handle is `ENOSYS`, and a pinned snapshot handle is `EBADF`; the mode is
+validated next, then the bound logical path and its remapped storage entry must resolve; a
+non-virtual or non-writable entry is `EROFS` before the entry's effective live write policy is
+authorized. A zero length is an empty no-op and an overflowing offset plus length is `EFBIG`.
+Allocate extends zero-filled content and size only past the current end; keep-size changes
+nothing; punch-hole and keep-size zero-range clear the in-range bytes without changing the size
+and change nothing when the offset is at or past the end; zero-range clears the whole range and
+zero-extends past the end. Accepted mutations bump the content version, stamp `mtime`/`ctime` at
+the advanced logical clock, update the link group when present, keep the attribute size equal to
+the content size, and reply empty; refusals and no-ops leave the whole state unchanged. -/
+private def handleFallocate (state : State) (scope : Provider.UserScope)
+    (cred : Credential) (falloc : FallocateIn) : State × Except Errno Reply :=
+  match state.handles.findHandle? falloc.fh with
+  | none => (state, .error .badf)
+  | some handle =>
+    match handle.payload with
+    | .passthrough _ => (state, .error .nosys)
+    | .virtual _ => (state, .error .badf)
+    | .writableVirtual _ =>
+      match validateFallocateMode falloc.mode with
+      | .error errno => (state, .error errno)
+      | .ok () =>
+        match nodePath? state handle.nodeId with
+        | none => (state, .error .badf)
+        | some path =>
+          let storagePath := Provider.applyRemap state.provider.remaps path
+          match Provider.findEntry? state.provider storagePath with
+          | none => (state, .error .badf)
+          | some entry =>
+            match entry.kind with
+            | .virtual content =>
+              if !entry.writable then
+                (state, .error .rofs)
+              else
+                let policy :=
+                  match Provider.resolve state.provider scope path with
+                  | .found target _ => target.openPolicy
+                  | _ => entry.openPolicy
+                match authorizeWrite policy entry.attr cred with
+                | .error errno => (state, .error errno)
+                | .ok () =>
+                  if falloc.length == 0 then
+                    (state, .ok .empty)
+                  else
+                    let endNat := falloc.offset.toNat + falloc.length.toNat
+                    if endNat > 2 ^ 64 - 1 then
+                      (state, .error .fbig)
+                    else
+                      let newClock := state.clock + 1
+                      let commit (content' : VirtualContent) (attr' : NodeAttr) :
+                          State × Except Errno Reply :=
+                        let provider' :=
+                          match entry.linkGroup with
+                          | some linkGroup =>
+                            Provider.updateLinkGroup state.provider linkGroup
+                              (fun existing =>
+                                { existing with kind := .virtual content', attr := attr' })
+                          | none =>
+                            Provider.updateEntry state.provider
+                              { entry with kind := .virtual content', attr := attr' }
+                        ({ state with provider := provider', clock := newClock }, .ok .empty)
+                      let stamped : NodeAttr :=
+                        { entry.attr with
+                          size := content.size
+                          mtime := newClock
+                          ctime := newClock
+                          mtimeNsec := 0
+                          ctimeNsec := 0 }
+                      if (falloc.mode &&& fallocZeroRange) != 0 then
+                        if (falloc.mode &&& fallocKeepSize) != 0 then
+                          if falloc.offset.toNat ≥ content.data.size then
+                            (state, .ok .empty)
+                          else
+                            commit (content.punched falloc.offset falloc.length) stamped
+                        else
+                          let content' := content.zeroed falloc.offset falloc.length
+                          commit content' { stamped with size := content'.size }
+                      else if (falloc.mode &&& fallocPunchHole) != 0 then
+                        if falloc.offset.toNat ≥ content.data.size then
+                          (state, .ok .empty)
+                        else
+                          commit (content.punched falloc.offset falloc.length) stamped
+                      else if (falloc.mode &&& fallocKeepSize) != 0 then
+                        (state, .ok .empty)
+                      else if endNat ≤ content.data.size then
+                        (state, .ok .empty)
+                      else
+                        let content' := content.allocated (UInt64.ofNat endNat)
+                        commit content' { stamped with size := content'.size }
+            | _ => (state, .error .rofs)
+
+/-- Handle one COPY_FILE_RANGE request. Non-zero flags and a destination node id that does not
+match the destination handle are `EINVAL`; an unknown source or destination handle is `EBADF`
+and a passthrough handle is `ENOSYS`; a pinned snapshot destination handle is `EBADF`. The
+source bytes come from a pinned snapshot or the live writable stored entry, whose absence,
+non-virtual kind, or non-writability is `EBADF`; the destination binding and remapped stored
+entry must resolve (`EBADF`), and a non-virtual or non-writable destination is `EROFS` before its
+effective live write policy is authorized. The copied count is at most `len` and the source
+bytes available from `offIn`; a zero-byte copy replies a zero-length write with no state change
+and an overflowing destination offset is `EFBIG`. Otherwise the captured source slice is written
+at `offOut` with zero-filled gaps and overwrite semantics, bumping the destination content
+version, stamping `mtime`/`ctime` at the advanced logical clock, updating the link group when
+present, and replying the copied byte count. -/
+private def handleCopyFileRange (state : State) (scope : Provider.UserScope)
+    (cred : Credential) (copyIn : CopyFileRangeIn) : State × Except Errno Reply :=
+  if copyIn.flags != 0 then
+    (state, .error .inval)
+  else
+    match state.handles.findHandle? copyIn.fhIn with
+    | none => (state, .error .badf)
+    | some srcHandle =>
+      match srcHandle.payload with
+      | .passthrough _ => (state, .error .nosys)
+      | _ =>
+        match state.handles.findHandle? copyIn.fhOut with
+        | none => (state, .error .badf)
+        | some dstHandle =>
+          match dstHandle.payload with
+          | .passthrough _ => (state, .error .nosys)
+          | .virtual _ => (state, .error .badf)
+          | .writableVirtual _ =>
+            if copyIn.nodeidOut != dstHandle.nodeId then
+              (state, .error .inval)
+            else
+              let sourceData : Except Errno ByteArray :=
+                match srcHandle.payload with
+                | .virtual snapshot => .ok snapshot.data
+                | .passthrough _ => .error .nosys
+                | .writableVirtual _ =>
+                  match nodePath? state srcHandle.nodeId with
+                  | none => .error .badf
+                  | some srcPath =>
+                    let srcStorage := Provider.applyRemap state.provider.remaps srcPath
+                    match Provider.findEntry? state.provider srcStorage with
+                    | none => .error .badf
+                    | some srcEntry =>
+                      match srcEntry.kind with
+                      | .virtual content =>
+                        if srcEntry.writable then .ok content.data else .error .badf
+                      | _ => .error .badf
+              match sourceData with
+              | .error errno => (state, .error errno)
+              | .ok bytes =>
+                match nodePath? state dstHandle.nodeId with
+                | none => (state, .error .badf)
+                | some dstPath =>
+                  let dstStorage := Provider.applyRemap state.provider.remaps dstPath
+                  match Provider.findEntry? state.provider dstStorage with
+                  | none => (state, .error .badf)
+                  | some dstEntry =>
+                    match dstEntry.kind with
+                    | .virtual dstContent =>
+                      if !dstEntry.writable then
+                        (state, .error .rofs)
+                      else
+                        let policy :=
+                          match Provider.resolve state.provider scope dstPath with
+                          | .found target _ => target.openPolicy
+                          | _ => dstEntry.openPolicy
+                        match authorizeWrite policy dstEntry.attr cred with
+                        | .error errno => (state, .error errno)
+                        | .ok () =>
+                          let start := copyIn.offIn.toNat
+                          let available :=
+                            if start ≥ bytes.size then 0 else bytes.size - start
+                          let copied := min copyIn.len.toNat available
+                          if copied == 0 then
+                            (state, .ok (.write { size := 0, padding := 0 }))
+                          else if copyIn.offOut.toNat + copied > 2 ^ 64 - 1 then
+                            (state, .error .fbig)
+                          else
+                            let chunk := bytes.extract start (start + copied)
+                            match dstContent.written copyIn.offOut chunk with
+                            | .error errno => (state, .error errno)
+                            | .ok dstContent' =>
+                              let newClock := state.clock + 1
+                              let attr' :=
+                                { dstEntry.attr with
+                                  size := dstContent'.size
+                                  mtime := newClock
+                                  ctime := newClock
+                                  mtimeNsec := 0
+                                  ctimeNsec := 0 }
+                              let provider' :=
+                                match dstEntry.linkGroup with
+                                | some linkGroup =>
+                                  Provider.updateLinkGroup state.provider linkGroup
+                                    (fun existing =>
+                                      { existing with
+                                        kind := .virtual dstContent'
+                                        attr := attr' })
+                                | none =>
+                                  Provider.updateEntry state.provider
+                                    { dstEntry with
+                                      kind := .virtual dstContent'
+                                      attr := attr' }
+                              ({ state with provider := provider', clock := newClock },
+                                .ok (.write
+                                  { size := UInt32.ofNat copied, padding := 0 }))
+                    | _ => (state, .error .rofs)
 
 /-- Handle one decoded kernel request in the in-memory pure model, covering the read and write
 operations dispatched to this handler. The scope for path resolution is the request header's
@@ -1184,17 +2361,21 @@ def handleRequest (state : State) (request : Request) :
               match snapshot? with
               | some snapshot => (Provider.Snapshot.list snapshot path).1
               | none => Provider.list state'.provider path
-            let (stateListed, entries, error?) :=
+            let (stateListed, entries, plusEntries, error?) :=
               match listResult with
               | .error errno =>
-                (state', ([] : List Dirent), (some errno : Option Errno))
+                (state', ([] : List Dirent), ([] : List DirentPlus),
+                  (some errno : Option Errno))
               | .ok entries =>
-                let (stateIndexed, indexed) : State × List (Nat × Dirent) :=
-                  buildDirents path entries state'
-                (stateIndexed, indexed.map (fun item : Nat × Dirent => item.2),
+                let listed := buildDirents path entries snapshot? scope state'
+                (listed.state, listed.entries, listed.plusEntries,
                   (none : Option Errno))
             let stream : DirStream :=
-              { fh := fh, nodeId := node.id, entries := entries, error? := error? }
+              { fh := fh
+                nodeId := node.id
+                entries := entries
+                error? := error?
+                plusEntries := plusEntries }
             let state'' :=
               { stateListed with
                 dirHandles := stateListed.dirHandles ++ [{ fh := fh, nodeId := node.id }]
@@ -1312,7 +2493,13 @@ def handleRequest (state : State) (request : Request) :
                             mtimeNsec := 0
                             ctimeNsec := 0 }
                         let entry' := { entry with kind := .virtual content', attr := attr' }
-                        let provider' := Provider.updateEntry state.provider entry'
+                        let provider' :=
+                          match entry.linkGroup with
+                          | some linkGroup =>
+                            Provider.updateLinkGroup state.provider linkGroup
+                              (fun existing =>
+                                { existing with kind := .virtual content', attr := attr' })
+                          | none => Provider.updateEntry state.provider entry'
                         ({ state with provider := provider', clock := newClock },
                           .ok (.write { size := UInt32.ofNat data.size, padding := 0 }))
               | _ => (state, .error .rofs)
@@ -1328,10 +2515,35 @@ def handleRequest (state : State) (request : Request) :
           namelen := 255
           frsize := 4096
           padding := 0 } }))
-  | .init _ | .forget _ | .batchForget _ _ | .interrupt _ | .destroy | .unknown _
-  | .readlink | .symlink _ _ | .link _ _ | .mknod _ _ | .setxattr _ _ _
-  | .getxattr _ _ | .listxattr _ | .removexattr _ | .fsyncdir _ | .fallocate _
-  | .readdirplus _ | .lseek _ | .copyFileRange _ | .statx _ =>
+  | .readlink =>
+    handleReadlink state scope snapshot? request.header.nodeid
+  | .link linkIn name =>
+    handleLink state scope cred request.header linkIn name
+  | .symlink name target =>
+    handleSymlink state scope cred request.header name target
+  | .mknod mknod name =>
+    handleMknod state scope cred request.header mknod name
+  | .setxattr setxattr name value =>
+    handleSetxattr state scope cred request.header.nodeid setxattr name value
+  | .getxattr getxattr name =>
+    handleGetxattr state scope cred snapshot? request.header.nodeid getxattr name
+  | .listxattr getxattr =>
+    handleListxattr state scope cred snapshot? request.header.nodeid getxattr
+  | .removexattr name =>
+    handleRemovexattr state scope cred request.header.nodeid name
+  | .fsyncdir fsyncIn =>
+    handleFsyncdir state fsyncIn
+  | .readdirplus readIn =>
+    handleReaddirplus state readIn
+  | .lseek lseekIn =>
+    handleLseek state lseekIn
+  | .statx statxIn =>
+    handleStatx state scope snapshot? request.header.nodeid statxIn
+  | .fallocate fallocateIn =>
+    handleFallocate state scope cred fallocateIn
+  | .copyFileRange copyIn =>
+    handleCopyFileRange state scope cred copyIn
+  | .init _ | .forget _ | .batchForget _ _ | .interrupt _ | .destroy | .unknown _ =>
     (state, .error .inval)
   | .setattr setattrIn =>
     handleSetattr state scope cred request.header.nodeid setattrIn

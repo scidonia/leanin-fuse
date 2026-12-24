@@ -656,10 +656,117 @@ def wm2ProjectionGroup : CheckGroup :=
         (content.appended b78)
   { name := "WM2P", cases := cases }
 
+-- PRJ8 ------------------------------------------------------------------------------------------
+
+def prj8Group : CheckGroup :=
+  let target : ByteArray := "downstream".toUTF8
+  let content : VirtualContent := { version := 1, data := ByteArray.mk #[] }
+  let attr : NodeAttr :=
+    { ino := 81, size := 0, mode := 0o600, nlink := 1, uid := 1000, gid := 2000,
+      mtime := 1, mtimeNsec := 0 }
+  let cred := mkCred 1000 2000 9008
+  let table : HandleTable := {}
+  let symlinkNode (policy : OpenPolicy) (writable : Bool) : Node :=
+    { id := 81, kind := .virtual content, attr := attr, openPolicy := policy,
+      writable := writable, symlinkTarget := some target }
+  let symlinkNodeMode0 (policy : OpenPolicy) (writable : Bool) : Node :=
+    { id := 81, kind := .virtual content, attr := { attr with mode := 0 },
+      openPolicy := policy, writable := writable, symlinkTarget := some target }
+  let plainNode (policy : OpenPolicy) (writable : Bool) : Node :=
+    { id := 82, kind := .virtual content, attr := attr, openPolicy := policy,
+      writable := writable }
+  let checkReadLoop (label : String) (node : Node) : List CheckCase :=
+    let (table', outcome) := HandleTable.openNode table node cred
+    [ checkEq s!"{label} read open outcome" (OpenOutcome.denied .loop) outcome
+    , checkEq s!"{label} read open table unchanged" table table'
+    , checkEq s!"{label} read open nextFh unchanged" table.nextFh table'.nextFh
+    , checkEq s!"{label} read open handles unchanged" table.handles table'.handles
+    , checkEq s!"{label} read open no handle at nextFh" (none : Option Handle)
+        (table'.findHandle? table.nextFh)
+    ]
+  let checkWriteLoop (label : String) (node : Node) (truncate append : Bool) :
+      List CheckCase :=
+    let (table', outcome) := HandleTable.openNodeWritable table node cred truncate append
+    [ checkEq s!"{label} write open outcome" (OpenOutcome.denied .loop) outcome
+    , checkEq s!"{label} write open table unchanged" table table'
+    , checkEq s!"{label} write open nextFh unchanged" table.nextFh table'.nextFh
+    , checkEq s!"{label} write open handles unchanged" table.handles table'.handles
+    , checkEq s!"{label} write open no handle at nextFh" (none : Option Handle)
+        (table'.findHandle? table.nextFh)
+    ]
+  let checkPlainReadGrant (label : String) (node : Node) : List CheckCase :=
+    let (table', outcome) := HandleTable.openNode table node cred
+    [ checkEq s!"{label} outcome binds virtual content" (OpenOutcome.virtual content) outcome
+    , checkEq s!"{label} nextFh incremented" (table.nextFh + 1) table'.nextFh
+    , checkEq s!"{label} stored handle"
+        (some { fh := table.nextFh, nodeId := node.id, payload := .virtual content } :
+          Option Handle)
+        (table'.findHandle? table.nextFh)
+    ]
+  let checkPlainWriteGrant (label : String) (node : Node) : List CheckCase :=
+    let (table', outcome) := HandleTable.openNodeWritable table node cred false false
+    [ checkEq s!"{label} outcome binds writable append false"
+        (OpenOutcome.writable content false) outcome
+    , checkEq s!"{label} nextFh incremented" (table.nextFh + 1) table'.nextFh
+    , checkEq s!"{label} stored handle"
+        (some { fh := table.nextFh, nodeId := node.id, payload := .writableVirtual false } :
+          Option Handle)
+        (table'.findHandle? table.nextFh)
+    ]
+  let plainRead := plainNode .allow false
+  let plainReadMode := plainNode .mode false
+  let plainWriteAllow := plainNode .allow true
+  let plainWriteMode := plainNode .mode true
+  let defaultNode : Node := { id := 84, kind := .virtual content, attr := attr }
+  let dirNode : Node := { id := 83, kind := .directory, attr := attr, openPolicy := .allow }
+  let (dirTable, dirOutcome) := HandleTable.openNode table dirNode cred
+  let checkSomeTarget (label : String) (expected : ByteArray)
+      (observed : Option ByteArray) : List CheckCase :=
+    match observed with
+    | some bytes => [ checkBytesEq s!"{label} target bytes" expected bytes ]
+    | none => [ failCase label "expected target bytes, observed none" ]
+  let checkNoneTarget (label : String) (observed : Option ByteArray) : List CheckCase :=
+    match observed with
+    | none => [ checkBool label true ]
+    | some bytes =>
+      [ failCase label s!"expected none, observed bytes {repr bytes.toList}" ]
+  let cases : List CheckCase :=
+    checkSomeTarget "symlink node carries target bytes" target
+        (symlinkNode .allow false).symlinkTarget
+    ++ checkNoneTarget "plain node defaults symlinkTarget none" plainRead.symlinkTarget
+    ++ checkNoneTarget "node without symlinkTarget defaults none"
+        defaultNode.symlinkTarget
+    ++ [ checkEq "node default writable false" false defaultNode.writable ]
+    ++ checkReadLoop "symlink .allow non-writable" (symlinkNode .allow false)
+    ++ checkReadLoop "symlink .mode non-writable" (symlinkNode .mode false)
+    ++ checkReadLoop "symlink .allow writable" (symlinkNode .allow true)
+    ++ checkReadLoop "symlink .mode writable" (symlinkNode .mode true)
+    ++ checkReadLoop "symlink .mode zero-mode non-writable"
+        (symlinkNodeMode0 .mode false)
+    ++ checkWriteLoop "symlink .allow non-writable" (symlinkNode .allow false) false false
+    ++ checkWriteLoop "symlink .mode non-writable" (symlinkNode .mode false) false false
+    ++ checkWriteLoop "symlink .mode zero-mode non-writable"
+        (symlinkNodeMode0 .mode false) false false
+    ++ checkWriteLoop "symlink .allow writable truncate" (symlinkNode .allow true) true false
+    ++ checkWriteLoop "symlink .mode writable append" (symlinkNode .mode true) false true
+    ++ checkWriteLoop "symlink .mode zero-mode writable"
+        (symlinkNodeMode0 .mode true) false false
+    ++ checkWriteLoop "symlink .allow writable truncate append"
+        (symlinkNode .allow true) true true
+    ++ checkPlainReadGrant "plain .allow read open" plainRead
+    ++ checkPlainReadGrant "plain .mode read open" plainReadMode
+    ++ checkPlainWriteGrant "plain .allow write open" plainWriteAllow
+    ++ checkPlainWriteGrant "plain .mode write open" plainWriteMode
+    ++ [ checkEq "plain directory .allow still denies isdir" (OpenOutcome.denied .isdir)
+           dirOutcome
+       , checkEq "plain directory denial leaves table unchanged" table dirTable
+       ]
+  { name := "PRJ8", cases := cases }
+
 def main : IO Unit := do
   let groups :=
     [ prj1Group, prj2Group, prj3Group, prj4Group, prj5Group, prj6Group, prj7Group,
-      wm1ProjectionGroup, wm2ProjectionGroup ]
+      prj8Group, wm1ProjectionGroup, wm2ProjectionGroup ]
   let ok ← runGroups groups
   if !ok then IO.Process.exit 1
 

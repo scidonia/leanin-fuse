@@ -11,7 +11,23 @@ base entries, and each user scope keeps its own metadata for a storage directory
 metadata is rendered deterministically into the synthetic virtual file `.metadata.json`, which
 takes precedence over a stored entry of the same name at the directory. Entries and resolved
 targets carry an explicit `writable` designation (off by default); resolution propagates it from
-the stored entry, and the synthetic `.metadata.json` target is always non-writable.
+the stored entry, and the synthetic `.metadata.json` target is always non-writable. Entries and
+resolved targets also carry an optional symbolic-link target (`symlinkTarget`, absent by default),
+which resolution propagates from the stored entry; a directory listing reports a stored entry with
+a symlink target as `EntryKind.symlink`, while the synthetic `.metadata.json` target has no
+symlink target. Entries and resolved targets also carry an optional hard-link group identifier
+(`linkGroup`, absent by default): entries in the same link group share node content, attributes,
+policy, and writability updates, and resolution propagates the group identifier from the stored
+entry while the synthetic `.metadata.json` target has no link group. Entries and resolved targets
+also carry per-node extended attributes (`xattrs`, empty by default) as raw byte name/value pairs
+kept sorted ascending by byte-lexicographic name with unique names; resolution propagates the
+stored entry's extended attributes, `updateLinkGroup` keeps link-group members synchronized, and
+the synthetic `.metadata.json` target has no extended attributes. `xattrLookup?`, `xattrSet`,
+`xattrRemove`, and `normalizeXattrs` provide the pure sorted extended-attribute list operations,
+and `isMetadataTarget`/`Snapshot.isMetadataTarget` report whether a logical path names a stored
+directory's synthetic metadata target. `updateLinkGroup` applies a pure entry update to every
+effective stored entry in one link group across the base and shadow lists and drops the cache
+entries at every affected storage path.
 
 Resolution reports the target node kind, attributes, effective open policy, and writable flag
 together with the cache-miss action the caller must satisfy: fetching a backing file, generating
@@ -146,10 +162,72 @@ def applyRemap (rules : List RemapRule) (path : Path) : Path :=
     else
       applyRemap rest path
 
+private def reprBytes (b : ByteArray) : String :=
+  "[" ++ String.intercalate ", " (b.toList.map (fun x => toString x.toNat)) ++ "]"
+
+private def reprSymlinkTarget (target : Option ByteArray) : String :=
+  match target with
+  | none => "none"
+  | some bytes => "some " ++ reprBytes bytes
+
+private def reprXattrs (xattrs : List (ByteArray × ByteArray)) : String :=
+  "[" ++ String.intercalate ", " (xattrs.map (fun pair =>
+    "(" ++ reprBytes pair.1 ++ ", " ++ reprBytes pair.2 ++ ")")) ++ "]"
+
+private def compareByteList : List UInt8 → List UInt8 → Ordering
+  | [], [] => .eq
+  | [], _ :: _ => .lt
+  | _ :: _, [] => .gt
+  | a :: as, b :: bs =>
+    if a < b then .lt
+    else if a > b then .gt
+    else compareByteList as bs
+
+/-- Byte-lexicographic comparison of two raw byte strings: a proper prefix sorts before the
+longer string, and equal bytes compare `.eq`. -/
+def compareByteArrays (a b : ByteArray) : Ordering :=
+  compareByteList a.toList b.toList
+
+private def insertXattrSorted (pair : ByteArray × ByteArray) :
+    List (ByteArray × ByteArray) → List (ByteArray × ByteArray)
+  | [] => [pair]
+  | existing :: rest =>
+    match compareByteArrays pair.1 existing.1 with
+    | .lt => pair :: existing :: rest
+    | .eq => pair :: rest
+    | .gt => existing :: insertXattrSorted pair rest
+
+/-- Sort extended-attribute pairs ascending by byte-lexicographic name and keep one value per
+name (the last occurrence in the input), yielding the canonical stored form. -/
+def normalizeXattrs (xattrs : List (ByteArray × ByteArray)) :
+    List (ByteArray × ByteArray) :=
+  xattrs.foldl (fun acc pair => insertXattrSorted pair acc) []
+
+/-- Look up the value stored for an extended-attribute name, if present. -/
+def xattrLookup? (xattrs : List (ByteArray × ByteArray)) (name : ByteArray) :
+    Option ByteArray :=
+  (xattrs.find? (fun pair => pair.1 == name)).map (fun pair => pair.2)
+
+/-- Store `value` under `name`, replacing any prior value and keeping the list sorted by
+byte-lexicographic name with unique names. -/
+def xattrSet (xattrs : List (ByteArray × ByteArray)) (name value : ByteArray) :
+    List (ByteArray × ByteArray) :=
+  insertXattrSorted (name, value) (normalizeXattrs xattrs)
+
+/-- Remove any extended attribute stored under `name`, keeping the remaining list sorted by
+byte-lexicographic name with unique names. -/
+def xattrRemove (xattrs : List (ByteArray × ByteArray)) (name : ByteArray) :
+    List (ByteArray × ByteArray) :=
+  (normalizeXattrs xattrs).filter (fun pair => pair.1 != name)
+
 /-- A stored entry at a storage path: its kind, attributes, its default open policy, its
-per-path content version, and opt-in writability (default off; only writable entries accept
-write-intent opens or content mutation). The content version defaults to `0` so existing entry
-constructions remain valid. -/
+per-path content version, opt-in writability (default off; only writable entries accept
+write-intent opens or content mutation), its optional symbolic-link target (absent by default; a
+stored entry whose target is present is reported as `EntryKind.symlink`), its per-node extended
+attributes (raw byte name/value pairs sorted by byte-lexicographic name with unique names; empty
+by default), and its optional hard-link group identifier (absent by default; entries sharing a
+group are updated together). The content version defaults to `0` so existing entry constructions
+remain valid. -/
 structure Entry where
   path : Path
   kind : NodeKind
@@ -157,7 +235,17 @@ structure Entry where
   openPolicy : OpenPolicy := .mode
   contentVersion : UInt64 := 0
   writable : Bool := false
-  deriving Repr, BEq, Inhabited
+  symlinkTarget : Option ByteArray := none
+  xattrs : List (ByteArray × ByteArray) := []
+  linkGroup : Option UInt64 := none
+  deriving BEq, Inhabited
+
+instance : Repr Entry where
+  reprPrec entry _ :=
+    "Entry.mk " ++ repr entry.path ++ " " ++ repr entry.kind ++ " " ++ repr entry.attr ++
+      " " ++ repr entry.openPolicy ++ " " ++ repr entry.contentVersion ++ " " ++
+      repr entry.writable ++ " " ++ reprSymlinkTarget entry.symlinkTarget ++ " " ++
+      reprXattrs entry.xattrs ++ " " ++ repr entry.linkGroup
 
 /-- The effective content version of a stored entry: a virtual entry carrying content reports
 the content's version when its explicit `contentVersion` is the default `0`; every other entry
@@ -191,14 +279,26 @@ inductive CacheMissAction where
   | generateMetadata (scope : UserScope) (dir : Path)
   deriving Repr, BEq, Inhabited
 
-/-- A resolved target: node kind, attributes, effective open policy, and writability propagated
-from the stored entry (always false for the synthetic `.metadata.json` target). -/
+/-- A resolved target: node kind, attributes, effective open policy, writability, optional
+symbolic-link target, extended attributes, and optional hard-link group identifier propagated
+from the stored entry (writability is always false, the symlink target absent, the extended
+attributes empty, and the link group absent for the synthetic `.metadata.json` target). -/
 structure ResolvedTarget where
   kind : NodeKind
   attr : NodeAttr
   openPolicy : OpenPolicy
   writable : Bool := false
-  deriving Repr, BEq, Inhabited
+  symlinkTarget : Option ByteArray := none
+  xattrs : List (ByteArray × ByteArray) := []
+  linkGroup : Option UInt64 := none
+  deriving BEq, Inhabited
+
+instance : Repr ResolvedTarget where
+  reprPrec target _ :=
+    "ResolvedTarget.mk " ++ repr target.kind ++ " " ++ repr target.attr ++ " " ++
+      repr target.openPolicy ++ " " ++ repr target.writable ++ " " ++
+      reprSymlinkTarget target.symlinkTarget ++ " " ++ reprXattrs target.xattrs ++ " " ++
+      repr target.linkGroup
 
 /-- The outcome of resolving a logical path for a user scope. -/
 inductive Resolution where
@@ -207,11 +307,13 @@ inductive Resolution where
   | notFound
   deriving Repr, BEq, Inhabited
 
-/-- The kind reported for a directory listing entry. -/
+/-- The kind reported for a directory listing entry. A stored entry carrying a symbolic-link
+target is reported as `symlink`. -/
 inductive EntryKind where
   | directory
   | backing
   | virtual
+  | symlink
   deriving Repr, BEq, Inhabited
 
 /-- One directory listing entry: its child name and kind. -/
@@ -264,6 +366,22 @@ private def metadataParent? (storagePath : Path) : Option Path :=
     else
       none
 
+/-- Whether `logicalPath` maps to the synthetic `.metadata.json` namespace of a stored directory:
+its remapped storage path is a direct `.metadata.json` child of a stored directory entry. Such a
+path resolves to the generated metadata file (or awaits generation when that metadata is absent),
+never to a stored entry at the same storage path. -/
+def isMetadataTarget (state : State) (logicalPath : Path) : Bool :=
+  if !Path.isNormal logicalPath then
+    false
+  else
+    let storagePath := applyRemap state.remaps logicalPath
+    match metadataParent? storagePath with
+    | some parent =>
+      match findStoredEntry state parent with
+      | some parentEntry => isDirectoryKind parentEntry.kind
+      | none => false
+    | none => false
+
 private def resolveStored (state : State) (scope : UserScope)
     (storagePath : Path) : Resolution :=
   match findStoredEntry state storagePath with
@@ -277,7 +395,10 @@ private def resolveStored (state : State) (scope : UserScope)
       { kind := entry.kind
         attr := entry.attr
         openPolicy := effectivePolicy
-        writable := entry.writable }
+        writable := entry.writable
+        symlinkTarget := entry.symlinkTarget
+        xattrs := entry.xattrs
+        linkGroup := entry.linkGroup }
     let miss : CacheMissAction :=
       match entry.kind with
       | .backing backingId =>
@@ -341,10 +462,14 @@ def resolve (state : State) (scope : UserScope) (path : Path) : Resolution :=
       | none => resolveStored state scope storagePath
     | none => resolveStored state scope storagePath
 
-private def entryKindOf : NodeKind → EntryKind
-  | .directory => .directory
-  | .backing _ => .backing
-  | .virtual _ => .virtual
+private def entryKindOf (entry : Entry) : EntryKind :=
+  match entry.symlinkTarget with
+  | some _ => .symlink
+  | none =>
+    match entry.kind with
+    | .directory => .directory
+    | .backing _ => .backing
+    | .virtual _ => .virtual
 
 private def directChildName? (storageDir : Path) (entryPath : Path) : Option String :=
   if Path.isPrefix storageDir entryPath then
@@ -365,7 +490,7 @@ private def collectChildren (storageDir : Path) (entries : List Entry)
         collectChildren storageDir rest acc
       else
         collectChildren storageDir rest
-          (acc ++ [{ name := name, kind := entryKindOf entry.kind }])
+          (acc ++ [{ name := name, kind := entryKindOf entry }])
     | none => collectChildren storageDir rest acc
 
 private def insertDirEntry (entry : DirEntry) (entries : List DirEntry) : List DirEntry :=
@@ -433,6 +558,27 @@ def updateEntry (state : State) (entry : Entry) : State :=
     shadowEntries := shadowEntries
     baseEntries := baseEntries
     cache := state.cache.filter (fun cached => cached.path != path) }
+
+/-- Apply `f` to every effective stored entry whose `linkGroup` is `some linkGroup`, preserving
+shadow-over-base precedence: an entry is effective when no shadow entry at the same path hides it.
+Cache entries at every affected storage path are dropped across every scope. -/
+def updateLinkGroup (state : State) (linkGroup : UInt64) (f : Entry → Entry) : State :=
+  let hasGroup (entry : Entry) : Bool := entry.linkGroup == some linkGroup
+  let shadowPaths := state.shadowEntries.map (fun entry => entry.path)
+  let effectiveBase (entry : Entry) : Bool :=
+    hasGroup entry && !shadowPaths.any (fun path => path == entry.path)
+  let affected :=
+    (state.shadowEntries.filter hasGroup).map (fun entry => entry.path) ++
+      (state.baseEntries.filter effectiveBase).map (fun entry => entry.path)
+  let shadowEntries := state.shadowEntries.map (fun entry =>
+    if hasGroup entry then f entry else entry)
+  let baseEntries := state.baseEntries.map (fun entry =>
+    if effectiveBase entry then f entry else entry)
+  { state with
+    shadowEntries := shadowEntries
+    baseEntries := baseEntries
+    cache := state.cache.filter (fun cached =>
+      !affected.any (fun path => path == cached.path)) }
 
 /-- A path is at or below a prefix when the prefix is component-wise a prefix of the path. -/
 private def atOrBelow (pre path : Path) : Bool :=
@@ -760,6 +906,21 @@ private def snapshotFindMetadata? (snap : Snapshot) (dir : Path) : Option Metada
   (snap.metadata.find? (fun record =>
     record.scope == snap.scope && record.path == dir)).map (fun record => record.metadata)
 
+/-- Whether `logicalPath` maps to the synthetic `.metadata.json` namespace of a stored directory
+in the snapshot's indexed view, with the same semantics as `isMetadataTarget` for the snapshot's
+storage entries. -/
+def Snapshot.isMetadataTarget (snap : Snapshot) (logicalPath : Path) : Bool :=
+  if !Path.isNormal logicalPath then
+    false
+  else
+    let storagePath := applyRemap snap.remaps logicalPath
+    match metadataParent? storagePath with
+    | some parent =>
+      match (snapshotLookupStorage snap parent).1 with
+      | some parentEntry => isDirectoryKind parentEntry.kind
+      | none => false
+    | none => false
+
 private def snapshotFindPolicy? (snap : Snapshot) (storagePath : Path) : Option OpenPolicy :=
   (snap.policies.find? (fun record => record.path == storagePath)).map
     (fun record => record.policy)
@@ -818,7 +979,10 @@ private def snapshotResolveStored (snap : Snapshot) (storagePath : Path)
     { kind := entry.kind
       attr := entry.attr
       openPolicy := effectivePolicy
-      writable := entry.writable }
+      writable := entry.writable
+      symlinkTarget := entry.symlinkTarget
+      xattrs := entry.xattrs
+      linkGroup := entry.linkGroup }
     let miss : CacheMissAction :=
       match entry.kind with
       | .backing backingId =>
@@ -919,7 +1083,7 @@ def Snapshot.list (snap : Snapshot) (logicalDir : Path) :
           { stats with entriesExamined := stats.entriesExamined + indexChildren.size }
         let children := indexChildren.toList.filterMap fun child =>
           match child.entry? with
-          | some entry => some { name := child.name, kind := entryKindOf entry.kind }
+          | some entry => some { name := child.name, kind := entryKindOf entry }
           | none => none
         let withoutMetadata := children.filter (fun child => child.name != metadataFileName)
         let entries :=
