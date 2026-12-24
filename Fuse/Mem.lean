@@ -1328,7 +1328,10 @@ def handleRequest (state : State) (request : Request) :
           namelen := 255
           frsize := 4096
           padding := 0 } }))
-  | .init _ | .forget _ | .batchForget _ _ | .interrupt _ | .destroy | .unknown _ =>
+  | .init _ | .forget _ | .batchForget _ _ | .interrupt _ | .destroy | .unknown _
+  | .readlink | .symlink _ _ | .link _ _ | .mknod _ _ | .setxattr _ _ _
+  | .getxattr _ _ | .listxattr _ | .removexattr _ | .fsyncdir _ | .fallocate _
+  | .readdirplus _ | .lseek _ | .copyFileRange _ | .statx _ =>
     (state, .error .inval)
   | .setattr setattrIn =>
     handleSetattr state scope cred request.header.nodeid setattrIn

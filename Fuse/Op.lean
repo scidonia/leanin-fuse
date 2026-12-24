@@ -4,7 +4,7 @@ import Fuse.Wire
 # `Fuse.Op`
 
 Typed FUSE operations and replies over the raw wire codecs of `Fuse.Wire`. The module defines the
-closed negative-errno set for the read-only and write protocol subsets, the opcode table from
+closed negative-errno set for the supported protocol surface, the opcode table from
 `<linux/fuse.h>`, the typed request and reply payloads, a total checked request decoder, a
 canonical request encoder, the reply encoder that fills the out-header length, error, and request
 unique, and the write-intent classification of open flags.
@@ -15,7 +15,7 @@ device.
 
 namespace Fuse
 
-/-- Linux errno values for the read-only and write protocol subsets. -/
+/-- Linux errno values for the supported protocol surface. -/
 inductive Errno where
   | perm
   | noent
@@ -40,6 +40,9 @@ inductive Errno where
   | fbig
   | nospc
   | dquot
+  | nodata
+  | range
+  | loop
   deriving Repr, BEq, Inhabited
 
 /-- The negative Linux errno code. -/
@@ -67,8 +70,11 @@ def Errno.toInt32 : Errno → Int32
   | .fbig => -27
   | .nospc => -28
   | .dquot => -122
+  | .nodata => -61
+  | .range => -34
+  | .loop => -40
 
-/-- Opcodes from `<linux/fuse.h>` for the read-only and write protocol subsets. -/
+/-- Opcodes from `<linux/fuse.h>` for the supported protocol surface. -/
 def opcodeLookup : UInt32 := 1
 def opcodeForget : UInt32 := 2
 def opcodeGetattr : UInt32 := 3
@@ -94,9 +100,23 @@ def opcodeFsync : UInt32 := 20
 def opcodeFlush : UInt32 := 25
 def opcodeCreate : UInt32 := 35
 def opcodeRename2 : UInt32 := 45
+def opcodeReadlink : UInt32 := 5
+def opcodeSymlink : UInt32 := 6
+def opcodeMknod : UInt32 := 8
+def opcodeLink : UInt32 := 13
+def opcodeSetxattr : UInt32 := 21
+def opcodeGetxattr : UInt32 := 22
+def opcodeListxattr : UInt32 := 23
+def opcodeRemovexattr : UInt32 := 24
+def opcodeFsyncdir : UInt32 := 30
+def opcodeFallocate : UInt32 := 43
+def opcodeReaddirplus : UInt32 := 44
+def opcodeLseek : UInt32 := 46
+def opcodeCopyFileRange : UInt32 := 47
+def opcodeStatx : UInt32 := 52
 
-/-- The decoded body of a request, keyed by the header opcode. An opcode outside the read-only
-and write subsets is `unknown` and its body is not interpreted. -/
+/-- The decoded body of a request, keyed by the header opcode. An opcode outside the supported
+surface is `unknown` and its body is not interpreted. -/
 inductive RequestBody where
   | init (root : InitIn)
   | lookup (name : ByteArray)
@@ -123,6 +143,20 @@ inductive RequestBody where
   | rename2 (rename2 : Rename2In) (oldname newname : ByteArray)
   | flush (flush : FlushIn)
   | fsync (fsync : FsyncIn)
+  | readlink
+  | symlink (name target : ByteArray)
+  | link (linkIn : LinkIn) (name : ByteArray)
+  | mknod (mknod : MknodIn) (name : ByteArray)
+  | setxattr (setxattr : SetxattrIn) (name value : ByteArray)
+  | getxattr (getxattr : GetxattrIn) (name : ByteArray)
+  | listxattr (getxattr : GetxattrIn)
+  | removexattr (name : ByteArray)
+  | fsyncdir (fsync : FsyncIn)
+  | fallocate (fallocate : FallocateIn)
+  | readdirplus (read : ReadIn)
+  | lseek (lseek : LseekIn)
+  | copyFileRange (copyFileRange : CopyFileRangeIn)
+  | statx (statx : StatxIn)
   | unknown (opcode : UInt32)
   deriving BEq, Inhabited
 
@@ -162,6 +196,26 @@ instance : Repr RequestBody where
         reprBytes newname
     | .flush flush => "RequestBody.flush " ++ repr flush
     | .fsync fsync => "RequestBody.fsync " ++ repr fsync
+    | .readlink => "RequestBody.readlink"
+    | .symlink name target =>
+      "RequestBody.symlink " ++ reprBytes name ++ " " ++ reprBytes target
+    | .link linkIn name =>
+      "RequestBody.link " ++ repr linkIn ++ " " ++ reprBytes name
+    | .mknod mknod name =>
+      "RequestBody.mknod " ++ repr mknod ++ " " ++ reprBytes name
+    | .setxattr setxattr name value =>
+      "RequestBody.setxattr " ++ repr setxattr ++ " " ++ reprBytes name ++ " " ++
+        reprBytes value
+    | .getxattr getxattr name =>
+      "RequestBody.getxattr " ++ repr getxattr ++ " " ++ reprBytes name
+    | .listxattr getxattr => "RequestBody.listxattr " ++ repr getxattr
+    | .removexattr name => "RequestBody.removexattr " ++ reprBytes name
+    | .fsyncdir fsync => "RequestBody.fsyncdir " ++ repr fsync
+    | .fallocate fallocate => "RequestBody.fallocate " ++ repr fallocate
+    | .readdirplus read => "RequestBody.readdirplus " ++ repr read
+    | .lseek lseek => "RequestBody.lseek " ++ repr lseek
+    | .copyFileRange copyFileRange => "RequestBody.copyFileRange " ++ repr copyFileRange
+    | .statx statx => "RequestBody.statx " ++ repr statx
     | .unknown opcode => "RequestBody.unknown " ++ repr opcode
 
 /-- A decoded kernel request: its input header and typed body. -/
@@ -181,6 +235,10 @@ inductive Reply where
   | statfs (statfs : StatfsOut)
   | write (write : WriteOut)
   | create (entry : EntryOut) (open' : OpenOut)
+  | xattrSize (out : GetxattrOut)
+  | lseek (out : LseekOut)
+  | readdirplus (entries : List DirentPlus)
+  | statx (out : StatxOut)
   | empty
   deriving BEq, Inhabited
 
@@ -196,6 +254,10 @@ instance : Repr Reply where
     | .statfs out => "Reply.statfs " ++ repr out
     | .write out => "Reply.write " ++ repr out
     | .create entry open' => "Reply.create " ++ repr entry ++ " " ++ repr open'
+    | .xattrSize out => "Reply.xattrSize " ++ repr out
+    | .lseek out => "Reply.lseek " ++ repr out
+    | .readdirplus entries => "Reply.readdirplus " ++ repr entries
+    | .statx out => "Reply.statx " ++ repr out
     | .empty => "Reply.empty"
 
 private def emptyBytes : ByteArray := ByteArray.mk #[]
@@ -253,6 +315,16 @@ private def decodeRenameNames (bytes : ByteArray) (start : Nat) :
   else
     .ok (oldname, newname)
 
+private def decodeSymlinkNames (bytes : ByteArray) (start : Nat) :
+    Except DecodeError (ByteArray × ByteArray) := do
+  let (name, next) ← decodeNameAt bytes start "symlink"
+  let (target, next) ← decodeNameAt bytes next "symlink target"
+  if next != bytes.size then
+    .error (.malformed
+      "symlink name and target have bytes after the final terminating NUL")
+  else
+    .ok (name, target)
+
 private def decodeLookupName (bytes : ByteArray) : Except DecodeError ByteArray :=
   decodeNameToEnd bytes inHeaderSize "lookup"
 
@@ -262,6 +334,44 @@ private def checkBodyPrefix (bytes : ByteArray) (fixedSize : Nat) : Except Decod
     .error (.truncated (inHeaderSize + fixedSize) bytes.size)
   else
     .ok ()
+
+private def decodeSetxattrTail (bytes : ByteArray) (fixedSize : Nat)
+    (header : SetxattrIn) : Except DecodeError (ByteArray × ByteArray) := do
+  let (name, next) ← decodeNameAt bytes (inHeaderSize + fixedSize) "setxattr"
+  let needed := next + header.size.toNat
+  if bytes.size != needed then
+    .error (.malformed
+      s!"setxattr body size {bytes.size - inHeaderSize} does not match setxattr_in {fixedSize} plus name and {header.size} value bytes")
+  else
+    .ok (name, bytes.extract next needed)
+
+private def decodeSetxattrFull (bytes : ByteArray) :
+    Except DecodeError (SetxattrIn × ByteArray × ByteArray) := do
+  let _ ← checkBodyPrefix bytes setxattrInSize
+  let header ← decodeSetxattrIn bytes inHeaderSize
+  let (name, value) ← decodeSetxattrTail bytes setxattrInSize header
+  pure (header, name, value)
+
+private def decodeSetxattrCompat (bytes : ByteArray) :
+    Except DecodeError (SetxattrIn × ByteArray × ByteArray) := do
+  let _ ← checkBodyPrefix bytes setxattrCompatInSize
+  let compat ← decodeGetxattrIn bytes inHeaderSize
+  let header : SetxattrIn :=
+    { size := compat.size, flags := compat.padding, setxattrFlags := 0, padding := 0 }
+  let (name, value) ← decodeSetxattrTail bytes setxattrCompatInSize header
+  pure (header, name, value)
+
+private def decodeSetxattrBody (bytes : ByteArray) : Except DecodeError RequestBody :=
+  match decodeSetxattrFull bytes with
+  | .ok (header, name, value) => .ok (.setxattr header name value)
+  | .error fullErr =>
+    match decodeSetxattrCompat bytes with
+    | .ok (header, name, value) => .ok (.setxattr header name value)
+    | .error compatErr =>
+      if bytes.size < inHeaderSize + setxattrInSize then
+        .error compatErr
+      else
+        .error fullErr
 
 private def decodeForgetOnes (bytes : ByteArray) (start count : Nat) :
     Except DecodeError (List ForgetOne) :=
@@ -399,6 +509,59 @@ private def decodeBody (bytes : ByteArray) (opcode : UInt32) :
     let rename2 ← decodeRename2In bytes inHeaderSize
     let (oldname, newname) ← decodeRenameNames bytes (inHeaderSize + rename2InSize)
     pure (.rename2 rename2 oldname newname)
+  | 5 => do
+    let _ ← checkBodySize bytes 0
+    pure .readlink
+  | 6 => do
+    let (name, target) ← decodeSymlinkNames bytes inHeaderSize
+    pure (.symlink name target)
+  | 8 => do
+    let _ ← checkBodyPrefix bytes mknodInSize
+    let mknod ← decodeMknodIn bytes inHeaderSize
+    let name ← decodeNameToEnd bytes (inHeaderSize + mknodInSize) "mknod"
+    pure (.mknod mknod name)
+  | 13 => do
+    let _ ← checkBodyPrefix bytes linkInSize
+    let linkIn ← decodeLinkIn bytes inHeaderSize
+    let name ← decodeNameToEnd bytes (inHeaderSize + linkInSize) "link"
+    pure (.link linkIn name)
+  | 21 => decodeSetxattrBody bytes
+  | 22 => do
+    let _ ← checkBodyPrefix bytes getxattrInSize
+    let getxattr ← decodeGetxattrIn bytes inHeaderSize
+    let name ← decodeNameToEnd bytes (inHeaderSize + getxattrInSize) "getxattr"
+    pure (.getxattr getxattr name)
+  | 23 => do
+    let _ ← checkBodySize bytes getxattrInSize
+    let getxattr ← decodeGetxattrIn bytes inHeaderSize
+    pure (.listxattr getxattr)
+  | 24 => do
+    let name ← decodeNameToEnd bytes inHeaderSize "removexattr"
+    pure (.removexattr name)
+  | 30 => do
+    let _ ← checkBodySize bytes fsyncInSize
+    let fsync ← decodeFsyncIn bytes inHeaderSize
+    pure (.fsyncdir fsync)
+  | 43 => do
+    let _ ← checkBodySize bytes fallocateInSize
+    let fallocate ← decodeFallocateIn bytes inHeaderSize
+    pure (.fallocate fallocate)
+  | 44 => do
+    let _ ← checkBodySize bytes readInSize
+    let read ← decodeReadIn bytes inHeaderSize
+    pure (.readdirplus read)
+  | 46 => do
+    let _ ← checkBodySize bytes lseekInSize
+    let lseek ← decodeLseekIn bytes inHeaderSize
+    pure (.lseek lseek)
+  | 47 => do
+    let _ ← checkBodySize bytes copyFileRangeInSize
+    let copyFileRange ← decodeCopyFileRangeIn bytes inHeaderSize
+    pure (.copyFileRange copyFileRange)
+  | 52 => do
+    let _ ← checkBodySize bytes statxInSize
+    let statx ← decodeStatxIn bytes inHeaderSize
+    pure (.statx statx)
   | opcode => pure (.unknown opcode)
 
 /-- Decode one kernel request from its raw bytes. The header must declare exactly the buffer size,
@@ -461,6 +624,28 @@ def encodeRequest (request : Request) : ByteArray :=
           (nulTerminate newname))
     | .flush flush => (opcodeFlush, encodeFlushIn flush)
     | .fsync fsync => (opcodeFsync, encodeFsyncIn fsync)
+    | .readlink => (opcodeReadlink, emptyBytes)
+    | .symlink name target =>
+      (opcodeSymlink, (nulTerminate name).append (nulTerminate target))
+    | .link linkIn name =>
+      (opcodeLink, (encodeLinkIn linkIn).append (nulTerminate name))
+    | .mknod mknod name =>
+      (opcodeMknod, (encodeMknodIn mknod).append (nulTerminate name))
+    | .setxattr setxattr name value =>
+      (opcodeSetxattr,
+        ((encodeSetxattrIn { setxattr with size := UInt32.ofNat value.size }).append
+          (nulTerminate name)).append value)
+    | .getxattr getxattr name =>
+      (opcodeGetxattr, (encodeGetxattrIn getxattr).append (nulTerminate name))
+    | .listxattr getxattr => (opcodeListxattr, encodeGetxattrIn getxattr)
+    | .removexattr name => (opcodeRemovexattr, nulTerminate name)
+    | .fsyncdir fsync => (opcodeFsyncdir, encodeFsyncIn fsync)
+    | .fallocate fallocate => (opcodeFallocate, encodeFallocateIn fallocate)
+    | .readdirplus read => (opcodeReaddirplus, encodeReadIn read)
+    | .lseek lseek => (opcodeLseek, encodeLseekIn lseek)
+    | .copyFileRange copyFileRange =>
+      (opcodeCopyFileRange, encodeCopyFileRangeIn copyFileRange)
+    | .statx statx => (opcodeStatx, encodeStatxIn statx)
     | .unknown opcode => (opcode, emptyBytes)
   let header := encodeInHeader
     { request.header with len := UInt32.ofNat (inHeaderSize + body.size), opcode := opcode }
@@ -477,6 +662,12 @@ private def encodeReplyPayload : Reply → ByteArray
   | .statfs out => encodeStatfsOut out
   | .write out => encodeWriteOut out
   | .create entry open' => (encodeEntryOut entry).append (encodeOpenOut open')
+  | .xattrSize out => encodeGetxattrOut out
+  | .lseek out => encodeLseekOut out
+  | .readdirplus entries =>
+    entries.foldl (fun (acc : ByteArray) entry => acc.append (encodeDirentPlus entry))
+      emptyBytes
+  | .statx out => encodeStatxOut out
   | .empty => emptyBytes
 
 /-- Encode a reply for the requesting `unique`. A successful reply carries its payload with

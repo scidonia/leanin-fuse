@@ -744,6 +744,20 @@ int main(void) {
            (uint32_t)FUSE_COMPAT_SETXATTR_IN_SIZE);
     printf("const.FUSE_SETXATTR_ACL_KILL_SGID=%" PRIu32 "\n",
            (uint32_t)FUSE_SETXATTR_ACL_KILL_SGID);
+    printf("const.FUSE_READLINK=%" PRIu32 "\n", (uint32_t)FUSE_READLINK);
+    printf("const.FUSE_SYMLINK=%" PRIu32 "\n", (uint32_t)FUSE_SYMLINK);
+    printf("const.FUSE_MKNOD=%" PRIu32 "\n", (uint32_t)FUSE_MKNOD);
+    printf("const.FUSE_LINK=%" PRIu32 "\n", (uint32_t)FUSE_LINK);
+    printf("const.FUSE_SETXATTR=%" PRIu32 "\n", (uint32_t)FUSE_SETXATTR);
+    printf("const.FUSE_GETXATTR=%" PRIu32 "\n", (uint32_t)FUSE_GETXATTR);
+    printf("const.FUSE_LISTXATTR=%" PRIu32 "\n", (uint32_t)FUSE_LISTXATTR);
+    printf("const.FUSE_REMOVEXATTR=%" PRIu32 "\n", (uint32_t)FUSE_REMOVEXATTR);
+    printf("const.FUSE_FSYNCDIR=%" PRIu32 "\n", (uint32_t)FUSE_FSYNCDIR);
+    printf("const.FUSE_FALLOCATE=%" PRIu32 "\n", (uint32_t)FUSE_FALLOCATE);
+    printf("const.FUSE_READDIRPLUS=%" PRIu32 "\n", (uint32_t)FUSE_READDIRPLUS);
+    printf("const.FUSE_LSEEK=%" PRIu32 "\n", (uint32_t)FUSE_LSEEK);
+    printf("const.FUSE_COPY_FILE_RANGE=%" PRIu32 "\n", (uint32_t)FUSE_COPY_FILE_RANGE);
+    printf("const.FUSE_STATX=%" PRIu32 "\n", (uint32_t)FUSE_STATX);
 
     return 0;
 }

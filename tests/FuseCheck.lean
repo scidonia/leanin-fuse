@@ -1398,13 +1398,57 @@ def s2WriteIntentGroup : CheckGroup :=
       ] ++ s2WriteIntentWrapperCases }
 
 def s2OutOfScopeBody : ByteArray :=
-  ByteArray.mk #[(1 : UInt8), (2 : UInt8), (3 : UInt8)]
+  ByteArray.mk #[(0x78 : UInt8), (0x00 : UInt8)]
+
+def s2ExtendedFrameBodies : List (UInt32 × ByteArray) :=
+  let symlinkBody :=
+    ByteArray.mk #[(97 : UInt8), (0 : UInt8), (98 : UInt8), (0 : UInt8)]
+  let mknodBody :=
+    (zeroBytes 16).append (ByteArray.mk #[(110 : UInt8), (0 : UInt8)])
+  let linkBody :=
+    (zeroBytes 8).append (ByteArray.mk #[(108 : UInt8), (0 : UInt8)])
+  let setxattrBody :=
+    ((ByteArray.mk #[(1 : UInt8), (0 : UInt8), (0 : UInt8), (0 : UInt8)]).append
+      (zeroBytes 12)).append (ByteArray.mk #[(97 : UInt8), (0 : UInt8), (85 : UInt8)])
+  let getxattrBody :=
+    (zeroBytes 8).append (ByteArray.mk #[(97 : UInt8), (0 : UInt8)])
+  let removexattrBody := ByteArray.mk #[(97 : UInt8), (0 : UInt8)]
+  [ (5, ByteArray.mk #[])
+  , (6, symlinkBody)
+  , (8, mknodBody)
+  , (13, linkBody)
+  , (21, setxattrBody)
+  , (22, getxattrBody)
+  , (23, zeroBytes 8)
+  , (24, removexattrBody)
+  , (30, zeroBytes 16)
+  , (43, zeroBytes 32)
+  , (44, zeroBytes 40)
+  , (46, zeroBytes 24)
+  , (47, zeroBytes 56)
+  , (52, zeroBytes 24)
+  ]
+
+def s2RecognizedExtendedCase (label : String) (opcode : UInt32) (body : ByteArray) :
+    CheckCase :=
+  match decodeRequest (rawRequestBytes opcode body) with
+  | .ok request =>
+    match request.body with
+    | .unknown observed =>
+      { label, passed := false
+        detail := s!"expected non-unknown body, observed unknown {observed}" }
+    | _ =>
+      checkEq label (rawRequestHeader opcode body.size) request.header
+  | .error err =>
+    { label, passed := false, detail := s!"expected ok, observed error {repr err}" }
 
 def s2OutOfScopeGuardCases : List CheckCase :=
-  ([5, 6, 8, 13, 21, 22, 23, 24, 43, 47] : List UInt32).map
-    (fun op =>
-      requestCheck s!"out-of-scope opcode {op} decodes as unknown" op s2OutOfScopeBody
-        (.unknown op))
+  s2ExtendedFrameBodies.map (fun (op, body) =>
+      s2RecognizedExtendedCase s!"extended opcode {op} decodes typed" op body) ++
+    ([31, 32, 33, 37, 39, 40, 48, 49, 50, 51] : List UInt32).map
+      (fun op =>
+        requestCheck s!"out-of-scope opcode {op} decodes as unknown" op s2OutOfScopeBody
+          (.unknown op))
 
 def s2OutOfScopeGroup : CheckGroup :=
   { name := "S2 out-of-scope opcodes"
@@ -1943,6 +1987,386 @@ def xw4Group (pairs : List (String × String)) : CheckGroup :=
           "const.FUSE_SETXATTR_ACL_KILL_SGID" 1
       ] }
 
+def sampleSetxattrValue : ByteArray :=
+  ByteArray.mk #[(0x11 : UInt8), (0x22 : UInt8), (0x33 : UInt8), (0x44 : UInt8)]
+
+def sampleSetxattrFull : Fuse.SetxattrIn :=
+  { sampleSetxattrIn with size := UInt32.ofNat sampleSetxattrValue.size }
+
+def sampleSetxattrCompat : Fuse.GetxattrIn :=
+  { size := 3, padding := 0x55667788 }
+
+def sampleSetxattrCompatValue : ByteArray :=
+  ByteArray.mk #[(0x01 : UInt8), (0x02 : UInt8), (0x03 : UInt8)]
+
+def sampleSetxattrCompatDecoded : Fuse.SetxattrIn :=
+  { size := 3, flags := 0x55667788, setxattrFlags := 0, padding := 0 }
+
+def sampleSymlinkName : ByteArray := "sym".toUTF8
+def sampleSymlinkTarget : ByteArray := "tgt".toUTF8
+def sampleLinkName : ByteArray := "lnk".toUTF8
+def sampleMknodName : ByteArray := "nod".toUTF8
+def sampleXattrName : ByteArray := "user.test".toUTF8
+
+def xw5SymlinkBody : ByteArray :=
+  (sampleSymlinkName.append nulByte).append (sampleSymlinkTarget.append nulByte)
+
+def xw5LinkBody : ByteArray :=
+  (encodeLinkIn sampleLinkIn).append (sampleLinkName.append nulByte)
+
+def xw5MknodBody : ByteArray :=
+  (encodeMknodIn sampleMknodIn).append (sampleMknodName.append nulByte)
+
+def xw5SetxattrBody : ByteArray :=
+  ((encodeSetxattrIn sampleSetxattrFull).append
+    (sampleXattrName.append nulByte)).append sampleSetxattrValue
+
+def xw5SetxattrCompatBody : ByteArray :=
+  ((encodeGetxattrIn sampleSetxattrCompat).append
+    (sampleNameA.append nulByte)).append sampleSetxattrCompatValue
+
+def xw5SetxattrCompatCanonicalBody : ByteArray :=
+  ((encodeSetxattrIn sampleSetxattrCompatDecoded).append
+    (sampleNameA.append nulByte)).append sampleSetxattrCompatValue
+
+def xw5GetxattrBody : ByteArray :=
+  (encodeGetxattrIn sampleGetxattrIn).append (sampleXattrName.append nulByte)
+
+def xw5RemovexattrBody : ByteArray := sampleXattrName.append nulByte
+
+def xw5CodecCases (label : String) (opcode : UInt32) (body : ByteArray)
+    (typed : Fuse.RequestBody) : List CheckCase :=
+  [ requestCheck s!"decode {label}" opcode body typed
+  , requestEncodeCheck s!"encode {label}" opcode body typed
+  , requestRoundTripCheck s!"round-trip {label}" opcode body typed
+  ]
+
+def xw5Group (pairs : List (String × String)) : CheckGroup :=
+  let symlinkTrailing := xw5SymlinkBody.append trailingByte
+  let mknodMissing := encodeMknodIn sampleMknodIn
+  let mknodEmpty := (encodeMknodIn sampleMknodIn).append nulByte
+  let mknodTrailing := xw5MknodBody.append trailingByte
+  let linkMissing := encodeLinkIn sampleLinkIn
+  let linkEmpty := (encodeLinkIn sampleLinkIn).append nulByte
+  let linkTrailing := xw5LinkBody.append trailingByte
+  let getxattrMissing := encodeGetxattrIn sampleGetxattrIn
+  let getxattrEmpty := (encodeGetxattrIn sampleGetxattrIn).append nulByte
+  let getxattrTrailing := xw5GetxattrBody.append trailingByte
+  let setxattrSizeMismatch :=
+    ((ByteArray.mk #[(5 : UInt8), (0 : UInt8), (0 : UInt8), (0 : UInt8)]).append
+      (zeroBytes 12)).append
+      (ByteArray.mk #[(97 : UInt8), (0 : UInt8), (17 : UInt8), (34 : UInt8)])
+  let setxattrTrailing := xw5SetxattrBody.append trailingByte
+  let removexattrMissing := sampleNameA
+  { name := "XW5 extended requests"
+    cases :=
+      xw5CodecCases "READLINK" opcodeReadlink (ByteArray.mk #[]) (.readlink) ++
+      xw5CodecCases "SYMLINK" opcodeSymlink xw5SymlinkBody
+        (.symlink sampleSymlinkName sampleSymlinkTarget) ++
+      xw5CodecCases "MKNOD" opcodeMknod xw5MknodBody
+        (.mknod sampleMknodIn sampleMknodName) ++
+      xw5CodecCases "LINK" opcodeLink xw5LinkBody
+        (.link sampleLinkIn sampleLinkName) ++
+      xw5CodecCases "SETXATTR full" opcodeSetxattr xw5SetxattrBody
+        (.setxattr sampleSetxattrFull sampleXattrName sampleSetxattrValue) ++
+      [ requestCheck "decode SETXATTR compat" opcodeSetxattr xw5SetxattrCompatBody
+          (.setxattr sampleSetxattrCompatDecoded sampleNameA sampleSetxattrCompatValue)
+      , requestEncodeCheck "encode SETXATTR compat emits full struct" opcodeSetxattr
+          xw5SetxattrCompatCanonicalBody
+          (.setxattr sampleSetxattrCompatDecoded sampleNameA sampleSetxattrCompatValue)
+      , requestRoundTripCheck "round-trip SETXATTR compat canonical" opcodeSetxattr
+          xw5SetxattrCompatCanonicalBody
+          (.setxattr sampleSetxattrCompatDecoded sampleNameA sampleSetxattrCompatValue)
+      ] ++
+      xw5CodecCases "GETXATTR" opcodeGetxattr xw5GetxattrBody
+        (.getxattr sampleGetxattrIn sampleXattrName) ++
+      xw5CodecCases "LISTXATTR" opcodeListxattr (encodeGetxattrIn sampleGetxattrIn)
+        (.listxattr sampleGetxattrIn) ++
+      xw5CodecCases "REMOVEXATTR" opcodeRemovexattr xw5RemovexattrBody
+        (.removexattr sampleXattrName) ++
+      xw5CodecCases "FSYNCDIR" opcodeFsyncdir (encodeFsyncIn sampleFsyncIn)
+        (.fsyncdir sampleFsyncIn) ++
+      xw5CodecCases "FALLOCATE" opcodeFallocate (encodeFallocateIn sampleFallocateIn)
+        (.fallocate sampleFallocateIn) ++
+      xw5CodecCases "READDIRPLUS" opcodeReaddirplus (encodeReadIn sampleReadIn)
+        (.readdirplus sampleReadIn) ++
+      xw5CodecCases "LSEEK" opcodeLseek (encodeLseekIn sampleLseekIn)
+        (.lseek sampleLseekIn) ++
+      xw5CodecCases "COPY_FILE_RANGE" opcodeCopyFileRange
+        (encodeCopyFileRangeIn sampleCopyFileRangeIn)
+        (.copyFileRange sampleCopyFileRangeIn) ++
+      xw5CodecCases "STATX" opcodeStatx (encodeStatxIn sampleStatxIn)
+        (.statx sampleStatxIn) ++
+      [ requestTruncatedCheck "short MKNOD fixed struct" 56 opcodeMknod (zeroBytes 15)
+      , requestTruncatedCheck "short LINK fixed struct" 48 opcodeLink (zeroBytes 7)
+      , requestTruncatedCheck "short GETXATTR fixed struct" 48 opcodeGetxattr
+          (zeroBytes 7)
+      , requestTruncatedCheck "short LISTXATTR fixed struct" 48 opcodeListxattr
+          (zeroBytes 7)
+      , requestTruncatedCheck "short SETXATTR fixed struct" 48 opcodeSetxattr
+          (zeroBytes 7)
+      , requestTruncatedCheck "short FSYNCDIR fixed struct" 56 opcodeFsyncdir
+          (zeroBytes 15)
+      , requestTruncatedCheck "short FALLOCATE fixed struct" 72 opcodeFallocate
+          (zeroBytes 31)
+      , requestTruncatedCheck "short READDIRPLUS fixed struct" 80 opcodeReaddirplus
+          (zeroBytes 39)
+      , requestTruncatedCheck "short LSEEK fixed struct" 64 opcodeLseek
+          (zeroBytes 23)
+      , requestTruncatedCheck "short COPY_FILE_RANGE fixed struct" 96
+          opcodeCopyFileRange (zeroBytes 55)
+      , requestTruncatedCheck "short STATX fixed struct" 64 opcodeStatx
+          (zeroBytes 23)
+      , requestMalformedCheck "non-empty READLINK body" opcodeReadlink
+          (ByteArray.mk #[(1 : UInt8)])
+      , requestMalformedCheck "SYMLINK missing name terminator" opcodeSymlink
+          (ByteArray.mk #[(97 : UInt8)])
+      , requestMalformedCheck "SYMLINK empty name" opcodeSymlink nulByte
+      , requestMalformedCheck "SYMLINK missing target terminator" opcodeSymlink
+          (ByteArray.mk #[(97 : UInt8), (0 : UInt8), (98 : UInt8)])
+      , requestMalformedCheck "SYMLINK empty target" opcodeSymlink
+          (ByteArray.mk #[(97 : UInt8), (0 : UInt8), (0 : UInt8)])
+      , requestMalformedCheck "SYMLINK trailing bytes after target" opcodeSymlink
+          symlinkTrailing
+      , requestMalformedCheck "MKNOD missing name" opcodeMknod mknodMissing
+      , requestMalformedCheck "MKNOD empty name" opcodeMknod mknodEmpty
+      , requestMalformedCheck "MKNOD trailing name bytes" opcodeMknod mknodTrailing
+      , requestMalformedCheck "LINK missing name" opcodeLink linkMissing
+      , requestMalformedCheck "LINK empty name" opcodeLink linkEmpty
+      , requestMalformedCheck "LINK trailing name bytes" opcodeLink linkTrailing
+      , requestMalformedCheck "GETXATTR missing name" opcodeGetxattr getxattrMissing
+      , requestMalformedCheck "GETXATTR empty name" opcodeGetxattr getxattrEmpty
+      , requestMalformedCheck "GETXATTR trailing name bytes" opcodeGetxattr
+          getxattrTrailing
+      , requestMalformedCheck "SETXATTR missing name" opcodeSetxattr (zeroBytes 16)
+      , requestMalformedCheck "SETXATTR empty name" opcodeSetxattr
+          ((zeroBytes 16).append nulByte)
+      , requestMalformedCheck "SETXATTR declared size mismatch" opcodeSetxattr
+          setxattrSizeMismatch
+      , requestMalformedCheck "SETXATTR trailing bytes after value" opcodeSetxattr
+          setxattrTrailing
+      , requestMalformedCheck "REMOVEXATTR missing name terminator" opcodeRemovexattr
+          removexattrMissing
+      , requestMalformedCheck "REMOVEXATTR empty name" opcodeRemovexattr nulByte
+      , requestMalformedCheck "overlong LISTXATTR body" opcodeListxattr (zeroBytes 9)
+      , requestMalformedCheck "overlong FSYNCDIR body" opcodeFsyncdir (zeroBytes 17)
+      , requestMalformedCheck "overlong FALLOCATE body" opcodeFallocate (zeroBytes 33)
+      , requestMalformedCheck "overlong READDIRPLUS body" opcodeReaddirplus
+          (zeroBytes 41)
+      , requestMalformedCheck "overlong LSEEK body" opcodeLseek (zeroBytes 25)
+      , requestMalformedCheck "overlong COPY_FILE_RANGE body" opcodeCopyFileRange
+          (zeroBytes 57)
+      , requestMalformedCheck "overlong STATX body" opcodeStatx (zeroBytes 25)
+      ] ++
+      ([31, 32, 33, 37, 39, 40, 48, 49, 50, 51] : List UInt32).map
+        (fun op =>
+          requestCheck s!"remaining out-of-scope opcode {op} decodes as unknown" op
+            (ByteArray.mk #[(0x78 : UInt8), (0x00 : UInt8)]) (.unknown op)) ++
+      [ checkEq "opcodeReadlink equals 5" (5 : UInt32) opcodeReadlink
+      , constCheck pairs "const.FUSE_READLINK" "opcodeReadlink.toNat"
+          opcodeReadlink.toNat
+      , checkEq "opcodeSymlink equals 6" (6 : UInt32) opcodeSymlink
+      , constCheck pairs "const.FUSE_SYMLINK" "opcodeSymlink.toNat"
+          opcodeSymlink.toNat
+      , checkEq "opcodeMknod equals 8" (8 : UInt32) opcodeMknod
+      , constCheck pairs "const.FUSE_MKNOD" "opcodeMknod.toNat" opcodeMknod.toNat
+      , checkEq "opcodeLink equals 13" (13 : UInt32) opcodeLink
+      , constCheck pairs "const.FUSE_LINK" "opcodeLink.toNat" opcodeLink.toNat
+      , checkEq "opcodeSetxattr equals 21" (21 : UInt32) opcodeSetxattr
+      , constCheck pairs "const.FUSE_SETXATTR" "opcodeSetxattr.toNat"
+          opcodeSetxattr.toNat
+      , checkEq "opcodeGetxattr equals 22" (22 : UInt32) opcodeGetxattr
+      , constCheck pairs "const.FUSE_GETXATTR" "opcodeGetxattr.toNat"
+          opcodeGetxattr.toNat
+      , checkEq "opcodeListxattr equals 23" (23 : UInt32) opcodeListxattr
+      , constCheck pairs "const.FUSE_LISTXATTR" "opcodeListxattr.toNat"
+          opcodeListxattr.toNat
+      , checkEq "opcodeRemovexattr equals 24" (24 : UInt32) opcodeRemovexattr
+      , constCheck pairs "const.FUSE_REMOVEXATTR" "opcodeRemovexattr.toNat"
+          opcodeRemovexattr.toNat
+      , checkEq "opcodeFsyncdir equals 30" (30 : UInt32) opcodeFsyncdir
+      , constCheck pairs "const.FUSE_FSYNCDIR" "opcodeFsyncdir.toNat"
+          opcodeFsyncdir.toNat
+      , checkEq "opcodeFallocate equals 43" (43 : UInt32) opcodeFallocate
+      , constCheck pairs "const.FUSE_FALLOCATE" "opcodeFallocate.toNat"
+          opcodeFallocate.toNat
+      , checkEq "opcodeReaddirplus equals 44" (44 : UInt32) opcodeReaddirplus
+      , constCheck pairs "const.FUSE_READDIRPLUS" "opcodeReaddirplus.toNat"
+          opcodeReaddirplus.toNat
+      , checkEq "opcodeLseek equals 46" (46 : UInt32) opcodeLseek
+      , constCheck pairs "const.FUSE_LSEEK" "opcodeLseek.toNat" opcodeLseek.toNat
+      , checkEq "opcodeCopyFileRange equals 47" (47 : UInt32) opcodeCopyFileRange
+      , constCheck pairs "const.FUSE_COPY_FILE_RANGE" "opcodeCopyFileRange.toNat"
+          opcodeCopyFileRange.toNat
+      , checkEq "opcodeStatx equals 52" (52 : UInt32) opcodeStatx
+      , constCheck pairs "const.FUSE_STATX" "opcodeStatx.toNat" opcodeStatx.toNat
+      ] }
+
+def xw6SuccessReplyCases (label : String) (reply : Fuse.Reply)
+    (payload : ByteArray) : List CheckCase :=
+  let frame := encodeReply replyUnique (.ok reply)
+  let headerCase : CheckCase :=
+    match decodeOutHeader frame 0 with
+    | .ok header =>
+      checkEq s!"{label} out header"
+        ({ len := UInt32.ofNat frame.size, error := 0, unique := replyUnique } :
+          Fuse.OutHeader) header
+    | .error err =>
+      { label := s!"{label} out header", passed := false,
+        detail := s!"decode error {repr err}" }
+  [ replyCheck s!"{label} frame"
+      (outFrame (outHeaderSize + payload.size) 0 payload) (.ok reply)
+  , checkEq s!"{label} frame length equals header plus payload"
+      (outHeaderSize + payload.size) frame.size
+  , headerCase
+  , checkEq s!"{label} payload bytes" payload.toList
+      (frame.extract outHeaderSize frame.size).toList
+  ]
+
+def xw6ErrorReplyCases (label : String) (errno : Fuse.Errno) : List CheckCase :=
+  let frame := encodeReply replyUnique (.error errno)
+  let headerCase : CheckCase :=
+    match decodeOutHeader frame 0 with
+    | .ok header =>
+      checkEq s!"{label} out header"
+        ({ len := UInt32.ofNat outHeaderSize, error := errno.toInt32,
+           unique := replyUnique } : Fuse.OutHeader) header
+    | .error err =>
+      { label := s!"{label} out header", passed := false,
+        detail := s!"decode error {repr err}" }
+  [ checkEq s!"{label} frame length" outHeaderSize frame.size
+  , checkEq s!"{label} exact frame"
+      (outFrame outHeaderSize errno.toInt32 (ByteArray.mk #[])).toList frame.toList
+  , headerCase
+  , checkEq s!"{label} payload empty" ([] : List UInt8)
+      (frame.extract outHeaderSize frame.size).toList
+  , checkBool s!"{label} error code negative" (errno.toInt32 < 0)
+  ]
+
+def xw6Group : CheckGroup :=
+  let readdirPlusPayload :=
+    (encodeDirentPlus sampleDirentPlus).append (encodeDirentPlus sampleDirentPlus2)
+  let readdirPlusRecordSize :=
+    direntPlusSize sampleDirentPlus.name.size + direntPlusSize sampleDirentPlus2.name.size
+  let rpFrame := encodeReply replyUnique
+    (.ok (.readdirplus [sampleDirentPlus, sampleDirentPlus2]))
+  let rpPayload := rpFrame.extract outHeaderSize rpFrame.size
+  let rpDecodeCase : CheckCase :=
+    match decodeDirentPlusList rpPayload with
+    | .ok entries =>
+      checkEq "READDIRPLUS payload decodes record list"
+        [sampleDirentPlus, sampleDirentPlus2] entries
+    | .error err =>
+      { label := "READDIRPLUS payload decodes record list", passed := false,
+        detail := s!"decode error {repr err}" }
+  let readlinkBytes : ByteArray := "readlink-target".toUTF8
+  let getxattrBytes : ByteArray :=
+    ByteArray.mk #[(0x01 : UInt8), (0x02 : UInt8), (0x03 : UInt8)]
+  let listxattrBytes : ByteArray :=
+    (("k1".toUTF8).append nulByte).append (("k2".toUTF8).append nulByte)
+  let xattrSizeFrame := encodeReply replyUnique (.ok (.xattrSize sampleGetxattrOut))
+  let lseekFrame := encodeReply replyUnique (.ok (.lseek sampleLseekOut))
+  let statxFrame := encodeReply replyUnique (.ok (.statx sampleStatxOut))
+  { name := "XW6 extended replies"
+    cases :=
+      [ checkEq "xattrSize reply length" (outHeaderSize + getxattrOutSize)
+          xattrSizeFrame.size
+      , checkEq "lseek reply length" (outHeaderSize + lseekOutSize) lseekFrame.size
+      , checkEq "statx reply length" (outHeaderSize + statxOutSize) statxFrame.size
+      , checkEq "statx payload length" statxOutSize
+          (statxFrame.extract outHeaderSize statxFrame.size).size
+      , checkEq "readdirplus reply length" (outHeaderSize + readdirPlusRecordSize)
+          rpFrame.size
+      , checkEq "readdirplus record size sum" 328 readdirPlusRecordSize
+      , checkEq "readdirplus empty reply length" outHeaderSize
+          (encodeReply replyUnique (.ok (.readdirplus []))).size
+      , checkEq "entry reply length" (outHeaderSize + entryOutSize)
+          (encodeReply replyUnique (.ok (.entry sampleEntryOut))).size
+      , checkEq "empty reply length" outHeaderSize
+          (encodeReply replyUnique (.ok Reply.empty)).size
+      , checkEq "write reply length" (outHeaderSize + writeOutSize)
+          (encodeReply replyUnique (.ok (.write sampleWriteOut))).size
+      ] ++
+      xw6SuccessReplyCases "GETXATTR size reply" (.xattrSize sampleGetxattrOut)
+        (encodeGetxattrOut sampleGetxattrOut) ++
+      xw6SuccessReplyCases "LSEEK reply" (.lseek sampleLseekOut)
+        (encodeLseekOut sampleLseekOut) ++
+      xw6SuccessReplyCases "STATX reply" (.statx sampleStatxOut)
+        (encodeStatxOut sampleStatxOut) ++
+      xw6SuccessReplyCases "READDIRPLUS two-record reply"
+        (.readdirplus [sampleDirentPlus, sampleDirentPlus2]) readdirPlusPayload ++
+      xw6SuccessReplyCases "READDIRPLUS single-record reply"
+        (.readdirplus [sampleDirentPlus]) (encodeDirentPlus sampleDirentPlus) ++
+      xw6SuccessReplyCases "READDIRPLUS empty reply" (.readdirplus [])
+        (ByteArray.mk #[]) ++
+      [ rpDecodeCase ] ++
+      xw6SuccessReplyCases "READLINK data reply" (.data readlinkBytes) readlinkBytes ++
+      xw6SuccessReplyCases "GETXATTR raw data reply" (.data getxattrBytes) getxattrBytes ++
+      xw6SuccessReplyCases "LISTXATTR raw data reply" (.data listxattrBytes) listxattrBytes ++
+      xw6SuccessReplyCases "LINK/SYMLINK/MKNOD entry reply" (.entry sampleEntryOut)
+        (encodeEntryOut sampleEntryOut) ++
+      xw6SuccessReplyCases "FALLOCATE/SETXATTR/REMOVEXATTR/FSYNCDIR empty reply"
+        Reply.empty (ByteArray.mk #[]) ++
+      xw6SuccessReplyCases "COPY_FILE_RANGE write reply" (.write sampleWriteOut)
+        (encodeWriteOut sampleWriteOut) ++
+      xw6ErrorReplyCases "error reply inval" .inval ++
+      xw6ErrorReplyCases "error reply nosys" .nosys
+      }
+
+def xw7AllErrnos : List Fuse.Errno :=
+  [ .perm, .noent, .io, .badf, .again, .nomem, .acces, .exist, .notdir, .isdir
+  , .inval, .rofs, .nametoolong, .nosys, .notempty, .notsupp, .overflow, .proto
+  , .busy, .xdev, .fbig, .nospc, .dquot, .nodata, .range, .loop ]
+
+def xw7DistinctCodes (errnos : List Fuse.Errno) (seen : List Int32) : Bool :=
+  match errnos with
+  | [] => true
+  | errno :: rest =>
+    if seen.contains errno.toInt32 then
+      false
+    else
+      xw7DistinctCodes rest (errno.toInt32 :: seen)
+
+def xw7Group : CheckGroup :=
+  let minus95 := xw7AllErrnos.filter (fun errno => errno.toInt32 == -95)
+  { name := "XW7 extended errno"
+    cases :=
+      [ checkEq "nodata toInt32" (-61 : Int32) Errno.nodata.toInt32
+      , checkEq "range toInt32" (-34 : Int32) Errno.range.toInt32
+      , checkEq "loop toInt32" (-40 : Int32) Errno.loop.toInt32
+      , checkEq "notsupp toInt32" (-95 : Int32) Errno.notsupp.toInt32
+      , checkEq "single -95 constructor" ([Fuse.Errno.notsupp] : List Fuse.Errno) minus95
+      , checkEq "errno constructor count" 26 xw7AllErrnos.length
+      , checkBool "all errno codes distinct" (xw7DistinctCodes xw7AllErrnos [])
+      , checkEq "perm toInt32" (-1 : Int32) Errno.perm.toInt32
+      , checkEq "noent toInt32" (-2 : Int32) Errno.noent.toInt32
+      , checkEq "io toInt32" (-5 : Int32) Errno.io.toInt32
+      , checkEq "badf toInt32" (-9 : Int32) Errno.badf.toInt32
+      , checkEq "again toInt32" (-11 : Int32) Errno.again.toInt32
+      , checkEq "nomem toInt32" (-12 : Int32) Errno.nomem.toInt32
+      , checkEq "acces toInt32" (-13 : Int32) Errno.acces.toInt32
+      , checkEq "exist toInt32" (-17 : Int32) Errno.exist.toInt32
+      , checkEq "notdir toInt32" (-20 : Int32) Errno.notdir.toInt32
+      , checkEq "isdir toInt32" (-21 : Int32) Errno.isdir.toInt32
+      , checkEq "inval toInt32" (-22 : Int32) Errno.inval.toInt32
+      , checkEq "rofs toInt32" (-30 : Int32) Errno.rofs.toInt32
+      , checkEq "nametoolong toInt32" (-36 : Int32) Errno.nametoolong.toInt32
+      , checkEq "nosys toInt32" (-38 : Int32) Errno.nosys.toInt32
+      , checkEq "notempty toInt32" (-39 : Int32) Errno.notempty.toInt32
+      , checkEq "proto toInt32" (-71 : Int32) Errno.proto.toInt32
+      , checkEq "overflow toInt32" (-75 : Int32) Errno.overflow.toInt32
+      , checkEq "busy toInt32" (-16 : Int32) Errno.busy.toInt32
+      , checkEq "xdev toInt32" (-18 : Int32) Errno.xdev.toInt32
+      , checkEq "fbig toInt32" (-27 : Int32) Errno.fbig.toInt32
+      , checkEq "nospc toInt32" (-28 : Int32) Errno.nospc.toInt32
+      , checkEq "dquot toInt32" (-122 : Int32) Errno.dquot.toInt32
+      ] ++
+      xw6ErrorReplyCases "nodata error reply" .nodata ++
+      xw6ErrorReplyCases "range error reply" .range ++
+      xw6ErrorReplyCases "loop error reply" .loop ++
+      xw6ErrorReplyCases "notsupp error reply" .notsupp
+  }
+
 def main : IO Unit := do
   let pairs ← runAbiFixture
   let groups :=
@@ -1974,6 +2398,9 @@ def main : IO Unit := do
     , xw2Group pairs
     , xw3Group
     , xw4Group pairs
+    , xw5Group pairs
+    , xw6Group
+    , xw7Group
     ]
   let ok ← runGroups groups
   if !ok then IO.Process.exit 1
