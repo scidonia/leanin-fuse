@@ -19,7 +19,7 @@ set -u
 
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 root="${LEANIN_FUSE_WORKTREE:-$(cd "$script_dir/../.." && pwd)}"
-base="071d1a0a249f5464535048dddd2079703632ad96"
+base="7afe6c1aa8ce9d2bf63fa69aa817fd82cf85ec4d"
 base_spec="${base}^{commit}"
 owned_prefix="tests/writable-mounted/"
 
