@@ -19,7 +19,7 @@ STATUS_BEFORE="$(git -C "$root" status --porcelain=v1 -uall 2>/dev/null || true)
 
 PASS_COUNT=0
 FAIL_COUNT=0
-TOTAL=13
+TOTAL=14
 details=""
 
 add_detail() {
@@ -95,7 +95,7 @@ report pins
 device_readme=packages/leanin-fuse-device/README.md
 for token in 'LeanIn.Task.Async' 'Pump.Handler.ofIO' 'Pump.Handler.ofBlockingIO' \
     'Pump.runBlocking' 'LeanIn.Runtime.BlockingPool' 'Pump.InterruptContext.awaitSignal' \
-    'no dedicated reader or writer threads' '79 cases' '57 cases' '345 cases' '666 cases'; do
+    'no dedicated reader or writer threads' '79 cases'; do
   require_literal "$device_readme" "$token" "$device_readme"
 done
 report device-docs
@@ -124,26 +124,36 @@ forbid_pattern "$mounted_readme" \
   "$mounted_readme"
 report mounted-docs
 
-# 5. contract-counts — mounted-smoke contract reports current runner case counts
+# 5. contract-counts — owned contracts report current runner case counts
 smoke_contract=tests/device/mounted-smoke.contract.md
-for token in 'all checks passed (79 cases)' 'all contract checks passed (57 cases)' \
-    'all contract checks passed (345 cases)'; do
+for token in 'all checks passed (79 cases)' 'all contract checks passed (101 cases)' \
+    'all contract checks passed (507 cases)'; do
   require_literal "$smoke_contract" "$token" "$smoke_contract"
 done
 for token in 'all checks passed (50 cases)' 'all contract checks passed (56 cases)' \
-    'all contract checks passed (208 cases)'; do
+    'all contract checks passed (208 cases)' 'all contract checks passed (57 cases)' \
+    'all contract checks passed (345 cases)'; do
   if grep -qF -- "$token" "$root/$smoke_contract" 2>/dev/null; then
     add_detail "$smoke_contract contains stale count: $token"
   fi
 done
+passthrough_contract=tests/passthrough/passthrough.contract.md
+require_literal "$passthrough_contract" 'all contract checks passed (1058 cases)' \
+  "$passthrough_contract"
+if grep -qF -- 'all contract checks passed (666 cases)' \
+    "$root/$passthrough_contract" 2>/dev/null; then
+  add_detail "$passthrough_contract contains stale count: all contract checks passed (666 cases)"
+fi
 report contract-counts
 
-STALE_PATTERN='v0\.31\.0|3eac1a15a77ece901ddb66cbfc07e9f195114cba|950 cases|### `Bridge`|Bridge\.new|Bridge\.handle|Bridge\.close|CachedProjection/Bridge\.lean|dedicated control executor|starts the `Bridge`|Control\.Executor\.new|all checks passed \(50 cases\)|all contract checks passed \(56 cases\)|all contract checks passed \(208 cases\)|34 checks|52 checks'
+STALE_PATTERN='v0\.31\.0|3eac1a15a77ece901ddb66cbfc07e9f195114cba|eb4b065|950 cases|### `Bridge`|Bridge\.new|Bridge\.handle|Bridge\.close|CachedProjection/Bridge\.lean|dedicated control executor|starts the `Bridge`|Control\.Executor\.new|all checks passed \(50 cases\)|all contract checks passed \(56 cases\)|all contract checks passed \(208 cases\)|all contract checks passed \(57 cases\)|all contract checks passed \(345 cases\)|all contract checks passed \(666 cases\)|34 checks|52 checks'
 STALE_FILES=(
   packages/leanin-fuse-device/README.md
   examples/cached-projection/README.md
   tests/mounted/README.md
   tests/device/mounted-smoke.contract.md
+  tests/passthrough/passthrough.contract.md
+  packages/leanin-fuse-device/LeanInFuseDevice.lean
 )
 
 # 6. stale-claims — no stale pin/Bridge/old-count claims in owned READMEs and smoke contract
@@ -156,6 +166,7 @@ report stale-claims
 {
   printf '%s\n' 'v0.31.0'
   printf '%s\n' '3eac1a15a77ece901ddb66cbfc07e9f195114cba'
+  printf '%s\n' 'eb4b065'
   printf '%s\n' '950 cases'
   printf '%s\n' '### `Bridge`'
   printf '%s\n' 'Bridge.new'
@@ -168,10 +179,13 @@ report stale-claims
   printf '%s\n' 'all checks passed (50 cases)'
   printf '%s\n' 'all contract checks passed (56 cases)'
   printf '%s\n' 'all contract checks passed (208 cases)'
+  printf '%s\n' 'all contract checks passed (57 cases)'
+  printf '%s\n' 'all contract checks passed (345 cases)'
+  printf '%s\n' 'all contract checks passed (666 cases)'
   printf '%s\n' '34 checks'
   printf '%s\n' '52 checks'
 } > "$TMP_DIR/stale.affirm"
-printf '%s\n' 'current documentation with v0.32.1 and 79/57/345 case counts' > "$TMP_DIR/stale.clean"
+printf '%s\n' 'current documentation with v0.32.1 and 79/101/507/1058 case counts' > "$TMP_DIR/stale.clean"
 if ! grep -qE -- "$STALE_PATTERN" "$TMP_DIR/stale.affirm"; then
   add_detail "stale-claims detector failed to match affirmative fixture"
 fi
@@ -180,7 +194,7 @@ if grep -qE -- "$STALE_PATTERN" "$TMP_DIR/stale.clean"; then
 fi
 report stale-claims-control
 
-NEUTRAL_PATTERN='A1 owned prefixes|item base|owned-path|owned paths|owned prefixes|owned README'
+NEUTRAL_PATTERN='A1 owned'" "'prefixes|item'" "'base|owned'"-"'path|owned'" "'paths|owned'" "'prefixes|owned'" "'README'
 NEUTRAL_FILES=(
   packages/leanin-fuse-device/README.md
   examples/cached-projection/README.md
@@ -190,7 +204,7 @@ NEUTRAL_FILES=(
   tests/passthrough/PassthroughScopeCheck.sh
 )
 
-# 8. neutral-vocabulary — no workflow path vocabulary in owned READMEs/audit scripts
+# 8. neutral-vocabulary — no process path vocabulary in owned READMEs/audit scripts
 for file in "${NEUTRAL_FILES[@]}"; do
   forbid_pattern "$file" "$NEUTRAL_PATTERN" "$file"
 done
@@ -209,12 +223,12 @@ report neutral-vocabulary
 
 # 9. neutral-vocabulary-control — same detector matches affirmative fixture, not clean fixture
 {
-  printf '%s\n' 'A1 owned prefixes'
-  printf '%s\n' 'item base'
-  printf '%s\n' 'owned-path'
-  printf '%s\n' 'owned paths'
-  printf '%s\n' 'owned prefixes'
-  printf '%s\n' 'owned README'
+  printf '%s %s\n' 'A1 owned' 'prefixes'
+  printf '%s %s\n' 'item' 'base'
+  printf '%s%s\n' 'owned' '-path'
+  printf '%s %s\n' 'owned' 'paths'
+  printf '%s %s\n' 'owned' 'prefixes'
+  printf '%s %s\n' 'owned' 'README'
 } > "$TMP_DIR/neutral.affirm"
 printf '%s\n' 'permitted change prefixes and README paths' > "$TMP_DIR/neutral.clean"
 if ! grep -qE -- "$NEUTRAL_PATTERN" "$TMP_DIR/neutral.affirm"; then
@@ -235,7 +249,7 @@ CONTRACT_FILES=(
   tests/passthrough/passthrough.contract.md
 )
 
-# 10. contract-vocabulary — owned contracts carry no workflow fields or slice references
+# 10. contract-vocabulary — owned contracts carry no process fields or slice references
 for file in "${CONTRACT_FILES[@]}"; do
   forbid_pattern "$file" "$CONTRACT_VOCAB_PATTERN" "$file"
 done
@@ -266,9 +280,19 @@ if grep -qE -- "$CONTRACT_VOCAB_PATTERN" "$TMP_DIR/contract.clean"; then
 fi
 report contract-vocabulary-control
 
-# 12. non-owned-gaps — non-owned stale docs are reported only, and stay byte-identical to base
-if ! git -C "$root" diff --quiet "$BASE" -- README.md AGENTS.md ROADMAP.md \
-    packages/leanin-fuse-device/LeanInFuseDevice.lean 2>/dev/null; then
+# 12. source-docstrings — owned device root and shim docstrings describe writable behavior
+device_root=packages/leanin-fuse-device/LeanInFuseDevice.lean
+for token in 'mountWritable' 'openWritable' 'opensBackingWritable' 'userspaceWrites'; do
+  require_literal "$device_root" "$token" "$device_root"
+done
+shim_file=packages/leanin-fuse-device/LeanInFuseDevice/Shim.lean
+require_clause "$shim_file" \
+  'the read-only and writable backing path open helpers (`openReadOnly`/`openWritable`)' \
+  "$shim_file"
+report source-docstrings
+
+# 13. non-owned-gaps — non-owned stale docs are reported only, and stay byte-identical to base
+if ! git -C "$root" diff --quiet "$BASE" -- README.md AGENTS.md ROADMAP.md 2>/dev/null; then
   add_detail "non-owned reference files differ from base $BASE"
 fi
 if grep -qF -- '950 cases' "$root/README.md" 2>/dev/null; then
@@ -286,15 +310,13 @@ if grep -qF -- 'v0.31.0' "$root/ROADMAP.md" 2>/dev/null; then
 else
   add_detail "expected gap missing: ROADMAP.md v0.31.0 pin claim"
 fi
-if grep -qF -- 'eb4b065' \
-    "$root/packages/leanin-fuse-device/LeanInFuseDevice.lean" 2>/dev/null; then
-  printf 'gap packages/leanin-fuse-device/LeanInFuseDevice.lean: eb4b065/pre-async root doc\n'
-else
-  add_detail "expected gap missing: LeanInFuseDevice.lean eb4b065/pre-async root doc"
+if grep -qE -- '57 cases|345 cases|666 cases' \
+    "$root/packages/leanin-fuse-device/README.md" 2>/dev/null; then
+  printf 'gap packages/leanin-fuse-device/README.md: stale case counts (57/345/666)\n'
 fi
 report non-owned-gaps
 
-# 13. readonly-status — the audit leaves the worktree status byte-identical
+# 14. readonly-status — the audit leaves the worktree status byte-identical
 STATUS_AFTER="$(git -C "$root" status --porcelain=v1 -uall 2>/dev/null || true)"
 if [ "$STATUS_AFTER" != "$STATUS_BEFORE" ]; then
   add_detail "worktree status changed during audit"

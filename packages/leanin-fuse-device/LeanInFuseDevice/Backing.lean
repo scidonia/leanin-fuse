@@ -38,7 +38,9 @@ structure Platform where
   /-- The raw-fd ioctl transport. -/
   ioctl : RawIoctl
   /-- Open the backing file for a model logical backing id, returning a close-on-exec raw
-  descriptor or a typed errno. -/
+  descriptor or a typed errno. The injected implementation opens read-only entries read-only (for
+  example through `Shim.openReadOnly`) and writable entries read-write (for example through
+  `Shim.openWritable`). -/
   openBacking : UInt64 → IO (Except Int32 UInt32) := fun _ => pure (.error 2)
   /-- Close a userspace backing descriptor; the kernel holds its own file reference after
   registration. -/

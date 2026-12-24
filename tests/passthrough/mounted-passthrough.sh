@@ -11,8 +11,29 @@
 # cleanup trap on every exit path. When the caller lacks CAP_SYS_ADMIN and is not root, the whole
 # mount + clients + server run is re-executed inside `unshare -Urm`. A host that refuses
 # FUSE_DEV_IOC_BACKING_OPEN reports its exact `BLOCKED phase=backing-open ...` line from the
-# report and exits nonzero without claiming mounted success.
+# report and exits nonzero without claiming mounted success. With `--writable` the server mounts
+# writable, the READY line carries `mode=writable`, and the checks first exercise userspace
+# virtual writes (overwrite, append, truncate, fsync, mkdir/create/rename/remove/rmdir) and then
+# a non-truncating kernel-passthrough write to `backing.txt`, verifying the host backing bytes,
+# STATS writable counters, and clean unmount.
 set -u
+
+mode="read-only"
+case $# in
+  0) ;;
+  1)
+    if [ "$1" = "--writable" ]; then
+      mode="writable"
+    else
+      echo "usage: mounted-passthrough.sh [--writable]" >&2
+      exit 2
+    fi
+    ;;
+  *)
+    echo "usage: mounted-passthrough.sh [--writable]" >&2
+    exit 2
+    ;;
+esac
 
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 root="${LEANIN_FUSE_WORKTREE:-$(cd "$script_dir/../.." && pwd)}"
@@ -127,9 +148,14 @@ printf 'backing payload for kernel passthrough\n' > "$backing" || fail "cannot w
 virtual_expected="$tmp/expected.virtual"
 printf 'hello from virtual passthrough tree\n' > "$virtual_expected" || fail "cannot write virtual fixture"
 
+server_args=("$mnt" "$backing" "$report")
+if [ "$mode" = "writable" ]; then
+  server_args+=("writable")
+fi
+
 (
   cd "$root/packages/leanin-fuse-device" || exit 1
-  lake exe leanin-fuse-mounted-passthrough "$mnt" "$backing" "$report"
+  lake exe leanin-fuse-mounted-passthrough "${server_args[@]}"
 ) > "$log" 2>&1 &
 server_proc_pid=$!
 
@@ -186,6 +212,7 @@ flags2_value="$(field flags2 "$ready_line")"
 max_stack_depth="$(field maxStackDepth "$ready_line")"
 passthrough_state="$(field passthrough "$ready_line")"
 reported_mountpoint="$(field mountpoint "$ready_line")"
+ready_mode="$(field mode "$ready_line")"
 
 [ "$mount_tool" = "fusermount3" ] || fail "unexpected mount tool '$mount_tool' (expected fusermount3)"
 [[ "$mount_tool_version" =~ ^[0-9]+\.[0-9]+(\.[0-9]+)*$ ]] || fail "mountToolVersion '$mount_tool_version' is not dotted-numeric"
@@ -199,7 +226,13 @@ reported_mountpoint="$(field mountpoint "$ready_line")"
 [ "$reported_mountpoint" = "$mnt" ] || fail "reported mountpoint '$reported_mountpoint' != '$mnt'"
 [[ "$server_pid" =~ ^[0-9]+$ ]] || fail "reported server pid '$server_pid' is not numeric"
 
-echo "mounted passthrough: mountTool=$mount_tool mountToolVersion=$mount_tool_version protocol=$protocol flags2=$flags2_value maxStackDepth=$max_stack_depth mountpoint=$mnt"
+if [ "$mode" = "writable" ]; then
+  [ "$ready_mode" = "writable" ] || fail "writable READY mode '$ready_mode' != 'writable'"
+  echo "mounted passthrough: mode=writable mountTool=$mount_tool mountToolVersion=$mount_tool_version protocol=$protocol flags2=$flags2_value maxStackDepth=$max_stack_depth mountpoint=$mnt"
+else
+  [ -z "$ready_mode" ] || fail "read-only READY unexpectedly reported mode '$ready_mode'"
+  echo "mounted passthrough: mountTool=$mount_tool mountToolVersion=$mount_tool_version protocol=$protocol flags2=$flags2_value maxStackDepth=$max_stack_depth mountpoint=$mnt"
+fi
 
 # Metadata operations: file and directory attributes and sizes.
 if ! test -f "$mnt/backing.txt"; then
@@ -253,13 +286,109 @@ check_cat() {
 
 # Virtual reads are served in userspace from Fuse.Mem; backing reads are served by the kernel.
 check_cat "virtual.txt" "$virtual_expected"
-check_cat "backing.txt" "$backing"
-
-# The mount is read-only: opening a file for writing must fail and the content stay unchanged.
-if (printf 'x' > "$mnt/backing.txt") 2>/dev/null; then
-  fail "write to read-only mount unexpectedly succeeded"
+if [ "$mode" != "writable" ]; then
+  check_cat "backing.txt" "$backing"
 fi
-check_cat "backing.txt" "$backing"
+
+if [ "$mode" = "writable" ]; then
+  # First verify the virtual userspace path: overwrite, append, truncate, fsync, and namespace
+  # mutations, each with exact bytes and listings.
+  printf 'virtual overwrite\n' > "$mnt/virtual.txt" ||
+    fail_or_blocked "overwrite of virtual.txt failed"
+  printf 'virtual overwrite\n' > "$tmp/expected.virtual"
+  cat "$mnt/virtual.txt" > "$tmp/actual.virtual" || fail_or_blocked "cat overwritten virtual.txt failed"
+  cmp -s "$tmp/expected.virtual" "$tmp/actual.virtual" ||
+    fail_or_blocked "overwritten virtual.txt bytes differ from expected content"
+
+  printf 'appended virtual line\n' >> "$mnt/virtual.txt" ||
+    fail_or_blocked "append to virtual.txt failed"
+  printf 'virtual overwrite\nappended virtual line\n' > "$tmp/expected.virtual"
+  cat "$mnt/virtual.txt" > "$tmp/actual.virtual" || fail_or_blocked "cat appended virtual.txt failed"
+  cmp -s "$tmp/expected.virtual" "$tmp/actual.virtual" ||
+    fail_or_blocked "appended virtual.txt bytes differ from expected content"
+
+  truncate -s 8 "$mnt/virtual.txt" || fail_or_blocked "truncate virtual.txt failed"
+  printf 'virtual ' > "$tmp/expected.virtual"
+  cat "$mnt/virtual.txt" > "$tmp/actual.virtual" || fail_or_blocked "cat truncated virtual.txt failed"
+  cmp -s "$tmp/expected.virtual" "$tmp/actual.virtual" ||
+    fail_or_blocked "truncated virtual.txt bytes differ from expected content"
+  virtual_trunc_size="$(stat -c %s "$mnt/virtual.txt")" ||
+    fail_or_blocked "stat truncated virtual.txt failed"
+  [ "$virtual_trunc_size" = "8" ] ||
+    fail_or_blocked "truncated virtual.txt size $virtual_trunc_size != 8"
+
+  dd if=/dev/zero of="$tmp/expected.zeros" bs=4096 count=1 status=none ||
+    fail "cannot create expected zeros fixture"
+  dd if=/dev/zero of="$mnt/fsync.bin" bs=4096 count=1 conv=fsync status=none ||
+    fail_or_blocked "fsync write failed"
+  cat "$mnt/fsync.bin" > "$tmp/actual.zeros" || fail_or_blocked "cat fsync.bin failed"
+  cmp -s "$tmp/expected.zeros" "$tmp/actual.zeros" ||
+    fail_or_blocked "fsync.bin bytes differ from expected zeros"
+  fsync_size="$(stat -c %s "$mnt/fsync.bin")" || fail_or_blocked "stat fsync.bin failed"
+  [ "$fsync_size" = "4096" ] || fail_or_blocked "fsync.bin size $fsync_size != 4096"
+
+  mkdir "$mnt/newdir" || fail_or_blocked "mkdir newdir failed"
+  printf 'move me\n' > "$mnt/newdir/move.txt" ||
+    fail_or_blocked "create newdir/move.txt failed"
+  printf 'move me\n' > "$tmp/expected.move"
+  cat "$mnt/newdir/move.txt" > "$tmp/actual.move" ||
+    fail_or_blocked "cat newdir/move.txt failed"
+  cmp -s "$tmp/expected.move" "$tmp/actual.move" ||
+    fail_or_blocked "newdir/move.txt bytes differ from expected content"
+  mv "$mnt/newdir/move.txt" "$mnt/newdir/moved.txt" ||
+    fail_or_blocked "mv newdir/move.txt failed"
+  if [ -e "$mnt/newdir/move.txt" ]; then
+    fail "renamed source newdir/move.txt still exists"
+  fi
+  cat "$mnt/newdir/moved.txt" > "$tmp/actual.move" ||
+    fail_or_blocked "cat newdir/moved.txt failed"
+  cmp -s "$tmp/expected.move" "$tmp/actual.move" ||
+    fail_or_blocked "newdir/moved.txt bytes differ from expected content"
+  rm "$mnt/newdir/moved.txt" || fail_or_blocked "rm newdir/moved.txt failed"
+  if [ -e "$mnt/newdir/moved.txt" ]; then
+    fail "removed file newdir/moved.txt still exists"
+  fi
+  rmdir "$mnt/newdir" || fail_or_blocked "rmdir newdir failed"
+  if [ -e "$mnt/newdir" ]; then
+    fail "removed directory newdir still exists"
+  fi
+
+  expected_writable_ls=$'backing.txt\nfsync.bin\nsub\nvirtual.txt'
+  writable_ls="$(LC_ALL=C ls -1 "$mnt" | LC_ALL=C sort)" ||
+    fail_or_blocked "ls of writable mountpoint failed"
+  [ "$writable_ls" = "$expected_writable_ls" ] ||
+    fail_or_blocked "writable ls listing mismatch: observed $(printf '%q' "$writable_ls"), expected $(printf '%q' "$expected_writable_ls")"
+  writable_sub_ls="$(LC_ALL=C ls -1 "$mnt/sub" | LC_ALL=C sort)" ||
+    fail_or_blocked "ls of writable sub directory failed"
+  [ -z "$writable_sub_ls" ] ||
+    fail_or_blocked "writable sub listing mismatch: observed $(printf '%q' "$writable_sub_ls"), expected empty"
+
+  echo "ok mounted passthrough writable: virtual userspace path mountpoint=$mnt"
+
+  # Then perform a kernel-passthrough backing write without truncation: patch the first bytes in
+  # place with dd conv=notrunc, verify the host backing bytes changed exactly, and verify the
+  # mounted file matches the host backing.
+  printf 'BACKINGWRITE' > "$tmp/backing.patch"
+  printf 'BACKINGWRITE' > "$tmp/expected.backing"
+  dd if="$backing" bs=1 skip=12 status=none >> "$tmp/expected.backing" ||
+    fail "cannot compute expected modified backing fixture"
+  if ! dd if="$tmp/backing.patch" of="$mnt/backing.txt" bs=1 seek=0 conv=notrunc status=none; then
+    fail_or_blocked "backing.txt write failed"
+  fi
+  if ! cmp -s "$tmp/expected.backing" "$backing"; then
+    fail_or_blocked "host backing bytes were not modified exactly as expected"
+  fi
+  cat "$mnt/backing.txt" > "$tmp/actual.backing" ||
+    fail_or_blocked "cat modified backing.txt failed"
+  cmp -s "$tmp/expected.backing" "$tmp/actual.backing" ||
+    fail_or_blocked "mounted modified backing.txt bytes differ from host backing"
+else
+  # The mount is read-only: opening a file for writing must fail and the content stay unchanged.
+  if (printf 'x' > "$mnt/backing.txt") 2>/dev/null; then
+    fail "write to read-only mount unexpectedly succeeded"
+  fi
+  check_cat "backing.txt" "$backing"
+fi
 
 line="$(find_blocked)"
 if [ -n "$line" ]; then
@@ -346,10 +475,20 @@ check_stats_equals activeHandles 0
 check_stats_equals registerFailures 0
 check_stats_equals releaseFailures 0
 check_stats_equals closeFailures 0
+if [ "$mode" = "writable" ]; then
+  check_stats_at_least userspaceWrites 1
+  check_stats_at_least writeRequests 1
+  check_stats_at_least opensBackingWritable 1
+  check_stats_equals backingWriteRefusals 0
+fi
 
 if is_mounted "$mnt"; then
   fail "mountpoint $mnt is still mounted after server exit"
 fi
 
-echo "ok mounted passthrough: mountTool=$mount_tool protocol=$protocol"
+if [ "$mode" = "writable" ]; then
+  echo "ok mounted passthrough writable: mountTool=$mount_tool protocol=$protocol"
+else
+  echo "ok mounted passthrough: mountTool=$mount_tool protocol=$protocol"
+fi
 exit 0
