@@ -62,7 +62,8 @@ forbid_pattern() {
 }
 
 # 1. pins — lakefile/manifest pins and README pin/rev claims
-for dir in packages/leanin-fuse-device examples/cached-projection tests/mounted; do
+for dir in packages/leanin-fuse packages/leanin-fuse-device examples/cached-projection \
+    examples/writable-projection tests/mounted tests/writable-mounted; do
   if ! grep -qxF 'require leanin from git "https://github.com/scidonia/leanin" @ "v0.32.1"' \
       "$root/$dir/lakefile.lean" 2>/dev/null; then
     add_detail "$dir lakefile missing exact v0.32.1 pin"
@@ -79,9 +80,13 @@ for file in packages/leanin-fuse-device/README.md examples/cached-projection/REA
   require_literal "$file" 'v0.32.1' "$file"
   require_literal "$file" '69a9c3a6415751ff5d0b8751c2cfabe79671caa0' "$file"
 done
-require_literal tests/mounted/README.md 'v0.32.1' 'tests/mounted/README.md'
+for file in examples/writable-projection/README.md tests/mounted/README.md \
+    tests/writable-mounted/README.md; do
+  require_literal "$file" 'v0.32.1' "$file"
+done
 for file in packages/leanin-fuse-device/README.md examples/cached-projection/README.md \
-    tests/mounted/README.md; do
+    examples/writable-projection/README.md tests/mounted/README.md \
+    tests/writable-mounted/README.md; do
   if grep -qF -- 'v0.31.0' "$root/$file" 2>/dev/null; then
     add_detail "$file contains stale v0.31.0"
   fi
@@ -95,7 +100,8 @@ report pins
 device_readme=packages/leanin-fuse-device/README.md
 for token in 'LeanIn.Task.Async' 'Pump.Handler.ofIO' 'Pump.Handler.ofBlockingIO' \
     'Pump.runBlocking' 'LeanIn.Runtime.BlockingPool' 'Pump.InterruptContext.awaitSignal' \
-    'no dedicated reader or writer threads' '79 cases'; do
+    'no dedicated reader or writer threads' '79 cases' '101 cases' '507 cases' \
+    '1058 cases' 'mountWritable' 'openWritable'; do
   require_literal "$device_readme" "$token" "$device_readme"
 done
 report device-docs
@@ -148,9 +154,14 @@ report contract-counts
 
 STALE_PATTERN='v0\.31\.0|3eac1a15a77ece901ddb66cbfc07e9f195114cba|eb4b065|950 cases|### `Bridge`|Bridge\.new|Bridge\.handle|Bridge\.close|CachedProjection/Bridge\.lean|dedicated control executor|starts the `Bridge`|Control\.Executor\.new|all checks passed \(50 cases\)|all contract checks passed \(56 cases\)|all contract checks passed \(208 cases\)|all contract checks passed \(57 cases\)|all contract checks passed \(345 cases\)|all contract checks passed \(666 cases\)|34 checks|52 checks'
 STALE_FILES=(
+  README.md
+  AGENTS.md
+  ROADMAP.md
   packages/leanin-fuse-device/README.md
   examples/cached-projection/README.md
+  examples/writable-projection/README.md
   tests/mounted/README.md
+  tests/writable-mounted/README.md
   tests/device/mounted-smoke.contract.md
   tests/passthrough/passthrough.contract.md
   packages/leanin-fuse-device/LeanInFuseDevice.lean
@@ -291,30 +302,28 @@ require_clause "$shim_file" \
   "$shim_file"
 report source-docstrings
 
-# 13. non-owned-gaps — non-owned stale docs are reported only, and stay byte-identical to base
-if ! git -C "$root" diff --quiet "$BASE" -- README.md AGENTS.md ROADMAP.md 2>/dev/null; then
-  add_detail "non-owned reference files differ from base $BASE"
-fi
-if grep -qF -- '950 cases' "$root/README.md" 2>/dev/null; then
-  printf 'gap README.md: 950 cases claim\n'
-else
-  add_detail "expected gap missing: README.md 950 cases claim"
-fi
-if grep -qF -- '950 cases' "$root/AGENTS.md" 2>/dev/null; then
-  printf 'gap AGENTS.md: 950 cases claim\n'
-else
-  add_detail "expected gap missing: AGENTS.md 950 cases claim"
-fi
-if grep -qF -- 'v0.31.0' "$root/ROADMAP.md" 2>/dev/null; then
-  printf 'gap ROADMAP.md: v0.31.0 pin claim\n'
-else
-  add_detail "expected gap missing: ROADMAP.md v0.31.0 pin claim"
-fi
-if grep -qE -- '57 cases|345 cases|666 cases' \
-    "$root/packages/leanin-fuse-device/README.md" 2>/dev/null; then
-  printf 'gap packages/leanin-fuse-device/README.md: stale case counts (57/345/666)\n'
-fi
-report non-owned-gaps
+# 13. root-docs — root documentation matches final pins, commands, counts, and write scope
+for file in README.md AGENTS.md ROADMAP.md; do
+  require_literal "$file" 'v0.32.1' "$file"
+  require_literal "$file" '69a9c3a6415751ff5d0b8751c2cfabe79671caa0' "$file"
+done
+for file in README.md AGENTS.md; do
+  for token in 'tests/writable-mounted' 'ENOSYS' '631' '565' '407' '866' '384'; do
+    require_literal "$file" "$token" "$file"
+  done
+done
+for token in 'write-intent' 'tests/writable-mounted' 'ENOSYS' 'CAP_SYS_ADMIN'; do
+  require_literal ROADMAP.md "$token" ROADMAP.md
+done
+for token in 'mountWritable' 'openWritable' '79 cases' '101 cases' '507 cases' '1058 cases'; do
+  require_literal packages/leanin-fuse-device/README.md "$token" \
+    packages/leanin-fuse-device/README.md
+done
+for file in README.md AGENTS.md ROADMAP.md; do
+  forbid_pattern "$file" \
+    'v0\.31\.0|eb4b065|950 cases|266 cases|211 cases|75 wire' "$file"
+done
+report root-docs
 
 # 14. readonly-status — the audit leaves the worktree status byte-identical
 STATUS_AFTER="$(git -C "$root" status --porcelain=v1 -uall 2>/dev/null || true)"

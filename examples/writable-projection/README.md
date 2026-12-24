@@ -194,7 +194,8 @@ run is 384 passing cases: WP1 26, WP2 32, WP3 52, WP4 79, WP5 33, WP6 38, WP7 92
   with affirmative and negative controls.
 
 `audit.sh` is a read-only audit relative to base `0a254dfbed41b5f352d4d81bf3e4c582204b9822`:
-`WPA/A1` owned-path confinement and unchanged non-owned surfaces, `WPA/A2` package requirements
+`WPA/A1` permitted-path confinement (including the landed write-support and documentation
+surfaces) and unchanged remaining non-owned surfaces, `WPA/A2` package requirements
 and pins, `WPA/A3` imports/module set, `WPA/A4` forbidden tokens with detector controls, `WPA/A5`
 no bridge/second executor, direct `Service.handleRequestAsync` composition, and the writable
 write-through invariant, `WPA/A6` runner integration, and `WPA/A7` audit self read-only behavior.

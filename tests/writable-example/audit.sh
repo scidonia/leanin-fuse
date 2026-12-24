@@ -61,6 +61,10 @@ detail_reset
 owned_path() {
   case "$1" in
     examples/writable-projection/*|tests/writable-example/*) return 0 ;;
+    README.md|AGENTS.md|ROADMAP.md) return 0 ;;
+    examples/cached-projection/*|tests/mounted/*|tests/example/*) return 0 ;;
+    packages/leanin-fuse/*|packages/leanin-fuse-device/*) return 0 ;;
+    tests/device/*|tests/passthrough/*|tests/writable-mounted/*) return 0 ;;
     *) return 1 ;;
   esac
 }
@@ -78,18 +82,22 @@ done <<< "$a1_paths"
 if ! git -C "$ROOT" diff --exit-code "$BASE" -- \
   Fuse Fuse.lean LICENSE NOTICE README.md ROADMAP.md AGENTS.md .gitignore flake.nix flake.lock \
   lakefile.lean lake-manifest.json lean-toolchain \
-  examples ':(exclude)examples/writable-projection' \
-  packages \
-  tests ':(exclude)tests/writable-example' \
+  ':(exclude)README.md' ':(exclude)ROADMAP.md' ':(exclude)AGENTS.md' \
+  examples ':(exclude)examples/writable-projection' ':(exclude)examples/cached-projection' \
+  packages ':(exclude)packages/leanin-fuse' ':(exclude)packages/leanin-fuse-device' \
+  tests ':(exclude)tests/writable-example' ':(exclude)tests/device' ':(exclude)tests/passthrough' \
+    ':(exclude)tests/mounted' ':(exclude)tests/example' ':(exclude)tests/writable-mounted' \
   > "$TMP_DIR/a1_surface" 2>&1; then
   detail_add "non-owned surface diff present"
 fi
 if ! git -C "$ROOT" diff --cached --exit-code "$BASE" -- \
   Fuse Fuse.lean LICENSE NOTICE README.md ROADMAP.md AGENTS.md .gitignore flake.nix flake.lock \
   lakefile.lean lake-manifest.json lean-toolchain \
-  examples ':(exclude)examples/writable-projection' \
-  packages \
-  tests ':(exclude)tests/writable-example' \
+  ':(exclude)README.md' ':(exclude)ROADMAP.md' ':(exclude)AGENTS.md' \
+  examples ':(exclude)examples/writable-projection' ':(exclude)examples/cached-projection' \
+  packages ':(exclude)packages/leanin-fuse' ':(exclude)packages/leanin-fuse-device' \
+  tests ':(exclude)tests/writable-example' ':(exclude)tests/device' ':(exclude)tests/passthrough' \
+    ':(exclude)tests/mounted' ':(exclude)tests/example' ':(exclude)tests/writable-mounted' \
   > "$TMP_DIR/a1_surface_staged" 2>&1; then
   detail_add "staged non-owned surface diff present"
 fi

@@ -193,9 +193,16 @@ ordering, READY bindings (`mountTool`, version, `protocol`, `pump`), and rate ar
 `071d1a0a249f5464535048dddd2079703632ad96`; temporary files live outside the repository and are
 removed on every exit path. It checks:
 
-- all changed/untracked paths are confined to `tests/writable-mounted/`, and `Fuse/`, `packages/`,
-  `examples/`, the other `tests/` suites, root lakeflake/lock/toolchain files, and
-  `README.md`/`AGENTS.md`/`ROADMAP.md` are unchanged;
+- all changed/untracked paths are confined to `tests/writable-mounted/` or the landed write-support
+  and documentation surfaces (`README.md`, `AGENTS.md`, `ROADMAP.md`,
+  `examples/writable-projection/README.md`, `examples/cached-projection/README.md`,
+  `packages/leanin-fuse-device/README.md`, `tests/mounted/README.md`,
+  `tests/device/docs_audit.sh`, `tests/device/docs.contract.md`, `tests/mounted/scope_audit.sh`,
+  `tests/example/audit.sh`, `tests/writable-example/audit.sh`,
+  `tests/writable-example/writable-projection.contract.md`,
+  `tests/passthrough/PassthroughScopeCheck.sh`, `tests/passthrough/passthrough.contract.md`), and the
+  remaining `Fuse/`, `packages/`, `examples/`, other `tests/` suites, root lakeflake/lock/toolchain
+  files are unchanged;
 - package requires and pins (root `fuse`, `writable-projection` example, `leanin-fuse-device`,
   LeanIn `v0.32.1`, Lean `v4.35.0`) and the VM flake/lock nixpkgs pin;
 - absence of forbidden server thread/executor/carrier/process tokens (`pthread_create`,

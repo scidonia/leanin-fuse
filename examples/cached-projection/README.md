@@ -181,8 +181,10 @@ All modules live under the `CachedProjection` namespace.
    `releasedir`, `access`, `statfs`) are delegated to `Fuse.Mem.handleRequest` under the short
    state mutex and keep `Fuse.Mem` behavior: backing `READ` returns `ENOSYS` (backing data is a
    kernel-side passthrough concern); virtual `READ` is bounded by the pinned snapshot; `.access`
-   with a write mask is refused `EROFS`; `init`, `forget`, `batchForget`, `interrupt`, `destroy`,
-   and unknown bodies return `EINVAL` from `Mem` and are handled by the session/pump layer.
+   with a write mask is refused `EROFS` on non-writable entries (this example's entries are
+   non-writable), while writable `Fuse.Mem` entries evaluate the write mask against their policy
+   and mode; `init`, `forget`, `batchForget`, `interrupt`, `destroy`, and unknown bodies return
+   `EINVAL` from `Mem` and are handled by the session/pump layer.
 
 ### Concurrency
 
@@ -237,7 +239,8 @@ bump.
 ## Error mapping
 
 - Write-intent `.open`/`.opendir` → `.rofs` (and `readOnlyRefusals` increments); `.access` write
-  masks → `.rofs` through `Fuse.Mem`.
+  masks on non-writable entries → `.rofs` through `Fuse.Mem` (writable entries evaluate policy and
+  mode bits).
 - Policy denials keep the exact `OpenPolicy.deny` errno; denied or cross-scope requests perform
   no fetcher/metadata call and expose no cached data.
 - `Fuse.Mem` errors (`noent`, `isdir`, `notdir`, `badf`, `rofs`, `acces`, `inval`, etc.) pass
@@ -276,13 +279,13 @@ bump.
   under the cache administration lock before persisting, but a request that passed the closed
   gate concurrently with `Service.close` may still have started a metadata load or fetch;
   persistence re-checks closed and returns `.io` without writing.
-- **No record removal in the public primitives.** `Fuse.Provider`/`Fuse.Mem` provide metadata and
-  policy replacement (`putMetadata`, `putPolicy`) and cache invalidation, but no metadata-record,
-  policy-record, or remap removal; the example composes those public operations and does not add
-  removal operations to the library or example.
+- **No removal wrappers in `Fuse.Mem`.** `Fuse.Provider` exposes removal operations
+  (`removeMetadata`, `removePolicy`, `removeRemap`), but `Fuse.Mem` offers no wrapper requests for
+  record removal; the example composes replacement operations (`putMetadata`, `putPolicy`) and
+  cache invalidation and does not add removal operations to the library or example.
 - **`tests/example/audit.sh` needs the base commit.** The audit compares the worktree
-  against base `a4d164bd0813801ad49b166dcc1ce298289a488d` and checks that the worktree status does
-  not change during its run.
+  against its recorded base revision `a4d164bd0813801ad49b166dcc1ce298289a488d` and checks that the
+  worktree status does not change during its run.
 
 ## Build and checks
 

@@ -1,7 +1,8 @@
 # mounted cached-projection verification
 
 `tests/mounted/` is a nested Lake package and end-to-end verification suite for the
-user-scoped cached read-only projection served on a real FUSE mount. It composes the public
+user-scoped cached read-only projection served on a real FUSE mount. The writable counterpart is
+`tests/writable-mounted/`; this suite keeps the read-only mount and behavior checks. It composes the public
 `CachedProjection.Service` from `examples/cached-projection` directly with
 `LeanInFuseDevice.Device.runMounted` / `Pump` / `Source` / `Backing.Adapter` / `Shim` from
 `packages/leanin-fuse-device` over a deterministic fixture tree, awaiting
@@ -297,7 +298,7 @@ only to issue concurrent client opens; the server and device shim create no thre
 
 ## Library gaps recorded by this suite
 
-The suite stays inside `tests/mounted/` and works around four missing or under-specified
+The suite stays inside `tests/mounted/` and works around the remaining missing or under-specified
 public primitives without modifying the library or example packages:
 
 1. **Generic service handler with per-scope adapters.** `LeanInFuseDevice.Passthrough.handlerWithStats`
@@ -308,26 +309,30 @@ public primitives without modifying the library or example packages:
    `nodeId` and `Platform.openBacking` receives only the logical-id key, so the adapter API
    cannot select a per-scope cached file; one adapter per `(uid, gid)` scope plus an fh-to-scope
    map and protocol propagation live in the harness.
-3. **No header-derived virtual open-flag accessor.** `Shim.Abi` exposes `fopenPassthrough` but
-   not `FOPEN_DIRECT_IO` or a general open-flag set, and virtual opens default to
-   `openFlags = 0`; the harness compiles `FOPEN_DIRECT_IO` into `c/mounted_abi.c` against the
-   active `<linux/fuse.h>` and sets it in the handler.
-4. **Kernel per-inode backing limitation undocumented in the adapter surface.**
-   `Backing.Adapter` and `Shim.Abi` expose neither the kernel rule that only one active backing
-   handle is allowed per FUSE inode nor a scope-selection hook; overlapping different-scope
-   backing opens on a held node return `EIO`, which the suite accepts and checks for balance,
-   isolation, and retry after close instead of adding a fallback.
+3. **No scope-selection hook or automatic per-inode backing arbitration.** The adapter surface now
+   documents the kernel rule that only one active backing handle is allowed per FUSE inode and
+   that overlapping different-scope backing opens on a held node return `EIO`; `Backing.Adapter`
+   still keys per node with no user-scope dimension, so the suite creates one adapter per scope,
+   accepts the `EIO` behavior, and checks balance, isolation, and retry after close instead of
+  adding a fallback.
+
+   The earlier lack of a header-derived `FOPEN_DIRECT_IO` accessor is closed in the device package
+   (`Shim.Abi.fopenDirectIo`); this suite keeps its independent `c/mounted_abi.c` fixture against
+   the active `<linux/fuse.h>` and rewrites successful virtual opens to `openFlags =
+   FOPEN_DIRECT_IO` with `backingId = 0`.
 
 ## Scope audit
 
 `scope_audit.sh` is read-only and runs from the worktree root (`bash tests/mounted/scope_audit.sh`).
 Static mode (44 checks) verifies that base revision
 `a4d164bd0813801ad49b166dcc1ce298289a488d` is reachable, every changed or untracked path
-relative to base is inside the permitted change prefixes (`packages/leanin-fuse-device/`,
-`examples/cached-projection/`, `tests/example/`, `tests/device/`, `tests/passthrough/`,
-`tests/mounted/`), shared surfaces (`Fuse/`, root `packages/leanin-fuse/`, root `examples/`
-outside `examples/cached-projection/`, root `tests/` outside the permitted change prefixes, `README.md`,
-`AGENTS.md`, `ROADMAP.md`, flake files, Lake files, and toolchain) are byte-unchanged, the nested
+relative to base is inside the permitted change prefixes (the read-only suite's package,
+example, and test surfaces, plus the landed write-support surfaces `Fuse/`,
+`packages/leanin-fuse/`, `examples/writable-projection/`, `tests/writable-example/`,
+`tests/writable-mounted/`, root write-model check files, and the D1 documentation and audit
+files), remaining shared surfaces (`Fuse.lean`, root `packages/` outside permitted prefixes,
+root `examples/` outside permitted prefixes, root `tests/` outside permitted prefixes, flake
+files, Lake files, LICENSE/NOTICE, and toolchain) are byte-unchanged, the nested
 VM flake ref and lock equal the root nixpkgs rev, and symmetric detectors with affirmative
 controls confirm no server/package thread mechanisms, no `memHandler`/`Passthrough.handlerWithStats`
 fallback in the server, an async `Service.handleRequestAsync` handler read branch with no cache

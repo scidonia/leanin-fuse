@@ -375,8 +375,9 @@ the outcome that must hold, and the requirement intent. Check groups use the sam
   `Locks.lean`, `Files.lean`, `Service.lean`, or `WritableProjectionCheck.lean`; `run.sh` builds
   the package and check target and runs the executable to a green result; `audit.sh` prints
   per-check `ok WPA/<label>` lines and a final `ok WPA (<n> checks)` line, exits `0`, and
-  confirms base-relative path confinement, unchanged `Fuse/`, `packages/`, `tests/example/`,
-  and `examples/cached-projection/`, package pins and imports, direct
+  confirms base-relative permitted-path confinement (including the landed write-support and
+  documentation surfaces), unchanged remaining non-owned surfaces (`Fuse/`, root
+  flake/lake/toolchain files, `LICENSE`, `NOTICE`), package pins and imports, direct
   `Service.handleRequestAsync` composition, the write-through invariant, runner wiring, and its
   own read-only behavior.
 - **Why:** the example must remain confined to its own package and check paths, pin the

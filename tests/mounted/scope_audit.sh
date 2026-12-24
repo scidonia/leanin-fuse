@@ -78,14 +78,26 @@ kv_value() {
 }
 is_owned_path() {
   case "$1" in
+    Fuse/*) return 0 ;;
+    README.md|AGENTS.md|ROADMAP.md) return 0 ;;
+    packages/leanin-fuse/*) return 0 ;;
+    packages/leanin-fuse-device/LeanInFuseDevice.lean) return 0 ;;
     packages/leanin-fuse-device/LeanInFuseDevice/*) return 0 ;;
     packages/leanin-fuse-device/README.md) return 0 ;;
+    packages/leanin-fuse-device/c/*) return 0 ;;
     packages/leanin-fuse-device/tests/*) return 0 ;;
     examples/cached-projection/*) return 0 ;;
+    examples/writable-projection/*) return 0 ;;
+    tests/FuseCheck.lean|tests/FuseSessionCheck.lean|tests/FuseProjectionCheck.lean|\
+    tests/FuseMemCheck.lean) return 0 ;;
+    tests/abi/*|tests/session.contract.md|tests/wire.contract.md|\
+    tests/write-model.contract.md) return 0 ;;
     tests/example/*) return 0 ;;
     tests/device/*) return 0 ;;
     tests/passthrough/*) return 0 ;;
     tests/mounted/*) return 0 ;;
+    tests/writable-example/*) return 0 ;;
+    tests/writable-mounted/*) return 0 ;;
     *) return 1 ;;
   esac
 }
@@ -134,14 +146,32 @@ shared_paths=(
   flake.nix flake.lock lakefile.lean lake-manifest.json lean-toolchain
 )
 owned_excludes=(
+  ':(exclude)Fuse'
+  ':(exclude)README.md'
+  ':(exclude)AGENTS.md'
+  ':(exclude)ROADMAP.md'
+  ':(exclude)packages/leanin-fuse'
   ':(exclude)packages/leanin-fuse-device/LeanInFuseDevice'
+  ':(exclude)packages/leanin-fuse-device/LeanInFuseDevice.lean'
   ':(exclude)packages/leanin-fuse-device/README.md'
+  ':(exclude)packages/leanin-fuse-device/c'
   ':(exclude)packages/leanin-fuse-device/tests'
   ':(exclude)examples/cached-projection'
+  ':(exclude)examples/writable-projection'
+  ':(exclude)tests/FuseCheck.lean'
+  ':(exclude)tests/FuseSessionCheck.lean'
+  ':(exclude)tests/FuseProjectionCheck.lean'
+  ':(exclude)tests/FuseMemCheck.lean'
+  ':(exclude)tests/abi'
+  ':(exclude)tests/session.contract.md'
+  ':(exclude)tests/wire.contract.md'
+  ':(exclude)tests/write-model.contract.md'
   ':(exclude)tests/example'
   ':(exclude)tests/device'
   ':(exclude)tests/passthrough'
   ':(exclude)tests/mounted'
+  ':(exclude)tests/writable-example'
+  ':(exclude)tests/writable-mounted'
 )
 if [ "$base_ok" -eq 1 ]; then
   if git -C "$root" diff --exit-code "$base" -- "${shared_paths[@]}" "${owned_excludes[@]}" >/dev/null 2>&1; then
