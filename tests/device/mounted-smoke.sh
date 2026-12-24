@@ -4,14 +4,16 @@
 # Runs the mounted smoke over the `Fuse.Mem` provider: starts the
 # `leanin-fuse-mounted-smoke` server for a temporary mountpoint, waits for its machine-readable
 # READY report (mount tool and negotiated FUSE protocol version), performs `ls`, `cat`,
-# concurrent readers, and a read-only write refusal against the mount, stops the server, checks
-# the clean-unmount report and that the mountpoint is no longer mounted, and unmounts on every
-# exit path. With `--writable` the server mounts writable through `Shim.mountWritable`, the READY
-# line carries `mode=writable`, and the client checks exercise create, overwrite, append,
-# truncate, fsync, mkdir, rename, remove, rmdir, and concurrent writers with exact byte checks
-# instead of the read-only refusal. When the caller lacks CAP_SYS_ADMIN and is not root, the
-# whole mount + clients + server run is re-executed inside `unshare -Urm`; a mount or userns
-# failure is reported with its exact blocker and exits nonzero.
+# concurrent readers, extended-operation checks (`tests/device/extended_client.py`), and a
+# read-only write refusal against the mount, stops the server, checks the server's STATS opcode
+# counts, the clean-unmount report, and that the mountpoint is no longer mounted, and unmounts on
+# every exit path. With `--writable` the server mounts writable through `Shim.mountWritable`, the
+# READY line carries `mode=writable`, and the client checks exercise create, overwrite, append,
+# truncate, fsync, mkdir, rename, remove, rmdir, extended operations, and concurrent writers with
+# exact byte checks instead of the read-only refusal. The extended-operation checks require a
+# host `python3` and fail explicitly when it is absent. When the caller lacks CAP_SYS_ADMIN and is
+# not root, the whole mount + clients + server run is re-executed inside `unshare -Urm`; a mount
+# or userns failure is reported with its exact blocker and exits nonzero.
 set -u
 
 mode="read-only"
@@ -33,6 +35,11 @@ esac
 
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 root="${LEANIN_FUSE_WORKTREE:-$(cd "$script_dir/../.." && pwd)}"
+
+if ! command -v python3 >/dev/null 2>&1; then
+  echo "FAIL mounted smoke: python3 is required for extended operation checks" >&2
+  exit 1
+fi
 
 if [ "${LEANIN_FUSE_SMOKE_IN_USERNS:-0}" != "1" ]; then
   capeff=""
@@ -188,7 +195,7 @@ ls_out="$(LC_ALL=C ls -1 "$mnt" | LC_ALL=C sort)" || fail "ls of mountpoint fail
 if [ "$mode" = "writable" ]; then
   expected_ls=$'answer.txt\nhello.txt\nsub\nwrite.txt'
 else
-  expected_ls=$'answer.txt\nhello.txt\nsub'
+  expected_ls=$'answer.txt\nhello.txt\nlink-to-hello\nsub\nxattr.txt'
 fi
 [ "$ls_out" = "$expected_ls" ] || fail "ls listing mismatch: observed $(printf '%q' "$ls_out"), expected $(printf '%q' "$expected_ls")"
 
@@ -290,6 +297,10 @@ if [ "$mode" = "writable" ]; then
     fail "removed directory newdir still exists"
   fi
 
+  # Extended operations on the writable mount; the client removes every ext-* entry it creates.
+  python3 "$script_dir/extended_client.py" writable "$mnt" "$tmp" ||
+    fail "extended writable client failed"
+
   # Concurrent writers: simultaneous shell redirections to distinct files, each exactly checked.
   writer_pids=()
   for i in $(seq 1 8); do
@@ -316,6 +327,10 @@ if [ "$mode" = "writable" ]; then
   [ "$writable_ls" = "$expected_writable_ls" ] ||
     fail "writable ls listing mismatch: observed $(printf '%q' "$writable_ls"), expected $(printf '%q' "$expected_writable_ls")"
 else
+  # Extended read-only operations and mutation refusals.
+  python3 "$script_dir/extended_client.py" read-only "$mnt" "$tmp" ||
+    fail "extended read-only client failed"
+
   # The mount is read-only: opening a file for writing must fail and the content stay unchanged.
   if (printf 'x' > "$mnt/hello.txt") 2>/dev/null; then
     fail "write to read-only mount unexpectedly succeeded"
@@ -354,6 +369,30 @@ done_mount_tool="$(field mountTool "$done_line")"
 [ "$clean_unmount" = "ok" ] || fail "server reported cleanUnmount '$clean_unmount'"
 [ "$done_mount_tool" = "fusermount3" ] || fail "DONE reported mountTool '$done_mount_tool'"
 [ "$done_protocol" = "$protocol" ] || fail "DONE protocol '$done_protocol' != READY protocol '$protocol'"
+
+stats_line="$(grep -m1 '^STATS ' "$report" || true)"
+[ -n "$stats_line" ] || {
+  echo "--- report ---" >&2
+  cat "$report" >&2 || true
+  fail "server did not report a STATS line"
+}
+stats_keys="readdirplus readlink getxattr listxattr statx lseek fsyncdir symlink link mknod setxattr removexattr fallocate copy_file_range"
+for key in $stats_keys; do
+  value="$(field "$key" "$stats_line")"
+  [[ "$value" =~ ^[0-9]+$ ]] ||
+    fail "STATS $key missing or non-numeric: '$value'"
+done
+required_stats="readdirplus readlink getxattr listxattr statx lseek fsyncdir"
+if [ "$mode" = "writable" ]; then
+  required_stats="$required_stats symlink link mknod setxattr removexattr fallocate copy_file_range"
+fi
+for key in $required_stats; do
+  value="$(field "$key" "$stats_line")"
+  [ "$value" -gt 0 ] || {
+    echo "STATS line: $stats_line" >&2
+    fail "STATS $key is zero"
+  }
+done
 
 if is_mounted "$mnt"; then
   fail "mountpoint $mnt is still mounted after server exit"
