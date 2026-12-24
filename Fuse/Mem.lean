@@ -22,9 +22,9 @@ their binding and permanently retire the old identifier, and a changed path allo
 identifier on its next found resolution without ever reusing a retired one. When a snapshot is
 installed for a request's scope, one request-handler call captures that snapshot once at entry and
 uses it for every resolution and listing in that request (lookup, getattr, open, opendir, readdir,
-and access); when no snapshot is installed for the scope, the static provider state is used as
-before. A removed path fails new lookup and open with `.noent`, while an already-open handle keeps
-reading its pinned virtual content snapshot until release.
+access, readlink, getxattr, and listxattr); when no snapshot is installed for the scope, the
+static provider state is used as before. A removed path fails new lookup and open with `.noent`,
+while an already-open handle keeps reading its pinned virtual content snapshot until release.
 
 Setup operations delegate to the provider model and preserve handles, node bindings, and
 directory handles. Resolution reports the resolved node and cache-miss action, and opening
@@ -37,7 +37,8 @@ The request handler serves both read and write operations dispatched by the sess
 GETATTR, read-intent OPEN, write-intent OPEN, READ (pinned read-only virtual snapshot and live
 writable content), WRITE, RELEASE, OPENDIR, READDIR, RELEASEDIR, SETATTR, CREATE, MKDIR,
 SYMLINK, READLINK, MKNOD, LINK, UNLINK, RMDIR, RENAME, RENAME2, FLUSH, FSYNC, ACCESS (read and
-execute bits plus write authorization), and STATFS. SYMLINK creates a non-writable virtual entry
+execute bits plus write authorization), STATFS, SETXATTR, GETXATTR, LISTXATTR, and REMOVEXATTR.
+SYMLINK creates a non-writable virtual entry
 carrying its target bytes and attributes whose size is the target length and whose mode is
 `0o777`; READLINK returns the raw target bytes for a bound symbolic link and refuses non-symlinks
 with `EINVAL`; MKNOD creates a writable empty virtual regular file and refuses non-regular special
@@ -60,6 +61,23 @@ replacing a grouped target adjusts the target group's remaining link count (or r
 identifier when it was the last link) before the move; non-grouped single-link UNLINK and RENAME
 binding behavior is unchanged. Snapshot reconciliation preserves a shared identifier while any
 linked binding is kept and retires only identifiers no kept binding uses.
+
+Extended attributes live on the node as raw byte name/value pairs kept sorted ascending by
+byte-lexicographic name with unique names; names are non-empty, NUL-free, and at most 255 bytes
+(`EINVAL` for empty or NUL-carrying names, `ENAMETOOLONG` above 255 bytes), while values are
+arbitrary bytes. SETXATTR requires a live writable stored entry and write authorization under the
+entry's effective live policy, refuses the synthetic `.metadata.json` target with `EROFS`,
+validates the declared value size, non-zero `setxattrFlags` hints (`EOPNOTSUPP`), create/replace
+flags (`0`, `XATTR_CREATE`, `XATTR_REPLACE`, else `EINVAL`), and the name rules, then stores the
+value across the link group while stamping `ctime` at the advanced clock and leaving `mtime`,
+content, and content version unchanged. REMOVEXATTR follows the same node resolution, synthetic
+metadata refusal, and write authorization, and treats an absent stored entry or absent attribute
+name as `ENODATA`. GETXATTR and LISTXATTR resolve through the captured scope snapshot when
+installed and otherwise the live provider, authorize read access under the target policy, and
+query the stored attributes: a zero request size returns the required byte count, an undersized
+buffer returns `ERANGE`, and otherwise the exact value bytes or the sorted NUL-terminated name
+list are returned; the synthetic `.metadata.json` target yields `ENODATA` for GETXATTR and an
+empty list for LISTXATTR. Every xattr refusal leaves the whole state unchanged.
 
 A write-intent open resolves the target, refuses directories with `EISDIR`, backing nodes and
 non-writable virtual nodes with `EROFS`, and authorizes a writable virtual node against its write
@@ -266,11 +284,12 @@ private def metadataParent? (storagePath : Provider.Path) : Option Provider.Path
 
 /-- A comparable fingerprint of what a snapshot resolves for one logical path: either the
 resolved target of a synthetic `.metadata.json` path (whose kind carries the versioned content) or
-the stored entry's kind, attributes, policy, writability, symbolic-link target, link group, and
-effective content version. A path with no resolvable target has fingerprint `none`. -/
+the stored entry's kind, attributes, policy, writability, symbolic-link target, extended
+attributes, link group, and effective content version. A path with no resolvable target has
+fingerprint `none`. -/
 private def pathFingerprint (snap : Provider.Snapshot) (logicalPath : Provider.Path) :
-    Option (NodeKind × NodeAttr × OpenPolicy × Bool × Option ByteArray × Option UInt64 ×
-      Option UInt64) :=
+    Option (NodeKind × NodeAttr × OpenPolicy × Bool × Option ByteArray ×
+      List (ByteArray × ByteArray) × Option UInt64 × Option UInt64) :=
   if !Provider.Path.isNormal logicalPath then
     none
   else
@@ -285,7 +304,7 @@ private def pathFingerprint (snap : Provider.Snapshot) (logicalPath : Provider.P
           | some entry => some entry.effectiveVersion
           | none => none
       some (target.kind, target.attr, target.openPolicy, target.writable,
-        target.symlinkTarget, target.linkGroup, version?)
+        target.symlinkTarget, target.xattrs, target.linkGroup, version?)
     | _ => none
 
 /-- Resolve a logical path through a captured snapshot when one is installed, else through the
@@ -546,6 +565,29 @@ private def authorizeWrite (policy : OpenPolicy) (attr : NodeAttr)
       .ok ()
     else
       .error .acces
+
+/-- Authorize read permission against a policy and the owner/group/other read bit: an explicit
+deny returns its error, `.allow` permits, and `.mode` requires the selected read bit. -/
+private def authorizeRead (policy : OpenPolicy) (attr : NodeAttr)
+    (cred : Credential) : Except Errno Unit :=
+  match policy with
+  | .allow => .ok ()
+  | .deny errno => .error errno
+  | .mode =>
+    if (attr.mode &&& readBit attr cred) != 0 then
+      .ok ()
+    else
+      .error .acces
+
+/-- Validate an extended-attribute name: non-empty and free of NUL bytes, at most 255 bytes
+long. Empty or NUL-carrying names are `EINVAL`; over-long names are `ENAMETOOLONG`. -/
+private def validateXattrName (name : ByteArray) : Except Errno Unit :=
+  if name.size == 0 || name.toList.any (fun byte => byte == 0) then
+    .error .inval
+  else if name.size > 255 then
+    .error .nametoolong
+  else
+    .ok ()
 
 /-- Authorize a namespace mutation of a directory: the node must be writable first (a
 non-writable node refuses with `EROFS`), then the policy is evaluated (`.deny errno` returns its
@@ -1270,6 +1312,218 @@ private def handleSymlink (state : State) (scope : Provider.UserScope)
               let node := nodeFromEntry nodeId entry
               (state2, .ok (.entry (entryOutOf node)))
 
+/-- Resolve a path for an extended-attribute read through the captured snapshot when one is
+installed, else the live provider. `none` means the path is unbound, pending, or not found;
+`some (target, none)` is the synthetic `.metadata.json` target (no stored attributes); `some
+(target, some xattrs)` carries the effective stored entry's extended attributes. -/
+private def xattrReadView (state : State) (scope : Provider.UserScope)
+    (snapshot? : Option Provider.Snapshot) (path : Provider.Path) :
+    Option (Provider.ResolvedTarget × Option (List (ByteArray × ByteArray))) :=
+  match snapshot? with
+  | some snapshot =>
+    match (Provider.Snapshot.resolve snapshot path).1 with
+    | .found target _ =>
+      if Provider.Snapshot.isMetadataTarget snapshot path then
+        some (target, none)
+      else
+        some (target, (Provider.Snapshot.lookup snapshot path).1.map
+          (fun entry => entry.xattrs))
+    | _ => none
+  | none =>
+    match Provider.resolve state.provider scope path with
+    | .found target _ =>
+      if Provider.isMetadataTarget state.provider path then
+        some (target, none)
+      else
+        let storagePath := Provider.applyRemap state.provider.remaps path
+        some (target, (Provider.findEntry? state.provider storagePath).map
+          (fun entry => entry.xattrs))
+    | _ => none
+
+/-- Set one extended attribute on the live stored entry bound to the request's node identifier
+(or refuse the synthetic `.metadata.json` target with `EROFS`). The entry must be writable and
+authorize write access under its effective live policy; the declared value size must match the
+value, non-zero `setxattrFlags` hints are unsupported, flags must be `0`/`XATTR_CREATE`/
+`XATTR_REPLACE`, and the name is validated. With `XATTR_CREATE` an existing name is `EEXIST`;
+with `XATTR_REPLACE` an absent name is `ENODATA`. On success the value is stored across the link
+group with `ctime` stamped at the advanced logical clock and `mtime`, content, and version
+unchanged; a refusal leaves state unchanged. -/
+private def handleSetxattr (state : State) (scope : Provider.UserScope)
+    (cred : Credential) (nodeid : UInt64) (setxattr : SetxattrIn)
+    (name value : ByteArray) : State × Except Errno Reply :=
+  match nodePath? state nodeid with
+  | none => (state, .error .noent)
+  | some path =>
+    if Provider.isMetadataTarget state.provider path then
+      (state, .error .rofs)
+    else
+      let storagePath := Provider.applyRemap state.provider.remaps path
+      match Provider.findEntry? state.provider storagePath with
+      | none => (state, .error .noent)
+      | some entry =>
+        if !entry.writable then
+          (state, .error .rofs)
+        else
+          let policy :=
+            match Provider.resolve state.provider scope path with
+            | .found target _ => target.openPolicy
+            | _ => entry.openPolicy
+          match authorizeWrite policy entry.attr cred with
+          | .error errno => (state, .error errno)
+          | .ok () =>
+            if setxattr.size.toNat != value.size then
+              (state, .error .inval)
+            else if setxattr.setxattrFlags != 0 then
+              (state, .error .notsupp)
+            else if setxattr.flags != 0 && setxattr.flags != 1 && setxattr.flags != 2 then
+              (state, .error .inval)
+            else
+              match validateXattrName name with
+              | .error errno => (state, .error errno)
+              | .ok () =>
+                let existing := Provider.xattrLookup? entry.xattrs name
+                if setxattr.flags == 1 && existing.isSome then
+                  (state, .error .exist)
+                else if setxattr.flags == 2 && existing.isNone then
+                  (state, .error .nodata)
+                else
+                  let newClock := state.clock + 1
+                  let provider' :=
+                    match entry.linkGroup with
+                    | some linkGroup =>
+                      Provider.updateLinkGroup state.provider linkGroup
+                        (fun member =>
+                          { member with
+                            attr :=
+                              { member.attr with ctime := newClock, ctimeNsec := 0 }
+                            xattrs := Provider.xattrSet member.xattrs name value })
+                    | none =>
+                      Provider.updateEntry state.provider
+                        { entry with
+                          attr := { entry.attr with ctime := newClock, ctimeNsec := 0 }
+                          xattrs := Provider.xattrSet entry.xattrs name value }
+                  ({ state with provider := provider', clock := newClock }, .ok .empty)
+
+/-- Remove one extended attribute from the live stored entry bound to the request's node
+identifier. Resolution, synthetic `.metadata.json` refusal (`EROFS`), write authorization, and
+name validation match `SETXATTR`; an absent stored entry or absent attribute name is `ENODATA`.
+On success the name is removed across the link group with `ctime` stamped at the advanced logical
+clock and `mtime`, content, and version unchanged; a refusal leaves state unchanged. -/
+private def handleRemovexattr (state : State) (scope : Provider.UserScope)
+    (cred : Credential) (nodeid : UInt64) (name : ByteArray) :
+    State × Except Errno Reply :=
+  match nodePath? state nodeid with
+  | none => (state, .error .noent)
+  | some path =>
+    if Provider.isMetadataTarget state.provider path then
+      (state, .error .rofs)
+    else
+      let storagePath := Provider.applyRemap state.provider.remaps path
+      match Provider.findEntry? state.provider storagePath with
+      | none => (state, .error .nodata)
+      | some entry =>
+        if !entry.writable then
+          (state, .error .rofs)
+        else
+          let policy :=
+            match Provider.resolve state.provider scope path with
+            | .found target _ => target.openPolicy
+            | _ => entry.openPolicy
+          match authorizeWrite policy entry.attr cred with
+          | .error errno => (state, .error errno)
+          | .ok () =>
+            match validateXattrName name with
+            | .error errno => (state, .error errno)
+            | .ok () =>
+              match Provider.xattrLookup? entry.xattrs name with
+              | none => (state, .error .nodata)
+              | some _ =>
+                let newClock := state.clock + 1
+                let provider' :=
+                  match entry.linkGroup with
+                  | some linkGroup =>
+                    Provider.updateLinkGroup state.provider linkGroup
+                      (fun member =>
+                        { member with
+                          attr :=
+                            { member.attr with ctime := newClock, ctimeNsec := 0 }
+                          xattrs := Provider.xattrRemove member.xattrs name })
+                  | none =>
+                    Provider.updateEntry state.provider
+                      { entry with
+                        attr := { entry.attr with ctime := newClock, ctimeNsec := 0 }
+                        xattrs := Provider.xattrRemove entry.xattrs name }
+                ({ state with provider := provider', clock := newClock }, .ok .empty)
+
+/-- Read one extended attribute of the node bound to the request's node identifier. The target
+is resolved through the captured snapshot when installed, else the live provider, and read
+authorization and name validation apply. The synthetic `.metadata.json` target and an absent
+attribute name are `ENODATA`. A zero request size returns the value size; a buffer smaller than
+the value is `ERANGE`; otherwise the reply carries the exact value bytes. State is unchanged. -/
+private def handleGetxattr (state : State) (scope : Provider.UserScope)
+    (cred : Credential) (snapshot? : Option Provider.Snapshot) (nodeid : UInt64)
+    (getxattr : GetxattrIn) (name : ByteArray) : State × Except Errno Reply :=
+  match nodePath? state nodeid with
+  | none => (state, .error .noent)
+  | some path =>
+    match xattrReadView state scope snapshot? path with
+    | none => (state, .error .noent)
+    | some (target, xattrs?) =>
+      match authorizeRead target.openPolicy target.attr cred with
+      | .error errno => (state, .error errno)
+      | .ok () =>
+        match validateXattrName name with
+        | .error errno => (state, .error errno)
+        | .ok () =>
+          match xattrs? with
+          | none => (state, .error .nodata)
+          | some xattrs =>
+            match Provider.xattrLookup? xattrs name with
+            | none => (state, .error .nodata)
+            | some value =>
+              if getxattr.size == 0 then
+                (state, .ok (.xattrSize
+                  { size := UInt32.ofNat value.size, padding := 0 }))
+              else if value.size > getxattr.size.toNat then
+                (state, .error .range)
+              else
+                (state, .ok (.data value))
+
+/-- List the extended-attribute names of the node bound to the request's node identifier. The
+target is resolved through the captured snapshot when installed, else the live provider, and
+read authorization applies. The synthetic `.metadata.json` target lists no attributes. Names are
+sorted by byte-lexicographic order and each followed by one NUL byte; a zero request size
+returns the total payload size, a buffer smaller than that payload is `ERANGE`, and otherwise the
+reply carries the payload bytes. State is unchanged. -/
+private def handleListxattr (state : State) (scope : Provider.UserScope)
+    (cred : Credential) (snapshot? : Option Provider.Snapshot) (nodeid : UInt64)
+    (getxattr : GetxattrIn) : State × Except Errno Reply :=
+  match nodePath? state nodeid with
+  | none => (state, .error .noent)
+  | some path =>
+    match xattrReadView state scope snapshot? path with
+    | none => (state, .error .noent)
+    | some (target, xattrs?) =>
+      match authorizeRead target.openPolicy target.attr cred with
+      | .error errno => (state, .error errno)
+      | .ok () =>
+        let xattrs :=
+          match xattrs? with
+          | some xattrs => Provider.normalizeXattrs xattrs
+          | none => []
+        let names := xattrs.map (fun pair => pair.1)
+        let total := names.foldl (fun acc name => acc + name.size + 1) 0
+        let payload :=
+          names.foldl (fun acc name =>
+            acc.append (name.append (ByteArray.mk #[(0 : UInt8)])))
+            (ByteArray.mk #[])
+        if getxattr.size == 0 then
+          (state, .ok (.xattrSize { size := UInt32.ofNat total, padding := 0 }))
+        else if total > getxattr.size.toNat then
+          (state, .error .range)
+        else
+          (state, .ok (.data payload))
+
 /-- Read the target of a symbolic link bound to the request's node identifier. The path is
 resolved through the captured snapshot when one is installed, else the live provider, and a
 bound node resolving to a stored target returns the raw target bytes; a non-symlink target
@@ -1413,6 +1667,7 @@ private def handleLink (state : State) (scope : Provider.UserScope)
                       let newEntry : Provider.Entry :=
                         { sourceEntry with
                           path := storagePath
+                          xattrs := sourceEntry.xattrs
                           linkGroup := some groupId }
                       let provider1 := Provider.createEntry state.provider newEntry
                       let provider2 :=
@@ -1775,9 +2030,16 @@ def handleRequest (state : State) (request : Request) :
     handleSymlink state scope cred request.header name target
   | .mknod mknod name =>
     handleMknod state scope cred request.header mknod name
+  | .setxattr setxattr name value =>
+    handleSetxattr state scope cred request.header.nodeid setxattr name value
+  | .getxattr getxattr name =>
+    handleGetxattr state scope cred snapshot? request.header.nodeid getxattr name
+  | .listxattr getxattr =>
+    handleListxattr state scope cred snapshot? request.header.nodeid getxattr
+  | .removexattr name =>
+    handleRemovexattr state scope cred request.header.nodeid name
   | .init _ | .forget _ | .batchForget _ _ | .interrupt _ | .destroy | .unknown _
-  | .setxattr _ _ _
-  | .getxattr _ _ | .listxattr _ | .removexattr _ | .fsyncdir _ | .fallocate _
+  | .fsyncdir _ | .fallocate _
   | .readdirplus _ | .lseek _ | .copyFileRange _ | .statx _ =>
     (state, .error .inval)
   | .setattr setattrIn =>

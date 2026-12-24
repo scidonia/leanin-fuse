@@ -10589,6 +10589,2116 @@ def wm20Group : CheckGroup :=
           lookupP2.mem lookupP1.mem ]
   { name := "WM20", cases := cases }
 
+-- Extended attribute helpers
+
+def xattrSetRequest (unique nodeid : UInt64) (uid gid : UInt32)
+    (s : SetxattrIn) (name value : ByteArray) : Request :=
+  { header := memHeader unique nodeid uid gid,
+    body := .setxattr s name value }
+
+def xattrGetRequest (unique nodeid : UInt64) (uid gid : UInt32)
+    (size : UInt32) (name : ByteArray) : Request :=
+  { header := memHeader unique nodeid uid gid,
+    body := .getxattr { size := size, padding := 0 } name }
+
+def xattrListRequest (unique nodeid : UInt64) (uid gid : UInt32)
+    (size : UInt32) : Request :=
+  { header := memHeader unique nodeid uid gid,
+    body := .listxattr { size := size, padding := 0 } }
+
+def xattrRemoveRequest (unique nodeid : UInt64) (uid gid : UInt32)
+    (name : ByteArray) : Request :=
+  { header := memHeader unique nodeid uid gid, body := .removexattr name }
+
+def okXattrSizeChecks (label : String) (expectedSize : UInt32)
+    (result : Except Errno Reply) : List CheckCase :=
+  match result with
+  | .ok reply =>
+    [ checkEq s!"{label} xattrSize reply binds size and padding"
+        (Reply.xattrSize { size := expectedSize, padding := 0 }) reply ]
+  | .error errno =>
+    [ failCase s!"{label} xattrSize reply"
+        s!"expected xattrSize {expectedSize}, observed error {repr errno}" ]
+
+def concatNulTerminated (names : List ByteArray) : ByteArray :=
+  names.foldl (fun acc name =>
+    (acc.append name).append (ByteArray.mk #[(0 : UInt8)])) (ByteArray.mk #[])
+
+def splitNulBytes (bytes : ByteArray) : List (List UInt8) :=
+  let rec go (current : List UInt8) (rest : List UInt8) (acc : List (List UInt8)) :
+      List (List UInt8) :=
+    match rest with
+    | [] => if current.isEmpty then acc else acc ++ [current]
+    | b :: bs =>
+      if b == (0 : UInt8) then go [] bs (acc ++ [current])
+      else go (current ++ [b]) bs acc
+  go [] bytes.toList []
+
+def xattrStoredChecks (label : String) (state : Fuse.Mem.State) (path : Path)
+    (expectedKind : NodeKind) (expectedAttr : NodeAttr) (expectedPolicy : OpenPolicy)
+    (expectedWritable : Bool) : List CheckCase :=
+  match Fuse.Provider.findEntry? state.provider path with
+  | some entry =>
+    [ checkEq s!"{label} stored path" path entry.path
+    , checkEq s!"{label} stored kind" expectedKind entry.kind
+    , checkEq s!"{label} stored attr" expectedAttr entry.attr
+    , checkEq s!"{label} stored openPolicy" expectedPolicy entry.openPolicy
+    , checkEq s!"{label} stored contentVersion" (0 : UInt64) entry.contentVersion
+    , checkEq s!"{label} stored writable" expectedWritable entry.writable ]
+  | none =>
+    [ failCase s!"{label} stored entry"
+        s!"expected entry at {repr path}, observed none" ]
+
+-- WM21 ------------------------------------------------------------------------------------------
+
+def wm21Group : CheckGroup :=
+  let uid : UInt32 := 1000
+  let gid : UInt32 := 2000
+  let emptyBytes : ByteArray := ByteArray.mk #[]
+  let nul : ByteArray := ByteArray.mk #[(0 : UInt8)]
+  let scopeA : UserScope := { uid := 1000, gid := 2000 }
+  let dataAttr : NodeAttr :=
+    { ino := 10, size := 0, mode := 0o755, nlink := 2, uid := 1000, gid := 2000,
+      mtime := 1, mtimeNsec := 0 }
+  let fAttr : NodeAttr :=
+    { ino := 20, size := 3, mode := 0o644, nlink := 1, uid := 1000, gid := 2000,
+      mtime := 10, mtimeNsec := 0 }
+  let fContent : VirtualContent := { version := 1, data := bytesOf [1, 2, 3] }
+  let groupAttr : NodeAttr :=
+    { ino := 21, size := 1, mode := 0o644, nlink := 1, uid := 1000, gid := 2000,
+      mtime := 11, mtimeNsec := 0 }
+  let groupContent : VirtualContent := { version := 1, data := bytesOf [7] }
+  let removedAttr : NodeAttr :=
+    { ino := 22, size := 1, mode := 0o644, nlink := 1, uid := 1000, gid := 2000,
+      mtime := 12, mtimeNsec := 0 }
+  let removedContent : VirtualContent := { version := 1, data := bytesOf [4] }
+  let metaRec : Metadata := { version := 4, entries := [("k", "v")] }
+  let state : Fuse.Mem.State :=
+    let s0 := Fuse.Mem.empty
+    let s1 := Fuse.Mem.putBaseEntry s0
+      { path := ["data"], kind := .directory, attr := dataAttr,
+        openPolicy := .mode, writable := true }
+    let s2 := Fuse.Mem.putBaseEntry s1
+      { path := ["data", "f"], kind := .virtual fContent, attr := fAttr,
+        openPolicy := .mode, writable := true }
+    let s3 := Fuse.Mem.putBaseEntry s2
+      { path := ["data", "group"], kind := .virtual groupContent, attr := groupAttr,
+        openPolicy := .mode, writable := true }
+    let s4 := Fuse.Mem.putBaseEntry s3
+      { path := ["data", "removed"], kind := .virtual removedContent,
+        attr := removedAttr, openPolicy := .mode, writable := true }
+    Fuse.Mem.putMetadata s4 scopeA ["data"] metaRec
+  let linkRequest (unique nodeid oldnodeid : UInt64) (cu cg : UInt32)
+      (name : ByteArray) : Request :=
+    { header := memHeader unique nodeid cu cg,
+      body := RequestBody.link { oldnodeid := oldnodeid } name }
+  let setRequest (unique nodeid : UInt64) (cu cg : UInt32) (flags : UInt32)
+      (name value : ByteArray) : Request :=
+    xattrSetRequest unique nodeid cu cg
+      { size := UInt32.ofNat value.size, flags := flags, setxattrFlags := 0,
+        padding := 0 } name value
+  let initRun := driveInit (initRequest 1)
+  let run2 := driveRequest initRun.session state (lookupRequest 2 1 uid gid "data")
+  let run3 := driveRequest run2.session run2.mem (lookupRequest 3 2 uid gid "f")
+  let run4 := driveRequest run3.session run3.mem (lookupRequest 4 2 uid gid "group")
+  let run5 := driveRequest run4.session run4.mem
+    (linkRequest 5 2 4 uid gid "alias".toUTF8)
+  let run6 := driveRequest run5.session run5.mem
+    (lookupRequest 6 2 uid gid ".metadata.json")
+  let run7 := driveRequest run6.session run6.mem
+    (lookupRequest 7 2 uid gid "removed")
+  let run8 := driveRequest run7.session run7.mem
+    (unlinkRequest 8 2 uid gid "removed".toUTF8)
+  let run20 := driveRequest run8.session run8.mem
+    (setRequest 20 3 uid gid 0 "user.a".toUTF8 (bytesOf [1, 0, 2]))
+  let run21 := driveRequest run20.session run20.mem
+    (xattrGetRequest 21 3 uid gid 0 "user.a".toUTF8)
+  let run22 := driveRequest run21.session run21.mem
+    (xattrGetRequest 22 3 uid gid 3 "user.a".toUTF8)
+  let run23 := driveRequest run22.session run22.mem
+    (xattrListRequest 23 3 uid gid 0)
+  let run24 := driveRequest run23.session run23.mem
+    (xattrListRequest 24 3 uid gid 7)
+  let run25 := driveRequest run24.session run24.mem
+    (setRequest 25 3 uid gid 0 "user.a".toUTF8 emptyBytes)
+  let run26 := driveRequest run25.session run25.mem
+    (xattrGetRequest 26 3 uid gid 0 "user.a".toUTF8)
+  let run27 := driveRequest run26.session run26.mem
+    (xattrGetRequest 27 3 uid gid 8 "user.a".toUTF8)
+  let run28 := driveRequest run27.session run27.mem
+    (xattrListRequest 28 3 uid gid 0)
+  let run29 := driveRequest run28.session run28.mem
+    (setRequest 29 3 uid gid 0 "user.a".toUTF8 emptyBytes)
+  let run30 := driveRequest run29.session run29.mem
+    (setRequest 30 3 uid gid 1 "user.b".toUTF8 (bytesOf [9]))
+  let run31 := driveRequest run30.session run30.mem
+    (xattrGetRequest 31 3 uid gid 1 "user.b".toUTF8)
+  let run32 := driveRequest run31.session run31.mem
+    (setRequest 32 3 uid gid 1 "user.b".toUTF8 (bytesOf [9]))
+  let run33 := driveRequest run32.session run32.mem
+    (setRequest 33 3 uid gid 2 "user.b".toUTF8 (bytesOf [8, 7]))
+  let run34 := driveRequest run33.session run33.mem
+    (setRequest 34 3 uid gid 2 "user.c".toUTF8 (bytesOf [1]))
+  let run35 := driveRequest run34.session run34.mem
+    (setRequest 35 3 uid gid 3 "user.d".toUTF8 (bytesOf [1]))
+  let run36 := driveRequest run35.session run35.mem
+    (setRequest 36 3 uid gid 4 "user.d".toUTF8 (bytesOf [1]))
+  let run37 := driveRequest run36.session run36.mem
+    (xattrSetRequest 37 3 uid gid
+      { size := 1, flags := 0, setxattrFlags := 1, padding := 0 }
+      "user.e".toUTF8 (bytesOf [1]))
+  let run38 := driveRequest run37.session run37.mem
+    (xattrSetRequest 38 3 uid gid
+      { size := 1, flags := 0, setxattrFlags := 2, padding := 0 }
+      "user.e".toUTF8 (bytesOf [1]))
+  let (mem39, res39) := Fuse.Mem.handleRequest run38.mem
+    (xattrSetRequest 39 3 uid gid
+      { size := 5, flags := 0, setxattrFlags := 0, padding := 0 }
+      "user.size".toUTF8 (bytesOf [1, 2]))
+  let (mem40, res40) := Fuse.Mem.handleRequest mem39
+    (xattrSetRequest 40 3 uid gid
+      { size := 0, flags := 0, setxattrFlags := 0, padding := 0 }
+      emptyBytes emptyBytes)
+  let (mem41, res41) := Fuse.Mem.handleRequest mem40
+    (xattrSetRequest 41 3 uid gid
+      { size := 1, flags := 0, setxattrFlags := 0, padding := 0 }
+      (bytesOf [117, 0, 97]) (bytesOf [1]))
+  let p256 : ByteArray := ByteArray.mk (Array.replicate 256 (UInt8.ofNat 112))
+  let q255 : ByteArray := ByteArray.mk (Array.replicate 255 (UInt8.ofNat 113))
+  let ffName : ByteArray := bytesOf [255]
+  let run42 := driveRequest run38.session mem41
+    (setRequest 42 3 uid gid 0 p256 (bytesOf [1]))
+  let run43 := driveRequest run42.session run42.mem
+    (setRequest 43 3 uid gid 0 q255 (bytesOf [2]))
+  let run44 := driveRequest run43.session run43.mem
+    (setRequest 44 3 uid gid 0 ffName (bytesOf [3]))
+  let run45 := driveRequest run44.session run44.mem
+    (xattrGetRequest 45 3 uid gid 2 "user.b".toUTF8)
+  let run46 := driveRequest run45.session run45.mem
+    (xattrListRequest 46 3 uid gid 0)
+  let run47 := driveRequest run46.session run46.mem
+    (xattrListRequest 47 3 uid gid 272)
+  let run48 := driveRequest run47.session run47.mem
+    (setRequest 48 4 uid gid 0 "user.g".toUTF8 (bytesOf [5]))
+  let run49 := driveRequest run48.session run48.mem
+    (xattrGetRequest 49 4 uid gid 1 "user.g".toUTF8)
+  let run50 := driveRequest run49.session run49.mem
+    (lookupRequest 50 2 uid gid "alias")
+  let run51 := driveRequest run50.session run50.mem
+    (xattrListRequest 51 4 uid gid 0)
+  let run52 := driveRequest run51.session run51.mem
+    (xattrListRequest 52 4 uid gid 7)
+  let run53 := driveRequest run52.session run52.mem
+    (setRequest 53 4 uid gid 0 "user.g".toUTF8 (bytesOf [6]))
+  let run54 := driveRequest run53.session run53.mem
+    (xattrGetRequest 54 4 uid gid 1 "user.g".toUTF8)
+  let run55 := driveRequest run54.session run54.mem
+    (xattrListRequest 55 4 uid gid 0)
+  let run56 := driveRequest run55.session run55.mem
+    (setRequest 56 5 uid gid 0 "user.m".toUTF8 (bytesOf [1]))
+  let run57 := driveRequest run56.session run56.mem
+    (setRequest 57 999 uid gid 0 "user.m".toUTF8 (bytesOf [1]))
+  let run58 := driveRequest run57.session run57.mem
+    (setRequest 58 6 uid gid 0 "user.m".toUTF8 (bytesOf [1]))
+  let expectedListPayload : ByteArray :=
+    concatNulTerminated [q255, "user.a".toUTF8, "user.b".toUTF8, ffName]
+  let expectedSortedNames : List ByteArray :=
+    [q255, "user.a".toUTF8, "user.b".toUTF8, ffName]
+  let groupLinkedAttr (ct : UInt64) : NodeAttr :=
+    { groupAttr with nlink := 2, ctime := ct, ctimeNsec := 0 }
+  let groupLinkedChecks (label : String) (st : Fuse.Mem.State) (ct : UInt64) :
+      List CheckCase :=
+    xattrStoredChecks s!"{label} group" st ["data", "group"]
+      (NodeKind.virtual groupContent) (groupLinkedAttr ct) OpenPolicy.mode true
+    ++ xattrStoredChecks s!"{label} alias" st ["data", "alias"]
+      (NodeKind.virtual groupContent) (groupLinkedAttr ct) OpenPolicy.mode true
+  let linkedEntryAttr : Attr :=
+    { ino := 4, size := 1, blocks := 0, atime := 0, mtime := 11, ctime := 9,
+      atimensec := 0, mtimensec := 0, ctimensec := 0, mode := 0x81A4, nlink := 2,
+      uid := 1000, gid := 2000, rdev := 0, blksize := 4096, flags := 0 }
+  let linkedEntryOut : EntryOut :=
+    { nodeid := 4, generation := 0, entryValid := 0, attrValid := 0,
+      entryValidNsec := 0, attrValidNsec := 0, attr := linkedEntryAttr }
+  let cases : List CheckCase :=
+    [ checkEq "WM21 setup data nodeid binds 2" (2 : UInt64) (entryNodeIdOf run2.result)
+    , checkEq "WM21 setup f nodeid binds 3" (3 : UInt64) (entryNodeIdOf run3.result)
+    , checkEq "WM21 setup group nodeid binds 4" (4 : UInt64) (entryNodeIdOf run4.result)
+    , checkEq "WM21 setup metadata nodeid binds 5" (5 : UInt64)
+        (entryNodeIdOf run6.result)
+    , checkEq "WM21 setup removed nodeid binds 6" (6 : UInt64)
+        (entryNodeIdOf run7.result)
+    , checkEq "WM21 setup removed binding retained" (some (6 : NodeId))
+        (Fuse.Mem.nodeId? run8.mem ["data", "removed"])
+    , checkEq "WM21 setup nextNodeId binds 7" (7 : NodeId) run8.mem.nextNodeId ]
+    ++ initRun.checks ++ run2.checks ++ run3.checks ++ run4.checks
+    ++ run5.checks ++ run6.checks ++ run7.checks ++ run8.checks
+    ++ run20.checks
+    ++ okEmptyChecks "WM21 step 1 setxattr user.a" run20.result
+    ++ outHeaderChecks "WM21 step 1 setxattr user.a" 20 Fuse.outHeaderSize run20.result
+    ++ [ checkEq "WM21 step 1 clock binds 2" (2 : UInt64) run20.mem.clock
+       , checkEq "WM21 step 1 nodes unchanged" run8.mem.nodes run20.mem.nodes
+       , checkEq "WM21 step 1 nextNodeId unchanged" run8.mem.nextNodeId
+           run20.mem.nextNodeId
+       , checkEq "WM21 step 1 handles unchanged" run8.mem.handles run20.mem.handles ]
+    ++ xattrStoredChecks "WM21 step 1 f" run20.mem ["data", "f"]
+        (NodeKind.virtual fContent) { fAttr with ctime := 2, ctimeNsec := 0 }
+        OpenPolicy.mode true
+    ++ run21.checks
+    ++ okXattrSizeChecks "WM21 step 2 get user.a size query" 3 run21.result
+    ++ outHeaderChecks "WM21 step 2 get user.a size query" 21
+        (Fuse.outHeaderSize + Fuse.getxattrOutSize) run21.result
+    ++ [ checkEq "WM21 step 2 get leaves state unchanged" run20.mem run21.mem ]
+    ++ run22.checks
+    ++ okDataChecks "WM21 step 3 get user.a bytes" run22.result (fun bytes =>
+        [ checkBytesEq "WM21 step 3 get user.a bytes bind exact"
+            (bytesOf [1, 0, 2]) bytes ])
+    ++ outHeaderChecks "WM21 step 3 get user.a bytes" 22 (Fuse.outHeaderSize + 3)
+        run22.result
+    ++ [ checkEq "WM21 step 3 get leaves state unchanged" run21.mem run22.mem ]
+    ++ run23.checks
+    ++ okXattrSizeChecks "WM21 step 4 list size query" 7 run23.result
+    ++ outHeaderChecks "WM21 step 4 list size query" 23
+        (Fuse.outHeaderSize + Fuse.getxattrOutSize) run23.result
+    ++ [ checkEq "WM21 step 4 list leaves state unchanged" run22.mem run23.mem ]
+    ++ run24.checks
+    ++ okDataChecks "WM21 step 5 list payload" run24.result (fun payload =>
+        [ checkBytesEq "WM21 step 5 list payload binds user.a and NUL"
+            ("user.a".toUTF8.append nul) payload
+        , checkEq "WM21 step 5 list payload splits to user.a"
+            (["user.a".toUTF8].map (fun b => b.toList)) (splitNulBytes payload) ])
+    ++ outHeaderChecks "WM21 step 5 list payload" 24 (Fuse.outHeaderSize + 7)
+        run24.result
+    ++ [ checkEq "WM21 step 5 list leaves state unchanged" run23.mem run24.mem ]
+    ++ run25.checks
+    ++ okEmptyChecks "WM21 step 6 replace user.a with empty" run25.result
+    ++ outHeaderChecks "WM21 step 6 replace user.a with empty" 25 Fuse.outHeaderSize
+        run25.result
+    ++ [ checkEq "WM21 step 6 clock binds 3" (3 : UInt64) run25.mem.clock ]
+    ++ xattrStoredChecks "WM21 step 6 f" run25.mem ["data", "f"]
+        (NodeKind.virtual fContent) { fAttr with ctime := 3, ctimeNsec := 0 }
+        OpenPolicy.mode true
+    ++ run26.checks
+    ++ okXattrSizeChecks "WM21 step 7 get empty size query" 0 run26.result
+    ++ outHeaderChecks "WM21 step 7 get empty size query" 26
+        (Fuse.outHeaderSize + Fuse.getxattrOutSize) run26.result
+    ++ run27.checks
+    ++ okDataChecks "WM21 step 8 get empty value" run27.result (fun bytes =>
+        [ checkBytesEq "WM21 step 8 get empty value binds empty" emptyBytes bytes ])
+    ++ outHeaderChecks "WM21 step 8 get empty value" 27 Fuse.outHeaderSize
+        run27.result
+    ++ [ checkEq "WM21 step 8 get leaves state unchanged" run26.mem run27.mem ]
+    ++ run28.checks
+    ++ okXattrSizeChecks "WM21 step 9 list still single name" 7 run28.result
+    ++ outHeaderChecks "WM21 step 9 list still single name" 28
+        (Fuse.outHeaderSize + Fuse.getxattrOutSize) run28.result
+    ++ run29.checks
+    ++ okEmptyChecks "WM21 step 10 replace identical empty value" run29.result
+    ++ outHeaderChecks "WM21 step 10 replace identical empty value" 29
+        Fuse.outHeaderSize run29.result
+    ++ [ checkEq "WM21 step 10 clock binds 4" (4 : UInt64) run29.mem.clock ]
+    ++ xattrStoredChecks "WM21 step 10 f" run29.mem ["data", "f"]
+        (NodeKind.virtual fContent) { fAttr with ctime := 4, ctimeNsec := 0 }
+        OpenPolicy.mode true
+    ++ run30.checks
+    ++ okEmptyChecks "WM21 step 11 create user.b" run30.result
+    ++ outHeaderChecks "WM21 step 11 create user.b" 30 Fuse.outHeaderSize run30.result
+    ++ [ checkEq "WM21 step 11 clock binds 5" (5 : UInt64) run30.mem.clock ]
+    ++ run31.checks
+    ++ okDataChecks "WM21 step 12 get user.b" run31.result (fun bytes =>
+        [ checkBytesEq "WM21 step 12 get user.b binds 9" (bytesOf [9]) bytes ])
+    ++ outHeaderChecks "WM21 step 12 get user.b" 31 (Fuse.outHeaderSize + 1)
+        run31.result
+    ++ [ checkEq "WM21 step 12 get leaves state unchanged" run30.mem run31.mem ]
+    ++ run32.checks
+    ++ errorReplyChecks "WM21 step 13 create existing user.b" .exist run32.result
+    ++ outHeaderChecks "WM21 step 13 create existing user.b" 32 Fuse.outHeaderSize
+        run32.result
+    ++ [ checkEq "WM21 step 13 refusal leaves state unchanged" run31.mem run32.mem ]
+    ++ run33.checks
+    ++ okEmptyChecks "WM21 step 14 replace user.b" run33.result
+    ++ outHeaderChecks "WM21 step 14 replace user.b" 33 Fuse.outHeaderSize run33.result
+    ++ [ checkEq "WM21 step 14 clock binds 6" (6 : UInt64) run33.mem.clock ]
+    ++ xattrStoredChecks "WM21 step 14 f" run33.mem ["data", "f"]
+        (NodeKind.virtual fContent) { fAttr with ctime := 6, ctimeNsec := 0 }
+        OpenPolicy.mode true
+    ++ run34.checks
+    ++ errorReplyChecks "WM21 step 15 replace absent user.c" .nodata run34.result
+    ++ outHeaderChecks "WM21 step 15 replace absent user.c" 34 Fuse.outHeaderSize
+        run34.result
+    ++ [ checkEq "WM21 step 15 refusal leaves state unchanged" run33.mem run34.mem ]
+    ++ run35.checks
+    ++ errorReplyChecks "WM21 step 16 flags create-or-replace" .inval run35.result
+    ++ outHeaderChecks "WM21 step 16 flags create-or-replace" 35 Fuse.outHeaderSize
+        run35.result
+    ++ [ checkEq "WM21 step 16 refusal leaves state unchanged" run34.mem run35.mem ]
+    ++ run36.checks
+    ++ errorReplyChecks "WM21 step 17 unknown flags" .inval run36.result
+    ++ outHeaderChecks "WM21 step 17 unknown flags" 36 Fuse.outHeaderSize run36.result
+    ++ [ checkEq "WM21 step 17 refusal leaves state unchanged" run35.mem run36.mem ]
+    ++ run37.checks
+    ++ errorReplyChecks "WM21 step 18 setxattrFlags 1 unsupported" .notsupp run37.result
+    ++ outHeaderChecks "WM21 step 18 setxattrFlags 1 unsupported" 37 Fuse.outHeaderSize
+        run37.result
+    ++ [ checkEq "WM21 step 18 refusal leaves state unchanged" run36.mem run37.mem ]
+    ++ run38.checks
+    ++ errorReplyChecks "WM21 step 19 setxattrFlags 2 unsupported" .notsupp run38.result
+    ++ outHeaderChecks "WM21 step 19 setxattrFlags 2 unsupported" 38 Fuse.outHeaderSize
+        run38.result
+    ++ [ checkEq "WM21 step 19 refusal leaves state unchanged" run37.mem run38.mem ]
+    ++ errorReplyChecks "WM21 step 20 declared size mismatch" .inval res39
+    ++ outHeaderChecks "WM21 step 20 declared size mismatch" 39 Fuse.outHeaderSize res39
+    ++ [ checkEq "WM21 step 20 refusal leaves state unchanged" run38.mem mem39 ]
+    ++ errorReplyChecks "WM21 step 21 empty name" .inval res40
+    ++ outHeaderChecks "WM21 step 21 empty name" 40 Fuse.outHeaderSize res40
+    ++ [ checkEq "WM21 step 21 refusal leaves state unchanged" mem39 mem40 ]
+    ++ errorReplyChecks "WM21 step 22 NUL name" .inval res41
+    ++ outHeaderChecks "WM21 step 22 NUL name" 41 Fuse.outHeaderSize res41
+    ++ [ checkEq "WM21 step 22 refusal leaves state unchanged" mem40 mem41 ]
+    ++ run42.checks
+    ++ errorReplyChecks "WM21 step 23 256-byte name" .nametoolong run42.result
+    ++ outHeaderChecks "WM21 step 23 256-byte name" 42 Fuse.outHeaderSize
+        run42.result
+    ++ [ checkEq "WM21 step 23 refusal leaves state unchanged" mem41 run42.mem ]
+    ++ run43.checks
+    ++ okEmptyChecks "WM21 step 24 255-byte name accepted" run43.result
+    ++ outHeaderChecks "WM21 step 24 255-byte name accepted" 43 Fuse.outHeaderSize
+        run43.result
+    ++ [ checkEq "WM21 step 24 clock binds 7" (7 : UInt64) run43.mem.clock ]
+    ++ xattrStoredChecks "WM21 step 24 f" run43.mem ["data", "f"]
+        (NodeKind.virtual fContent) { fAttr with ctime := 7, ctimeNsec := 0 }
+        OpenPolicy.mode true
+    ++ run44.checks
+    ++ okEmptyChecks "WM21 step 25 non-UTF-8 name accepted" run44.result
+    ++ outHeaderChecks "WM21 step 25 non-UTF-8 name accepted" 44 Fuse.outHeaderSize
+        run44.result
+    ++ [ checkEq "WM21 step 25 clock binds 8" (8 : UInt64) run44.mem.clock ]
+    ++ xattrStoredChecks "WM21 step 25 f" run44.mem ["data", "f"]
+        (NodeKind.virtual fContent) { fAttr with ctime := 8, ctimeNsec := 0 }
+        OpenPolicy.mode true
+    ++ run45.checks
+    ++ okDataChecks "WM21 step 26 get replaced user.b" run45.result (fun bytes =>
+        [ checkBytesEq "WM21 step 26 get replaced user.b binds [8, 7]"
+            (bytesOf [8, 7]) bytes ])
+    ++ outHeaderChecks "WM21 step 26 get replaced user.b" 45 (Fuse.outHeaderSize + 2)
+        run45.result
+    ++ [ checkEq "WM21 step 26 get leaves state unchanged" run44.mem run45.mem ]
+    ++ run46.checks
+    ++ okXattrSizeChecks "WM21 step 27 list size total" 272 run46.result
+    ++ outHeaderChecks "WM21 step 27 list size total" 46
+        (Fuse.outHeaderSize + Fuse.getxattrOutSize) run46.result
+    ++ [ checkEq "WM21 step 27 list leaves state unchanged" run45.mem run46.mem ]
+    ++ run47.checks
+    ++ okDataChecks "WM21 step 28 list sorted payload" run47.result (fun payload =>
+        [ checkBytesEq "WM21 step 28 list payload binds byte-lexicographic order"
+            expectedListPayload payload
+        , checkEq "WM21 step 28 list payload splits into sorted names"
+            (expectedSortedNames.map (fun b => b.toList)) (splitNulBytes payload) ])
+    ++ outHeaderChecks "WM21 step 28 list sorted payload" 47
+        (Fuse.outHeaderSize + 272) run47.result
+    ++ [ checkEq "WM21 step 28 list leaves state unchanged" run46.mem run47.mem ]
+    ++ run48.checks
+    ++ okEmptyChecks "WM21 step 29 setxattr group user.g" run48.result
+    ++ outHeaderChecks "WM21 step 29 setxattr group user.g" 48 Fuse.outHeaderSize
+        run48.result
+    ++ [ checkEq "WM21 step 29 clock binds 9" (9 : UInt64) run48.mem.clock ]
+    ++ groupLinkedChecks "WM21 step 29" run48.mem 9
+    ++ run49.checks
+    ++ okDataChecks "WM21 step 30 get group user.g" run49.result (fun bytes =>
+        [ checkBytesEq "WM21 step 30 get group user.g binds [5]"
+            (bytesOf [5]) bytes ])
+    ++ outHeaderChecks "WM21 step 30 get group user.g" 49 (Fuse.outHeaderSize + 1)
+        run49.result
+    ++ [ checkEq "WM21 step 30 get leaves state unchanged" run48.mem run49.mem ]
+    ++ run50.checks
+    ++ okEntryChecks "WM21 step 31 lookup alias binds shared node" run50.result (fun entry =>
+        [ checkEq "WM21 step 31 lookup alias entryOut binds exact" linkedEntryOut entry ])
+    ++ outHeaderChecks "WM21 step 31 lookup alias binds shared node" 50
+        (Fuse.outHeaderSize + Fuse.entryOutSize) run50.result
+    ++ [ checkEq "WM21 step 31 lookup leaves state unchanged" run49.mem run50.mem
+       , checkEq "WM21 step 31 group path binds shared node" (some (4 : NodeId))
+           (Fuse.Mem.nodeId? run50.mem ["data", "group"])
+       , checkEq "WM21 step 31 alias path binds shared node" (some (4 : NodeId))
+           (Fuse.Mem.nodeId? run50.mem ["data", "alias"]) ]
+    ++ run51.checks
+    ++ okXattrSizeChecks "WM21 step 32 list group size query" 7 run51.result
+    ++ outHeaderChecks "WM21 step 32 list group size query" 51
+        (Fuse.outHeaderSize + Fuse.getxattrOutSize) run51.result
+    ++ [ checkEq "WM21 step 32 list leaves state unchanged" run50.mem run51.mem ]
+    ++ run52.checks
+    ++ okDataChecks "WM21 step 33 list group payload" run52.result (fun payload =>
+        [ checkBytesEq "WM21 step 33 list group payload binds user.g and NUL"
+            ("user.g".toUTF8.append nul) payload ])
+    ++ outHeaderChecks "WM21 step 33 list group payload" 52 (Fuse.outHeaderSize + 7)
+        run52.result
+    ++ [ checkEq "WM21 step 33 list leaves state unchanged" run51.mem run52.mem ]
+    ++ run53.checks
+    ++ okEmptyChecks "WM21 step 34 replace group user.g" run53.result
+    ++ outHeaderChecks "WM21 step 34 replace group user.g" 53 Fuse.outHeaderSize
+        run53.result
+    ++ [ checkEq "WM21 step 34 clock binds 10" (10 : UInt64) run53.mem.clock ]
+    ++ groupLinkedChecks "WM21 step 34" run53.mem 10
+    ++ run54.checks
+    ++ okDataChecks "WM21 step 35 get group replaced user.g" run54.result (fun bytes =>
+        [ checkBytesEq "WM21 step 35 get group replaced user.g binds [6]"
+            (bytesOf [6]) bytes ])
+    ++ outHeaderChecks "WM21 step 35 get group replaced user.g" 54 (Fuse.outHeaderSize + 1)
+        run54.result
+    ++ [ checkEq "WM21 step 35 get leaves state unchanged" run53.mem run54.mem ]
+    ++ run55.checks
+    ++ okXattrSizeChecks "WM21 step 36 list group single name" 7 run55.result
+    ++ outHeaderChecks "WM21 step 36 list group single name" 55
+        (Fuse.outHeaderSize + Fuse.getxattrOutSize) run55.result
+    ++ run56.checks
+    ++ errorReplyChecks "WM21 step 37 synthetic metadata refuses" .rofs run56.result
+    ++ outHeaderChecks "WM21 step 37 synthetic metadata refuses" 56 Fuse.outHeaderSize
+        run56.result
+    ++ [ checkEq "WM21 step 37 refusal leaves state unchanged" run55.mem run56.mem ]
+    ++ run57.checks
+    ++ errorReplyChecks "WM21 step 38 unbound nodeid noent" .noent run57.result
+    ++ outHeaderChecks "WM21 step 38 unbound nodeid noent" 57 Fuse.outHeaderSize
+        run57.result
+    ++ [ checkEq "WM21 step 38 refusal leaves state unchanged" run55.mem run57.mem ]
+    ++ run58.checks
+    ++ errorReplyChecks "WM21 step 39 removed binding noent" .noent run58.result
+    ++ outHeaderChecks "WM21 step 39 removed binding noent" 58 Fuse.outHeaderSize
+        run58.result
+    ++ [ checkEq "WM21 step 39 refusal leaves state unchanged" run55.mem run58.mem ]
+  { name := "WM21", cases := cases }
+
+-- WM22 ------------------------------------------------------------------------------------------
+
+def wm22Group : CheckGroup :=
+  let uid : UInt32 := 1000
+  let gid : UInt32 := 2000
+  let groupUid : UInt32 := 1500
+  let otherGid : UInt32 := 3000
+  let scopeA : UserScope := { uid := 1000, gid := 2000 }
+  let dataAttr : NodeAttr :=
+    { ino := 10, size := 0, mode := 0o755, nlink := 2, uid := 1000, gid := 2000,
+      mtime := 1, mtimeNsec := 0 }
+  let roAttr : NodeAttr :=
+    { ino := 20, size := 1, mode := 0o777, nlink := 1, uid := 1000, gid := 2000,
+      mtime := 10, mtimeNsec := 0 }
+  let roContent : VirtualContent := { version := 1, data := bytesOf [1] }
+  let rodirAttr : NodeAttr :=
+    { ino := 21, size := 0, mode := 0o777, nlink := 2, uid := 1000, gid := 2000,
+      mtime := 11, mtimeNsec := 0 }
+  let robackAttr : NodeAttr :=
+    { ino := 22, size := 100, mode := 0o777, nlink := 1, uid := 1000, gid := 2000,
+      mtime := 12, mtimeNsec := 0 }
+  let denyAttr : NodeAttr :=
+    { ino := 23, size := 1, mode := 0o644, nlink := 1, uid := 1000, gid := 2000,
+      mtime := 13, mtimeNsec := 0 }
+  let denyContent : VirtualContent := { version := 1, data := bytesOf [2] }
+  let denyaccAttr : NodeAttr :=
+    { ino := 24, size := 1, mode := 0o644, nlink := 1, uid := 1000, gid := 2000,
+      mtime := 14, mtimeNsec := 0 }
+  let denyaccContent : VirtualContent := { version := 1, data := bytesOf [3] }
+  let ownerwAttr : NodeAttr :=
+    { ino := 25, size := 1, mode := 0o200, nlink := 1, uid := 1000, gid := 2000,
+      mtime := 15, mtimeNsec := 0 }
+  let ownerwContent : VirtualContent := { version := 1, data := bytesOf [4] }
+  let groupwAttr : NodeAttr :=
+    { ino := 26, size := 1, mode := 0o020, nlink := 1, uid := 1000, gid := 2000,
+      mtime := 16, mtimeNsec := 0 }
+  let groupwContent : VirtualContent := { version := 1, data := bytesOf [5] }
+  let otherwAttr : NodeAttr :=
+    { ino := 27, size := 1, mode := 0o002, nlink := 1, uid := 1000, gid := 2000,
+      mtime := 17, mtimeNsec := 0 }
+  let otherwContent : VirtualContent := { version := 1, data := bytesOf [6] }
+  let allowAttr : NodeAttr :=
+    { ino := 28, size := 1, mode := 0, nlink := 1, uid := 1000, gid := 2000,
+      mtime := 18, mtimeNsec := 0 }
+  let allowContent : VirtualContent := { version := 1, data := bytesOf [7] }
+  let backwAttr : NodeAttr :=
+    { ino := 29, size := 50, mode := 0o644, nlink := 1, uid := 1000, gid := 2000,
+      mtime := 19, mtimeNsec := 0 }
+  let dirwAttr : NodeAttr :=
+    { ino := 30, size := 0, mode := 0o644, nlink := 2, uid := 1000, gid := 2000,
+      mtime := 20, mtimeNsec := 0 }
+  let removedAttr : NodeAttr :=
+    { ino := 31, size := 1, mode := 0o644, nlink := 1, uid := 1000, gid := 2000,
+      mtime := 21, mtimeNsec := 0 }
+  let removedContent : VirtualContent := { version := 1, data := bytesOf [8] }
+  let metaRec : Metadata := { version := 4, entries := [("k", "v")] }
+  let state : Fuse.Mem.State :=
+    let s0 := Fuse.Mem.empty
+    let s1 := Fuse.Mem.putBaseEntry s0
+      { path := ["data"], kind := .directory, attr := dataAttr,
+        openPolicy := .mode, writable := true }
+    let s2 := Fuse.Mem.putBaseEntry s1
+      { path := ["data", "ro"], kind := .virtual roContent, attr := roAttr,
+        openPolicy := .allow, writable := false }
+    let s3 := Fuse.Mem.putBaseEntry s2
+      { path := ["data", "rodir"], kind := .directory, attr := rodirAttr,
+        openPolicy := .allow, writable := false }
+    let s4 := Fuse.Mem.putBaseEntry s3
+      { path := ["data", "roback"], kind := .backing 42, attr := robackAttr,
+        openPolicy := .allow, writable := false }
+    let s5 := Fuse.Mem.putBaseEntry s4
+      { path := ["data", "deny"], kind := .virtual denyContent, attr := denyAttr,
+        openPolicy := .deny .perm, writable := true }
+    let s6 := Fuse.Mem.putBaseEntry s5
+      { path := ["data", "denyacc"], kind := .virtual denyaccContent,
+        attr := denyaccAttr, openPolicy := .deny .acces, writable := true }
+    let s7 := Fuse.Mem.putBaseEntry s6
+      { path := ["data", "ownerw"], kind := .virtual ownerwContent, attr := ownerwAttr,
+        openPolicy := .mode, writable := true }
+    let s8 := Fuse.Mem.putBaseEntry s7
+      { path := ["data", "groupw"], kind := .virtual groupwContent, attr := groupwAttr,
+        openPolicy := .mode, writable := true }
+    let s9 := Fuse.Mem.putBaseEntry s8
+      { path := ["data", "otherw"], kind := .virtual otherwContent,
+        attr := otherwAttr, openPolicy := .mode, writable := true }
+    let s10 := Fuse.Mem.putBaseEntry s9
+      { path := ["data", "allow"], kind := .virtual allowContent, attr := allowAttr,
+        openPolicy := .allow, writable := true }
+    let s11 := Fuse.Mem.putBaseEntry s10
+      { path := ["data", "backw"], kind := .backing 43, attr := backwAttr,
+        openPolicy := .mode, writable := true }
+    let s12 := Fuse.Mem.putBaseEntry s11
+      { path := ["data", "dirw"], kind := .directory, attr := dirwAttr,
+        openPolicy := .mode, writable := true }
+    let s13 := Fuse.Mem.putBaseEntry s12
+      { path := ["data", "removed"], kind := .virtual removedContent,
+        attr := removedAttr, openPolicy := .mode, writable := true }
+    Fuse.Mem.putMetadata s13 scopeA ["data"] metaRec
+  let setK (unique nodeid : UInt64) (cu cg : UInt32) : Request :=
+    xattrSetRequest unique nodeid cu cg
+      { size := 1, flags := 0, setxattrFlags := 0, padding := 0 }
+      "user.k".toUTF8 (bytesOf [1])
+  let initRun := driveInit (initRequest 1)
+  let run2 := driveRequest initRun.session state (lookupRequest 2 1 uid gid "data")
+  let run3 := driveRequest run2.session run2.mem (lookupRequest 3 2 uid gid "ro")
+  let run4 := driveRequest run3.session run3.mem (lookupRequest 4 2 uid gid "rodir")
+  let run5 := driveRequest run4.session run4.mem (lookupRequest 5 2 uid gid "roback")
+  let run6 := driveRequest run5.session run5.mem (lookupRequest 6 2 uid gid "deny")
+  let run7 := driveRequest run6.session run6.mem (lookupRequest 7 2 uid gid "denyacc")
+  let run8 := driveRequest run7.session run7.mem (lookupRequest 8 2 uid gid "ownerw")
+  let run9 := driveRequest run8.session run8.mem (lookupRequest 9 2 uid gid "groupw")
+  let run10 := driveRequest run9.session run9.mem (lookupRequest 10 2 uid gid "otherw")
+  let run11 := driveRequest run10.session run10.mem (lookupRequest 11 2 uid gid "allow")
+  let run12 := driveRequest run11.session run11.mem (lookupRequest 12 2 uid gid "backw")
+  let run13 := driveRequest run12.session run12.mem (lookupRequest 13 2 uid gid "dirw")
+  let run14 := driveRequest run13.session run13.mem
+    (lookupRequest 14 2 uid gid ".metadata.json")
+  let run15 := driveRequest run14.session run14.mem (lookupRequest 15 2 uid gid "removed")
+  let run16 := driveRequest run15.session run15.mem
+    (unlinkRequest 16 2 uid gid "removed".toUTF8)
+  let r20 := driveRequest run16.session run16.mem (setK 20 3 uid gid)
+  let r21 := driveRequest run16.session run16.mem (setK 21 4 uid gid)
+  let r22 := driveRequest run16.session run16.mem (setK 22 5 uid gid)
+  let r23 := driveRequest run16.session run16.mem (setK 23 6 uid gid)
+  let r24 := driveRequest run16.session run16.mem (setK 24 7 uid gid)
+  let r25 := driveRequest run16.session run16.mem (setK 25 8 uid gid)
+  let r26 := driveRequest r25.session r25.mem (setK 26 8 groupUid gid)
+  let r27 := driveRequest r26.session r25.mem (setK 27 8 groupUid otherGid)
+  let r28 := driveRequest r26.session r25.mem (setK 28 9 groupUid gid)
+  let r29 := driveRequest r28.session r28.mem (setK 29 9 uid gid)
+  let r30 := driveRequest r29.session r28.mem (setK 30 9 groupUid otherGid)
+  let r31 := driveRequest r28.session r28.mem (setK 31 10 groupUid otherGid)
+  let r32 := driveRequest r31.session r31.mem (setK 32 10 uid gid)
+  let r33 := driveRequest r32.session r31.mem (setK 33 10 groupUid gid)
+  let r34 := driveRequest r31.session r31.mem (setK 34 11 groupUid otherGid)
+  let r35 := driveRequest r34.session r34.mem (setK 35 12 uid gid)
+  let r36 := driveRequest r35.session r35.mem
+    (xattrGetRequest 36 12 uid gid 1 "user.k".toUTF8)
+  let r37 := driveRequest r36.session r35.mem (xattrListRequest 37 12 uid gid 0)
+  let r38 := driveRequest r37.session r37.mem (setK 38 13 uid gid)
+  let r39 := driveRequest r38.session r38.mem
+    (xattrGetRequest 39 13 uid gid 1 "user.k".toUTF8)
+  let r40 := driveRequest r39.session r38.mem (xattrListRequest 40 13 uid gid 0)
+  let r41 := driveRequest r40.session r40.mem (setK 41 14 uid gid)
+  let r42 := driveRequest r40.session r40.mem (setK 42 999 uid gid)
+  let r43 := driveRequest r40.session r40.mem (setK 43 15 uid gid)
+  let r44 := driveRequest r43.session r40.mem (xattrListRequest 44 12 uid gid 7)
+  let r45 := driveRequest r44.session r40.mem (xattrListRequest 45 13 uid gid 7)
+  let cases : List CheckCase :=
+    [ checkEq "WM22 setup data nodeid binds 2" (2 : UInt64) (entryNodeIdOf run2.result)
+    , checkEq "WM22 setup nextNodeId binds 16" (16 : NodeId) run16.mem.nextNodeId
+    , checkEq "WM22 setup clock binds 0" (0 : UInt64) run16.mem.clock ]
+    ++ initRun.checks ++ run2.checks ++ run3.checks ++ run4.checks ++ run5.checks
+    ++ run6.checks ++ run7.checks ++ run8.checks ++ run9.checks ++ run10.checks
+    ++ run11.checks ++ run12.checks ++ run13.checks ++ run14.checks ++ run15.checks
+    ++ run16.checks
+    ++ r20.checks
+    ++ errorReplyChecks "WM22 ro refuses rofs" .rofs r20.result
+    ++ outHeaderChecks "WM22 ro refuses rofs" 20 Fuse.outHeaderSize r20.result
+    ++ [ checkEq "WM22 ro refusal leaves state unchanged" run16.mem r20.mem ]
+    ++ r21.checks
+    ++ errorReplyChecks "WM22 rodir refuses rofs" .rofs r21.result
+    ++ outHeaderChecks "WM22 rodir refuses rofs" 21 Fuse.outHeaderSize r21.result
+    ++ [ checkEq "WM22 rodir refusal leaves state unchanged" run16.mem r21.mem ]
+    ++ r22.checks
+    ++ errorReplyChecks "WM22 roback refuses rofs" .rofs r22.result
+    ++ outHeaderChecks "WM22 roback refuses rofs" 22 Fuse.outHeaderSize r22.result
+    ++ [ checkEq "WM22 roback refusal leaves state unchanged" run16.mem r22.mem ]
+    ++ r23.checks
+    ++ errorReplyChecks "WM22 deny refuses perm" .perm r23.result
+    ++ outHeaderChecks "WM22 deny refuses perm" 23 Fuse.outHeaderSize r23.result
+    ++ [ checkEq "WM22 deny refusal leaves state unchanged" run16.mem r23.mem ]
+    ++ r24.checks
+    ++ errorReplyChecks "WM22 denyacc refuses acces" .acces r24.result
+    ++ outHeaderChecks "WM22 denyacc refuses acces" 24 Fuse.outHeaderSize r24.result
+    ++ [ checkEq "WM22 denyacc refusal leaves state unchanged" run16.mem r24.mem ]
+    ++ r25.checks
+    ++ okEmptyChecks "WM22 ownerw owner accepted" r25.result
+    ++ outHeaderChecks "WM22 ownerw owner accepted" 25 Fuse.outHeaderSize r25.result
+    ++ [ checkEq "WM22 ownerw owner clock binds 1" (1 : UInt64) r25.mem.clock ]
+    ++ xattrStoredChecks "WM22 ownerw owner" r25.mem ["data", "ownerw"]
+        (NodeKind.virtual ownerwContent)
+        { ownerwAttr with ctime := 1, ctimeNsec := 0 } OpenPolicy.mode true
+    ++ r26.checks
+    ++ errorReplyChecks "WM22 ownerw group refuses acces" .acces r26.result
+    ++ outHeaderChecks "WM22 ownerw group refuses acces" 26 Fuse.outHeaderSize r26.result
+    ++ [ checkEq "WM22 ownerw group leaves state unchanged" r25.mem r26.mem ]
+    ++ r27.checks
+    ++ errorReplyChecks "WM22 ownerw other refuses acces" .acces r27.result
+    ++ outHeaderChecks "WM22 ownerw other refuses acces" 27 Fuse.outHeaderSize r27.result
+    ++ [ checkEq "WM22 ownerw other leaves state unchanged" r25.mem r27.mem ]
+    ++ r28.checks
+    ++ okEmptyChecks "WM22 groupw group accepted" r28.result
+    ++ outHeaderChecks "WM22 groupw group accepted" 28 Fuse.outHeaderSize r28.result
+    ++ [ checkEq "WM22 groupw group clock binds 2" (2 : UInt64) r28.mem.clock ]
+    ++ xattrStoredChecks "WM22 groupw group" r28.mem ["data", "groupw"]
+        (NodeKind.virtual groupwContent)
+        { groupwAttr with ctime := 2, ctimeNsec := 0 } OpenPolicy.mode true
+    ++ r29.checks
+    ++ errorReplyChecks "WM22 groupw owner refuses acces" .acces r29.result
+    ++ outHeaderChecks "WM22 groupw owner refuses acces" 29 Fuse.outHeaderSize r29.result
+    ++ [ checkEq "WM22 groupw owner leaves state unchanged" r28.mem r29.mem ]
+    ++ r30.checks
+    ++ errorReplyChecks "WM22 groupw other refuses acces" .acces r30.result
+    ++ outHeaderChecks "WM22 groupw other refuses acces" 30 Fuse.outHeaderSize r30.result
+    ++ [ checkEq "WM22 groupw other leaves state unchanged" r28.mem r30.mem ]
+    ++ r31.checks
+    ++ okEmptyChecks "WM22 otherw other accepted" r31.result
+    ++ outHeaderChecks "WM22 otherw other accepted" 31 Fuse.outHeaderSize r31.result
+    ++ [ checkEq "WM22 otherw other clock binds 3" (3 : UInt64) r31.mem.clock ]
+    ++ xattrStoredChecks "WM22 otherw other" r31.mem ["data", "otherw"]
+        (NodeKind.virtual otherwContent)
+        { otherwAttr with ctime := 3, ctimeNsec := 0 } OpenPolicy.mode true
+    ++ r32.checks
+    ++ errorReplyChecks "WM22 otherw owner refuses acces" .acces r32.result
+    ++ outHeaderChecks "WM22 otherw owner refuses acces" 32 Fuse.outHeaderSize r32.result
+    ++ [ checkEq "WM22 otherw owner leaves state unchanged" r31.mem r32.mem ]
+    ++ r33.checks
+    ++ errorReplyChecks "WM22 otherw group refuses acces" .acces r33.result
+    ++ outHeaderChecks "WM22 otherw group refuses acces" 33 Fuse.outHeaderSize r33.result
+    ++ [ checkEq "WM22 otherw group leaves state unchanged" r31.mem r33.mem ]
+    ++ r34.checks
+    ++ okEmptyChecks "WM22 allow other accepted" r34.result
+    ++ outHeaderChecks "WM22 allow other accepted" 34 Fuse.outHeaderSize r34.result
+    ++ [ checkEq "WM22 allow other clock binds 4" (4 : UInt64) r34.mem.clock ]
+    ++ xattrStoredChecks "WM22 allow other" r34.mem ["data", "allow"]
+        (NodeKind.virtual allowContent)
+        { allowAttr with ctime := 4, ctimeNsec := 0 } OpenPolicy.allow true
+    ++ r35.checks
+    ++ okEmptyChecks "WM22 backw owner accepted" r35.result
+    ++ outHeaderChecks "WM22 backw owner accepted" 35 Fuse.outHeaderSize r35.result
+    ++ [ checkEq "WM22 backw owner clock binds 5" (5 : UInt64) r35.mem.clock ]
+    ++ xattrStoredChecks "WM22 backw owner" r35.mem ["data", "backw"]
+        (NodeKind.backing 43) { backwAttr with ctime := 5, ctimeNsec := 0 }
+        OpenPolicy.mode true
+    ++ r36.checks
+    ++ okDataChecks "WM22 backw get user.k" r36.result (fun bytes =>
+        [ checkBytesEq "WM22 backw get user.k binds [1]" (bytesOf [1]) bytes ])
+    ++ outHeaderChecks "WM22 backw get user.k" 36 (Fuse.outHeaderSize + 1) r36.result
+    ++ [ checkEq "WM22 backw get leaves state unchanged" r35.mem r36.mem ]
+    ++ r37.checks
+    ++ okXattrSizeChecks "WM22 backw list size query" 7 r37.result
+    ++ outHeaderChecks "WM22 backw list size query" 37
+        (Fuse.outHeaderSize + Fuse.getxattrOutSize) r37.result
+    ++ [ checkEq "WM22 backw list leaves state unchanged" r35.mem r37.mem ]
+    ++ r38.checks
+    ++ okEmptyChecks "WM22 dirw owner accepted" r38.result
+    ++ outHeaderChecks "WM22 dirw owner accepted" 38 Fuse.outHeaderSize r38.result
+    ++ [ checkEq "WM22 dirw owner clock binds 6" (6 : UInt64) r38.mem.clock ]
+    ++ xattrStoredChecks "WM22 dirw owner" r38.mem ["data", "dirw"]
+        NodeKind.directory { dirwAttr with ctime := 6, ctimeNsec := 0 }
+        OpenPolicy.mode true
+    ++ r39.checks
+    ++ okDataChecks "WM22 dirw get user.k" r39.result (fun bytes =>
+        [ checkBytesEq "WM22 dirw get user.k binds [1]" (bytesOf [1]) bytes ])
+    ++ outHeaderChecks "WM22 dirw get user.k" 39 (Fuse.outHeaderSize + 1) r39.result
+    ++ [ checkEq "WM22 dirw get leaves state unchanged" r38.mem r39.mem ]
+    ++ r40.checks
+    ++ okXattrSizeChecks "WM22 dirw list size query" 7 r40.result
+    ++ outHeaderChecks "WM22 dirw list size query" 40
+        (Fuse.outHeaderSize + Fuse.getxattrOutSize) r40.result
+    ++ [ checkEq "WM22 dirw list leaves state unchanged" r38.mem r40.mem ]
+    ++ r41.checks
+    ++ errorReplyChecks "WM22 synthetic metadata refuses rofs" .rofs r41.result
+    ++ outHeaderChecks "WM22 synthetic metadata refuses rofs" 41 Fuse.outHeaderSize
+        r41.result
+    ++ [ checkEq "WM22 metadata refusal leaves state unchanged" r40.mem r41.mem ]
+    ++ r42.checks
+    ++ errorReplyChecks "WM22 unbound nodeid noent" .noent r42.result
+    ++ outHeaderChecks "WM22 unbound nodeid noent" 42 Fuse.outHeaderSize r42.result
+    ++ [ checkEq "WM22 unbound refusal leaves state unchanged" r40.mem r42.mem ]
+    ++ r43.checks
+    ++ errorReplyChecks "WM22 removed binding noent" .noent r43.result
+    ++ outHeaderChecks "WM22 removed binding noent" 43 Fuse.outHeaderSize r43.result
+    ++ [ checkEq "WM22 removed refusal leaves state unchanged" r40.mem r43.mem ]
+    ++ r44.checks
+    ++ okDataChecks "WM22 backw list payload" r44.result (fun payload =>
+        [ checkBytesEq "WM22 backw list payload binds user.k and NUL"
+            ("user.k".toUTF8.append (ByteArray.mk #[(0 : UInt8)])) payload ])
+    ++ outHeaderChecks "WM22 backw list payload" 44 (Fuse.outHeaderSize + 7)
+        r44.result
+    ++ [ checkEq "WM22 backw list payload leaves state unchanged" r40.mem r44.mem ]
+    ++ r45.checks
+    ++ okDataChecks "WM22 dirw list payload" r45.result (fun payload =>
+        [ checkBytesEq "WM22 dirw list payload binds user.k and NUL"
+            ("user.k".toUTF8.append (ByteArray.mk #[(0 : UInt8)])) payload ])
+    ++ outHeaderChecks "WM22 dirw list payload" 45 (Fuse.outHeaderSize + 7)
+        r45.result
+    ++ [ checkEq "WM22 dirw list payload leaves state unchanged" r40.mem r45.mem ]
+  { name := "WM22", cases := cases }
+
+-- WM23 ------------------------------------------------------------------------------------------
+
+def wm23Group : CheckGroup :=
+  let uid : UInt32 := 1000
+  let gid : UInt32 := 2000
+  let groupUid : UInt32 := 1500
+  let otherGid : UInt32 := 3000
+  let emptyBytes : ByteArray := ByteArray.mk #[]
+  let scopeA : UserScope := { uid := 1000, gid := 2000 }
+  let dataAttr : NodeAttr :=
+    { ino := 10, size := 0, mode := 0o755, nlink := 2, uid := 1000, gid := 2000,
+      mtime := 1, mtimeNsec := 0 }
+  let fAttr : NodeAttr :=
+    { ino := 20, size := 1, mode := 0o644, nlink := 1, uid := 1000, gid := 2000,
+      mtime := 12, mtimeNsec := 0 }
+  let fContent : VirtualContent := { version := 1, data := bytesOf [7] }
+  let groupAttr : NodeAttr :=
+    { ino := 21, size := 1, mode := 0o644, nlink := 1, uid := 1000, gid := 2000,
+      mtime := 11, mtimeNsec := 0 }
+  let groupContent : VirtualContent := { version := 1, data := bytesOf [7] }
+  let roAttr : NodeAttr :=
+    { ino := 30, size := 1, mode := 0o777, nlink := 1, uid := 1000, gid := 2000,
+      mtime := 13, mtimeNsec := 0 }
+  let roContent : VirtualContent := { version := 1, data := bytesOf [1] }
+  let denyAttr : NodeAttr :=
+    { ino := 31, size := 1, mode := 0o644, nlink := 1, uid := 1000, gid := 2000,
+      mtime := 14, mtimeNsec := 0 }
+  let denyContent : VirtualContent := { version := 1, data := bytesOf [2] }
+  let denyaccAttr : NodeAttr :=
+    { ino := 32, size := 1, mode := 0o644, nlink := 1, uid := 1000, gid := 2000,
+      mtime := 15, mtimeNsec := 0 }
+  let denyaccContent : VirtualContent := { version := 1, data := bytesOf [3] }
+  let ownerwAttr : NodeAttr :=
+    { ino := 33, size := 1, mode := 0o200, nlink := 1, uid := 1000, gid := 2000,
+      mtime := 16, mtimeNsec := 0 }
+  let ownerwContent : VirtualContent := { version := 1, data := bytesOf [4] }
+  let groupwAttr : NodeAttr :=
+    { ino := 34, size := 1, mode := 0o020, nlink := 1, uid := 1000, gid := 2000,
+      mtime := 17, mtimeNsec := 0 }
+  let groupwContent : VirtualContent := { version := 1, data := bytesOf [5] }
+  let otherwAttr : NodeAttr :=
+    { ino := 35, size := 1, mode := 0o002, nlink := 1, uid := 1000, gid := 2000,
+      mtime := 18, mtimeNsec := 0 }
+  let otherwContent : VirtualContent := { version := 1, data := bytesOf [6] }
+  let allowAttr : NodeAttr :=
+    { ino := 36, size := 1, mode := 0, nlink := 1, uid := 1000, gid := 2000,
+      mtime := 19, mtimeNsec := 0 }
+  let allowContent : VirtualContent := { version := 1, data := bytesOf [7] }
+  let backwAttr : NodeAttr :=
+    { ino := 37, size := 50, mode := 0o644, nlink := 1, uid := 1000, gid := 2000,
+      mtime := 20, mtimeNsec := 0 }
+  let dirwAttr : NodeAttr :=
+    { ino := 38, size := 0, mode := 0o644, nlink := 2, uid := 1000, gid := 2000,
+      mtime := 21, mtimeNsec := 0 }
+  let removedAttr : NodeAttr :=
+    { ino := 39, size := 1, mode := 0o644, nlink := 1, uid := 1000, gid := 2000,
+      mtime := 22, mtimeNsec := 0 }
+  let removedContent : VirtualContent := { version := 1, data := bytesOf [8] }
+  let metaRec : Metadata := { version := 4, entries := [("k", "v")] }
+  let state : Fuse.Mem.State :=
+    let s0 := Fuse.Mem.empty
+    let s1 := Fuse.Mem.putBaseEntry s0
+      { path := ["data"], kind := .directory, attr := dataAttr,
+        openPolicy := .mode, writable := true }
+    let s2 := Fuse.Mem.putBaseEntry s1
+      { path := ["data", "f"], kind := .virtual fContent, attr := fAttr,
+        openPolicy := .mode, writable := true }
+    let s3 := Fuse.Mem.putBaseEntry s2
+      { path := ["data", "group"], kind := .virtual groupContent, attr := groupAttr,
+        openPolicy := .mode, writable := true }
+    let s4 := Fuse.Mem.putBaseEntry s3
+      { path := ["data", "ro"], kind := .virtual roContent, attr := roAttr,
+        openPolicy := .allow, writable := false }
+    let s5 := Fuse.Mem.putBaseEntry s4
+      { path := ["data", "deny"], kind := .virtual denyContent, attr := denyAttr,
+        openPolicy := .deny .perm, writable := true }
+    let s6 := Fuse.Mem.putBaseEntry s5
+      { path := ["data", "denyacc"], kind := .virtual denyaccContent,
+        attr := denyaccAttr, openPolicy := .deny .acces, writable := true }
+    let s7 := Fuse.Mem.putBaseEntry s6
+      { path := ["data", "ownerw"], kind := .virtual ownerwContent, attr := ownerwAttr,
+        openPolicy := .mode, writable := true }
+    let s8 := Fuse.Mem.putBaseEntry s7
+      { path := ["data", "groupw"], kind := .virtual groupwContent, attr := groupwAttr,
+        openPolicy := .mode, writable := true }
+    let s9 := Fuse.Mem.putBaseEntry s8
+      { path := ["data", "otherw"], kind := .virtual otherwContent,
+        attr := otherwAttr, openPolicy := .mode, writable := true }
+    let s10 := Fuse.Mem.putBaseEntry s9
+      { path := ["data", "allow"], kind := .virtual allowContent, attr := allowAttr,
+        openPolicy := .allow, writable := true }
+    let s11 := Fuse.Mem.putBaseEntry s10
+      { path := ["data", "backw"], kind := .backing 43, attr := backwAttr,
+        openPolicy := .mode, writable := true }
+    let s12 := Fuse.Mem.putBaseEntry s11
+      { path := ["data", "dirw"], kind := .directory, attr := dirwAttr,
+        openPolicy := .mode, writable := true }
+    let s13 := Fuse.Mem.putBaseEntry s12
+      { path := ["data", "removed"], kind := .virtual removedContent,
+        attr := removedAttr, openPolicy := .mode, writable := true }
+    Fuse.Mem.putMetadata s13 scopeA ["data"] metaRec
+  let linkRequest (unique nodeid oldnodeid : UInt64) (cu cg : UInt32)
+      (name : ByteArray) : Request :=
+    { header := memHeader unique nodeid cu cg,
+      body := RequestBody.link { oldnodeid := oldnodeid } name }
+  let setRequest (unique nodeid : UInt64) (cu cg : UInt32) (name : ByteArray)
+      (value : ByteArray) : Request :=
+    xattrSetRequest unique nodeid cu cg
+      { size := UInt32.ofNat value.size, flags := 0, setxattrFlags := 0,
+        padding := 0 } name value
+  let initRun := driveInit (initRequest 1)
+  let l2 := driveRequest initRun.session state (lookupRequest 2 1 uid gid "data")
+  let l3 := driveRequest l2.session l2.mem (lookupRequest 3 2 uid gid "f")
+  let l4 := driveRequest l3.session l3.mem (lookupRequest 4 2 uid gid "group")
+  let l5 := driveRequest l4.session l4.mem
+    (linkRequest 5 2 4 uid gid "alias".toUTF8)
+  let lro := driveRequest l5.session l5.mem (lookupRequest 6 2 uid gid "ro")
+  let ldeny := driveRequest lro.session lro.mem (lookupRequest 7 2 uid gid "deny")
+  let ldenyacc := driveRequest ldeny.session ldeny.mem
+    (lookupRequest 8 2 uid gid "denyacc")
+  let lownerw := driveRequest ldenyacc.session ldenyacc.mem
+    (lookupRequest 9 2 uid gid "ownerw")
+  let lgroupw := driveRequest lownerw.session lownerw.mem
+    (lookupRequest 10 2 uid gid "groupw")
+  let lotherw := driveRequest lgroupw.session lgroupw.mem
+    (lookupRequest 11 2 uid gid "otherw")
+  let lallow := driveRequest lotherw.session lotherw.mem
+    (lookupRequest 12 2 uid gid "allow")
+  let lbackw := driveRequest lallow.session lallow.mem
+    (lookupRequest 13 2 uid gid "backw")
+  let ldirw := driveRequest lbackw.session lbackw.mem
+    (lookupRequest 14 2 uid gid "dirw")
+  let lmeta := driveRequest ldirw.session ldirw.mem
+    (lookupRequest 15 2 uid gid ".metadata.json")
+  let lremoved := driveRequest lmeta.session lmeta.mem
+    (lookupRequest 16 2 uid gid "removed")
+  let lunlink := driveRequest lremoved.session lremoved.mem
+    (unlinkRequest 17 2 uid gid "removed".toUTF8)
+  let s20 := driveRequest lunlink.session lunlink.mem
+    (setRequest 20 4 uid gid "user.g".toUTF8 (bytesOf [5]))
+  let s21 := driveRequest s20.session s20.mem
+    (setRequest 21 4 uid gid "user.h".toUTF8 (bytesOf [6]))
+  let s22 := driveRequest s21.session s21.mem
+    (setRequest 22 3 uid gid "user.k".toUTF8 (bytesOf [7]))
+  let s23 := driveRequest s22.session s22.mem
+    (setRequest 23 12 uid gid "user.b".toUTF8 (bytesOf [1]))
+  let s24 := driveRequest s23.session s23.mem
+    (setRequest 24 13 uid gid "user.d".toUTF8 (bytesOf [2]))
+  let s25 := driveRequest s24.session s24.mem
+    (setRequest 25 8 uid gid "user.o".toUTF8 (bytesOf [1]))
+  let s26 := driveRequest s25.session s25.mem
+    (setRequest 26 9 groupUid gid "user.gr".toUTF8 (bytesOf [2]))
+  let s27 := driveRequest s26.session s26.mem
+    (setRequest 27 10 groupUid otherGid "user.ot".toUTF8 (bytesOf [3]))
+  let s28 := driveRequest s27.session s27.mem
+    (setRequest 28 11 uid gid "user.al".toUTF8 (bytesOf [4]))
+  let r30 := driveRequest s28.session s28.mem
+    (xattrRemoveRequest 30 4 uid gid "user.g".toUTF8)
+  let r31 := driveRequest r30.session r30.mem
+    (xattrGetRequest 31 4 uid gid 8 "user.g".toUTF8)
+  let r32 := driveRequest r31.session r31.mem
+    (xattrGetRequest 32 4 uid gid 1 "user.h".toUTF8)
+  let r33 := driveRequest r32.session r32.mem
+    (xattrListRequest 33 4 uid gid 0)
+  let r34 := driveRequest r33.session r33.mem
+    (xattrRemoveRequest 34 4 uid gid "user.h".toUTF8)
+  let r35 := driveRequest r34.session r34.mem
+    (xattrGetRequest 35 4 uid gid 8 "user.g".toUTF8)
+  let r36 := driveRequest r35.session r35.mem
+    (xattrGetRequest 36 4 uid gid 8 "user.h".toUTF8)
+  let r37 := driveRequest r36.session r36.mem
+    (xattrListRequest 37 4 uid gid 0)
+  let r38 := driveRequest r37.session r37.mem
+    (xattrListRequest 38 4 uid gid 8)
+  let r39 := driveRequest r38.session r38.mem
+    (xattrRemoveRequest 39 3 uid gid "user.missing".toUTF8)
+  let r40 := driveRequest r39.session r39.mem
+    (xattrRemoveRequest 40 4 uid gid "user.absent".toUTF8)
+  let (m41, q41) := Fuse.Mem.handleRequest r40.mem
+    (xattrRemoveRequest 41 3 uid gid emptyBytes)
+  let (m42, q42) := Fuse.Mem.handleRequest m41
+    (xattrRemoveRequest 42 3 uid gid (bytesOf [117, 0, 97]))
+  let p256 : ByteArray := ByteArray.mk (Array.replicate 256 (UInt8.ofNat 112))
+  let q255 : ByteArray := ByteArray.mk (Array.replicate 255 (UInt8.ofNat 113))
+  let r43 := driveRequest r40.session m42
+    (xattrRemoveRequest 43 3 uid gid p256)
+  let r44 := driveRequest r43.session r43.mem
+    (xattrRemoveRequest 44 3 uid gid q255)
+  let r45 := driveRequest r44.session r44.mem
+    (xattrRemoveRequest 45 5 uid gid "user.x".toUTF8)
+  let r46 := driveRequest r45.session r45.mem
+    (xattrRemoveRequest 46 6 uid gid "user.x".toUTF8)
+  let r47 := driveRequest r46.session r46.mem
+    (xattrRemoveRequest 47 7 uid gid "user.x".toUTF8)
+  let r48 := driveRequest r47.session r47.mem
+    (xattrRemoveRequest 48 8 groupUid gid "user.o".toUTF8)
+  let r49 := driveRequest r48.session r48.mem
+    (xattrRemoveRequest 49 8 groupUid otherGid "user.o".toUTF8)
+  let r50 := driveRequest r49.session r49.mem
+    (xattrRemoveRequest 50 8 uid gid "user.o".toUTF8)
+  let r51 := driveRequest r50.session r50.mem
+    (xattrRemoveRequest 51 9 uid gid "user.gr".toUTF8)
+  let r52 := driveRequest r51.session r51.mem
+    (xattrRemoveRequest 52 9 groupUid otherGid "user.gr".toUTF8)
+  let r53 := driveRequest r52.session r52.mem
+    (xattrRemoveRequest 53 9 groupUid gid "user.gr".toUTF8)
+  let r54 := driveRequest r53.session r53.mem
+    (xattrRemoveRequest 54 10 uid gid "user.ot".toUTF8)
+  let r55 := driveRequest r54.session r54.mem
+    (xattrRemoveRequest 55 10 groupUid gid "user.ot".toUTF8)
+  let r56 := driveRequest r55.session r55.mem
+    (xattrRemoveRequest 56 10 groupUid otherGid "user.ot".toUTF8)
+  let r57 := driveRequest r56.session r56.mem
+    (xattrRemoveRequest 57 11 uid gid "user.al".toUTF8)
+  let r58 := driveRequest r57.session r57.mem
+    (xattrRemoveRequest 58 12 uid gid "user.b".toUTF8)
+  let r59 := driveRequest r58.session r58.mem
+    (xattrRemoveRequest 59 13 uid gid "user.d".toUTF8)
+  let r60 := driveRequest r59.session r59.mem
+    (xattrRemoveRequest 60 14 uid gid "user.x".toUTF8)
+  let r61 := driveRequest r60.session r60.mem
+    (xattrRemoveRequest 61 999 uid gid "user.x".toUTF8)
+  let r62 := driveRequest r61.session r61.mem
+    (xattrRemoveRequest 62 15 uid gid "user.x".toUTF8)
+  let groupAttrAt (ct : UInt64) : NodeAttr :=
+    { groupAttr with nlink := 2, ctime := ct, ctimeNsec := 0 }
+  let groupChecks (label : String) (st : Fuse.Mem.State) (ct : UInt64) :
+      List CheckCase :=
+    xattrStoredChecks s!"{label} group" st ["data", "group"]
+      (NodeKind.virtual groupContent) (groupAttrAt ct) OpenPolicy.mode true
+    ++ xattrStoredChecks s!"{label} alias" st ["data", "alias"]
+      (NodeKind.virtual groupContent) (groupAttrAt ct) OpenPolicy.mode true
+  let cases : List CheckCase :=
+    [ checkEq "WM23 setup data nodeid binds 2" (2 : UInt64) (entryNodeIdOf l2.result)
+    , checkEq "WM23 setup nextNodeId binds 16" (16 : NodeId) lunlink.mem.nextNodeId
+    , checkEq "WM23 setup removed binding retained" (some (15 : NodeId))
+        (Fuse.Mem.nodeId? lunlink.mem ["data", "removed"]) ]
+    ++ initRun.checks ++ l2.checks ++ l3.checks ++ l4.checks ++ l5.checks
+    ++ lro.checks ++ ldeny.checks ++ ldenyacc.checks ++ lownerw.checks
+    ++ lgroupw.checks ++ lotherw.checks ++ lallow.checks ++ lbackw.checks
+    ++ ldirw.checks ++ lmeta.checks ++ lremoved.checks ++ lunlink.checks
+    ++ s20.checks ++ okEmptyChecks "WM23 setup set group user.g" s20.result
+    ++ s21.checks ++ okEmptyChecks "WM23 setup set group user.h" s21.result
+    ++ s22.checks ++ okEmptyChecks "WM23 setup set f user.k" s22.result
+    ++ s23.checks ++ okEmptyChecks "WM23 setup set backw user.b" s23.result
+    ++ s24.checks ++ okEmptyChecks "WM23 setup set dirw user.d" s24.result
+    ++ s25.checks ++ okEmptyChecks "WM23 setup set ownerw user.o" s25.result
+    ++ s26.checks ++ okEmptyChecks "WM23 setup set groupw user.gr" s26.result
+    ++ s27.checks ++ okEmptyChecks "WM23 setup set otherw user.ot" s27.result
+    ++ s28.checks ++ okEmptyChecks "WM23 setup set allow user.al" s28.result
+    ++ [ checkEq "WM23 setup clock binds 10" (10 : UInt64) s28.mem.clock ]
+    ++ groupChecks "WM23 setup group" s28.mem 3
+    ++ r30.checks
+    ++ okEmptyChecks "WM23 step 1 remove group user.g" r30.result
+    ++ outHeaderChecks "WM23 step 1 remove group user.g" 30 Fuse.outHeaderSize
+        r30.result
+    ++ [ checkEq "WM23 step 1 clock binds 11" (11 : UInt64) r30.mem.clock ]
+    ++ groupChecks "WM23 step 1" r30.mem 11
+    ++ [ checkEq "WM23 step 1 group path binds shared node" (some (4 : NodeId))
+           (Fuse.Mem.nodeId? r30.mem ["data", "group"])
+       , checkEq "WM23 step 1 alias path binds shared node" (some (4 : NodeId))
+           (Fuse.Mem.nodeId? r30.mem ["data", "alias"]) ]
+    ++ r31.checks
+    ++ errorReplyChecks "WM23 step 2 get removed user.g nodata" .nodata r31.result
+    ++ outHeaderChecks "WM23 step 2 get removed user.g nodata" 31 Fuse.outHeaderSize
+        r31.result
+    ++ [ checkEq "WM23 step 2 get leaves state unchanged" r30.mem r31.mem ]
+    ++ r32.checks
+    ++ okDataChecks "WM23 step 3 get remaining user.h" r32.result (fun bytes =>
+        [ checkBytesEq "WM23 step 3 get remaining user.h binds [6]" (bytesOf [6]) bytes ])
+    ++ outHeaderChecks "WM23 step 3 get remaining user.h" 32 (Fuse.outHeaderSize + 1)
+        r32.result
+    ++ [ checkEq "WM23 step 3 get leaves state unchanged" r31.mem r32.mem ]
+    ++ r33.checks
+    ++ okXattrSizeChecks "WM23 step 4 list remaining size query" 7 r33.result
+    ++ outHeaderChecks "WM23 step 4 list remaining size query" 33
+        (Fuse.outHeaderSize + Fuse.getxattrOutSize) r33.result
+    ++ [ checkEq "WM23 step 4 list leaves state unchanged" r32.mem r33.mem ]
+    ++ r34.checks
+    ++ okEmptyChecks "WM23 step 5 remove group user.h" r34.result
+    ++ outHeaderChecks "WM23 step 5 remove group user.h" 34 Fuse.outHeaderSize
+        r34.result
+    ++ [ checkEq "WM23 step 5 clock binds 12" (12 : UInt64) r34.mem.clock ]
+    ++ groupChecks "WM23 step 5" r34.mem 12
+    ++ r35.checks
+    ++ errorReplyChecks "WM23 step 6 get user.g nodata" .nodata r35.result
+    ++ outHeaderChecks "WM23 step 6 get user.g nodata" 35 Fuse.outHeaderSize r35.result
+    ++ [ checkEq "WM23 step 6 get leaves state unchanged" r34.mem r35.mem ]
+    ++ r36.checks
+    ++ errorReplyChecks "WM23 step 7 get user.h nodata" .nodata r36.result
+    ++ outHeaderChecks "WM23 step 7 get user.h nodata" 36 Fuse.outHeaderSize r36.result
+    ++ [ checkEq "WM23 step 7 get leaves state unchanged" r34.mem r36.mem ]
+    ++ r37.checks
+    ++ okXattrSizeChecks "WM23 step 8 list empty size query" 0 r37.result
+    ++ outHeaderChecks "WM23 step 8 list empty size query" 37
+        (Fuse.outHeaderSize + Fuse.getxattrOutSize) r37.result
+    ++ [ checkEq "WM23 step 8 list leaves state unchanged" r36.mem r37.mem ]
+    ++ r38.checks
+    ++ okDataChecks "WM23 step 9 list empty payload" r38.result (fun bytes =>
+        [ checkBytesEq "WM23 step 9 list empty payload binds empty" emptyBytes bytes ])
+    ++ outHeaderChecks "WM23 step 9 list empty payload" 38 Fuse.outHeaderSize
+        r38.result
+    ++ [ checkEq "WM23 step 9 list leaves state unchanged" r37.mem r38.mem ]
+    ++ r39.checks
+    ++ errorReplyChecks "WM23 step 10 remove absent name nodata" .nodata r39.result
+    ++ outHeaderChecks "WM23 step 10 remove absent name nodata" 39 Fuse.outHeaderSize
+        r39.result
+    ++ [ checkEq "WM23 step 10 refusal leaves state unchanged" r38.mem r39.mem ]
+    ++ r40.checks
+    ++ errorReplyChecks "WM23 step 11 remove from no-xattr entry nodata" .nodata r40.result
+    ++ outHeaderChecks "WM23 step 11 remove from no-xattr entry nodata" 40
+        Fuse.outHeaderSize r40.result
+    ++ [ checkEq "WM23 step 11 refusal leaves state unchanged" r39.mem r40.mem ]
+    ++ errorReplyChecks "WM23 step 12 empty name inval" .inval q41
+    ++ outHeaderChecks "WM23 step 12 empty name inval" 41 Fuse.outHeaderSize q41
+    ++ [ checkEq "WM23 step 12 refusal leaves state unchanged" r40.mem m41 ]
+    ++ errorReplyChecks "WM23 step 13 NUL name inval" .inval q42
+    ++ outHeaderChecks "WM23 step 13 NUL name inval" 42 Fuse.outHeaderSize q42
+    ++ [ checkEq "WM23 step 13 refusal leaves state unchanged" m41 m42 ]
+    ++ r43.checks
+    ++ errorReplyChecks "WM23 step 14 256-byte name nametoolong" .nametoolong r43.result
+    ++ outHeaderChecks "WM23 step 14 256-byte name nametoolong" 43 Fuse.outHeaderSize
+        r43.result
+    ++ [ checkEq "WM23 step 14 refusal leaves state unchanged" m42 r43.mem ]
+    ++ r44.checks
+    ++ errorReplyChecks "WM23 step 15 255-byte absent name nodata" .nodata r44.result
+    ++ outHeaderChecks "WM23 step 15 255-byte absent name nodata" 44 Fuse.outHeaderSize
+        r44.result
+    ++ [ checkEq "WM23 step 15 refusal leaves state unchanged" r43.mem r44.mem ]
+    ++ r45.checks
+    ++ errorReplyChecks "WM23 step 16 ro refuses rofs" .rofs r45.result
+    ++ outHeaderChecks "WM23 step 16 ro refuses rofs" 45 Fuse.outHeaderSize r45.result
+    ++ [ checkEq "WM23 step 16 refusal leaves state unchanged" r44.mem r45.mem ]
+    ++ r46.checks
+    ++ errorReplyChecks "WM23 step 17 deny refuses perm" .perm r46.result
+    ++ outHeaderChecks "WM23 step 17 deny refuses perm" 46 Fuse.outHeaderSize r46.result
+    ++ [ checkEq "WM23 step 17 refusal leaves state unchanged" r44.mem r46.mem ]
+    ++ r47.checks
+    ++ errorReplyChecks "WM23 step 18 denyacc refuses acces" .acces r47.result
+    ++ outHeaderChecks "WM23 step 18 denyacc refuses acces" 47 Fuse.outHeaderSize
+        r47.result
+    ++ [ checkEq "WM23 step 18 refusal leaves state unchanged" r44.mem r47.mem ]
+    ++ r48.checks
+    ++ errorReplyChecks "WM23 step 19 ownerw group refuses acces" .acces r48.result
+    ++ outHeaderChecks "WM23 step 19 ownerw group refuses acces" 48 Fuse.outHeaderSize
+        r48.result
+    ++ [ checkEq "WM23 step 19 refusal leaves state unchanged" r44.mem r48.mem ]
+    ++ r49.checks
+    ++ errorReplyChecks "WM23 step 20 ownerw other refuses acces" .acces r49.result
+    ++ outHeaderChecks "WM23 step 20 ownerw other refuses acces" 49 Fuse.outHeaderSize
+        r49.result
+    ++ [ checkEq "WM23 step 20 refusal leaves state unchanged" r44.mem r49.mem ]
+    ++ r50.checks
+    ++ okEmptyChecks "WM23 step 21 ownerw owner accepted" r50.result
+    ++ outHeaderChecks "WM23 step 21 ownerw owner accepted" 50 Fuse.outHeaderSize
+        r50.result
+    ++ [ checkEq "WM23 step 21 clock binds 13" (13 : UInt64) r50.mem.clock ]
+    ++ xattrStoredChecks "WM23 step 21 ownerw" r50.mem ["data", "ownerw"]
+        (NodeKind.virtual ownerwContent)
+        { ownerwAttr with ctime := 13, ctimeNsec := 0 } OpenPolicy.mode true
+    ++ r51.checks
+    ++ errorReplyChecks "WM23 step 22 groupw owner refuses acces" .acces r51.result
+    ++ outHeaderChecks "WM23 step 22 groupw owner refuses acces" 51 Fuse.outHeaderSize
+        r51.result
+    ++ [ checkEq "WM23 step 22 refusal leaves state unchanged" r50.mem r51.mem ]
+    ++ r52.checks
+    ++ errorReplyChecks "WM23 step 23 groupw other refuses acces" .acces r52.result
+    ++ outHeaderChecks "WM23 step 23 groupw other refuses acces" 52 Fuse.outHeaderSize
+        r52.result
+    ++ [ checkEq "WM23 step 23 refusal leaves state unchanged" r50.mem r52.mem ]
+    ++ r53.checks
+    ++ okEmptyChecks "WM23 step 24 groupw group accepted" r53.result
+    ++ outHeaderChecks "WM23 step 24 groupw group accepted" 53 Fuse.outHeaderSize
+        r53.result
+    ++ [ checkEq "WM23 step 24 clock binds 14" (14 : UInt64) r53.mem.clock ]
+    ++ xattrStoredChecks "WM23 step 24 groupw" r53.mem ["data", "groupw"]
+        (NodeKind.virtual groupwContent)
+        { groupwAttr with ctime := 14, ctimeNsec := 0 } OpenPolicy.mode true
+    ++ r54.checks
+    ++ errorReplyChecks "WM23 step 25 otherw owner refuses acces" .acces r54.result
+    ++ outHeaderChecks "WM23 step 25 otherw owner refuses acces" 54 Fuse.outHeaderSize
+        r54.result
+    ++ [ checkEq "WM23 step 25 refusal leaves state unchanged" r53.mem r54.mem ]
+    ++ r55.checks
+    ++ errorReplyChecks "WM23 step 26 otherw group refuses acces" .acces r55.result
+    ++ outHeaderChecks "WM23 step 26 otherw group refuses acces" 55 Fuse.outHeaderSize
+        r55.result
+    ++ [ checkEq "WM23 step 26 refusal leaves state unchanged" r53.mem r55.mem ]
+    ++ r56.checks
+    ++ okEmptyChecks "WM23 step 27 otherw other accepted" r56.result
+    ++ outHeaderChecks "WM23 step 27 otherw other accepted" 56 Fuse.outHeaderSize
+        r56.result
+    ++ [ checkEq "WM23 step 27 clock binds 15" (15 : UInt64) r56.mem.clock ]
+    ++ xattrStoredChecks "WM23 step 27 otherw" r56.mem ["data", "otherw"]
+        (NodeKind.virtual otherwContent)
+        { otherwAttr with ctime := 15, ctimeNsec := 0 } OpenPolicy.mode true
+    ++ r57.checks
+    ++ okEmptyChecks "WM23 step 28 allow accepted" r57.result
+    ++ outHeaderChecks "WM23 step 28 allow accepted" 57 Fuse.outHeaderSize r57.result
+    ++ [ checkEq "WM23 step 28 clock binds 16" (16 : UInt64) r57.mem.clock ]
+    ++ xattrStoredChecks "WM23 step 28 allow" r57.mem ["data", "allow"]
+        (NodeKind.virtual allowContent)
+        { allowAttr with ctime := 16, ctimeNsec := 0 } OpenPolicy.allow true
+    ++ r58.checks
+    ++ okEmptyChecks "WM23 step 29 backw accepted" r58.result
+    ++ outHeaderChecks "WM23 step 29 backw accepted" 58 Fuse.outHeaderSize r58.result
+    ++ [ checkEq "WM23 step 29 clock binds 17" (17 : UInt64) r58.mem.clock ]
+    ++ xattrStoredChecks "WM23 step 29 backw" r58.mem ["data", "backw"]
+        (NodeKind.backing 43) { backwAttr with ctime := 17, ctimeNsec := 0 }
+        OpenPolicy.mode true
+    ++ r59.checks
+    ++ okEmptyChecks "WM23 step 30 dirw accepted" r59.result
+    ++ outHeaderChecks "WM23 step 30 dirw accepted" 59 Fuse.outHeaderSize r59.result
+    ++ [ checkEq "WM23 step 30 clock binds 18" (18 : UInt64) r59.mem.clock ]
+    ++ xattrStoredChecks "WM23 step 30 dirw" r59.mem ["data", "dirw"]
+        NodeKind.directory { dirwAttr with ctime := 18, ctimeNsec := 0 }
+        OpenPolicy.mode true
+    ++ r60.checks
+    ++ errorReplyChecks "WM23 step 31 synthetic metadata refuses rofs" .rofs r60.result
+    ++ outHeaderChecks "WM23 step 31 synthetic metadata refuses rofs" 60
+        Fuse.outHeaderSize r60.result
+    ++ [ checkEq "WM23 step 31 refusal leaves state unchanged" r59.mem r60.mem ]
+    ++ r61.checks
+    ++ errorReplyChecks "WM23 step 32 unbound nodeid noent" .noent r61.result
+    ++ outHeaderChecks "WM23 step 32 unbound nodeid noent" 61 Fuse.outHeaderSize
+        r61.result
+    ++ [ checkEq "WM23 step 32 refusal leaves state unchanged" r59.mem r61.mem ]
+    ++ r62.checks
+    ++ errorReplyChecks "WM23 step 33 removed binding nodata" .nodata r62.result
+    ++ outHeaderChecks "WM23 step 33 removed binding nodata" 62 Fuse.outHeaderSize
+        r62.result
+    ++ [ checkEq "WM23 step 33 refusal leaves state unchanged" r59.mem r62.mem ]
+  { name := "WM23", cases := cases }
+
+-- MEM15 -----------------------------------------------------------------------------------------
+
+def mem15Group : CheckGroup :=
+  let uid : UInt32 := 1000
+  let gid : UInt32 := 2000
+  let groupUid : UInt32 := 1500
+  let otherGid : UInt32 := 3000
+  let scopeA : UserScope := { uid := 1000, gid := 2000 }
+  let scopeB : UserScope := { uid := 1001, gid := 2001 }
+  let emptyBytes : ByteArray := ByteArray.mk #[]
+  let dataAttr : NodeAttr :=
+    { ino := 10, size := 0, mode := 0o755, nlink := 2, uid := 1000, gid := 2000,
+      mtime := 1, mtimeNsec := 0 }
+  let fAttr : NodeAttr :=
+    { ino := 20, size := 3, mode := 0o644, nlink := 1, uid := 1000, gid := 2000,
+      mtime := 10, mtimeNsec := 0 }
+  let fContent : VirtualContent := { version := 1, data := bytesOf [1, 2, 3] }
+  let gAttr : NodeAttr :=
+    { ino := 21, size := 1, mode := 0o644, nlink := 1, uid := 1000, gid := 2000,
+      mtime := 11, mtimeNsec := 0 }
+  let gContent : VirtualContent := { version := 1, data := bytesOf [7] }
+  let ownerreadAttr : NodeAttr :=
+    { ino := 30, size := 1, mode := 0o600, nlink := 1, uid := 1000, gid := 2000,
+      mtime := 12, mtimeNsec := 0 }
+  let ownerreadContent : VirtualContent := { version := 1, data := bytesOf [1] }
+  let groupreadAttr : NodeAttr :=
+    { ino := 31, size := 1, mode := 0o060, nlink := 1, uid := 1000, gid := 2000,
+      mtime := 13, mtimeNsec := 0 }
+  let groupreadContent : VirtualContent := { version := 1, data := bytesOf [2] }
+  let otherreadAttr : NodeAttr :=
+    { ino := 32, size := 1, mode := 0o006, nlink := 1, uid := 1000, gid := 2000,
+      mtime := 14, mtimeNsec := 0 }
+  let otherreadContent : VirtualContent := { version := 1, data := bytesOf [3] }
+  let denyAttr : NodeAttr :=
+    { ino := 33, size := 1, mode := 0o644, nlink := 1, uid := 1000, gid := 2000,
+      mtime := 15, mtimeNsec := 0 }
+  let denyContent : VirtualContent := { version := 1, data := bytesOf [4] }
+  let denyaccAttr : NodeAttr :=
+    { ino := 34, size := 1, mode := 0o644, nlink := 1, uid := 1000, gid := 2000,
+      mtime := 16, mtimeNsec := 0 }
+  let denyaccContent : VirtualContent := { version := 1, data := bytesOf [5] }
+  let allowAttr : NodeAttr :=
+    { ino := 35, size := 1, mode := 0, nlink := 1, uid := 1000, gid := 2000,
+      mtime := 17, mtimeNsec := 0 }
+  let allowContent : VirtualContent := { version := 1, data := bytesOf [6] }
+  let removedAttr : NodeAttr :=
+    { ino := 36, size := 1, mode := 0o644, nlink := 1, uid := 1000, gid := 2000,
+      mtime := 18, mtimeNsec := 0 }
+  let removedContent : VirtualContent := { version := 1, data := bytesOf [8] }
+  let metaRec : Metadata := { version := 4, entries := [("k", "v")] }
+  let state : Fuse.Mem.State :=
+    let s0 := Fuse.Mem.empty
+    let s1 := Fuse.Mem.putBaseEntry s0
+      { path := ["data"], kind := .directory, attr := dataAttr,
+        openPolicy := .mode, writable := true }
+    let s2 := Fuse.Mem.putBaseEntry s1
+      { path := ["data", "f"], kind := .virtual fContent, attr := fAttr,
+        openPolicy := .mode, writable := true }
+    let s3 := Fuse.Mem.putBaseEntry s2
+      { path := ["data", "g"], kind := .virtual gContent, attr := gAttr,
+        openPolicy := .mode, writable := true }
+    let s4 := Fuse.Mem.putBaseEntry s3
+      { path := ["data", "ownerread"], kind := .virtual ownerreadContent,
+        attr := ownerreadAttr, openPolicy := .mode, writable := true }
+    let s5 := Fuse.Mem.putBaseEntry s4
+      { path := ["data", "groupread"], kind := .virtual groupreadContent,
+        attr := groupreadAttr, openPolicy := .mode, writable := true }
+    let s6 := Fuse.Mem.putBaseEntry s5
+      { path := ["data", "otherread"], kind := .virtual otherreadContent,
+        attr := otherreadAttr, openPolicy := .mode, writable := true }
+    let s7 := Fuse.Mem.putBaseEntry s6
+      { path := ["data", "deny"], kind := .virtual denyContent, attr := denyAttr,
+        openPolicy := .allow, writable := true }
+    let s8 := Fuse.Mem.putBaseEntry s7
+      { path := ["data", "denyacc"], kind := .virtual denyaccContent,
+        attr := denyaccAttr, openPolicy := .allow, writable := true }
+    let s9 := Fuse.Mem.putBaseEntry s8
+      { path := ["data", "allow"], kind := .virtual allowContent, attr := allowAttr,
+        openPolicy := .allow, writable := true }
+    let s10 := Fuse.Mem.putBaseEntry s9
+      { path := ["data", "removed"], kind := .virtual removedContent,
+        attr := removedAttr, openPolicy := .mode, writable := true }
+    Fuse.Mem.putMetadata s10 scopeA ["data"] metaRec
+  let linkRequest (unique nodeid oldnodeid : UInt64) (cu cg : UInt32)
+      (name : ByteArray) : Request :=
+    { header := memHeader unique nodeid cu cg,
+      body := RequestBody.link { oldnodeid := oldnodeid } name }
+  let setRequest (unique nodeid : UInt64) (cu cg : UInt32) (name value : ByteArray) :
+      Request :=
+    xattrSetRequest unique nodeid cu cg
+      { size := UInt32.ofNat value.size, flags := 0, setxattrFlags := 0,
+        padding := 0 } name value
+  let initRun := driveInit (initRequest 1)
+  let l2 := driveRequest initRun.session state (lookupRequest 2 1 uid gid "data")
+  let l3 := driveRequest l2.session l2.mem (lookupRequest 3 2 uid gid "f")
+  let l4 := driveRequest l3.session l3.mem (lookupRequest 4 2 uid gid "g")
+  let l5 := driveRequest l4.session l4.mem
+    (linkRequest 5 2 4 uid gid "g2".toUTF8)
+  let l6 := driveRequest l5.session l5.mem (lookupRequest 6 2 uid gid "ownerread")
+  let l7 := driveRequest l6.session l6.mem (lookupRequest 7 2 uid gid "groupread")
+  let l8 := driveRequest l7.session l7.mem (lookupRequest 8 2 uid gid "otherread")
+  let l9 := driveRequest l8.session l8.mem (lookupRequest 9 2 uid gid "deny")
+  let l10 := driveRequest l9.session l9.mem (lookupRequest 10 2 uid gid "denyacc")
+  let l11 := driveRequest l10.session l10.mem (lookupRequest 11 2 uid gid "allow")
+  let l12 := driveRequest l11.session l11.mem
+    (lookupRequest 12 2 uid gid ".metadata.json")
+  let l13 := driveRequest l12.session l12.mem (lookupRequest 13 2 uid gid "removed")
+  let l14 := driveRequest l13.session l13.mem
+    (unlinkRequest 14 2 uid gid "removed".toUTF8)
+  let s20 := driveRequest l14.session l14.mem
+    (setRequest 20 3 uid gid "user.bin".toUTF8 (bytesOf [0, 1, 0, 2]))
+  let s21 := driveRequest s20.session s20.mem
+    (setRequest 21 3 uid gid "user.empty".toUTF8 emptyBytes)
+  let s22 := driveRequest s21.session s21.mem
+    (setRequest 22 3 uid gid "user.z".toUTF8 (bytesOf [9]))
+  let s23 := driveRequest s22.session s22.mem
+    (setRequest 23 4 uid gid "user.shared".toUTF8 (bytesOf [5]))
+  let s24 := driveRequest s23.session s23.mem
+    (setRequest 24 5 uid gid "user.val".toUTF8 (bytesOf [11]))
+  let s25 := driveRequest s24.session s24.mem
+    (setRequest 25 6 groupUid gid "user.val".toUTF8 (bytesOf [22]))
+  let s26 := driveRequest s25.session s25.mem
+    (setRequest 26 7 groupUid otherGid "user.val".toUTF8 (bytesOf [33]))
+  let s27 := driveRequest s26.session s26.mem
+    (setRequest 27 8 uid gid "user.val".toUTF8 (bytesOf [44]))
+  let s28 := driveRequest s27.session s27.mem
+    (setRequest 28 9 uid gid "user.val".toUTF8 (bytesOf [55]))
+  let s29 := driveRequest s28.session s28.mem
+    (setRequest 29 10 uid gid "user.val".toUTF8 (bytesOf [66]))
+  let stateDenied :=
+    Fuse.Mem.putPolicy
+      (Fuse.Mem.putPolicy s29.mem ["data", "deny"] (.deny .perm))
+      ["data", "denyacc"] (.deny .acces)
+  let r40 := driveRequest s29.session stateDenied
+    (xattrGetRequest 40 3 uid gid 0 "user.bin".toUTF8)
+  let r41 := driveRequest r40.session stateDenied
+    (xattrGetRequest 41 3 uid gid 3 "user.bin".toUTF8)
+  let r42 := driveRequest r41.session stateDenied
+    (xattrGetRequest 42 3 uid gid 4 "user.bin".toUTF8)
+  let r43 := driveRequest r42.session stateDenied
+    (xattrGetRequest 43 3 uid gid 10 "user.bin".toUTF8)
+  let r44 := driveRequest r43.session stateDenied
+    (xattrGetRequest 44 3 uid gid 0 "user.empty".toUTF8)
+  let r45 := driveRequest r44.session stateDenied
+    (xattrGetRequest 45 3 uid gid 4 "user.empty".toUTF8)
+  let r46 := driveRequest r45.session stateDenied
+    (xattrGetRequest 46 3 uid gid 0 "user.z".toUTF8)
+  let r47 := driveRequest r46.session stateDenied
+    (xattrGetRequest 47 3 uid gid 0 "user.absent".toUTF8)
+  let r48 := driveRequest r47.session stateDenied
+    (xattrGetRequest 48 3 uid gid 8 "user.absent".toUTF8)
+  let (m49, q49) := Fuse.Mem.handleRequest stateDenied
+    (xattrGetRequest 49 3 uid gid 0 emptyBytes)
+  let (m50, q50) := Fuse.Mem.handleRequest m49
+    (xattrGetRequest 50 3 uid gid 8 (bytesOf [117, 0, 97]))
+  let p256 : ByteArray := ByteArray.mk (Array.replicate 256 (UInt8.ofNat 112))
+  let q255 : ByteArray := ByteArray.mk (Array.replicate 255 (UInt8.ofNat 113))
+  let r51 := driveRequest r48.session stateDenied
+    (xattrGetRequest 51 3 uid gid 8 p256)
+  let r52 := driveRequest r51.session stateDenied
+    (xattrGetRequest 52 3 uid gid 8 q255)
+  let r53 := driveRequest r52.session stateDenied
+    (xattrGetRequest 53 4 uid gid 0 "user.shared".toUTF8)
+  let r54 := driveRequest r53.session stateDenied
+    (xattrGetRequest 54 4 uid gid 1 "user.shared".toUTF8)
+  let r55 := driveRequest r54.session stateDenied (lookupRequest 55 2 uid gid "g2")
+  let r56 := driveRequest r55.session stateDenied
+    (xattrGetRequest 56 4 uid gid 1 "user.shared".toUTF8)
+  let r57 := driveRequest r56.session stateDenied
+    (xattrGetRequest 57 5 uid gid 1 "user.val".toUTF8)
+  let r58 := driveRequest r57.session stateDenied
+    (xattrGetRequest 58 5 groupUid gid 1 "user.val".toUTF8)
+  let r59 := driveRequest r58.session stateDenied
+    (xattrGetRequest 59 5 groupUid otherGid 1 "user.val".toUTF8)
+  let r60 := driveRequest r59.session stateDenied
+    (xattrGetRequest 60 6 groupUid gid 1 "user.val".toUTF8)
+  let r61 := driveRequest r60.session stateDenied
+    (xattrGetRequest 61 6 uid gid 1 "user.val".toUTF8)
+  let r62 := driveRequest r61.session stateDenied
+    (xattrGetRequest 62 6 groupUid otherGid 1 "user.val".toUTF8)
+  let r63 := driveRequest r62.session stateDenied
+    (xattrGetRequest 63 7 groupUid otherGid 1 "user.val".toUTF8)
+  let r64 := driveRequest r63.session stateDenied
+    (xattrGetRequest 64 7 uid gid 1 "user.val".toUTF8)
+  let r65 := driveRequest r64.session stateDenied
+    (xattrGetRequest 65 7 groupUid gid 1 "user.val".toUTF8)
+  let r66 := driveRequest r65.session stateDenied
+    (xattrGetRequest 66 8 uid gid 1 "user.val".toUTF8)
+  let r67 := driveRequest r66.session stateDenied
+    (xattrGetRequest 67 9 uid gid 1 "user.val".toUTF8)
+  let r68 := driveRequest r67.session stateDenied
+    (xattrGetRequest 68 10 uid gid 1 "user.val".toUTF8)
+  let r69 := driveRequest r68.session stateDenied
+    (xattrGetRequest 69 10 groupUid gid 1 "user.val".toUTF8)
+  let r70 := driveRequest r69.session stateDenied
+    (xattrGetRequest 70 10 groupUid otherGid 1 "user.val".toUTF8)
+  let r71 := driveRequest r70.session stateDenied
+    (xattrGetRequest 71 11 uid gid 8 "user.val".toUTF8)
+  let (m72, q72) := Fuse.Mem.handleRequest stateDenied
+    (xattrGetRequest 72 11 uid gid 0 emptyBytes)
+  let stateMetaDeny := Fuse.Mem.putPolicy stateDenied ["data", ".metadata.json"]
+    (.deny .perm)
+  let r73 := driveRequest r71.session stateMetaDeny
+    (xattrGetRequest 73 11 uid gid 8 "user.val".toUTF8)
+  let r74 := driveRequest r73.session stateDenied
+    (xattrGetRequest 74 999 uid gid 0 "user.k".toUTF8)
+  let r75 := driveRequest r74.session stateDenied
+    (xattrGetRequest 75 12 uid gid 0 "user.k".toUTF8)
+  let snapA := Fuse.Provider.Snapshot.ofState r75.mem.provider scopeA 3
+  let stateSnap := Fuse.Mem.installSnapshot r75.mem snapA
+  let r80 := driveRequest r75.session stateSnap
+    (setRequest 80 3 uid gid "user.snap".toUTF8 (bytesOf [1]))
+  let r81 := driveRequest r80.session r80.mem
+    (xattrGetRequest 81 3 uid gid 8 "user.snap".toUTF8)
+  let r82 := driveRequest r81.session r80.mem
+    (xattrGetRequest 82 3 uid gid 4 "user.bin".toUTF8)
+  let r83 := driveRequest r82.session r80.mem
+    (xattrGetRequest 83 3 scopeB.uid scopeB.gid 1 "user.snap".toUTF8)
+  let cases : List CheckCase :=
+    [ checkEq "MEM15 setup data nodeid binds 2" (2 : UInt64) (entryNodeIdOf l2.result)
+    , checkEq "MEM15 setup g nodeid binds 4" (4 : UInt64) (entryNodeIdOf l4.result)
+    , checkEq "MEM15 setup nextNodeId binds 13" (13 : NodeId) l14.mem.nextNodeId ]
+    ++ initRun.checks ++ l2.checks ++ l3.checks ++ l4.checks ++ l5.checks
+    ++ l6.checks ++ l7.checks ++ l8.checks ++ l9.checks ++ l10.checks
+    ++ l11.checks ++ l12.checks ++ l13.checks ++ l14.checks
+    ++ s20.checks ++ okEmptyChecks "MEM15 setup set user.bin" s20.result
+    ++ s21.checks ++ okEmptyChecks "MEM15 setup set user.empty" s21.result
+    ++ s22.checks ++ okEmptyChecks "MEM15 setup set user.z" s22.result
+    ++ s23.checks ++ okEmptyChecks "MEM15 setup set group user.shared" s23.result
+    ++ s24.checks ++ okEmptyChecks "MEM15 setup set ownerread user.val" s24.result
+    ++ s25.checks ++ okEmptyChecks "MEM15 setup set groupread user.val" s25.result
+    ++ s26.checks ++ okEmptyChecks "MEM15 setup set otherread user.val" s26.result
+    ++ s27.checks ++ okEmptyChecks "MEM15 setup set deny user.val" s27.result
+    ++ s28.checks ++ okEmptyChecks "MEM15 setup set denyacc user.val" s28.result
+    ++ s29.checks ++ okEmptyChecks "MEM15 setup set allow user.val" s29.result
+    ++ [ checkEq "MEM15 setup clock binds 11" (11 : UInt64) s29.mem.clock ]
+    ++ r40.checks
+    ++ okXattrSizeChecks "MEM15 step 1 get user.bin size query" 4 r40.result
+    ++ outHeaderChecks "MEM15 step 1 get user.bin size query" 40
+        (Fuse.outHeaderSize + Fuse.getxattrOutSize) r40.result
+    ++ [ checkEq "MEM15 step 1 get leaves state unchanged" stateDenied r40.mem ]
+    ++ r41.checks
+    ++ errorReplyChecks "MEM15 step 2 get user.bin buffer too small" .range r41.result
+    ++ outHeaderChecks "MEM15 step 2 get user.bin buffer too small" 41
+        Fuse.outHeaderSize r41.result
+    ++ [ checkEq "MEM15 step 2 refusal leaves state unchanged" stateDenied r41.mem ]
+    ++ r42.checks
+    ++ okDataChecks "MEM15 step 3 get user.bin exact bytes" r42.result (fun bytes =>
+        [ checkBytesEq "MEM15 step 3 get user.bin exact bytes bind [0, 1, 0, 2]"
+            (bytesOf [0, 1, 0, 2]) bytes ])
+    ++ outHeaderChecks "MEM15 step 3 get user.bin exact bytes" 42
+        (Fuse.outHeaderSize + 4) r42.result
+    ++ [ checkEq "MEM15 step 3 get leaves state unchanged" stateDenied r42.mem ]
+    ++ r43.checks
+    ++ okDataChecks "MEM15 step 4 get user.bin larger buffer" r43.result (fun bytes =>
+        [ checkBytesEq "MEM15 step 4 get user.bin larger buffer no padding"
+            (bytesOf [0, 1, 0, 2]) bytes ])
+    ++ outHeaderChecks "MEM15 step 4 get user.bin larger buffer" 43
+        (Fuse.outHeaderSize + 4) r43.result
+    ++ [ checkEq "MEM15 step 4 get leaves state unchanged" stateDenied r43.mem ]
+    ++ r44.checks
+    ++ okXattrSizeChecks "MEM15 step 5 get user.empty size query" 0 r44.result
+    ++ outHeaderChecks "MEM15 step 5 get user.empty size query" 44
+        (Fuse.outHeaderSize + Fuse.getxattrOutSize) r44.result
+    ++ r45.checks
+    ++ okDataChecks "MEM15 step 6 get user.empty value" r45.result (fun bytes =>
+        [ checkBytesEq "MEM15 step 6 get user.empty value binds empty"
+            emptyBytes bytes ])
+    ++ outHeaderChecks "MEM15 step 6 get user.empty value" 45 Fuse.outHeaderSize
+        r45.result
+    ++ [ checkEq "MEM15 step 6 get leaves state unchanged" stateDenied r45.mem ]
+    ++ r46.checks
+    ++ okXattrSizeChecks "MEM15 step 7 get user.z size query" 1 r46.result
+    ++ outHeaderChecks "MEM15 step 7 get user.z size query" 46
+        (Fuse.outHeaderSize + Fuse.getxattrOutSize) r46.result
+    ++ r47.checks
+    ++ errorReplyChecks "MEM15 step 8 get absent user.absent nodata" .nodata r47.result
+    ++ outHeaderChecks "MEM15 step 8 get absent user.absent nodata" 47
+        Fuse.outHeaderSize r47.result
+    ++ [ checkEq "MEM15 step 8 refusal leaves state unchanged" stateDenied r47.mem ]
+    ++ r48.checks
+    ++ errorReplyChecks "MEM15 step 9 get absent with buffer nodata" .nodata r48.result
+    ++ outHeaderChecks "MEM15 step 9 get absent with buffer nodata" 48
+        Fuse.outHeaderSize r48.result
+    ++ [ checkEq "MEM15 step 9 refusal leaves state unchanged" stateDenied r48.mem ]
+    ++ errorReplyChecks "MEM15 step 10 get empty name inval" .inval q49
+    ++ outHeaderChecks "MEM15 step 10 get empty name inval" 49 Fuse.outHeaderSize q49
+    ++ [ checkEq "MEM15 step 10 refusal leaves state unchanged" stateDenied m49 ]
+    ++ errorReplyChecks "MEM15 step 11 get NUL name inval" .inval q50
+    ++ outHeaderChecks "MEM15 step 11 get NUL name inval" 50 Fuse.outHeaderSize q50
+    ++ [ checkEq "MEM15 step 11 refusal leaves state unchanged" m49 m50 ]
+    ++ r51.checks
+    ++ errorReplyChecks "MEM15 step 12 get 256-byte name nametoolong" .nametoolong
+        r51.result
+    ++ outHeaderChecks "MEM15 step 12 get 256-byte name nametoolong" 51
+        Fuse.outHeaderSize r51.result
+    ++ [ checkEq "MEM15 step 12 refusal leaves state unchanged" stateDenied r51.mem ]
+    ++ r52.checks
+    ++ errorReplyChecks "MEM15 step 13 get 255-byte absent name nodata" .nodata
+        r52.result
+    ++ outHeaderChecks "MEM15 step 13 get 255-byte absent name nodata" 52
+        Fuse.outHeaderSize r52.result
+    ++ [ checkEq "MEM15 step 13 refusal leaves state unchanged" stateDenied r52.mem ]
+    ++ r53.checks
+    ++ okXattrSizeChecks "MEM15 step 14 get shared attr size query" 1 r53.result
+    ++ outHeaderChecks "MEM15 step 14 get shared attr size query" 53
+        (Fuse.outHeaderSize + Fuse.getxattrOutSize) r53.result
+    ++ [ checkEq "MEM15 step 14 get leaves state unchanged" stateDenied r53.mem ]
+    ++ r54.checks
+    ++ okDataChecks "MEM15 step 15 get shared attr value" r54.result (fun bytes =>
+        [ checkBytesEq "MEM15 step 15 get shared attr binds [5]" (bytesOf [5]) bytes ])
+    ++ outHeaderChecks "MEM15 step 15 get shared attr value" 54 (Fuse.outHeaderSize + 1)
+        r54.result
+    ++ [ checkEq "MEM15 step 15 get leaves state unchanged" stateDenied r54.mem ]
+    ++ r55.checks
+    ++ okEntryChecks "MEM15 step 16 lookup g2 shares node" r55.result (fun entry =>
+        [ checkEq "MEM15 step 16 lookup g2 nodeid binds 4" (4 : UInt64) entry.nodeid ])
+    ++ outHeaderChecks "MEM15 step 16 lookup g2 shares node" 55
+        (Fuse.outHeaderSize + Fuse.entryOutSize) r55.result
+    ++ [ checkEq "MEM15 step 16 lookup leaves state unchanged" stateDenied r55.mem
+       , checkEq "MEM15 step 16 g path binds shared node" (some (4 : NodeId))
+           (Fuse.Mem.nodeId? r55.mem ["data", "g"])
+       , checkEq "MEM15 step 16 g2 path binds shared node" (some (4 : NodeId))
+           (Fuse.Mem.nodeId? r55.mem ["data", "g2"]) ]
+    ++ r56.checks
+    ++ okDataChecks "MEM15 step 17 get shared via g2 lookup" r56.result (fun bytes =>
+        [ checkBytesEq "MEM15 step 17 get shared via g2 lookup binds [5]"
+            (bytesOf [5]) bytes ])
+    ++ outHeaderChecks "MEM15 step 17 get shared via g2 lookup" 56
+        (Fuse.outHeaderSize + 1) r56.result
+    ++ r57.checks
+    ++ okDataChecks "MEM15 step 18 ownerread owner allowed" r57.result (fun bytes =>
+        [ checkBytesEq "MEM15 step 18 ownerread owner binds [11]"
+            (bytesOf [11]) bytes ])
+    ++ outHeaderChecks "MEM15 step 18 ownerread owner allowed" 57
+        (Fuse.outHeaderSize + 1) r57.result
+    ++ r58.checks
+    ++ errorReplyChecks "MEM15 step 19 ownerread group refuses acces" .acces r58.result
+    ++ outHeaderChecks "MEM15 step 19 ownerread group refuses acces" 58
+        Fuse.outHeaderSize r58.result
+    ++ [ checkEq "MEM15 step 19 refusal leaves state unchanged" stateDenied r58.mem ]
+    ++ r59.checks
+    ++ errorReplyChecks "MEM15 step 20 ownerread other refuses acces" .acces r59.result
+    ++ outHeaderChecks "MEM15 step 20 ownerread other refuses acces" 59
+        Fuse.outHeaderSize r59.result
+    ++ [ checkEq "MEM15 step 20 refusal leaves state unchanged" stateDenied r59.mem ]
+    ++ r60.checks
+    ++ okDataChecks "MEM15 step 21 groupread group allowed" r60.result (fun bytes =>
+        [ checkBytesEq "MEM15 step 21 groupread group binds [22]"
+            (bytesOf [22]) bytes ])
+    ++ outHeaderChecks "MEM15 step 21 groupread group allowed" 60
+        (Fuse.outHeaderSize + 1) r60.result
+    ++ r61.checks
+    ++ errorReplyChecks "MEM15 step 22 groupread owner refuses acces" .acces
+        r61.result
+    ++ outHeaderChecks "MEM15 step 22 groupread owner refuses acces" 61
+        Fuse.outHeaderSize r61.result
+    ++ [ checkEq "MEM15 step 22 refusal leaves state unchanged" stateDenied r61.mem ]
+    ++ r62.checks
+    ++ errorReplyChecks "MEM15 step 23 groupread other refuses acces" .acces
+        r62.result
+    ++ outHeaderChecks "MEM15 step 23 groupread other refuses acces" 62
+        Fuse.outHeaderSize r62.result
+    ++ [ checkEq "MEM15 step 23 refusal leaves state unchanged" stateDenied r62.mem ]
+    ++ r63.checks
+    ++ okDataChecks "MEM15 step 24 otherread other allowed" r63.result (fun bytes =>
+        [ checkBytesEq "MEM15 step 24 otherread other binds [33]"
+            (bytesOf [33]) bytes ])
+    ++ outHeaderChecks "MEM15 step 24 otherread other allowed" 63
+        (Fuse.outHeaderSize + 1) r63.result
+    ++ r64.checks
+    ++ errorReplyChecks "MEM15 step 25 otherread owner refuses acces" .acces
+        r64.result
+    ++ outHeaderChecks "MEM15 step 25 otherread owner refuses acces" 64
+        Fuse.outHeaderSize r64.result
+    ++ [ checkEq "MEM15 step 25 refusal leaves state unchanged" stateDenied r64.mem ]
+    ++ r65.checks
+    ++ errorReplyChecks "MEM15 step 26 otherread group refuses acces" .acces
+        r65.result
+    ++ outHeaderChecks "MEM15 step 26 otherread group refuses acces" 65
+        Fuse.outHeaderSize r65.result
+    ++ [ checkEq "MEM15 step 26 refusal leaves state unchanged" stateDenied r65.mem ]
+    ++ r66.checks
+    ++ errorReplyChecks "MEM15 step 27 deny refuses perm" .perm r66.result
+    ++ outHeaderChecks "MEM15 step 27 deny refuses perm" 66 Fuse.outHeaderSize r66.result
+    ++ [ checkEq "MEM15 step 27 refusal leaves state unchanged" stateDenied r66.mem ]
+    ++ r67.checks
+    ++ errorReplyChecks "MEM15 step 28 denyacc refuses acces" .acces r67.result
+    ++ outHeaderChecks "MEM15 step 28 denyacc refuses acces" 67 Fuse.outHeaderSize
+        r67.result
+    ++ [ checkEq "MEM15 step 28 refusal leaves state unchanged" stateDenied r67.mem ]
+    ++ r68.checks
+    ++ okDataChecks "MEM15 step 29 allow owner allowed" r68.result (fun bytes =>
+        [ checkBytesEq "MEM15 step 29 allow owner binds [66]" (bytesOf [66]) bytes ])
+    ++ outHeaderChecks "MEM15 step 29 allow owner allowed" 68 (Fuse.outHeaderSize + 1)
+        r68.result
+    ++ r69.checks
+    ++ okDataChecks "MEM15 step 30 allow group allowed" r69.result (fun bytes =>
+        [ checkBytesEq "MEM15 step 30 allow group binds [66]" (bytesOf [66]) bytes ])
+    ++ outHeaderChecks "MEM15 step 30 allow group allowed" 69 (Fuse.outHeaderSize + 1)
+        r69.result
+    ++ r70.checks
+    ++ okDataChecks "MEM15 step 31 allow other allowed" r70.result (fun bytes =>
+        [ checkBytesEq "MEM15 step 31 allow other binds [66]" (bytesOf [66]) bytes ])
+    ++ outHeaderChecks "MEM15 step 31 allow other allowed" 70 (Fuse.outHeaderSize + 1)
+        r70.result
+    ++ r71.checks
+    ++ errorReplyChecks "MEM15 step 32 metadata get nodata" .nodata r71.result
+    ++ outHeaderChecks "MEM15 step 32 metadata get nodata" 71 Fuse.outHeaderSize
+        r71.result
+    ++ [ checkEq "MEM15 step 32 refusal leaves state unchanged" stateDenied r71.mem ]
+    ++ errorReplyChecks "MEM15 step 33 metadata invalid name inval" .inval q72
+    ++ outHeaderChecks "MEM15 step 33 metadata invalid name inval" 72 Fuse.outHeaderSize
+        q72
+    ++ [ checkEq "MEM15 step 33 refusal leaves state unchanged" stateDenied m72 ]
+    ++ r73.checks
+    ++ errorReplyChecks "MEM15 step 34 metadata policy deny perm" .perm r73.result
+    ++ outHeaderChecks "MEM15 step 34 metadata policy deny perm" 73 Fuse.outHeaderSize
+        r73.result
+    ++ [ checkEq "MEM15 step 34 refusal leaves state unchanged" stateMetaDeny r73.mem ]
+    ++ r74.checks
+    ++ errorReplyChecks "MEM15 step 35 unbound nodeid noent" .noent r74.result
+    ++ outHeaderChecks "MEM15 step 35 unbound nodeid noent" 74 Fuse.outHeaderSize
+        r74.result
+    ++ [ checkEq "MEM15 step 35 refusal leaves state unchanged" stateDenied r74.mem ]
+    ++ r75.checks
+    ++ errorReplyChecks "MEM15 step 36 removed binding noent" .noent r75.result
+    ++ outHeaderChecks "MEM15 step 36 removed binding noent" 75 Fuse.outHeaderSize
+        r75.result
+    ++ [ checkEq "MEM15 step 36 refusal leaves state unchanged" stateDenied r75.mem ]
+    ++ [ checkEq "MEM15 snapshot A installed generation 3" (some (3 : UInt64))
+           ((Fuse.Mem.snapshotFor? stateSnap scopeA).map
+             (fun snapshot => snapshot.generation))
+       , checkEq "MEM15 snapshot A binds ofState value" (some snapA)
+           (Fuse.Mem.snapshotFor? stateSnap scopeA) ]
+    ++ r80.checks
+    ++ okEmptyChecks "MEM15 step 37 live set user.snap" r80.result
+    ++ outHeaderChecks "MEM15 step 37 live set user.snap" 80 Fuse.outHeaderSize
+        r80.result
+    ++ [ checkEq "MEM15 step 37 clock binds 12" (12 : UInt64) r80.mem.clock
+       , checkEq "MEM15 step 37 snapshots unchanged" stateSnap.snapshots
+           r80.mem.snapshots ]
+    ++ xattrStoredChecks "MEM15 step 37 f" r80.mem ["data", "f"]
+        (NodeKind.virtual fContent) { fAttr with ctime := 12, ctimeNsec := 0 }
+        OpenPolicy.mode true
+    ++ r81.checks
+    ++ errorReplyChecks "MEM15 step 38 snapshot scope A hides user.snap" .nodata
+        r81.result
+    ++ outHeaderChecks "MEM15 step 38 snapshot scope A hides user.snap" 81
+        Fuse.outHeaderSize r81.result
+    ++ [ checkEq "MEM15 step 38 get leaves state unchanged" r80.mem r81.mem ]
+    ++ r82.checks
+    ++ okDataChecks "MEM15 step 39 snapshot scope A keeps user.bin" r82.result
+        (fun bytes =>
+          [ checkBytesEq "MEM15 step 39 snapshot scope A keeps user.bin bytes"
+              (bytesOf [0, 1, 0, 2]) bytes ])
+    ++ outHeaderChecks "MEM15 step 39 snapshot scope A keeps user.bin" 82
+        (Fuse.outHeaderSize + 4) r82.result
+    ++ [ checkEq "MEM15 step 39 get leaves state unchanged" r80.mem r82.mem ]
+    ++ r83.checks
+    ++ okDataChecks "MEM15 step 40 live scope B sees user.snap" r83.result
+        (fun bytes =>
+          [ checkBytesEq "MEM15 step 40 live scope B sees user.snap [1]"
+              (bytesOf [1]) bytes ])
+    ++ outHeaderChecks "MEM15 step 40 live scope B sees user.snap" 83
+        (Fuse.outHeaderSize + 1) r83.result
+    ++ [ checkEq "MEM15 step 40 get leaves state unchanged" r80.mem r83.mem
+       , checkEq "MEM15 step 40 snapshot A preserved" (some snapA)
+           (Fuse.Mem.snapshotFor? r83.mem scopeA) ]
+  { name := "MEM15", cases := cases }
+
+-- MEM16 -----------------------------------------------------------------------------------------
+
+def mem16Group : CheckGroup :=
+  let uid : UInt32 := 1000
+  let gid : UInt32 := 2000
+  let groupUid : UInt32 := 1500
+  let otherGid : UInt32 := 3000
+  let scopeA : UserScope := { uid := 1000, gid := 2000 }
+  let scopeB : UserScope := { uid := 1001, gid := 2001 }
+  let emptyBytes : ByteArray := ByteArray.mk #[]
+  let nul : ByteArray := ByteArray.mk #[(0 : UInt8)]
+  let dataAttr : NodeAttr :=
+    { ino := 10, size := 0, mode := 0o755, nlink := 2, uid := 1000, gid := 2000,
+      mtime := 1, mtimeNsec := 0 }
+  let fAttr : NodeAttr :=
+    { ino := 20, size := 3, mode := 0o644, nlink := 1, uid := 1000, gid := 2000,
+      mtime := 10, mtimeNsec := 0 }
+  let fContent : VirtualContent := { version := 1, data := bytesOf [1, 2, 3] }
+  let emptyAttr : NodeAttr :=
+    { ino := 21, size := 1, mode := 0o644, nlink := 1, uid := 1000, gid := 2000,
+      mtime := 11, mtimeNsec := 0 }
+  let emptyContent : VirtualContent := { version := 1, data := bytesOf [0] }
+  let gAttr : NodeAttr :=
+    { ino := 22, size := 1, mode := 0o644, nlink := 1, uid := 1000, gid := 2000,
+      mtime := 12, mtimeNsec := 0 }
+  let gContent : VirtualContent := { version := 1, data := bytesOf [7] }
+  let ownerreadAttr : NodeAttr :=
+    { ino := 30, size := 1, mode := 0o600, nlink := 1, uid := 1000, gid := 2000,
+      mtime := 13, mtimeNsec := 0 }
+  let ownerreadContent : VirtualContent := { version := 1, data := bytesOf [1] }
+  let groupreadAttr : NodeAttr :=
+    { ino := 31, size := 1, mode := 0o060, nlink := 1, uid := 1000, gid := 2000,
+      mtime := 14, mtimeNsec := 0 }
+  let groupreadContent : VirtualContent := { version := 1, data := bytesOf [2] }
+  let otherreadAttr : NodeAttr :=
+    { ino := 32, size := 1, mode := 0o006, nlink := 1, uid := 1000, gid := 2000,
+      mtime := 15, mtimeNsec := 0 }
+  let otherreadContent : VirtualContent := { version := 1, data := bytesOf [3] }
+  let denyAttr : NodeAttr :=
+    { ino := 33, size := 1, mode := 0o644, nlink := 1, uid := 1000, gid := 2000,
+      mtime := 16, mtimeNsec := 0 }
+  let denyContent : VirtualContent := { version := 1, data := bytesOf [4] }
+  let denyaccAttr : NodeAttr :=
+    { ino := 34, size := 1, mode := 0o644, nlink := 1, uid := 1000, gid := 2000,
+      mtime := 17, mtimeNsec := 0 }
+  let denyaccContent : VirtualContent := { version := 1, data := bytesOf [5] }
+  let allowAttr : NodeAttr :=
+    { ino := 35, size := 1, mode := 0, nlink := 1, uid := 1000, gid := 2000,
+      mtime := 18, mtimeNsec := 0 }
+  let allowContent : VirtualContent := { version := 1, data := bytesOf [6] }
+  let removedAttr : NodeAttr :=
+    { ino := 36, size := 1, mode := 0o644, nlink := 1, uid := 1000, gid := 2000,
+      mtime := 19, mtimeNsec := 0 }
+  let removedContent : VirtualContent := { version := 1, data := bytesOf [8] }
+  let metaRec : Metadata := { version := 4, entries := [("k", "v")] }
+  let state : Fuse.Mem.State :=
+    let s0 := Fuse.Mem.empty
+    let s1 := Fuse.Mem.putBaseEntry s0
+      { path := ["data"], kind := .directory, attr := dataAttr,
+        openPolicy := .mode, writable := true }
+    let s2 := Fuse.Mem.putBaseEntry s1
+      { path := ["data", "f"], kind := .virtual fContent, attr := fAttr,
+        openPolicy := .mode, writable := true }
+    let s3 := Fuse.Mem.putBaseEntry s2
+      { path := ["data", "empty"], kind := .virtual emptyContent, attr := emptyAttr,
+        openPolicy := .mode, writable := true }
+    let s4 := Fuse.Mem.putBaseEntry s3
+      { path := ["data", "g"], kind := .virtual gContent, attr := gAttr,
+        openPolicy := .mode, writable := true }
+    let s5 := Fuse.Mem.putBaseEntry s4
+      { path := ["data", "ownerread"], kind := .virtual ownerreadContent,
+        attr := ownerreadAttr, openPolicy := .mode, writable := true }
+    let s6 := Fuse.Mem.putBaseEntry s5
+      { path := ["data", "groupread"], kind := .virtual groupreadContent,
+        attr := groupreadAttr, openPolicy := .mode, writable := true }
+    let s7 := Fuse.Mem.putBaseEntry s6
+      { path := ["data", "otherread"], kind := .virtual otherreadContent,
+        attr := otherreadAttr, openPolicy := .mode, writable := true }
+    let s8 := Fuse.Mem.putBaseEntry s7
+      { path := ["data", "deny"], kind := .virtual denyContent, attr := denyAttr,
+        openPolicy := .allow, writable := true }
+    let s9 := Fuse.Mem.putBaseEntry s8
+      { path := ["data", "denyacc"], kind := .virtual denyaccContent,
+        attr := denyaccAttr, openPolicy := .allow, writable := true }
+    let s10 := Fuse.Mem.putBaseEntry s9
+      { path := ["data", "allow"], kind := .virtual allowContent, attr := allowAttr,
+        openPolicy := .allow, writable := true }
+    let s11 := Fuse.Mem.putBaseEntry s10
+      { path := ["data", "removed"], kind := .virtual removedContent,
+        attr := removedAttr, openPolicy := .mode, writable := true }
+    Fuse.Mem.putMetadata s11 scopeA ["data"] metaRec
+  let linkRequest (unique nodeid oldnodeid : UInt64) (cu cg : UInt32)
+      (name : ByteArray) : Request :=
+    { header := memHeader unique nodeid cu cg,
+      body := RequestBody.link { oldnodeid := oldnodeid } name }
+  let setRequest (unique nodeid : UInt64) (cu cg : UInt32) (name value : ByteArray) :
+      Request :=
+    xattrSetRequest unique nodeid cu cg
+      { size := UInt32.ofNat value.size, flags := 0, setxattrFlags := 0,
+        padding := 0 } name value
+  let initRun := driveInit (initRequest 1)
+  let l2 := driveRequest initRun.session state (lookupRequest 2 1 uid gid "data")
+  let l3 := driveRequest l2.session l2.mem (lookupRequest 3 2 uid gid "f")
+  let l4 := driveRequest l3.session l3.mem (lookupRequest 4 2 uid gid "empty")
+  let l5 := driveRequest l4.session l4.mem (lookupRequest 5 2 uid gid "g")
+  let l6 := driveRequest l5.session l5.mem
+    (linkRequest 6 2 5 uid gid "g2".toUTF8)
+  let l7 := driveRequest l6.session l6.mem (lookupRequest 7 2 uid gid "ownerread")
+  let l8 := driveRequest l7.session l7.mem (lookupRequest 8 2 uid gid "groupread")
+  let l9 := driveRequest l8.session l8.mem (lookupRequest 9 2 uid gid "otherread")
+  let l10 := driveRequest l9.session l9.mem (lookupRequest 10 2 uid gid "deny")
+  let l11 := driveRequest l10.session l10.mem (lookupRequest 11 2 uid gid "denyacc")
+  let l12 := driveRequest l11.session l11.mem (lookupRequest 12 2 uid gid "allow")
+  let l13 := driveRequest l12.session l12.mem
+    (lookupRequest 13 2 uid gid ".metadata.json")
+  let l14 := driveRequest l13.session l13.mem (lookupRequest 14 2 uid gid "removed")
+  let l15 := driveRequest l14.session l14.mem
+    (unlinkRequest 15 2 uid gid "removed".toUTF8)
+  let a255 : ByteArray := ByteArray.mk (Array.replicate 255 (UInt8.ofNat 97))
+  let ffName : ByteArray := bytesOf [255]
+  let s20 := driveRequest l15.session l15.mem
+    (setRequest 20 3 uid gid a255 (bytesOf [5]))
+  let s21 := driveRequest s20.session s20.mem
+    (setRequest 21 3 uid gid "user.z".toUTF8 (bytesOf [1]))
+  let s22 := driveRequest s21.session s21.mem
+    (setRequest 22 3 uid gid "user.a".toUTF8 (bytesOf [2]))
+  let s23 := driveRequest s22.session s22.mem
+    (setRequest 23 3 uid gid "user.ab".toUTF8 (bytesOf [3]))
+  let s24 := driveRequest s23.session s23.mem
+    (setRequest 24 3 uid gid "user.e".toUTF8 emptyBytes)
+  let s25 := driveRequest s24.session s24.mem
+    (setRequest 25 3 uid gid ffName (bytesOf [4]))
+  let s26 := driveRequest s25.session s25.mem
+    (setRequest 26 5 uid gid "user.g".toUTF8 (bytesOf [5]))
+  let s27 := driveRequest s26.session s26.mem
+    (setRequest 27 6 uid gid "user.val".toUTF8 (bytesOf [11]))
+  let s28 := driveRequest s27.session s27.mem
+    (setRequest 28 7 groupUid gid "user.val".toUTF8 (bytesOf [22]))
+  let s29 := driveRequest s28.session s28.mem
+    (setRequest 29 8 groupUid otherGid "user.val".toUTF8 (bytesOf [33]))
+  let s30 := driveRequest s29.session s29.mem
+    (setRequest 30 9 uid gid "user.val".toUTF8 (bytesOf [44]))
+  let s31 := driveRequest s30.session s30.mem
+    (setRequest 31 10 uid gid "user.val".toUTF8 (bytesOf [55]))
+  let s32 := driveRequest s31.session s31.mem
+    (setRequest 32 11 uid gid "user.val".toUTF8 (bytesOf [66]))
+  let stateDenied :=
+    Fuse.Mem.putPolicy
+      (Fuse.Mem.putPolicy s32.mem ["data", "deny"] (.deny .perm))
+      ["data", "denyacc"] (.deny .acces)
+  let sortedNames : List ByteArray :=
+    [a255, "user.a".toUTF8, "user.ab".toUTF8, "user.e".toUTF8, "user.z".toUTF8,
+      ffName]
+  let sortedNamesB : List ByteArray :=
+    [a255, "user.a".toUTF8, "user.ab".toUTF8, "user.e".toUTF8, "user.snap".toUTF8,
+      "user.z".toUTF8, ffName]
+  let expectedPayload : ByteArray := concatNulTerminated sortedNames
+  let expectedPayloadB : ByteArray := concatNulTerminated sortedNamesB
+  let valPayload : ByteArray := concatNulTerminated ["user.val".toUTF8]
+  let r40 := driveRequest s32.session stateDenied (xattrListRequest 40 3 uid gid 0)
+  let r41 := driveRequest r40.session stateDenied (xattrListRequest 41 3 uid gid 286)
+  let r42 := driveRequest r41.session stateDenied (xattrListRequest 42 3 uid gid 287)
+  let r43 := driveRequest r42.session stateDenied (xattrListRequest 43 3 uid gid 295)
+  let r44 := driveRequest r43.session stateDenied (xattrListRequest 44 4 uid gid 0)
+  let r45 := driveRequest r44.session stateDenied (xattrListRequest 45 4 uid gid 8)
+  let r46 := driveRequest r45.session stateDenied (lookupRequest 46 2 uid gid "g2")
+  let r47 := driveRequest r46.session stateDenied (xattrListRequest 47 5 uid gid 0)
+  let r48 := driveRequest r47.session stateDenied (xattrListRequest 48 5 uid gid 7)
+  let r49 := driveRequest r48.session stateDenied (xattrListRequest 49 6 uid gid 0)
+  let r50 := driveRequest r49.session stateDenied (xattrListRequest 50 6 uid gid 9)
+  let r51 := driveRequest r50.session stateDenied
+    (xattrListRequest 51 6 groupUid gid 0)
+  let r52 := driveRequest r51.session stateDenied
+    (xattrListRequest 52 6 groupUid otherGid 0)
+  let r53 := driveRequest r52.session stateDenied
+    (xattrListRequest 53 7 groupUid gid 0)
+  let r54 := driveRequest r53.session stateDenied
+    (xattrListRequest 54 7 uid gid 0)
+  let r55 := driveRequest r54.session stateDenied
+    (xattrListRequest 55 7 groupUid otherGid 0)
+  let r56 := driveRequest r55.session stateDenied
+    (xattrListRequest 56 8 groupUid otherGid 0)
+  let r57 := driveRequest r56.session stateDenied
+    (xattrListRequest 57 8 uid gid 0)
+  let r58 := driveRequest r57.session stateDenied
+    (xattrListRequest 58 8 groupUid gid 0)
+  let r59 := driveRequest r58.session stateDenied
+    (xattrListRequest 59 9 uid gid 0)
+  let r60 := driveRequest r59.session stateDenied
+    (xattrListRequest 60 10 uid gid 0)
+  let r61 := driveRequest r60.session stateDenied
+    (xattrListRequest 61 11 groupUid otherGid 0)
+  let r62 := driveRequest r61.session stateDenied
+    (xattrListRequest 62 12 uid gid 0)
+  let r63 := driveRequest r62.session stateDenied
+    (xattrListRequest 63 12 uid gid 8)
+  let stateMetaDeny := Fuse.Mem.putPolicy stateDenied ["data", ".metadata.json"]
+    (.deny .perm)
+  let r64 := driveRequest r63.session stateMetaDeny
+    (xattrListRequest 64 12 uid gid 0)
+  let r65 := driveRequest r64.session stateDenied
+    (xattrListRequest 65 999 uid gid 0)
+  let r66 := driveRequest r65.session stateDenied
+    (xattrListRequest 66 13 uid gid 0)
+  let snapA := Fuse.Provider.Snapshot.ofState r66.mem.provider scopeA 3
+  let stateSnap := Fuse.Mem.installSnapshot r66.mem snapA
+  let r70 := driveRequest r66.session stateSnap
+    (setRequest 70 3 uid gid "user.snap".toUTF8 (bytesOf [1]))
+  let r71 := driveRequest r70.session r70.mem
+    (xattrListRequest 71 3 uid gid 0)
+  let r72 := driveRequest r71.session r70.mem
+    (xattrListRequest 72 3 uid gid 287)
+  let r73 := driveRequest r72.session r70.mem
+    (xattrListRequest 73 3 scopeB.uid scopeB.gid 0)
+  let r74 := driveRequest r73.session r70.mem
+    (xattrListRequest 74 3 scopeB.uid scopeB.gid 297)
+  let cases : List CheckCase :=
+    [ checkEq "MEM16 setup data nodeid binds 2" (2 : UInt64) (entryNodeIdOf l2.result)
+    , checkEq "MEM16 setup g nodeid binds 5" (5 : UInt64) (entryNodeIdOf l5.result)
+    , checkEq "MEM16 setup nextNodeId binds 14" (14 : NodeId) l15.mem.nextNodeId ]
+    ++ initRun.checks ++ l2.checks ++ l3.checks ++ l4.checks ++ l5.checks
+    ++ l6.checks ++ l7.checks ++ l8.checks ++ l9.checks ++ l10.checks
+    ++ l11.checks ++ l12.checks ++ l13.checks ++ l14.checks ++ l15.checks
+    ++ s20.checks ++ okEmptyChecks "MEM16 setup set 255-byte name" s20.result
+    ++ s21.checks ++ okEmptyChecks "MEM16 setup set user.z" s21.result
+    ++ s22.checks ++ okEmptyChecks "MEM16 setup set user.a" s22.result
+    ++ s23.checks ++ okEmptyChecks "MEM16 setup set user.ab" s23.result
+    ++ s24.checks ++ okEmptyChecks "MEM16 setup set user.e" s24.result
+    ++ s25.checks ++ okEmptyChecks "MEM16 setup set non-UTF-8 name" s25.result
+    ++ s26.checks ++ okEmptyChecks "MEM16 setup set group user.g" s26.result
+    ++ s27.checks ++ okEmptyChecks "MEM16 setup set ownerread user.val" s27.result
+    ++ s28.checks ++ okEmptyChecks "MEM16 setup set groupread user.val" s28.result
+    ++ s29.checks ++ okEmptyChecks "MEM16 setup set otherread user.val" s29.result
+    ++ s30.checks ++ okEmptyChecks "MEM16 setup set deny user.val" s30.result
+    ++ s31.checks ++ okEmptyChecks "MEM16 setup set denyacc user.val" s31.result
+    ++ s32.checks ++ okEmptyChecks "MEM16 setup set allow user.val" s32.result
+    ++ [ checkEq "MEM16 setup clock binds 14" (14 : UInt64) s32.mem.clock ]
+    ++ r40.checks
+    ++ okXattrSizeChecks "MEM16 step 1 list size total" 287 r40.result
+    ++ outHeaderChecks "MEM16 step 1 list size total" 40
+        (Fuse.outHeaderSize + Fuse.getxattrOutSize) r40.result
+    ++ [ checkEq "MEM16 step 1 list leaves state unchanged" stateDenied r40.mem ]
+    ++ r41.checks
+    ++ errorReplyChecks "MEM16 step 2 list buffer too small" .range r41.result
+    ++ outHeaderChecks "MEM16 step 2 list buffer too small" 41 Fuse.outHeaderSize
+        r41.result
+    ++ [ checkEq "MEM16 step 2 refusal leaves state unchanged" stateDenied r41.mem ]
+    ++ r42.checks
+    ++ okDataChecks "MEM16 step 3 list sorted payload" r42.result (fun payload =>
+        [ checkBytesEq "MEM16 step 3 list payload binds sorted names"
+            expectedPayload payload
+        , checkEq "MEM16 step 3 list payload splits into sorted names"
+            (sortedNames.map (fun b => b.toList)) (splitNulBytes payload)
+        , checkEq "MEM16 step 3 payload length binds names and NULs" (287 : Nat)
+            payload.size ])
+    ++ outHeaderChecks "MEM16 step 3 list sorted payload" 42
+        (Fuse.outHeaderSize + 287) r42.result
+    ++ [ checkEq "MEM16 step 3 list leaves state unchanged" stateDenied r42.mem ]
+    ++ r43.checks
+    ++ okDataChecks "MEM16 step 4 list larger buffer" r43.result (fun payload =>
+        [ checkBytesEq "MEM16 step 4 list larger buffer no padding"
+            expectedPayload payload ])
+    ++ outHeaderChecks "MEM16 step 4 list larger buffer" 43
+        (Fuse.outHeaderSize + 287) r43.result
+    ++ [ checkEq "MEM16 step 4 list leaves state unchanged" stateDenied r43.mem ]
+    ++ r44.checks
+    ++ okXattrSizeChecks "MEM16 step 5 empty entry list size query" 0 r44.result
+    ++ outHeaderChecks "MEM16 step 5 empty entry list size query" 44
+        (Fuse.outHeaderSize + Fuse.getxattrOutSize) r44.result
+    ++ r45.checks
+    ++ okDataChecks "MEM16 step 6 empty entry list payload" r45.result (fun bytes =>
+        [ checkBytesEq "MEM16 step 6 empty entry list payload bind empty"
+            emptyBytes bytes ])
+    ++ outHeaderChecks "MEM16 step 6 empty entry list payload" 45 Fuse.outHeaderSize
+        r45.result
+    ++ [ checkEq "MEM16 step 6 list leaves state unchanged" stateDenied r45.mem ]
+    ++ r46.checks
+    ++ okEntryChecks "MEM16 step 7 lookup g2 shares node" r46.result (fun entry =>
+        [ checkEq "MEM16 step 7 lookup g2 nodeid binds 5" (5 : UInt64) entry.nodeid ])
+    ++ outHeaderChecks "MEM16 step 7 lookup g2 shares node" 46
+        (Fuse.outHeaderSize + Fuse.entryOutSize) r46.result
+    ++ [ checkEq "MEM16 step 7 lookup leaves state unchanged" stateDenied r46.mem
+       , checkEq "MEM16 step 7 g path binds shared node" (some (5 : NodeId))
+           (Fuse.Mem.nodeId? r46.mem ["data", "g"])
+       , checkEq "MEM16 step 7 g2 path binds shared node" (some (5 : NodeId))
+           (Fuse.Mem.nodeId? r46.mem ["data", "g2"]) ]
+    ++ r47.checks
+    ++ okXattrSizeChecks "MEM16 step 8 linked pair list size query" 7 r47.result
+    ++ outHeaderChecks "MEM16 step 8 linked pair list size query" 47
+        (Fuse.outHeaderSize + Fuse.getxattrOutSize) r47.result
+    ++ r48.checks
+    ++ okDataChecks "MEM16 step 9 linked pair list payload" r48.result (fun payload =>
+        [ checkBytesEq "MEM16 step 9 linked pair list binds user.g and NUL"
+            ("user.g".toUTF8.append nul) payload ])
+    ++ outHeaderChecks "MEM16 step 9 linked pair list payload" 48
+        (Fuse.outHeaderSize + 7) r48.result
+    ++ [ checkEq "MEM16 step 9 list leaves state unchanged" stateDenied r48.mem ]
+    ++ r49.checks
+    ++ okXattrSizeChecks "MEM16 step 10 ownerread owner list size query" 9 r49.result
+    ++ outHeaderChecks "MEM16 step 10 ownerread owner list size query" 49
+        (Fuse.outHeaderSize + Fuse.getxattrOutSize) r49.result
+    ++ r50.checks
+    ++ okDataChecks "MEM16 step 11 ownerread owner list payload" r50.result
+        (fun payload =>
+          [ checkBytesEq "MEM16 step 11 ownerread owner payload binds user.val"
+              valPayload payload ])
+    ++ outHeaderChecks "MEM16 step 11 ownerread owner list payload" 50
+        (Fuse.outHeaderSize + 9) r50.result
+    ++ [ checkEq "MEM16 step 11 list leaves state unchanged" stateDenied r50.mem ]
+    ++ r51.checks
+    ++ errorReplyChecks "MEM16 step 12 ownerread group refuses acces" .acces r51.result
+    ++ outHeaderChecks "MEM16 step 12 ownerread group refuses acces" 51
+        Fuse.outHeaderSize r51.result
+    ++ [ checkEq "MEM16 step 12 refusal leaves state unchanged" stateDenied r51.mem ]
+    ++ r52.checks
+    ++ errorReplyChecks "MEM16 step 13 ownerread other refuses acces" .acces r52.result
+    ++ outHeaderChecks "MEM16 step 13 ownerread other refuses acces" 52
+        Fuse.outHeaderSize r52.result
+    ++ [ checkEq "MEM16 step 13 refusal leaves state unchanged" stateDenied r52.mem ]
+    ++ r53.checks
+    ++ okXattrSizeChecks "MEM16 step 14 groupread group list size query" 9
+        r53.result
+    ++ outHeaderChecks "MEM16 step 14 groupread group list size query" 53
+        (Fuse.outHeaderSize + Fuse.getxattrOutSize) r53.result
+    ++ r54.checks
+    ++ errorReplyChecks "MEM16 step 15 groupread owner refuses acces" .acces r54.result
+    ++ outHeaderChecks "MEM16 step 15 groupread owner refuses acces" 54
+        Fuse.outHeaderSize r54.result
+    ++ [ checkEq "MEM16 step 15 refusal leaves state unchanged" stateDenied r54.mem ]
+    ++ r55.checks
+    ++ errorReplyChecks "MEM16 step 16 groupread other refuses acces" .acces r55.result
+    ++ outHeaderChecks "MEM16 step 16 groupread other refuses acces" 55
+        Fuse.outHeaderSize r55.result
+    ++ [ checkEq "MEM16 step 16 refusal leaves state unchanged" stateDenied r55.mem ]
+    ++ r56.checks
+    ++ okXattrSizeChecks "MEM16 step 17 otherread other list size query" 9
+        r56.result
+    ++ outHeaderChecks "MEM16 step 17 otherread other list size query" 56
+        (Fuse.outHeaderSize + Fuse.getxattrOutSize) r56.result
+    ++ r57.checks
+    ++ errorReplyChecks "MEM16 step 18 otherread owner refuses acces" .acces r57.result
+    ++ outHeaderChecks "MEM16 step 18 otherread owner refuses acces" 57
+        Fuse.outHeaderSize r57.result
+    ++ [ checkEq "MEM16 step 18 refusal leaves state unchanged" stateDenied r57.mem ]
+    ++ r58.checks
+    ++ errorReplyChecks "MEM16 step 19 otherread group refuses acces" .acces r58.result
+    ++ outHeaderChecks "MEM16 step 19 otherread group refuses acces" 58
+        Fuse.outHeaderSize r58.result
+    ++ [ checkEq "MEM16 step 19 refusal leaves state unchanged" stateDenied r58.mem ]
+    ++ r59.checks
+    ++ errorReplyChecks "MEM16 step 20 deny refuses perm" .perm r59.result
+    ++ outHeaderChecks "MEM16 step 20 deny refuses perm" 59 Fuse.outHeaderSize
+        r59.result
+    ++ [ checkEq "MEM16 step 20 refusal leaves state unchanged" stateDenied r59.mem ]
+    ++ r60.checks
+    ++ errorReplyChecks "MEM16 step 21 denyacc refuses acces" .acces r60.result
+    ++ outHeaderChecks "MEM16 step 21 denyacc refuses acces" 60 Fuse.outHeaderSize
+        r60.result
+    ++ [ checkEq "MEM16 step 21 refusal leaves state unchanged" stateDenied r60.mem ]
+    ++ r61.checks
+    ++ okXattrSizeChecks "MEM16 step 22 allow other list size query" 9 r61.result
+    ++ outHeaderChecks "MEM16 step 22 allow other list size query" 61
+        (Fuse.outHeaderSize + Fuse.getxattrOutSize) r61.result
+    ++ r62.checks
+    ++ okXattrSizeChecks "MEM16 step 23 metadata list size query" 0 r62.result
+    ++ outHeaderChecks "MEM16 step 23 metadata list size query" 62
+        (Fuse.outHeaderSize + Fuse.getxattrOutSize) r62.result
+    ++ r63.checks
+    ++ okDataChecks "MEM16 step 24 metadata list payload" r63.result (fun bytes =>
+        [ checkBytesEq "MEM16 step 24 metadata list payload binds empty"
+            emptyBytes bytes ])
+    ++ outHeaderChecks "MEM16 step 24 metadata list payload" 63 Fuse.outHeaderSize
+        r63.result
+    ++ [ checkEq "MEM16 step 24 list leaves state unchanged" stateDenied r63.mem ]
+    ++ r64.checks
+    ++ errorReplyChecks "MEM16 step 25 metadata policy deny perm" .perm r64.result
+    ++ outHeaderChecks "MEM16 step 25 metadata policy deny perm" 64 Fuse.outHeaderSize
+        r64.result
+    ++ [ checkEq "MEM16 step 25 refusal leaves state unchanged" stateMetaDeny r64.mem ]
+    ++ r65.checks
+    ++ errorReplyChecks "MEM16 step 26 unbound nodeid noent" .noent r65.result
+    ++ outHeaderChecks "MEM16 step 26 unbound nodeid noent" 65 Fuse.outHeaderSize
+        r65.result
+    ++ [ checkEq "MEM16 step 26 refusal leaves state unchanged" stateDenied r65.mem ]
+    ++ r66.checks
+    ++ errorReplyChecks "MEM16 step 27 removed binding noent" .noent r66.result
+    ++ outHeaderChecks "MEM16 step 27 removed binding noent" 66 Fuse.outHeaderSize
+        r66.result
+    ++ [ checkEq "MEM16 step 27 refusal leaves state unchanged" stateDenied r66.mem ]
+    ++ [ checkEq "MEM16 snapshot A installed generation 3" (some (3 : UInt64))
+           ((Fuse.Mem.snapshotFor? stateSnap scopeA).map
+             (fun snapshot => snapshot.generation))
+       , checkEq "MEM16 snapshot A binds ofState value" (some snapA)
+           (Fuse.Mem.snapshotFor? stateSnap scopeA) ]
+    ++ r70.checks
+    ++ okEmptyChecks "MEM16 step 28 live set user.snap" r70.result
+    ++ outHeaderChecks "MEM16 step 28 live set user.snap" 70 Fuse.outHeaderSize
+        r70.result
+    ++ [ checkEq "MEM16 step 28 clock binds 15" (15 : UInt64) r70.mem.clock
+       , checkEq "MEM16 step 28 snapshots unchanged" stateSnap.snapshots
+           r70.mem.snapshots ]
+    ++ xattrStoredChecks "MEM16 step 28 f" r70.mem ["data", "f"]
+        (NodeKind.virtual fContent) { fAttr with ctime := 15, ctimeNsec := 0 }
+        OpenPolicy.mode true
+    ++ r71.checks
+    ++ okXattrSizeChecks "MEM16 step 29 snapshot scope A list excludes snap" 287
+        r71.result
+    ++ outHeaderChecks "MEM16 step 29 snapshot scope A list excludes snap" 71
+        (Fuse.outHeaderSize + Fuse.getxattrOutSize) r71.result
+    ++ [ checkEq "MEM16 step 29 list leaves state unchanged" r70.mem r71.mem ]
+    ++ r72.checks
+    ++ okDataChecks "MEM16 step 30 snapshot scope A payload" r72.result (fun payload =>
+        [ checkBytesEq "MEM16 step 30 snapshot scope A payload excludes snap"
+            expectedPayload payload
+        , checkEq "MEM16 step 30 scope A payload splits into pre-existing names"
+            (sortedNames.map (fun b => b.toList)) (splitNulBytes payload) ])
+    ++ outHeaderChecks "MEM16 step 30 snapshot scope A payload" 72
+        (Fuse.outHeaderSize + 287) r72.result
+    ++ [ checkEq "MEM16 step 30 list leaves state unchanged" r70.mem r72.mem ]
+    ++ r73.checks
+    ++ okXattrSizeChecks "MEM16 step 31 live scope B list includes snap" 297
+        r73.result
+    ++ outHeaderChecks "MEM16 step 31 live scope B list includes snap" 73
+        (Fuse.outHeaderSize + Fuse.getxattrOutSize) r73.result
+    ++ [ checkEq "MEM16 step 31 list leaves state unchanged" r70.mem r73.mem ]
+    ++ r74.checks
+    ++ okDataChecks "MEM16 step 32 live scope B payload" r74.result (fun payload =>
+        [ checkBytesEq "MEM16 step 32 live scope B payload includes snap"
+            expectedPayloadB payload
+        , checkEq "MEM16 step 32 scope B payload splits into sorted names"
+            (sortedNamesB.map (fun b => b.toList)) (splitNulBytes payload) ])
+    ++ outHeaderChecks "MEM16 step 32 live scope B payload" 74
+        (Fuse.outHeaderSize + 297) r74.result
+    ++ [ checkEq "MEM16 step 32 list leaves state unchanged" r70.mem r74.mem
+       , checkEq "MEM16 step 32 snapshot A preserved" (some snapA)
+           (Fuse.Mem.snapshotFor? r74.mem scopeA) ]
+  { name := "MEM16", cases := cases }
+
 def main : IO Unit := do
   let groups :=
     [ mem1Group, mem2Group, mem3Group, mem4Group, mem5Group, mem6Group,
@@ -10597,7 +12707,8 @@ def main : IO Unit := do
       wm5aGroup, wm5bGroup, wm6aGroup, wm6bGroup, wm7aGroup, wm7bGroup,
       wm8aGroup, wm8bGroup, wm9Group, wm10Group, wm11Group, wm12Group,
       wm13Group, mem14Group, wm14Group, wm15Group, wm16Group, wm17aGroup,
-      wm17bGroup, wm18Group, wm19Group, wm20Group ]
+      wm17bGroup, wm18Group, wm19Group, wm20Group, mem15Group, mem16Group,
+      wm21Group, wm22Group, wm23Group ]
   let ok ← runGroups groups
   if !ok then IO.Process.exit 1
 
