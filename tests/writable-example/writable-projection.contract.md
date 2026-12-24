@@ -976,3 +976,104 @@ the outcome that must hold, and the requirement intent. Check groups use the sam
 - **Why:** STATX must follow the synthetic `.metadata.json` metadata flow and policy precheck
   while reporting extended node attributes and keeping every validation and attribute query
   free of writes.
+
+### WP19
+
+- **Actor:** a fake kernel driving `Service.handleRequestAsync` as scope A (`{ uid := 1000,
+  gid := 1000 }`) and scopeOther (`{ uid := 2000, gid := 3000 }`), with writable directory
+  `["prom"]` (mode `0x1ed`, uid/gid `1000`, policy `.mode`), backing entry `["prom","bfile"]`
+  (`backingId = 7`, size `4`, mode `0x1a4`, uid/gid `1000`, policy `.mode`,
+  `xattrs := [(user.k, "v")]`, `linkGroup := some 77`) and companion backing entry
+  `["prom","peer"]` (`backingId = 8`, size `4`, mode `0x1a4`, uid/gid `1000`, policy `.mode`,
+  `xattrs := []`, `linkGroup := some 77`), both seeded with fake remote bytes `[1,2,3,4]`;
+  additional backing entries `["prom","bdeny"]` (`backingId = 9`, size `4`, mode `0x1a4`,
+  uid/gid `1000`, policy `.mode`, later overridden `.deny .perm`) and `["prom","bmode"]`
+  (`backingId = 10`, size `4`, mode `0x1a4`, uid/gid `1000`, policy `.mode`), both seeded
+  `[1,2,3,4]`; writable directory `["iso"]` (mode `0x1ed`, uid/gid `1000`, policy `.mode`)
+  with writable virtual files `["iso","f"]` seeded `[1,2,3,4]` and `["iso","src"]` seeded
+  `[5,6,7]` (mode `0x1a4`, uid/gid `1000`, policy `.mode`); metadata directory `["iso","meta"]`
+  (mode `0x1ed`, uid/gid `1000`, policy `.mode`) with fake metadata response metadata1
+  `{ version := 1, entries := [("k", "m")] }`; writable policy-denial directory `["deny"]`
+  (mode `0x1ed`, uid/gid `1000`, policy `.mode`); writable mode-denial directory `["priv"]`
+  (mode `0x1c0`, uid/gid `1000`, policy `.mode`); the existing in-memory fake remote and
+  metadata sources; and the temporary cache root supplied by
+  `WRITABLE_PROJECTION_CACHE_ROOT/WP19`.
+- **Boundary:** `Service.handleRequestAsync`; `Fuse.RequestBody.open` (write-intent promotion
+  and read snapshots), `getxattr`/`listxattr`/`setxattr`/`removexattr`, `write`,
+  `symlink`/`readlink`, `link`, `mknod`, `fallocate`, `copyFileRange`, `fsyncdir`,
+  `readdirplus`, `lseek`, `statx`, `lookup`, `unlink`/`rmdir`/`rename`, and the closed-gate
+  path; `RemoteStorage` ledgers and records; persistent cache files under `cachePath?`; all
+  `Stats` fields; the `MetadataSource` ledger and metadata cache file under
+  `metadataStoragePath`; and reply types.
+- **Given:** a fresh Service over `WRITABLE_PROJECTION_CACHE_ROOT/WP19` with the entries above;
+  owner-write `["iso","f"]` and snapshot handles for `["iso","src"]`; metadata1, its rendering
+  `rendered1 = Provider.Metadata.renderJson metadata1`, and its cache path
+  `cachePath? config A (metadataStoragePath ["iso","meta"])`; no remote put, delete, or move
+  calls; no cache files; `writeThroughs = 0`; and no metadata source calls.
+- **When:** write-intent OPEN `["prom","bfile"]`; GETXATTR `user.k` on the promoted node;
+  SETXATTR `user.g = "gv"` on the promoted node; GETXATTR `user.g` on `["prom","peer"]`; WRITE
+  `[9,9,9,9]` at offset `0` through the promoted handle; write-intent OPEN `["prom","bdeny"]`
+  under `.deny .perm` and `["prom","bmode"]` as scopeOther; SYMLINK, LINK, and MKNOD under
+  `["deny"]` under `.deny .perm` and under `["priv"]` as scopeOther with LOOKUP checks; SETXATTR
+  `user.keep = "kv"` on `["iso","f"]`, then SETXATTR/REMOVEXATTR/FALLOCATE/COPY destination on
+  `["iso","f"]` under `.deny .perm` and under mode denial as scopeOther, followed by GETXATTR
+  checks after restoring `.mode`; LOOKUP `".metadata.json"` under `["iso","meta"]` and
+  read-intent OPEN of the metadata node; write-intent OPEN of the metadata node; SETXATTR,
+  REMOVEXATTR, SYMLINK/LINK/MKNOD named `".metadata.json"` under `["iso"]`, UNLINK/RMDIR/RENAME
+  of `".metadata.json"` under `["iso","meta"]`, GETXATTR/LISTXATTR/READLINK on the metadata node,
+  FALLOCATE on the metadata snapshot handle, and COPY with the metadata snapshot handle as
+  destination; representative extended requests against a separate closed service; inspect all
+  ledgers, cache files, metadata state, and stats throughout.
+- **Then:** write-intent OPEN `["prom","bfile"]` returns a writable handle (`backingId = 0`),
+  fetches exactly once `(A, ["prom","bfile"], 4)`, persists a regular cache file with exact
+  bytes `[1,2,3,4]`, performs no put, leaves `writeThroughs = 0`, and makes no metadata source
+  call; GETXATTR `user.k` on the promoted node returns exact `"v"`; SETXATTR `user.g = "gv"`
+  returns `.empty` and GETXATTR `user.g` on the companion `peer` returns `"gv"`; the xattr
+  operations perform no additional fetch, put, cache-file, metadata-source, or stats change.
+  WRITE `[9,9,9,9]` at offset `0` through the promoted handle replies
+  `.write { size := 4, padding := 0 }`; the shared link group changes both `["prom","bfile"]`
+  and `["prom","peer"]`, so exactly two puts occur with written bytes once for each path, both
+  remote records and both regular cache files contain written bytes, no temporary file remains,
+  `writeThroughs` increases by `2`, and no other stats field changes. Under `.deny .perm`
+  promotion returns `.perm` and under mode denial as scopeOther returns `.acces`, incrementing
+  `permissionRefusals` by `2` and changing no other stats field, with no fetch, put, cache file,
+  or metadata call and no backing cache file; `.mode` is restored. Under parent `.deny .perm`,
+  SYMLINK, LINK, and MKNOD each return `.perm` with `permissionRefusals` +`3` and no other
+  change, and LOOKUP of each new name returns `.noent`; under parent mode denial as scopeOther
+  on mode `0o700` the same three return `.acces` with `permissionRefusals` +`3` and identical
+  isolation. Successful SETXATTR `user.keep = "kv"` returns `.empty` and leaves stats, remote
+  calls, cache files, and metadata calls unchanged. Under target `.deny .perm` at `["iso","f"]`,
+  SETXATTR, REMOVEXATTR, FALLOCATE, and COPY destination each return `.perm` with
+  `permissionRefusals` +`4` and no other stats change, no fetch/put/delete/move, no cache or
+  metadata change, and content remains `[1,2,3,4]`; after restoring `.mode`, GETXATTR `user.keep`
+  returns `"kv"`, GETXATTR `user.extra` returns `.nodata`, and stats are unchanged; under mode
+  denial as scopeOther on mode `0o644` the same four return `.acces` with `permissionRefusals`
+  +`4`, identical isolation, and unchanged content. LOOKUP `".metadata.json"` binds a nonzero
+  node, calls the source once `(A, ["iso","meta"])`, increments `metadataLoads` and
+  `metadataPersists` by `1`, and writes a regular cache file with exact `rendered1`;
+  read-intent OPEN of the metadata node returns a snapshot handle, reloads the source once,
+  increments only `metadataLoads` by `1`, and leaves metadata cache bytes unchanged.
+  Write-intent OPEN of the metadata node returns `.rofs`, increments only `metadataRefusals`
+  by `1`, and makes no source call or cache-file change. The refusal matrix returns `.rofs`
+  for SETXATTR and REMOVEXATTR on the metadata node, `.exist` for SYMLINK, LINK, and MKNOD
+  named `".metadata.json"`, `.rofs` for UNLINK, RMDIR, and RENAME of `".metadata.json"`,
+  `.nodata` for GETXATTR metadata, `.xattrSize { size := 0 }` for LISTXATTR metadata size `0`
+  and empty `.data` for nonzero size, `.inval` for READLINK metadata, `.badf` for FALLOCATE on
+  the metadata snapshot handle, and `.badf` for COPY with the metadata snapshot handle as
+  destination; it increments `permissionRefusals` by `5` and changes no other stats field,
+  leaves `metadataLoads`/`metadataPersists` at baseline, makes no metadata source call, leaves
+  metadata cache bytes unchanged, and performs no remote fetch/put/delete/move or cache-file
+  change. On the separate closed service, SYMLINK, LINK, MKNOD, SETXATTR, REMOVEXATTR,
+  FALLOCATE, COPY_FILE_RANGE, FSYNCDIR, READDIRPLUS, LSEEK, and STATX each return `.error .io`,
+  with empty remote and metadata ledgers, no cache files, and every `Stats` field zero. After
+  all cases, no `.~tmp` file remains under the WP19 root; final stats are `fetches = 1`,
+  `cacheHits = 0`, `fetchFailures = 0`, `writeThroughs = 2`, `writeThroughFailures = 0`,
+  `metadataLoads = 2`, `metadataPersists = 1`, `invalidations = 3`, `permissionRefusals = 21`,
+  and `metadataRefusals = 1`; final remote fetch calls are exactly the promotion fetch, put
+  call count is `2` with one call for each of `["prom","bfile"]` and `["prom","peer"]`, delete
+  and move calls are empty, metadata source calls are exactly the lookup and snapshot open,
+  and the cache file set is exactly the bfile, peer, and metadata cache files.
+- **Why:** a write-intent promotion must preserve extended entry fields so xattrs and hard-link
+  group propagation survive the shadow installation, while permission refusals, metadata
+  refusals, closed-gate requests, and final counters stay isolated from remote, cache,
+  metadata, and model state.

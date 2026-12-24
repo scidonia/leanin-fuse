@@ -6016,6 +6016,756 @@ private def wp18Group (root : System.FilePath)
   let cases ← wp18Cases root
   pure { name := "WP18", cases := cases }
 
+-- WP19 -------------------------------------------------------------------------------------
+
+private def wp19SymlinkReq (scope : UserScope) (parent : UInt64) (name target : String) :
+    Request :=
+  req scope parent (.symlink (utf8Bytes name) (utf8Bytes target))
+
+private def wp19ReadlinkReq (scope : UserScope) (nodeid : UInt64) : Request :=
+  req scope nodeid .readlink
+
+private def wp19LinkReq (scope : UserScope) (parent : UInt64) (name : String)
+    (oldnodeid : UInt64) : Request :=
+  req scope parent (.link { oldnodeid := oldnodeid } (utf8Bytes name))
+
+private def wp19MknodReq (scope : UserScope) (parent : UInt64) (name : String)
+    (mode : UInt32) (umask : UInt32 := 0) : Request :=
+  req scope parent
+    (.mknod { mode := mode, rdev := 0, umask := umask, padding := 0 } (utf8Bytes name))
+
+private def wp19SetxattrReq (scope : UserScope) (nodeid : UInt64) (name : String)
+    (value : ByteArray) (flags : UInt32 := 0) (setxattrFlags : UInt32 := 0) : Request :=
+  req scope nodeid
+    (.setxattr
+      { size := UInt32.ofNat value.size, flags := flags,
+        setxattrFlags := setxattrFlags, padding := 0 }
+      (utf8Bytes name) value)
+
+private def wp19RemovexattrReq (scope : UserScope) (nodeid : UInt64) (name : String) :
+    Request :=
+  req scope nodeid (.removexattr (utf8Bytes name))
+
+private def wp19GetxattrReq (scope : UserScope) (nodeid : UInt64) (size : UInt32)
+    (name : String) : Request :=
+  req scope nodeid (.getxattr { size := size, padding := 0 } (utf8Bytes name))
+
+private def wp19ListxattrReq (scope : UserScope) (nodeid : UInt64) (size : UInt32) : Request :=
+  req scope nodeid (.listxattr { size := size, padding := 0 })
+
+private def wp19FallocateReq (scope : UserScope) (nodeid fh : UInt64)
+    (offset length : UInt64) (mode : UInt32) : Request :=
+  req scope nodeid
+    (.fallocate { fh := fh, offset := offset, length := length, mode := mode, padding := 0 })
+
+private def wp19CopyFileRangeReq (scope : UserScope) (nodeidOut : UInt64)
+    (fhIn : UInt64) (offIn : UInt64) (fhOut : UInt64) (offOut len flags : UInt64) : Request :=
+  req scope nodeidOut
+    (.copyFileRange
+      { fhIn := fhIn, offIn := offIn, nodeidOut := nodeidOut, fhOut := fhOut,
+        offOut := offOut, len := len, flags := flags })
+
+private def wp19FsyncdirReq (scope : UserScope) (nodeid fh : UInt64) (flags : UInt32) :
+    Request :=
+  req scope nodeid (.fsyncdir { fh := fh, fsyncFlags := flags, padding := 0 })
+
+private def wp19ReaddirplusReq (scope : UserScope) (nodeid fh : UInt64) (offset : UInt64)
+    (size : UInt32) : Request :=
+  req scope nodeid
+    (.readdirplus { fh := fh, offset := offset, size := size, readFlags := 0, lockOwner := 0,
+                    flags := 0, padding := 0 })
+
+private def wp19LseekReq (scope : UserScope) (nodeid fh : UInt64) (offset : UInt64)
+    (whence : UInt32) : Request :=
+  req scope nodeid
+    (.lseek { fh := fh, offset := offset, whence := whence, padding := 0 })
+
+private def wp19StatxReq (scope : UserScope) (nodeid : UInt64)
+    (getattrFlags : UInt32 := 0) (fh : UInt64 := 0) : Request :=
+  req scope nodeid
+    (.statx { getattrFlags := getattrFlags, reserved := 0, fh := fh, sxFlags := 0, sxMask := 0 })
+
+private def wp19OpenOk (res : Except Fuse.Errno Fuse.Reply) (backingId : Int32) : Bool :=
+  match openOut? res with
+  | some o => o.fh != 0 && o.openFlags == 0 && o.backingId == backingId
+  | none => false
+
+private def wp19OpenFh (res : Except Fuse.Errno Fuse.Reply) : UInt64 :=
+  match openOut? res with
+  | some o => o.fh
+  | none => 0
+
+private def wp19XattrSizeOut? : Except Fuse.Errno Fuse.Reply → Option GetxattrOut
+  | .ok (.xattrSize out) => some out
+  | _ => none
+
+private def wp19CheckXattrSize (label : String) (expected : UInt32)
+    (res : Except Fuse.Errno Fuse.Reply) : CheckCase :=
+  match wp19XattrSizeOut? res with
+  | some out =>
+    checkBool label (out.size == expected && out.padding == 0) (describeResult res)
+  | none => failCase label s!"expected xattrSize {expected}, observed {describeResult res}"
+
+private def wp19PutCount (scope : UserScope) (path : Provider.Path) (data : ByteArray)
+    (calls : List PutCall) : Nat :=
+  (calls.filter (fun c => c.scope == scope && c.path == path && c.data == data)).length
+
+private def wp19PutPathCount (scope : UserScope) (path : Provider.Path)
+    (calls : List PutCall) : Nat :=
+  (calls.filter (fun c => c.scope == scope && c.path == path)).length
+
+private def wp19Cases (root : System.FilePath) : LeanIn.Task.Async (List CheckCase) := do
+  let grpRoot := root / "WP19"
+  LeanIn.Task.Async.ofIO (ensureDir grpRoot)
+  let remote ← LeanIn.Task.Async.ofIO newFakeRemote
+  let metaSrc ← LeanIn.Task.Async.ofIO newFakeMetadata
+  let config : Config := { cacheRoot := grpRoot, blockingWorkers := 2 }
+  let svc ← newService grpRoot remote metaSrc 2
+
+  let bytesProm := ByteArray.mk #[1, 2, 3, 4]
+  let bytesWritten := ByteArray.mk #[9, 9, 9, 9]
+  let bytesIso := ByteArray.mk #[1, 2, 3, 4]
+  let bytesSrc := ByteArray.mk #[5, 6, 7]
+  let vBytes := utf8Bytes "v"
+  let gvBytes := utf8Bytes "gv"
+  let kvBytes := utf8Bytes "kv"
+  let extraBytes := utf8Bytes "x"
+  let emptyBytes : ByteArray := ByteArray.mk #[]
+  let meta1 : Provider.Metadata := { version := 1, entries := [("k", "m")] }
+  let rendered1 := Provider.Metadata.renderJson meta1
+
+  -- Setup entries and fake source state
+  let _ ← putEntry svc (dirEntry ["prom"] 0x1ed 1000 1000 true .mode)
+  let bfileBase := backingEntry ["prom", "bfile"] 7 4 0x1a4 1000 1000 .mode
+  let bfileEntry : Provider.Entry :=
+    { bfileBase with xattrs := [(utf8Bytes "user.k", vBytes)], linkGroup := some 77 }
+  let _ ← putEntry svc bfileEntry
+  let peerBase := backingEntry ["prom", "peer"] 8 4 0x1a4 1000 1000 .mode
+  let peerEntry : Provider.Entry := { peerBase with linkGroup := some 77 }
+  let _ ← putEntry svc peerEntry
+  let _ ← LeanIn.Task.Async.ofIO (remote.seed scopeA ["prom", "bfile"] bytesProm)
+  let _ ← LeanIn.Task.Async.ofIO (remote.seed scopeA ["prom", "peer"] bytesProm)
+  let _ ← putEntry svc (backingEntry ["prom", "bdeny"] 9 4 0x1a4 1000 1000 .mode)
+  let _ ← LeanIn.Task.Async.ofIO (remote.seed scopeA ["prom", "bdeny"] bytesProm)
+  let _ ← putEntry svc (backingEntry ["prom", "bmode"] 10 4 0x1a4 1000 1000 .mode)
+  let _ ← LeanIn.Task.Async.ofIO (remote.seed scopeA ["prom", "bmode"] bytesProm)
+  let _ ← putEntry svc (dirEntry ["iso"] 0x1ed 1000 1000 true .mode)
+  let _ ← putEntry svc (virtualEntry ["iso", "f"] bytesIso 0x1a4 1000 1000 true 1 .mode)
+  let _ ← putEntry svc (virtualEntry ["iso", "src"] bytesSrc 0x1a4 1000 1000 true 1 .mode)
+  let _ ← putEntry svc (dirEntry ["iso", "meta"] 0x1ed 1000 1000 true .mode)
+  let _ ← putEntry svc (dirEntry ["deny"] 0x1ed 1000 1000 true .mode)
+  let _ ← putEntry svc (dirEntry ["priv"] 0x1c0 1000 1000 true .mode)
+  let _ ← LeanIn.Task.Async.ofIO (metaSrc.putResponse scopeA ["iso", "meta"] meta1)
+
+  let promNode ← lookupNode svc scopeA 1 "prom"
+  let bfileNode ← lookupNode svc scopeA promNode "bfile"
+  let bdenyNode ← lookupNode svc scopeA promNode "bdeny"
+  let bmodeNode ← lookupNode svc scopeA promNode "bmode"
+  let isoNode ← lookupNode svc scopeA 1 "iso"
+  let fNode ← lookupNode svc scopeA isoNode "f"
+  let srcNode ← lookupNode svc scopeA isoNode "src"
+  let metaDirNode ← lookupNode svc scopeA isoNode "meta"
+  let denyNode ← lookupNode svc scopeA 1 "deny"
+  let privNode ← lookupNode svc scopeA 1 "priv"
+  let bfileCache := (cachePath? config scopeA ["prom", "bfile"]).getD ""
+  let peerCache := (cachePath? config scopeA ["prom", "peer"]).getD ""
+  let bdenyCache := (cachePath? config scopeA ["prom", "bdeny"]).getD ""
+  let bmodeCache := (cachePath? config scopeA ["prom", "bmode"]).getD ""
+  let metaStorage := metadataStoragePath ["iso", "meta"]
+  let metaCache := (cachePath? config scopeA metaStorage).getD ""
+
+  let cases0 : List CheckCase :=
+    [ checkBool "WP19 setup binds prom and bfile nodes"
+        (promNode != 0 && bfileNode != 0)
+        s!"{promNode} {bfileNode}"
+    , checkBool "WP19 setup binds iso, f, src, meta, deny, and priv nodes"
+        (isoNode != 0 && fNode != 0 && srcNode != 0 && metaDirNode != 0 &&
+          denyNode != 0 && privNode != 0)
+        s!"{isoNode} {fNode} {srcNode} {metaDirNode} {denyNode} {privNode}" ]
+
+  -- Case 1: write-intent promotion preserves xattrs and link group
+  let fetchBeforeProm ← LeanIn.Task.Async.ofIO remote.fetchCalls
+  let putBeforeProm ← LeanIn.Task.Async.ofIO remote.putCalls
+  let metaBeforeProm ← LeanIn.Task.Async.ofIO metaSrc.calls
+  let stBeforeProm ← statsOf svc
+  let rPromOpen ← sendReq svc (openReq scopeA bfileNode 1)
+  let bfileFh := wp19OpenFh rPromOpen
+  let fetchAfterProm ← LeanIn.Task.Async.ofIO remote.fetchCalls
+  let putAfterProm ← LeanIn.Task.Async.ofIO remote.putCalls
+  let metaAfterProm ← LeanIn.Task.Async.ofIO metaSrc.calls
+  let bfileCacheRegular ← LeanIn.Task.Async.ofIO (isRegularFile bfileCache)
+  let bfileCacheProm ← LeanIn.Task.Async.ofIO (fileHasBytes bfileCache bytesProm)
+  let noTmpProm ← LeanIn.Task.Async.ofIO (noTmpUnder grpRoot)
+  let stProm ← statsOf svc
+
+  let rPeerLookup ← sendReq svc (lookupReq scopeA promNode "peer")
+  let peerNode := nodeIdOrZero rPeerLookup
+
+  let fetchBeforeXattr ← LeanIn.Task.Async.ofIO remote.fetchCalls
+  let putBeforeXattr ← LeanIn.Task.Async.ofIO remote.putCalls
+  let filesBeforeXattr ← LeanIn.Task.Async.ofIO (fileSet grpRoot)
+  let metaBeforeXattr ← LeanIn.Task.Async.ofIO metaSrc.calls
+  let stBeforeXattr ← statsOf svc
+  let rGetK ← sendReq svc (wp19GetxattrReq scopeA bfileNode 8 "user.k")
+  let rSetG ← sendReq svc (wp19SetxattrReq scopeA bfileNode "user.g" gvBytes 0 0)
+  let rGetPeerG ← sendReq svc (wp19GetxattrReq scopeA peerNode 8 "user.g")
+  let fetchAfterXattr ← LeanIn.Task.Async.ofIO remote.fetchCalls
+  let putAfterXattr ← LeanIn.Task.Async.ofIO remote.putCalls
+  let filesAfterXattr ← LeanIn.Task.Async.ofIO (fileSet grpRoot)
+  let metaAfterXattr ← LeanIn.Task.Async.ofIO metaSrc.calls
+  let stAfterXattr ← statsOf svc
+
+  let putBeforeWrite ← LeanIn.Task.Async.ofIO remote.putCalls
+  let stBeforeWrite ← statsOf svc
+  let rWrite ← sendReq svc (writeReq scopeA bfileNode bfileFh 0 bytesWritten)
+  let putAfterWrite ← LeanIn.Task.Async.ofIO remote.putCalls
+  let newPutsWrite := List.drop putBeforeWrite.length putAfterWrite
+  let recBfileWrite ← LeanIn.Task.Async.ofIO (remote.record? scopeA ["prom", "bfile"])
+  let recPeerWrite ← LeanIn.Task.Async.ofIO (remote.record? scopeA ["prom", "peer"])
+  let bfileCacheWriteRegular ← LeanIn.Task.Async.ofIO (isRegularFile bfileCache)
+  let bfileCacheAfterWrite ← LeanIn.Task.Async.ofIO (fileHasBytes bfileCache bytesWritten)
+  let peerCacheWriteRegular ← LeanIn.Task.Async.ofIO (isRegularFile peerCache)
+  let peerCacheAfterWrite ← LeanIn.Task.Async.ofIO (fileHasBytes peerCache bytesWritten)
+  let noTmpWrite ← LeanIn.Task.Async.ofIO (noTmpUnder grpRoot)
+  let stAfterWrite ← statsOf svc
+
+  let cases := cases0 ++
+    [ checkBool "write-intent OPEN promoted bfile grants a writable handle"
+        (wp19OpenOk rPromOpen 0) (describeResult rPromOpen)
+    , checkEq "promotion fetches bfile exactly once"
+        ([{ scope := scopeA, path := ["prom", "bfile"], size := 4 }] : List FetchCall)
+        (List.drop fetchBeforeProm.length fetchAfterProm)
+    , checkEq "promotion performs no remote put" putBeforeProm putAfterProm
+    , checkBool "promotion persists a regular cache file with backing bytes"
+        (bfileCacheRegular && bfileCacheProm) s!"{bfileCache}"
+    , checkBool "promotion leaves no temporary cache file" noTmpProm s!"{grpRoot}"
+    , checkEq "promotion leaves writeThroughs unchanged"
+        stBeforeProm.writeThroughs stProm.writeThroughs
+    , checkEq "promotion performs no metadata source call" metaBeforeProm metaAfterProm
+    , checkBool "post-promotion LOOKUP peer binds a nonzero node"
+        (peerNode != 0) (describeResult rPeerLookup)
+    , checkEq "promoted bfile preserves xattr user.k"
+        (some vBytes) (dataOut? rGetK)
+    , checkOkEmpty "SETXATTR user.g on promoted bfile returns ok empty" rSetG
+    , checkEq "promoted bfile link group propagates user.g to peer"
+        (some gvBytes) (dataOut? rGetPeerG)
+    , checkEq "xattr operations perform no remote fetch" fetchBeforeXattr fetchAfterXattr
+    , checkEq "xattr operations perform no remote put" putBeforeXattr putAfterXattr
+    , checkEq "xattr operations change no cache file" filesBeforeXattr filesAfterXattr
+    , checkEq "xattr operations perform no metadata source call"
+        metaBeforeXattr metaAfterXattr
+    , checkEq "xattr operations leave stats unchanged" stBeforeXattr stAfterXattr
+    , checkEq "WRITE through promoted bfile reports size 4"
+        (some ({ size := 4, padding := 0 } : WriteOut)) (writeOut? rWrite)
+    , checkEq "link-group WRITE performs exactly two puts" (2 : Nat) newPutsWrite.length
+    , checkBool "link-group WRITE puts written bytes once for bfile and once for peer"
+        (wp19PutCount scopeA ["prom", "bfile"] bytesWritten newPutsWrite == 1 &&
+          wp19PutCount scopeA ["prom", "peer"] bytesWritten newPutsWrite == 1)
+        s!"{repr newPutsWrite}"
+    , checkOptBytesEq "WRITE remote record bfile holds written bytes"
+        (some bytesWritten) recBfileWrite
+    , checkOptBytesEq "WRITE remote record peer holds written bytes"
+        (some bytesWritten) recPeerWrite
+    , checkBool "WRITE cache files bfile and peer are regular with written bytes"
+        ((bfileCacheWriteRegular && bfileCacheAfterWrite) &&
+          (peerCacheWriteRegular && peerCacheAfterWrite))
+        s!"{bfileCache} {peerCache}"
+    , checkBool "WRITE leaves no temporary cache file" noTmpWrite s!"{grpRoot}"
+    , checkEq "link-group WRITE increments writeThroughs by 2"
+        (stBeforeWrite.writeThroughs + 2) stAfterWrite.writeThroughs
+    , checkEq "link-group WRITE changes only writeThroughs"
+        ({ stBeforeWrite with writeThroughs := stBeforeWrite.writeThroughs + 2 })
+        stAfterWrite ]
+
+  -- Case 2: promotion policy and mode denial controls
+  let _ ← putPolicyCall svc ["prom", "bdeny"] (.deny .perm)
+  let fetchBeforeDenyProm ← LeanIn.Task.Async.ofIO remote.fetchCalls
+  let putBeforeDenyProm ← LeanIn.Task.Async.ofIO remote.putCalls
+  let filesBeforeDenyProm ← LeanIn.Task.Async.ofIO (fileSet grpRoot)
+  let metaBeforeDenyProm ← LeanIn.Task.Async.ofIO metaSrc.calls
+  let stBeforeDenyProm ← statsOf svc
+  let rPromDeny ← sendReq svc (openReq scopeA bdenyNode 1)
+  let rPromMode ← sendReq svc (openReq scopeOther bmodeNode 1)
+  let fetchAfterDenyProm ← LeanIn.Task.Async.ofIO remote.fetchCalls
+  let putAfterDenyProm ← LeanIn.Task.Async.ofIO remote.putCalls
+  let filesAfterDenyProm ← LeanIn.Task.Async.ofIO (fileSet grpRoot)
+  let metaAfterDenyProm ← LeanIn.Task.Async.ofIO metaSrc.calls
+  let bdenyCacheAbsent ← LeanIn.Task.Async.ofIO (pathAbsent bdenyCache)
+  let bmodeCacheAbsent ← LeanIn.Task.Async.ofIO (pathAbsent bmodeCache)
+  let stAfterDenyProm ← statsOf svc
+  let cases := cases ++
+    [ checkErr "policy-denied promotion returns perm" .perm rPromDeny
+    , checkErr "mode-denied promotion returns acces" .acces rPromMode
+    , checkEq "denied promotions increment permissionRefusals by 2"
+        ({ stBeforeDenyProm with
+            permissionRefusals := stBeforeDenyProm.permissionRefusals + 2 })
+        stAfterDenyProm
+    , checkEq "denied promotions perform no remote fetch"
+        fetchBeforeDenyProm fetchAfterDenyProm
+    , checkEq "denied promotions perform no remote put"
+        putBeforeDenyProm putAfterDenyProm
+    , checkEq "denied promotions change no cache file"
+        filesBeforeDenyProm filesAfterDenyProm
+    , checkEq "denied promotions perform no metadata source call"
+        metaBeforeDenyProm metaAfterDenyProm
+    , checkBool "denied promotions leave no backing cache files"
+        (bdenyCacheAbsent && bmodeCacheAbsent) "cache file present" ]
+  let _ ← putPolicyCall svc ["prom", "bdeny"] .mode
+
+  -- Case 3a: parent directory policy and mode denial matrix
+  let _ ← putPolicyCall svc ["deny"] (.deny .perm)
+  let fetchBeforeDenyParent ← LeanIn.Task.Async.ofIO remote.fetchCalls
+  let putBeforeDenyParent ← LeanIn.Task.Async.ofIO remote.putCalls
+  let delBeforeDenyParent ← LeanIn.Task.Async.ofIO remote.deleteCalls
+  let moveBeforeDenyParent ← LeanIn.Task.Async.ofIO remote.moveCalls
+  let filesBeforeDenyParent ← LeanIn.Task.Async.ofIO (fileSet grpRoot)
+  let metaBeforeDenyParent ← LeanIn.Task.Async.ofIO metaSrc.calls
+  let stBeforeDenyParent ← statsOf svc
+  let rSymDeny ← sendReq svc (wp19SymlinkReq scopeA denyNode "sl" "t")
+  let rLinkDeny ← sendReq svc (wp19LinkReq scopeA denyNode "hl" fNode)
+  let rMknodDeny ← sendReq svc (wp19MknodReq scopeA denyNode "nd" 0x81a4 0)
+  let rLookSl ← sendReq svc (lookupReq scopeA denyNode "sl")
+  let rLookHl ← sendReq svc (lookupReq scopeA denyNode "hl")
+  let rLookNd ← sendReq svc (lookupReq scopeA denyNode "nd")
+  let fetchAfterDenyParent ← LeanIn.Task.Async.ofIO remote.fetchCalls
+  let putAfterDenyParent ← LeanIn.Task.Async.ofIO remote.putCalls
+  let delAfterDenyParent ← LeanIn.Task.Async.ofIO remote.deleteCalls
+  let moveAfterDenyParent ← LeanIn.Task.Async.ofIO remote.moveCalls
+  let filesAfterDenyParent ← LeanIn.Task.Async.ofIO (fileSet grpRoot)
+  let metaAfterDenyParent ← LeanIn.Task.Async.ofIO metaSrc.calls
+  let stAfterDenyParent ← statsOf svc
+  let cases := cases ++
+    [ checkErr "policy-denied parent SYMLINK returns perm" .perm rSymDeny
+    , checkErr "policy-denied parent LINK returns perm" .perm rLinkDeny
+    , checkErr "policy-denied parent MKNOD returns perm" .perm rMknodDeny
+    , checkErr "policy-denied parent creates no symlink entry" .noent rLookSl
+    , checkErr "policy-denied parent creates no link entry" .noent rLookHl
+    , checkErr "policy-denied parent creates no node entry" .noent rLookNd
+    , checkEq "policy-denied parent increments permissionRefusals by 3"
+        ({ stBeforeDenyParent with
+            permissionRefusals := stBeforeDenyParent.permissionRefusals + 3 })
+        stAfterDenyParent
+    , checkEq "policy-denied parent performs no remote fetch"
+        fetchBeforeDenyParent fetchAfterDenyParent
+    , checkEq "policy-denied parent performs no remote put"
+        putBeforeDenyParent putAfterDenyParent
+    , checkEq "policy-denied parent performs no remote delete"
+        delBeforeDenyParent delAfterDenyParent
+    , checkEq "policy-denied parent performs no remote move"
+        moveBeforeDenyParent moveAfterDenyParent
+    , checkEq "policy-denied parent changes no cache file"
+        filesBeforeDenyParent filesAfterDenyParent
+    , checkEq "policy-denied parent performs no metadata source call"
+        metaBeforeDenyParent metaAfterDenyParent ]
+  let _ ← putPolicyCall svc ["deny"] .mode
+
+  let fetchBeforeModeParent ← LeanIn.Task.Async.ofIO remote.fetchCalls
+  let putBeforeModeParent ← LeanIn.Task.Async.ofIO remote.putCalls
+  let delBeforeModeParent ← LeanIn.Task.Async.ofIO remote.deleteCalls
+  let moveBeforeModeParent ← LeanIn.Task.Async.ofIO remote.moveCalls
+  let filesBeforeModeParent ← LeanIn.Task.Async.ofIO (fileSet grpRoot)
+  let metaBeforeModeParent ← LeanIn.Task.Async.ofIO metaSrc.calls
+  let stBeforeModeParent ← statsOf svc
+  let rSymModeParent ← sendReq svc (wp19SymlinkReq scopeOther privNode "slo" "t")
+  let rLinkModeParent ← sendReq svc (wp19LinkReq scopeOther privNode "hlo" fNode)
+  let rMknodModeParent ← sendReq svc (wp19MknodReq scopeOther privNode "ndo" 0x81a4 0)
+  let rLookSlo ← sendReq svc (lookupReq scopeA privNode "slo")
+  let rLookHlo ← sendReq svc (lookupReq scopeA privNode "hlo")
+  let rLookNdo ← sendReq svc (lookupReq scopeA privNode "ndo")
+  let fetchAfterModeParent ← LeanIn.Task.Async.ofIO remote.fetchCalls
+  let putAfterModeParent ← LeanIn.Task.Async.ofIO remote.putCalls
+  let delAfterModeParent ← LeanIn.Task.Async.ofIO remote.deleteCalls
+  let moveAfterModeParent ← LeanIn.Task.Async.ofIO remote.moveCalls
+  let filesAfterModeParent ← LeanIn.Task.Async.ofIO (fileSet grpRoot)
+  let metaAfterModeParent ← LeanIn.Task.Async.ofIO metaSrc.calls
+  let stAfterModeParent ← statsOf svc
+  let cases := cases ++
+    [ checkErr "mode-denied parent SYMLINK returns acces" .acces rSymModeParent
+    , checkErr "mode-denied parent LINK returns acces" .acces rLinkModeParent
+    , checkErr "mode-denied parent MKNOD returns acces" .acces rMknodModeParent
+    , checkErr "mode-denied parent creates no symlink entry" .noent rLookSlo
+    , checkErr "mode-denied parent creates no link entry" .noent rLookHlo
+    , checkErr "mode-denied parent creates no node entry" .noent rLookNdo
+    , checkEq "mode-denied parent increments permissionRefusals by 3"
+        ({ stBeforeModeParent with
+            permissionRefusals := stBeforeModeParent.permissionRefusals + 3 })
+        stAfterModeParent
+    , checkEq "mode-denied parent performs no remote fetch"
+        fetchBeforeModeParent fetchAfterModeParent
+    , checkEq "mode-denied parent performs no remote put"
+        putBeforeModeParent putAfterModeParent
+    , checkEq "mode-denied parent performs no remote delete"
+        delBeforeModeParent delAfterModeParent
+    , checkEq "mode-denied parent performs no remote move"
+        moveBeforeModeParent moveAfterModeParent
+    , checkEq "mode-denied parent changes no cache file"
+        filesBeforeModeParent filesAfterModeParent
+    , checkEq "mode-denied parent performs no metadata source call"
+        metaBeforeModeParent metaAfterModeParent ]
+
+  -- Case 3b: target file policy and mode denial matrix
+  let rOpenFWrite ← sendReq svc (openReq scopeA fNode 1)
+  let fFh := wp19OpenFh rOpenFWrite
+  let rOpenSrc ← sendReq svc (openReq scopeA srcNode 0)
+  let srcFh := wp19OpenFh rOpenSrc
+  let cases := cases ++
+    [ checkBool "write-intent OPEN iso f grants a writable handle"
+        (wp19OpenOk rOpenFWrite 0) (describeResult rOpenFWrite)
+    , checkBool "read-intent OPEN iso src grants a snapshot handle"
+        (wp19OpenOk rOpenSrc 0) (describeResult rOpenSrc) ]
+
+  let fetchBeforeSetKeep ← LeanIn.Task.Async.ofIO remote.fetchCalls
+  let putBeforeSetKeep ← LeanIn.Task.Async.ofIO remote.putCalls
+  let filesBeforeSetKeep ← LeanIn.Task.Async.ofIO (fileSet grpRoot)
+  let metaBeforeSetKeep ← LeanIn.Task.Async.ofIO metaSrc.calls
+  let stBeforeSetKeep ← statsOf svc
+  let rSetKeep ← sendReq svc (wp19SetxattrReq scopeA fNode "user.keep" kvBytes 0 0)
+  let fetchAfterSetKeep ← LeanIn.Task.Async.ofIO remote.fetchCalls
+  let putAfterSetKeep ← LeanIn.Task.Async.ofIO remote.putCalls
+  let filesAfterSetKeep ← LeanIn.Task.Async.ofIO (fileSet grpRoot)
+  let metaAfterSetKeep ← LeanIn.Task.Async.ofIO metaSrc.calls
+  let stAfterSetKeep ← statsOf svc
+  let cases := cases ++
+    [ checkOkEmpty "successful SETXATTR user.keep returns ok empty" rSetKeep
+    , checkEq "successful SETXATTR leaves stats unchanged"
+        stBeforeSetKeep stAfterSetKeep
+    , checkEq "successful SETXATTR performs no remote fetch"
+        fetchBeforeSetKeep fetchAfterSetKeep
+    , checkEq "successful SETXATTR performs no remote put"
+        putBeforeSetKeep putAfterSetKeep
+    , checkEq "successful SETXATTR changes no cache file"
+        filesBeforeSetKeep filesAfterSetKeep
+    , checkEq "successful SETXATTR performs no metadata source call"
+        metaBeforeSetKeep metaAfterSetKeep ]
+
+  let _ ← putPolicyCall svc ["iso", "f"] (.deny .perm)
+  let rReadFBeforeDeny ← sendReq svc (readReq scopeA fNode fFh 0 16)
+  let fetchBeforeDenyTarget ← LeanIn.Task.Async.ofIO remote.fetchCalls
+  let putBeforeDenyTarget ← LeanIn.Task.Async.ofIO remote.putCalls
+  let delBeforeDenyTarget ← LeanIn.Task.Async.ofIO remote.deleteCalls
+  let moveBeforeDenyTarget ← LeanIn.Task.Async.ofIO remote.moveCalls
+  let filesBeforeDenyTarget ← LeanIn.Task.Async.ofIO (fileSet grpRoot)
+  let metaBeforeDenyTarget ← LeanIn.Task.Async.ofIO metaSrc.calls
+  let stBeforeDenyTarget ← statsOf svc
+  let rSetDeny ← sendReq svc (wp19SetxattrReq scopeA fNode "user.extra" extraBytes 0 0)
+  let rRemDeny ← sendReq svc (wp19RemovexattrReq scopeA fNode "user.keep")
+  let rFallDeny ← sendReq svc (wp19FallocateReq scopeA fNode fFh 0 2 0)
+  let rCopyDeny ← sendReq svc (wp19CopyFileRangeReq scopeA fNode srcFh 0 fFh 0 2 0)
+  let rReadFAfterDeny ← sendReq svc (readReq scopeA fNode fFh 0 16)
+  let fetchAfterDenyTarget ← LeanIn.Task.Async.ofIO remote.fetchCalls
+  let putAfterDenyTarget ← LeanIn.Task.Async.ofIO remote.putCalls
+  let delAfterDenyTarget ← LeanIn.Task.Async.ofIO remote.deleteCalls
+  let moveAfterDenyTarget ← LeanIn.Task.Async.ofIO remote.moveCalls
+  let filesAfterDenyTarget ← LeanIn.Task.Async.ofIO (fileSet grpRoot)
+  let metaAfterDenyTarget ← LeanIn.Task.Async.ofIO metaSrc.calls
+  let stAfterDenyTarget ← statsOf svc
+  let cases := cases ++
+    [ checkErr "policy-denied SETXATTR returns perm" .perm rSetDeny
+    , checkErr "policy-denied REMOVEXATTR returns perm" .perm rRemDeny
+    , checkErr "policy-denied FALLOCATE returns perm" .perm rFallDeny
+    , checkErr "policy-denied COPY destination returns perm" .perm rCopyDeny
+    , checkEq "policy-denied target increments permissionRefusals by 4"
+        ({ stBeforeDenyTarget with
+            permissionRefusals := stBeforeDenyTarget.permissionRefusals + 4 })
+        stAfterDenyTarget
+    , checkEq "policy-denied target performs no remote fetch"
+        fetchBeforeDenyTarget fetchAfterDenyTarget
+    , checkEq "policy-denied target performs no remote put"
+        putBeforeDenyTarget putAfterDenyTarget
+    , checkEq "policy-denied target performs no remote delete"
+        delBeforeDenyTarget delAfterDenyTarget
+    , checkEq "policy-denied target performs no remote move"
+        moveBeforeDenyTarget moveAfterDenyTarget
+    , checkEq "policy-denied target changes no cache file"
+        filesBeforeDenyTarget filesAfterDenyTarget
+    , checkEq "policy-denied target performs no metadata source call"
+        metaBeforeDenyTarget metaAfterDenyTarget
+    , checkEq "policy-denied target leaves content unchanged"
+        (some bytesIso) (dataOut? rReadFBeforeDeny)
+    , checkEq "policy-denied target leaves content unchanged after attempts"
+        (some bytesIso) (dataOut? rReadFAfterDeny) ]
+  let _ ← putPolicyCall svc ["iso", "f"] .mode
+
+  let stBeforeXattrCheck ← statsOf svc
+  let rGetKeep ← sendReq svc (wp19GetxattrReq scopeA fNode 8 "user.keep")
+  let rGetExtra ← sendReq svc (wp19GetxattrReq scopeA fNode 8 "user.extra")
+  let stAfterXattrCheck ← statsOf svc
+  let cases := cases ++
+    [ checkEq "denied SETXATTR leaves user.keep intact"
+        (some kvBytes) (dataOut? rGetKeep)
+    , checkErr "denied SETXATTR adds no user.extra attribute" .nodata rGetExtra
+    , checkEq "post-denial GETXATTR checks leave stats unchanged"
+        stBeforeXattrCheck stAfterXattrCheck ]
+
+  let fetchBeforeModeTarget ← LeanIn.Task.Async.ofIO remote.fetchCalls
+  let putBeforeModeTarget ← LeanIn.Task.Async.ofIO remote.putCalls
+  let delBeforeModeTarget ← LeanIn.Task.Async.ofIO remote.deleteCalls
+  let moveBeforeModeTarget ← LeanIn.Task.Async.ofIO remote.moveCalls
+  let filesBeforeModeTarget ← LeanIn.Task.Async.ofIO (fileSet grpRoot)
+  let metaBeforeModeTarget ← LeanIn.Task.Async.ofIO metaSrc.calls
+  let stBeforeModeTarget ← statsOf svc
+  let rSetMode ← sendReq svc (wp19SetxattrReq scopeOther fNode "user.extra" extraBytes 0 0)
+  let rRemMode ← sendReq svc (wp19RemovexattrReq scopeOther fNode "user.keep")
+  let rFallMode ← sendReq svc (wp19FallocateReq scopeOther fNode fFh 0 2 0)
+  let rCopyMode ← sendReq svc
+    (wp19CopyFileRangeReq scopeOther fNode srcFh 0 fFh 0 2 0)
+  let rReadFAfterMode ← sendReq svc (readReq scopeA fNode fFh 0 16)
+  let fetchAfterModeTarget ← LeanIn.Task.Async.ofIO remote.fetchCalls
+  let putAfterModeTarget ← LeanIn.Task.Async.ofIO remote.putCalls
+  let delAfterModeTarget ← LeanIn.Task.Async.ofIO remote.deleteCalls
+  let moveAfterModeTarget ← LeanIn.Task.Async.ofIO remote.moveCalls
+  let filesAfterModeTarget ← LeanIn.Task.Async.ofIO (fileSet grpRoot)
+  let metaAfterModeTarget ← LeanIn.Task.Async.ofIO metaSrc.calls
+  let stAfterModeTarget ← statsOf svc
+  let cases := cases ++
+    [ checkErr "mode-denied SETXATTR returns acces" .acces rSetMode
+    , checkErr "mode-denied REMOVEXATTR returns acces" .acces rRemMode
+    , checkErr "mode-denied FALLOCATE returns acces" .acces rFallMode
+    , checkErr "mode-denied COPY destination returns acces" .acces rCopyMode
+    , checkEq "mode-denied target increments permissionRefusals by 4"
+        ({ stBeforeModeTarget with
+            permissionRefusals := stBeforeModeTarget.permissionRefusals + 4 })
+        stAfterModeTarget
+    , checkEq "mode-denied target performs no remote fetch"
+        fetchBeforeModeTarget fetchAfterModeTarget
+    , checkEq "mode-denied target performs no remote put"
+        putBeforeModeTarget putAfterModeTarget
+    , checkEq "mode-denied target performs no remote delete"
+        delBeforeModeTarget delAfterModeTarget
+    , checkEq "mode-denied target performs no remote move"
+        moveBeforeModeTarget moveAfterModeTarget
+    , checkEq "mode-denied target changes no cache file"
+        filesBeforeModeTarget filesAfterModeTarget
+    , checkEq "mode-denied target performs no metadata source call"
+        metaBeforeModeTarget metaAfterModeTarget
+    , checkEq "mode-denied target leaves content unchanged"
+        (some bytesIso) (dataOut? rReadFAfterMode) ]
+
+  -- Case 4: metadata virtual-file refusal matrix
+  let stBeforeMetaLookup ← statsOf svc
+  let metaCallsBeforeLookup ← LeanIn.Task.Async.ofIO metaSrc.calls
+  let rMdLookup ← sendReq svc (lookupReq scopeA metaDirNode ".metadata.json")
+  let mdNode := nodeIdOrZero rMdLookup
+  let metaCallsAfterLookup ← LeanIn.Task.Async.ofIO metaSrc.calls
+  let metaCacheAfterLookup ← LeanIn.Task.Async.ofIO (readFileBytes? metaCache)
+  let metaCacheIsRegular ← LeanIn.Task.Async.ofIO (isRegularFile metaCache)
+  let stAfterMetaLookup ← statsOf svc
+  let cases := cases ++
+    [ checkBool "LOOKUP .metadata.json binds a metadata node"
+        (mdNode != 0) (describeResult rMdLookup)
+    , checkEq "metadata LOOKUP calls source once"
+        ([{ scope := scopeA, dir := ["iso", "meta"] }] : List MetaCall)
+        (List.drop metaCallsBeforeLookup.length metaCallsAfterLookup)
+    , checkEq "metadata LOOKUP increments metadataLoads and metadataPersists by 1"
+        ({ stBeforeMetaLookup with
+            metadataLoads := stBeforeMetaLookup.metadataLoads + 1,
+            metadataPersists := stBeforeMetaLookup.metadataPersists + 1 })
+        stAfterMetaLookup
+    , checkBool "metadata LOOKUP cache file is regular" metaCacheIsRegular s!"{metaCache}"
+    , checkOptBytesEq "metadata LOOKUP persists rendered metadata bytes"
+        (some rendered1) metaCacheAfterLookup ]
+
+  let metaCallsBeforeMdOpen ← LeanIn.Task.Async.ofIO metaSrc.calls
+  let rMdOpen ← sendReq svc (openReq scopeA mdNode 0)
+  let mdFh := wp19OpenFh rMdOpen
+  let metaCallsAfterMdOpen ← LeanIn.Task.Async.ofIO metaSrc.calls
+  let metaCacheAfterMdOpen ← LeanIn.Task.Async.ofIO (readFileBytes? metaCache)
+  let stAfterMdOpen ← statsOf svc
+  let cases := cases ++
+    [ checkBool "read-intent OPEN metadata node grants a snapshot handle"
+        (wp19OpenOk rMdOpen 0) (describeResult rMdOpen)
+    , checkEq "metadata snapshot OPEN reloads source once"
+        ([{ scope := scopeA, dir := ["iso", "meta"] }] : List MetaCall)
+        (List.drop metaCallsBeforeMdOpen.length metaCallsAfterMdOpen)
+    , checkEq "metadata snapshot OPEN increments only metadataLoads"
+        ({ stAfterMetaLookup with metadataLoads := stAfterMetaLookup.metadataLoads + 1 })
+        stAfterMdOpen
+    , checkOptBytesEq "metadata snapshot OPEN leaves metadata cache bytes unchanged"
+        (some rendered1) metaCacheAfterMdOpen ]
+
+  let metaCallsBase ← LeanIn.Task.Async.ofIO metaSrc.calls
+  let metaCacheBase ← LeanIn.Task.Async.ofIO (readFileBytes? metaCache)
+  let filesBeforeMetaRefuse ← LeanIn.Task.Async.ofIO (fileSet grpRoot)
+  let stMetaBase ← statsOf svc
+  let rMdWriteOpen ← sendReq svc (openReq scopeA mdNode 1)
+  let metaCallsAfterWriteOpen ← LeanIn.Task.Async.ofIO metaSrc.calls
+  let metaCacheAfterWriteOpen ← LeanIn.Task.Async.ofIO (readFileBytes? metaCache)
+  let filesAfterWriteOpen ← LeanIn.Task.Async.ofIO (fileSet grpRoot)
+  let stAfterMdWriteOpen ← statsOf svc
+  let cases := cases ++
+    [ checkErr "write-intent OPEN metadata node returns rofs" .rofs rMdWriteOpen
+    , checkEq "write-intent metadata OPEN increments metadataRefusals by 1"
+        ({ stMetaBase with metadataRefusals := stMetaBase.metadataRefusals + 1 })
+        stAfterMdWriteOpen
+    , checkEq "write-intent metadata OPEN performs no source call"
+        metaCallsBase metaCallsAfterWriteOpen
+    , checkOptBytesEq "write-intent metadata OPEN leaves metadata cache unchanged"
+        metaCacheBase metaCacheAfterWriteOpen
+    , checkEq "write-intent metadata OPEN changes no cache file"
+        filesBeforeMetaRefuse filesAfterWriteOpen ]
+
+  let metaCallsStage2 ← LeanIn.Task.Async.ofIO metaSrc.calls
+  let filesStage2 ← LeanIn.Task.Async.ofIO (fileSet grpRoot)
+  let fetchStage2 ← LeanIn.Task.Async.ofIO remote.fetchCalls
+  let putStage2 ← LeanIn.Task.Async.ofIO remote.putCalls
+  let delStage2 ← LeanIn.Task.Async.ofIO remote.deleteCalls
+  let moveStage2 ← LeanIn.Task.Async.ofIO remote.moveCalls
+  let stStage2 ← statsOf svc
+  let rMdSet ← sendReq svc (wp19SetxattrReq scopeA mdNode "user.k" vBytes 0 0)
+  let rMdRem ← sendReq svc (wp19RemovexattrReq scopeA mdNode "user.k")
+  let rMdSym ← sendReq svc (wp19SymlinkReq scopeA isoNode ".metadata.json" "t")
+  let rMdLink ← sendReq svc (wp19LinkReq scopeA isoNode ".metadata.json" fNode)
+  let rMdMknod ← sendReq svc (wp19MknodReq scopeA isoNode ".metadata.json" 0x81a4 0)
+  let rMdUnlink ← sendReq svc (unlinkReq scopeA metaDirNode ".metadata.json")
+  let rMdRmdir ← sendReq svc (rmdirReq scopeA metaDirNode ".metadata.json")
+  let rMdRename ← sendReq svc (renameReq scopeA metaDirNode metaDirNode
+    ".metadata.json" "renamed")
+  let rMdGet ← sendReq svc (wp19GetxattrReq scopeA mdNode 8 "user.k")
+  let rMdList0 ← sendReq svc (wp19ListxattrReq scopeA mdNode 0)
+  let rMdList1 ← sendReq svc (wp19ListxattrReq scopeA mdNode 32)
+  let rMdReadlink ← sendReq svc (wp19ReadlinkReq scopeA mdNode)
+  let rMdFall ← sendReq svc (wp19FallocateReq scopeA mdNode mdFh 0 1 0)
+  let rMdCopy ← sendReq svc (wp19CopyFileRangeReq scopeA mdNode srcFh 0 mdFh 0 1 0)
+  let metaCallsAfterRefuse ← LeanIn.Task.Async.ofIO metaSrc.calls
+  let metaCacheAfterRefuse ← LeanIn.Task.Async.ofIO (readFileBytes? metaCache)
+  let fetchAfterMetaRefuse ← LeanIn.Task.Async.ofIO remote.fetchCalls
+  let putAfterMetaRefuse ← LeanIn.Task.Async.ofIO remote.putCalls
+  let delAfterMetaRefuse ← LeanIn.Task.Async.ofIO remote.deleteCalls
+  let moveAfterMetaRefuse ← LeanIn.Task.Async.ofIO remote.moveCalls
+  let filesAfterMetaRefuse ← LeanIn.Task.Async.ofIO (fileSet grpRoot)
+  let stAfterMetaRefuse ← statsOf svc
+  let cases := cases ++
+    [ checkErr "SETXATTR metadata node returns rofs" .rofs rMdSet
+    , checkErr "REMOVEXATTR metadata node returns rofs" .rofs rMdRem
+    , checkErr "SYMLINK .metadata.json returns exist" .exist rMdSym
+    , checkErr "LINK .metadata.json returns exist" .exist rMdLink
+    , checkErr "MKNOD .metadata.json returns exist" .exist rMdMknod
+    , checkErr "UNLINK .metadata.json returns rofs" .rofs rMdUnlink
+    , checkErr "RMDIR .metadata.json returns rofs" .rofs rMdRmdir
+    , checkErr "RENAME .metadata.json returns rofs" .rofs rMdRename
+    , checkErr "GETXATTR metadata node returns nodata" .nodata rMdGet
+    , wp19CheckXattrSize "LISTXATTR metadata node size 0 reports xattrSize 0" 0 rMdList0
+    , checkEq "LISTXATTR metadata node returns empty data"
+        (some emptyBytes) (dataOut? rMdList1)
+    , checkErr "READLINK metadata node returns inval" .inval rMdReadlink
+    , checkErr "FALLOCATE on metadata snapshot handle returns badf" .badf rMdFall
+    , checkErr "COPY to metadata snapshot handle returns badf" .badf rMdCopy
+    , checkEq "metadata refusal matrix increments permissionRefusals by 5"
+        ({ stStage2 with permissionRefusals := stStage2.permissionRefusals + 5 })
+        stAfterMetaRefuse
+    , checkEq "metadata refusal matrix leaves metadataLoads at baseline"
+        stStage2.metadataLoads stAfterMetaRefuse.metadataLoads
+    , checkEq "metadata refusal matrix leaves metadataPersists at baseline"
+        stStage2.metadataPersists stAfterMetaRefuse.metadataPersists
+    , checkEq "metadata refusal matrix performs no metadata source call"
+        metaCallsStage2 metaCallsAfterRefuse
+    , checkOptBytesEq "metadata refusal matrix leaves metadata cache bytes unchanged"
+        metaCacheBase metaCacheAfterRefuse
+    , checkEq "metadata refusal matrix performs no remote fetch"
+        fetchStage2 fetchAfterMetaRefuse
+    , checkEq "metadata refusal matrix performs no remote put"
+        putStage2 putAfterMetaRefuse
+    , checkEq "metadata refusal matrix performs no remote delete"
+        delStage2 delAfterMetaRefuse
+    , checkEq "metadata refusal matrix performs no remote move"
+        moveStage2 moveAfterMetaRefuse
+    , checkEq "metadata refusal matrix changes no cache file"
+        filesStage2 filesAfterMetaRefuse ]
+
+  -- Case 5: closed gate composition control
+  let closedRoot := grpRoot / "closed"
+  LeanIn.Task.Async.ofIO (ensureDir closedRoot)
+  let closedRemote ← LeanIn.Task.Async.ofIO newFakeRemote
+  let closedMeta ← LeanIn.Task.Async.ofIO newFakeMetadata
+  let closedSvc ← newService closedRoot closedRemote closedMeta 2
+  LeanIn.Task.Async.ofIO (Service.close closedSvc)
+  let rClosedSym ← sendReq closedSvc (wp19SymlinkReq scopeA 1 "sl" "t")
+  let rClosedLink ← sendReq closedSvc (wp19LinkReq scopeA 1 "hl" 42)
+  let rClosedMknod ← sendReq closedSvc (wp19MknodReq scopeA 1 "nd" 0x81a4 0)
+  let rClosedSet ← sendReq closedSvc (wp19SetxattrReq scopeA 1 "user.k" vBytes 0 0)
+  let rClosedRem ← sendReq closedSvc (wp19RemovexattrReq scopeA 1 "user.k")
+  let rClosedFall ← sendReq closedSvc (wp19FallocateReq scopeA 1 1 0 1 0)
+  let rClosedCopy ← sendReq closedSvc (wp19CopyFileRangeReq scopeA 1 1 0 1 0 1 0)
+  let rClosedSync ← sendReq closedSvc (wp19FsyncdirReq scopeA 1 1 0)
+  let rClosedPlus ← sendReq closedSvc (wp19ReaddirplusReq scopeA 1 1 0 4096)
+  let rClosedLseek ← sendReq closedSvc (wp19LseekReq scopeA 1 1 0 0)
+  let rClosedStatx ← sendReq closedSvc (wp19StatxReq scopeA 1 0 0)
+  let closedFetch ← LeanIn.Task.Async.ofIO closedRemote.fetchCalls
+  let closedPut ← LeanIn.Task.Async.ofIO closedRemote.putCalls
+  let closedDel ← LeanIn.Task.Async.ofIO closedRemote.deleteCalls
+  let closedMove ← LeanIn.Task.Async.ofIO closedRemote.moveCalls
+  let closedMetaCalls ← LeanIn.Task.Async.ofIO closedMeta.calls
+  let closedFiles ← LeanIn.Task.Async.ofIO (fileSet closedRoot)
+  let stClosed ← statsOf closedSvc
+  let cases := cases ++
+    [ checkErr "closed-gate SYMLINK returns io" .io rClosedSym
+    , checkErr "closed-gate LINK returns io" .io rClosedLink
+    , checkErr "closed-gate MKNOD returns io" .io rClosedMknod
+    , checkErr "closed-gate SETXATTR returns io" .io rClosedSet
+    , checkErr "closed-gate REMOVEXATTR returns io" .io rClosedRem
+    , checkErr "closed-gate FALLOCATE returns io" .io rClosedFall
+    , checkErr "closed-gate COPY_FILE_RANGE returns io" .io rClosedCopy
+    , checkErr "closed-gate FSYNCDIR returns io" .io rClosedSync
+    , checkErr "closed-gate READDIRPLUS returns io" .io rClosedPlus
+    , checkErr "closed-gate LSEEK returns io" .io rClosedLseek
+    , checkErr "closed-gate STATX returns io" .io rClosedStatx
+    , checkEq "closed gate performs no remote fetch" ([] : List FetchCall) closedFetch
+    , checkEq "closed gate performs no remote put" ([] : List PutCall) closedPut
+    , checkEq "closed gate performs no remote delete" ([] : List DeleteCall) closedDel
+    , checkEq "closed gate performs no remote move" ([] : List MoveCall) closedMove
+    , checkEq "closed gate performs no metadata source call" ([] : List MetaCall)
+        closedMetaCalls
+    , checkEq "closed gate creates no cache file" ([] : List String) closedFiles
+    , checkBool "closed gate leaves all Stats fields zero" (stClosed == ({} : Stats))
+        s!"{repr stClosed}" ]
+
+  -- Case 6: final stats and cache hygiene
+  let finalFetch ← LeanIn.Task.Async.ofIO remote.fetchCalls
+  let finalPut ← LeanIn.Task.Async.ofIO remote.putCalls
+  let finalDel ← LeanIn.Task.Async.ofIO remote.deleteCalls
+  let finalMove ← LeanIn.Task.Async.ofIO remote.moveCalls
+  let finalMetaCalls ← LeanIn.Task.Async.ofIO metaSrc.calls
+  let finalFiles ← LeanIn.Task.Async.ofIO (fileSet grpRoot)
+  let noTmpFinal ← LeanIn.Task.Async.ofIO (noTmpUnder grpRoot)
+  let stFinal ← statsOf svc
+  let cases := cases ++
+    [ checkBool "WP19 leaves no temporary cache file" noTmpFinal s!"{grpRoot}"
+    , checkEq "WP19 final fetches is 1" (1 : Nat) stFinal.fetches
+    , checkEq "WP19 final cacheHits is 0" (0 : Nat) stFinal.cacheHits
+    , checkEq "WP19 final fetchFailures is 0" (0 : Nat) stFinal.fetchFailures
+    , checkEq "WP19 final writeThroughs is 2" (2 : Nat) stFinal.writeThroughs
+    , checkEq "WP19 final writeThroughFailures is 0"
+        (0 : Nat) stFinal.writeThroughFailures
+    , checkEq "WP19 final metadataLoads is 2" (2 : Nat) stFinal.metadataLoads
+    , checkEq "WP19 final metadataPersists is 1" (1 : Nat) stFinal.metadataPersists
+    , checkEq "WP19 final invalidations is 3" (3 : Nat) stFinal.invalidations
+    , checkEq "WP19 final permissionRefusals is 21"
+        (21 : Nat) stFinal.permissionRefusals
+    , checkEq "WP19 final metadataRefusals is 1"
+        (1 : Nat) stFinal.metadataRefusals
+    , checkEq "WP19 final remote fetch calls are exactly the promotion fetch"
+        ([{ scope := scopeA, path := ["prom", "bfile"], size := 4 }] : List FetchCall)
+        finalFetch
+    , checkEq "WP19 final remote put call count is 2" (2 : Nat) finalPut.length
+    , checkBool "WP19 final remote puts target bfile and peer once each"
+        (wp19PutPathCount scopeA ["prom", "bfile"] finalPut == 1 &&
+          wp19PutPathCount scopeA ["prom", "peer"] finalPut == 1)
+        s!"{repr finalPut}"
+    , checkEq "WP19 final remote delete calls are empty" ([] : List DeleteCall) finalDel
+    , checkEq "WP19 final remote move calls are empty" ([] : List MoveCall) finalMove
+    , checkEq "WP19 final metadata source calls are the lookup and snapshot open"
+        ([{ scope := scopeA, dir := ["iso", "meta"] },
+          { scope := scopeA, dir := ["iso", "meta"] }] : List MetaCall)
+        finalMetaCalls
+    , checkEq "WP19 final cache file set is exactly bfile, peer, and metadata caches"
+        (sortStrings [bfileCache.toString, peerCache.toString, metaCache.toString]) finalFiles ]
+  pure cases
+
+private def wp19Group (root : System.FilePath)
+    (_push : LeanIn.Task.Item → BaseIO Unit) : LeanIn.Task.Async CheckGroup := do
+  let cases ← wp19Cases root
+  pure { name := "WP19", cases := cases }
+
 -- Main -------------------------------------------------------------------------------------
 
 private def groupBuilders :
@@ -6025,7 +6775,7 @@ private def groupBuilders :
     ("WP5", wp5Group), ("WP6", wp6Group), ("WP7", wp7Group), ("WP8", wp8Group),
     ("WP9", wp9Group), ("WP10", wp10Group), ("WP11", wp11Group), ("WP12", wp12Group),
     ("WP13", wp13Group), ("WP14", wp14Group), ("WP15", wp15Group), ("WP16", wp16Group),
-    ("WP17", wp17Group), ("WP18", wp18Group) ]
+    ("WP17", wp17Group), ("WP18", wp18Group), ("WP19", wp19Group) ]
 
 def main : IO UInt32 := do
   let root? ← IO.getEnv "WRITABLE_PROJECTION_CACHE_ROOT"
