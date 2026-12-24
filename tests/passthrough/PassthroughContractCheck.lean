@@ -10,7 +10,7 @@ import LeanInFuseDevice
 /-!
 # `leanin-fuse-passthrough-contract-check`
 
-Executable behavior contract for the passthrough device boundary. Five groups exercise the
+Executable behavior contract for the passthrough device boundary. Six groups exercise the
 public package surface over deterministic fakes:
 
 - PASS3: header-derived passthrough ABI agreement against an independent C fixture compiled from
@@ -24,12 +24,29 @@ public package surface over deterministic fakes:
   reference-counted release, reopen, per-node independence, and signed logical-id keys;
 - PASS2: adapter errors, rollback, close failure, duplicate/conflict refusals, idempotent
   release and `closeAll`, negotiation gating, and `Error.toErrno`/`describe` mapping;
-- PASS4: mixed request replies over `Fuse.Mem` through `Passthrough.handlerWithStats`/`handler`,
+- PASS4: mixed request replies over `Fuse.Mem` through async `Passthrough.handlerWithStats`/`handler`,
   including backing open rewrite, virtual files, metadata pass-through, backing-read `ENOSYS`,
   denied opens, rollback, release failure replies, statistics, and `errnoToFuse`;
 - PASS9: adapter notification `ENOENT` suppression continues later frames;
 - PASS10: fatal adapter write regressions — a non-notification `ENOENT` reply failure and a
   notification failure with a non-`ENOENT` error drop later queued frames.
+- PASS9: optional `Pump.BlockingRunner` offload of adapter registration and release through
+  `Passthrough.handlerWithStats`/`handler`, with inline behavior when absent and preserved replies
+  and statistics under blocking failures;
+- PASS10: write-intent `OPEN` on a writable backing entry allocates a handle, registers a kernel
+  backing id, replies `FOPEN_PASSTHROUGH`, and `RELEASE` closes the kernel backing id;
+- PASS11: read-intent and write-intent opens on a writable backing entry share the node's kernel
+  backing id with reference counting and last-release close;
+- PASS12: writable backing write-intent refusals (`O_TRUNC` `EROFS`, policy/mode errno, non-writable
+  backing `EROFS` via Mem) with no Mem state or platform change and exact `deniedOpens` deltas;
+- PASS13: unnegotiated and EPERM registration failures reply `.perm` with Mem handle rollback,
+  monotonic `nextFh`, and exact adapter error/snapshot/counter/`lastError` records;
+- PASS14: writable virtual userspace delegation for write-category requests and metadata deltas,
+  with backing passthrough handle `WRITE` refused as `ENOSYS` without userspace fallback;
+- PASS15: blocking-runner write-intent backing grant and EPERM failure preserve replies, adapter
+  records, rollback, and exact `lastError`;
+- PASS16: source audit of the additive writable-path `Stats` fields, their zero defaults, and
+  their increment sites.
 
 Each failing case prints `FAIL` and each group prints `ok` or `FAIL`; the process exits nonzero on
 any failure. No case is skipped silently.
@@ -725,11 +742,59 @@ private def popScript {α : Type} (script : List (Except Int32 α))
   | result :: rest => (result, rest)
   | [] => (fallback, [])
 
+private structure ReleaseGate where
+  cell : Std.Mutex Bool
+  cv : Std.Condvar
+
+private def ReleaseGate.new : IO ReleaseGate := do
+  let cell ← Std.Mutex.new (false : Bool)
+  let cv ← Std.Condvar.new
+  pure { cell := cell, cv := cv }
+
+private def ReleaseGate.wait (g : ReleaseGate) : IO Unit := do
+  let mut opened := false
+  while !opened do
+    let current ← g.cell.atomically do pure (← get)
+    opened := current
+  pure ()
+
+private def ReleaseGate.open (g : ReleaseGate) : IO Unit :=
+  g.cell.atomically do
+    set true
+    g.cv.notifyAll
+
+private structure PlatformGate where
+  gate : ReleaseGate
+  enteredJoin : Option (LeanIn.Task.Join Unit) := none
+  push : Option (LeanIn.Task.Item → BaseIO Unit) := none
+
+private def PlatformGate.enterAndWait (pg : PlatformGate) : IO Unit := do
+  match pg.enteredJoin, pg.push with
+  | some j, some push => LeanIn.Task.Join.resolveFirst j push ()
+  | _, _ => pure ()
+  pg.gate.wait
+
+private structure PlatformGates where
+  openBacking : Option PlatformGate := none
+  openIoctl : Option PlatformGate := none
+  closeIoctl : Option PlatformGate := none
+
+private def runPlatformGate (gates : Option PlatformGates)
+    (select : PlatformGates → Option PlatformGate) : IO Unit := do
+  match gates with
+  | none => pure ()
+  | some gs =>
+      match select gs with
+      | none => pure ()
+      | some pg => pg.enterAndWait
+
 private def mkFakePlatform (abi : Shim.Abi)
     (openScript : List (Except Int32 UInt32) := [])
     (closeScript : List (Except Int32 Unit) := [])
     (openIoctlScript : List (Except Int32 Int32) := [])
-    (closeIoctlScript : List (Except Int32 Int32) := []) :
+    (closeIoctlScript : List (Except Int32 Int32) := [])
+    (gates : Option PlatformGates := none)
+    (throwOpenBacking : Option String := none) :
     IO (Backing.Platform × FakePlatform) := do
   let cell ← Std.Mutex.new
     ({ openScript := openScript
@@ -750,7 +815,7 @@ private def mkFakePlatform (abi : Shim.Abi)
               mapFd := mapFd
               mapFlags := mapFlags
               mapPadding := mapPadding }
-          cell.atomically do
+          let scripted ← cell.atomically do
             let st ← get
             let (scripted, rest) := popScript st.openIoctlScript (.error 5)
             set { st with
@@ -758,13 +823,15 @@ private def mkFakePlatform (abi : Shim.Abi)
               ioctlCalls := st.ioctlCalls + 1
               openIoctlScript := rest }
             pure scripted
+          runPlatformGate gates (fun gs => gs.openIoctl)
+          pure scripted
         else
           let value ← Shim.backingU32Get arg
           let obs : CloseIoctlObs :=
             { request := request
               arg := arg
               value := value }
-          cell.atomically do
+          let scripted ← cell.atomically do
             let st ← get
             let (scripted, rest) := popScript st.closeIoctlScript (.error 5)
             set { st with
@@ -772,8 +839,10 @@ private def mkFakePlatform (abi : Shim.Abi)
               ioctlCalls := st.ioctlCalls + 1
               closeIoctlScript := rest }
             pure scripted
+          runPlatformGate gates (fun gs => gs.closeIoctl)
+          pure scripted
       openBacking := fun key => do
-        cell.atomically do
+        let scripted ← cell.atomically do
           let st ← get
           let (scripted, rest) := popScript st.openScript (.error 2)
           set { st with
@@ -781,6 +850,10 @@ private def mkFakePlatform (abi : Shim.Abi)
             openCalls := st.openCalls + 1
             openScript := rest }
           pure scripted
+        runPlatformGate gates (fun gs => gs.openBacking)
+        match throwOpenBacking with
+        | some msg => throw (IO.userError msg)
+        | none => pure scripted
       closeBacking := fun rawFd => do
         cell.atomically do
           let st ← get
@@ -1545,17 +1618,22 @@ private def sp4Rig (abi : Shim.Abi) (initial : Fuse.Mem.State)
     (closeScript : List (Except Int32 Unit) := [])
     (openIoctlScript : List (Except Int32 Int32) := [])
     (closeIoctlScript : List (Except Int32 Int32) := [])
-    (negotiate : Bool := true) : IO Sp4Rig := do
+    (negotiate : Bool := true)
+    (blocking : Option Pump.BlockingRunner := none)
+    (gates : Option PlatformGates := none)
+    (throwOpenBacking : Option String := none) : IO Sp4Rig := do
   let (platform, fp) ← mkFakePlatform abi
     (openScript := openScript)
     (closeScript := closeScript)
     (openIoctlScript := openIoctlScript)
     (closeIoctlScript := closeIoctlScript)
+    (gates := gates)
+    (throwOpenBacking := throwOpenBacking)
   let (adapter, errors) ← newCapturingAdapter platform (negotiated := false)
   if negotiate then
     Backing.Adapter.setProtocol adapter abi.fuseInitExt abi.fusePassthroughFlags2 1
   let state ← Std.Mutex.new initial
-  let (handler, stats) ← Passthrough.handlerWithStats state adapter
+  let (handler, stats) ← Passthrough.handlerWithStats state adapter abi blocking
   pure
     { platform := fp
       adapter := adapter
@@ -1601,36 +1679,37 @@ private def sp4Take {α : Type} [Inhabited α] (label : String) (cases : List Ch
   | .error detail => (cases ++ [failCase label detail], default)
 
 private def sp4Lookup (rig : Sp4Rig) (ctx : Pump.InterruptContext) (unique root : UInt64)
-    (name : String) : IO (Except String UInt64) := do
+    (name : String) : LeanIn.Task.Async (Except String UInt64) := do
   let result ← rig.handler.handle
     (mkRequest unique root (.lookup name.toUTF8)) ctx
   pure (parseLookupReply result)
 
 private def sp4OpenAt (rig : Sp4Rig) (ctx : Pump.InterruptContext)
-    (unique nodeId : UInt64) : IO (Except String Fuse.OpenOut) := do
+    (unique nodeId : UInt64) : LeanIn.Task.Async (Except String Fuse.OpenOut) := do
   let result ← rig.handler.handle
     (mkRequest unique nodeId (.open { flags := 0, openFlags := 0 })) ctx
   pure (parseOpenReply result)
 
 private def sp4GetattrAt (rig : Sp4Rig) (ctx : Pump.InterruptContext)
-    (unique nodeId : UInt64) : IO (Except String Fuse.AttrOut) := do
+    (unique nodeId : UInt64) : LeanIn.Task.Async (Except String Fuse.AttrOut) := do
   let result ← rig.handler.handle
     (mkRequest unique nodeId (.getattr { getattrFlags := 0, dummy := 0, fh := 0 })) ctx
   pure (parseAttrReply result)
 
 private def sp4AccessAt (rig : Sp4Rig) (ctx : Pump.InterruptContext)
-    (unique nodeId : UInt64) (mask : UInt32) : IO (Except String Unit) := do
+    (unique nodeId : UInt64) (mask : UInt32) : LeanIn.Task.Async (Except String Unit) := do
   let result ← rig.handler.handle
     (mkRequest unique nodeId (.access { mask := mask, padding := 0 })) ctx
   pure (parseEmptyReply result)
 
 private def sp4StatfsAt (rig : Sp4Rig) (ctx : Pump.InterruptContext)
-    (unique : UInt64) : IO (Except String Fuse.StatfsOut) := do
+    (unique : UInt64) : LeanIn.Task.Async (Except String Fuse.StatfsOut) := do
   let result ← rig.handler.handle (mkRequest unique 1 .statfs) ctx
   pure (parseStatfsReply result)
 
 private def sp4ReadAt (rig : Sp4Rig) (ctx : Pump.InterruptContext)
-    (unique nodeId fh offset : UInt64) (size : UInt32) : IO (Except String ByteArray) := do
+    (unique nodeId fh offset : UInt64) (size : UInt32) :
+    LeanIn.Task.Async (Except String ByteArray) := do
   let result ← rig.handler.handle
     (mkRequest unique nodeId
       (.read { fh := fh, offset := offset, size := size, readFlags := 0,
@@ -1638,7 +1717,7 @@ private def sp4ReadAt (rig : Sp4Rig) (ctx : Pump.InterruptContext)
   pure (parseDataReply result)
 
 private def sp4ReleaseAt (rig : Sp4Rig) (ctx : Pump.InterruptContext)
-    (unique nodeId fh : UInt64) : IO (Except String Unit) := do
+    (unique nodeId fh : UInt64) : LeanIn.Task.Async (Except String Unit) := do
   let result ← rig.handler.handle
     (mkRequest unique nodeId
       (.release { fh := fh, flags := 0, releaseFlags := 0, lockOwner := 0 })) ctx
@@ -1665,10 +1744,10 @@ private def pass4Scenario1 (ctx : Pump.InterruptContext) (abi : Shim.Abi) :
   let negotiated ← LeanIn.Task.Async.ofIO (Backing.Adapter.isNegotiated rig.adapter)
   let mut cases : List CheckCase :=
     [ checkEq "PASS4.1 setProtocol negotiates adapter" true negotiated ]
-  let lookupRes ← LeanIn.Task.Async.ofIO (sp4Lookup rig ctx 0x2011 1 "backing")
+  let lookupRes ← sp4Lookup rig ctx 0x2011 1 "backing"
   let (cs1, nBacking) := sp4Take "PASS4.1 lookup backing" cases lookupRes
   cases := cs1
-  let openRes ← LeanIn.Task.Async.ofIO (sp4OpenAt rig ctx 0x2012 nBacking)
+  let openRes ← sp4OpenAt rig ctx 0x2012 nBacking
   let (cs2, out) := sp4Take "PASS4.1 open backing" cases openRes
   cases := cs2
   let snap ← LeanIn.Task.Async.ofIO (Backing.Adapter.snapshot rig.adapter)
@@ -1704,14 +1783,14 @@ private def pass4Scenario2 (ctx : Pump.InterruptContext) (abi : Shim.Abi) :
       (closeScript := [.ok ()])
       (openIoctlScript := [.ok 21]))
   let mut cases : List CheckCase := []
-  let lookupRes ← LeanIn.Task.Async.ofIO (sp4Lookup rig ctx 0x2021 1 "backing")
+  let lookupRes ← sp4Lookup rig ctx 0x2021 1 "backing"
   let (cs1, nBacking) := sp4Take "PASS4.2 lookup backing" cases lookupRes
   cases := cs1
-  let open1Res ← LeanIn.Task.Async.ofIO (sp4OpenAt rig ctx 0x2022 nBacking)
+  let open1Res ← sp4OpenAt rig ctx 0x2022 nBacking
   let (cs2, out1) := sp4Take "PASS4.2 open backing first handle" cases open1Res
   cases := cs2
   let obs1 ← LeanIn.Task.Async.ofIO (rig.platform.snapshot)
-  let open2Res ← LeanIn.Task.Async.ofIO (sp4OpenAt rig ctx 0x2023 nBacking)
+  let open2Res ← sp4OpenAt rig ctx 0x2023 nBacking
   let (cs3, out2) := sp4Take "PASS4.2 open backing second handle" cases open2Res
   cases := cs3
   let obs2 ← LeanIn.Task.Async.ofIO (rig.platform.snapshot)
@@ -1747,10 +1826,10 @@ private def pass4Scenario3 (ctx : Pump.InterruptContext) (abi : Shim.Abi) :
       (closeScript := [.ok ()])
       (openIoctlScript := [.ok 22]))
   let mut cases : List CheckCase := []
-  let lookupRes ← LeanIn.Task.Async.ofIO (sp4Lookup rig ctx 0x2031 1 "backing-zero")
+  let lookupRes ← sp4Lookup rig ctx 0x2031 1 "backing-zero"
   let (cs1, nB0) := sp4Take "PASS4.3 lookup backing-zero" cases lookupRes
   cases := cs1
-  let openRes ← LeanIn.Task.Async.ofIO (sp4OpenAt rig ctx 0x2032 nB0)
+  let openRes ← sp4OpenAt rig ctx 0x2032 nB0
   let (cs2, out) := sp4Take "PASS4.3 open backing-zero" cases openRes
   cases := cs2
   let snap ← LeanIn.Task.Async.ofIO (Backing.Adapter.snapshot rig.adapter)
@@ -1778,10 +1857,10 @@ private def pass4Scenario4 (ctx : Pump.InterruptContext) (abi : Shim.Abi) :
       (closeScript := [.ok ()])
       (openIoctlScript := [.ok 23]))
   let mut cases : List CheckCase := []
-  let lookupRes ← LeanIn.Task.Async.ofIO (sp4Lookup rig ctx 0x2041 1 "backing-neg")
+  let lookupRes ← sp4Lookup rig ctx 0x2041 1 "backing-neg"
   let (cs1, nBn) := sp4Take "PASS4.4 lookup backing-neg" cases lookupRes
   cases := cs1
-  let openRes ← LeanIn.Task.Async.ofIO (sp4OpenAt rig ctx 0x2042 nBn)
+  let openRes ← sp4OpenAt rig ctx 0x2042 nBn
   let (cs2, out) := sp4Take "PASS4.4 open backing-neg" cases openRes
   cases := cs2
   let snap ← LeanIn.Task.Async.ofIO (Backing.Adapter.snapshot rig.adapter)
@@ -1805,10 +1884,10 @@ private def pass4Scenario5 (ctx : Pump.InterruptContext) (abi : Shim.Abi) :
     LeanIn.Task.Async (List CheckCase) := do
   let rig ← LeanIn.Task.Async.ofIO (sp4Rig abi sp4BaseState)
   let mut cases : List CheckCase := []
-  let lookupRes ← LeanIn.Task.Async.ofIO (sp4Lookup rig ctx 0x2051 1 "virtual")
+  let lookupRes ← sp4Lookup rig ctx 0x2051 1 "virtual"
   let (cs1, nV) := sp4Take "PASS4.5 lookup virtual" cases lookupRes
   cases := cs1
-  let openRes ← LeanIn.Task.Async.ofIO (sp4OpenAt rig ctx 0x2052 nV)
+  let openRes ← sp4OpenAt rig ctx 0x2052 nV
   let (cs2, out) := sp4Take "PASS4.5 open virtual" cases openRes
   cases := cs2
   let obs ← LeanIn.Task.Async.ofIO (rig.platform.snapshot)
@@ -1838,35 +1917,35 @@ private def pass4Scenario6 (ctx : Pump.InterruptContext) (abi : Shim.Abi) :
       (closeScript := [.ok ()])
       (openIoctlScript := [.ok 21]))
   let mut cases : List CheckCase := []
-  let lookupBRes ← LeanIn.Task.Async.ofIO (sp4Lookup rig ctx 0x2061 1 "backing")
+  let lookupBRes ← sp4Lookup rig ctx 0x2061 1 "backing"
   let (cs1, nBacking) := sp4Take "PASS4.6 lookup backing" cases lookupBRes
   cases := cs1
-  let openBRes ← LeanIn.Task.Async.ofIO (sp4OpenAt rig ctx 0x2062 nBacking)
+  let openBRes ← sp4OpenAt rig ctx 0x2062 nBacking
   let (cs2, _outB) := sp4Take "PASS4.6 open backing precondition" cases openBRes
   cases := cs2
-  let lookupVRes ← LeanIn.Task.Async.ofIO (sp4Lookup rig ctx 0x2063 1 "virtual")
+  let lookupVRes ← sp4Lookup rig ctx 0x2063 1 "virtual"
   let (cs3, nV) := sp4Take "PASS4.6 lookup virtual" cases lookupVRes
   cases := cs3
-  let openVRes ← LeanIn.Task.Async.ofIO (sp4OpenAt rig ctx 0x2064 nV)
+  let openVRes ← sp4OpenAt rig ctx 0x2064 nV
   let (cs4, _outV) := sp4Take "PASS4.6 open virtual precondition" cases openVRes
   cases := cs4
   let obsBefore ← LeanIn.Task.Async.ofIO (rig.platform.snapshot)
   let snapBefore ← LeanIn.Task.Async.ofIO (Backing.Adapter.snapshot rig.adapter)
   let handlesBefore ← LeanIn.Task.Async.ofIO (sp4MemHandles rig.state)
   let statsBefore ← LeanIn.Task.Async.ofIO (Passthrough.StatsCell.snapshot rig.stats)
-  let getVRes ← LeanIn.Task.Async.ofIO (sp4GetattrAt rig ctx 0x2065 nV)
+  let getVRes ← sp4GetattrAt rig ctx 0x2065 nV
   let (cs5, attrV) := sp4Take "PASS4.6 getattr virtual" cases getVRes
   cases := cs5
-  let getBRes ← LeanIn.Task.Async.ofIO (sp4GetattrAt rig ctx 0x2066 nBacking)
+  let getBRes ← sp4GetattrAt rig ctx 0x2066 nBacking
   let (cs6, attrB) := sp4Take "PASS4.6 getattr backing" cases getBRes
   cases := cs6
-  let accessRes ← LeanIn.Task.Async.ofIO (sp4AccessAt rig ctx 0x2067 nV 4)
+  let accessRes ← sp4AccessAt rig ctx 0x2067 nV 4
   let (cs7, _) := sp4Take "PASS4.6 access virtual" cases accessRes
   cases := cs7
-  let statfsRes ← LeanIn.Task.Async.ofIO (sp4StatfsAt rig ctx 0x2068)
+  let statfsRes ← sp4StatfsAt rig ctx 0x2068
   let (cs8, statfsOut) := sp4Take "PASS4.6 statfs" cases statfsRes
   cases := cs8
-  LeanIn.Task.Async.ofIO (rig.handler.forget 1 1)
+  rig.handler.forget 1 1
   let obsAfter ← LeanIn.Task.Async.ofIO (rig.platform.snapshot)
   let snapAfter ← LeanIn.Task.Async.ofIO (Backing.Adapter.snapshot rig.adapter)
   let handlesAfter ← LeanIn.Task.Async.ofIO (sp4MemHandles rig.state)
@@ -1895,17 +1974,17 @@ private def pass4Scenario7 (ctx : Pump.InterruptContext) (abi : Shim.Abi) :
     LeanIn.Task.Async (List CheckCase) := do
   let rig ← LeanIn.Task.Async.ofIO (sp4Rig abi sp4BaseState)
   let mut cases : List CheckCase := []
-  let lookupRes ← LeanIn.Task.Async.ofIO (sp4Lookup rig ctx 0x2071 1 "virtual")
+  let lookupRes ← sp4Lookup rig ctx 0x2071 1 "virtual"
   let (cs1, nV) := sp4Take "PASS4.7 lookup virtual" cases lookupRes
   cases := cs1
-  let openRes ← LeanIn.Task.Async.ofIO (sp4OpenAt rig ctx 0x2072 nV)
+  let openRes ← sp4OpenAt rig ctx 0x2072 nV
   let (cs2, out) := sp4Take "PASS4.7 open virtual" cases openRes
   cases := cs2
   let snapBefore ← LeanIn.Task.Async.ofIO (Backing.Adapter.snapshot rig.adapter)
-  let read1Res ← LeanIn.Task.Async.ofIO (sp4ReadAt rig ctx 0x2073 nV out.fh 0 64)
+  let read1Res ← sp4ReadAt rig ctx 0x2073 nV out.fh 0 64
   let (cs3, bytes1) := sp4Take "PASS4.7 read virtual from offset 0" cases read1Res
   cases := cs3
-  let read2Res ← LeanIn.Task.Async.ofIO (sp4ReadAt rig ctx 0x2074 nV out.fh 6 4)
+  let read2Res ← sp4ReadAt rig ctx 0x2074 nV out.fh 6 4
   let (cs4, bytes2) := sp4Take "PASS4.7 read virtual slice" cases read2Res
   cases := cs4
   let snapAfter ← LeanIn.Task.Async.ofIO (Backing.Adapter.snapshot rig.adapter)
@@ -1931,18 +2010,18 @@ private def pass4Scenario8 (ctx : Pump.InterruptContext) (abi : Shim.Abi) :
       (closeScript := [.ok ()])
       (openIoctlScript := [.ok 21]))
   let mut cases : List CheckCase := []
-  let lookupRes ← LeanIn.Task.Async.ofIO (sp4Lookup rig ctx 0x2081 1 "backing")
+  let lookupRes ← sp4Lookup rig ctx 0x2081 1 "backing"
   let (cs1, nBacking) := sp4Take "PASS4.8 lookup backing" cases lookupRes
   cases := cs1
-  let openRes ← LeanIn.Task.Async.ofIO (sp4OpenAt rig ctx 0x2082 nBacking)
+  let openRes ← sp4OpenAt rig ctx 0x2082 nBacking
   let (cs2, out) := sp4Take "PASS4.8 open backing" cases openRes
   cases := cs2
   let snapBefore ← LeanIn.Task.Async.ofIO (Backing.Adapter.snapshot rig.adapter)
   let handlesBefore ← LeanIn.Task.Async.ofIO (sp4MemHandles rig.state)
-  let readResult ← LeanIn.Task.Async.ofIO (rig.handler.handle
+  let readResult ← rig.handler.handle
     (mkRequest 0x2083 nBacking
       (.read { fh := out.fh, offset := 0, size := 64, readFlags := 0,
-               lockOwner := 0, flags := 0, padding := 0 })) ctx)
+               lockOwner := 0, flags := 0, padding := 0 })) ctx
   let snapAfter ← LeanIn.Task.Async.ofIO (Backing.Adapter.snapshot rig.adapter)
   let handlesAfter ← LeanIn.Task.Async.ofIO (sp4MemHandles rig.state)
   let stats ← LeanIn.Task.Async.ofIO (Passthrough.StatsCell.snapshot rig.stats)
@@ -1964,13 +2043,13 @@ private def pass4Scenario9 (ctx : Pump.InterruptContext) (abi : Shim.Abi) :
     LeanIn.Task.Async (List CheckCase) := do
   let rig ← LeanIn.Task.Async.ofIO (sp4Rig abi sp4BaseState)
   let mut cases : List CheckCase := []
-  let lookupRes ← LeanIn.Task.Async.ofIO (sp4Lookup rig ctx 0x2091 1 "denied")
+  let lookupRes ← sp4Lookup rig ctx 0x2091 1 "denied"
   let (cs1, nD) := sp4Take "PASS4.9 lookup denied" cases lookupRes
   cases := cs1
   let handlesBefore ← LeanIn.Task.Async.ofIO (sp4MemHandles rig.state)
   let snapBefore ← LeanIn.Task.Async.ofIO (Backing.Adapter.snapshot rig.adapter)
-  let openResult ← LeanIn.Task.Async.ofIO (rig.handler.handle
-    (mkRequest 0x2092 nD (.open { flags := 0, openFlags := 0 })) ctx)
+  let openResult ← rig.handler.handle
+    (mkRequest 0x2092 nD (.open { flags := 0, openFlags := 0 })) ctx
   let handlesAfter ← LeanIn.Task.Async.ofIO (sp4MemHandles rig.state)
   let snapAfter ← LeanIn.Task.Async.ofIO (Backing.Adapter.snapshot rig.adapter)
   let obs ← LeanIn.Task.Async.ofIO (rig.platform.snapshot)
@@ -1999,12 +2078,12 @@ private def pass4Scenario10 (ctx : Pump.InterruptContext) (abi : Shim.Abi) :
   let rig ← LeanIn.Task.Async.ofIO
     (sp4Rig abi state (openScript := [.error 2]))
   let mut cases : List CheckCase := []
-  let lookupRes ← LeanIn.Task.Async.ofIO (sp4Lookup rig ctx 0x20A1 1 "failing")
+  let lookupRes ← sp4Lookup rig ctx 0x20A1 1 "failing"
   let (cs1, nF) := sp4Take "PASS4.10 lookup failing" cases lookupRes
   cases := cs1
   let (n0, h0) ← LeanIn.Task.Async.ofIO (sp4MemHandleInfo rig.state)
-  let openResult ← LeanIn.Task.Async.ofIO (rig.handler.handle
-    (mkRequest 0x20A2 nF (.open { flags := 0, openFlags := 0 })) ctx)
+  let openResult ← rig.handler.handle
+    (mkRequest 0x20A2 nF (.open { flags := 0, openFlags := 0 })) ctx
   let (n1, h1) ← LeanIn.Task.Async.ofIO (sp4MemHandleInfo rig.state)
   let snap ← LeanIn.Task.Async.ofIO (Backing.Adapter.snapshot rig.adapter)
   let obs ← LeanIn.Task.Async.ofIO (rig.platform.snapshot)
@@ -2041,12 +2120,12 @@ private def pass4Scenario11 (ctx : Pump.InterruptContext) (abi : Shim.Abi) :
       (closeScript := [.ok ()])
       (openIoctlScript := [.error 1]))
   let mut cases : List CheckCase := []
-  let lookupRes ← LeanIn.Task.Async.ofIO (sp4Lookup rig ctx 0x20B1 1 "failing-ioctl")
+  let lookupRes ← sp4Lookup rig ctx 0x20B1 1 "failing-ioctl"
   let (cs1, nI) := sp4Take "PASS4.11 lookup failing-ioctl" cases lookupRes
   cases := cs1
   let (n0, h0) ← LeanIn.Task.Async.ofIO (sp4MemHandleInfo rig.state)
-  let openResult ← LeanIn.Task.Async.ofIO (rig.handler.handle
-    (mkRequest 0x20B2 nI (.open { flags := 0, openFlags := 0 })) ctx)
+  let openResult ← rig.handler.handle
+    (mkRequest 0x20B2 nI (.open { flags := 0, openFlags := 0 })) ctx
   let (n1, h1) ← LeanIn.Task.Async.ofIO (sp4MemHandleInfo rig.state)
   let snap ← LeanIn.Task.Async.ofIO (Backing.Adapter.snapshot rig.adapter)
   let obs ← LeanIn.Task.Async.ofIO (rig.platform.snapshot)
@@ -2080,12 +2159,12 @@ private def pass4Scenario12 (ctx : Pump.InterruptContext) (abi : Shim.Abi) :
   let rig ← LeanIn.Task.Async.ofIO
     (sp4Rig abi state (negotiate := false))
   let mut cases : List CheckCase := []
-  let lookupRes ← LeanIn.Task.Async.ofIO (sp4Lookup rig ctx 0x20C1 1 "backing")
+  let lookupRes ← sp4Lookup rig ctx 0x20C1 1 "backing"
   let (cs1, nB) := sp4Take "PASS4.12 lookup backing" cases lookupRes
   cases := cs1
   let (n0, h0) ← LeanIn.Task.Async.ofIO (sp4MemHandleInfo rig.state)
-  let openResult ← LeanIn.Task.Async.ofIO (rig.handler.handle
-    (mkRequest 0x20C2 nB (.open { flags := 0, openFlags := 0 })) ctx)
+  let openResult ← rig.handler.handle
+    (mkRequest 0x20C2 nB (.open { flags := 0, openFlags := 0 })) ctx
   let (n1, h1) ← LeanIn.Task.Async.ofIO (sp4MemHandleInfo rig.state)
   let snap ← LeanIn.Task.Async.ofIO (Backing.Adapter.snapshot rig.adapter)
   let obs ← LeanIn.Task.Async.ofIO (rig.platform.snapshot)
@@ -2120,25 +2199,25 @@ private def pass4Scenario13 (ctx : Pump.InterruptContext) (abi : Shim.Abi) :
       (openIoctlScript := [.ok 31])
       (closeIoctlScript := [.error 5]))
   let mut cases : List CheckCase := []
-  let lookupRes ← LeanIn.Task.Async.ofIO (sp4Lookup rig ctx 0x20D1 1 "backing")
+  let lookupRes ← sp4Lookup rig ctx 0x20D1 1 "backing"
   let (cs1, nB) := sp4Take "PASS4.13 lookup backing" cases lookupRes
   cases := cs1
-  let openRes ← LeanIn.Task.Async.ofIO (sp4OpenAt rig ctx 0x20D2 nB)
+  let openRes ← sp4OpenAt rig ctx 0x20D2 nB
   let (cs2, out) := sp4Take "PASS4.13 open backing" cases openRes
   cases := cs2
   cases := cases ++
     [ checkEq "PASS4.13 open backingId equals kernel id 31"
         (Int32.ofUInt32 31) out.backingId ]
-  let releaseRes ← LeanIn.Task.Async.ofIO (rig.handler.handle
+  let releaseRes ← rig.handler.handle
     (mkRequest 0x20D3 nB
-      (.release { fh := out.fh, flags := 0, releaseFlags := 0, lockOwner := 0 })) ctx)
+      (.release { fh := out.fh, flags := 0, releaseFlags := 0, lockOwner := 0 })) ctx
   let handlesAfter ← LeanIn.Task.Async.ofIO (sp4MemHandles rig.state)
   let snapAfter ← LeanIn.Task.Async.ofIO (Backing.Adapter.snapshot rig.adapter)
   let obsAfter ← LeanIn.Task.Async.ofIO (rig.platform.snapshot)
   let statsAfter ← LeanIn.Task.Async.ofIO (Passthrough.StatsCell.snapshot rig.stats)
-  let release2Res ← LeanIn.Task.Async.ofIO (rig.handler.handle
+  let release2Res ← rig.handler.handle
     (mkRequest 0x20D4 nB
-      (.release { fh := out.fh, flags := 0, releaseFlags := 0, lockOwner := 0 })) ctx)
+      (.release { fh := out.fh, flags := 0, releaseFlags := 0, lockOwner := 0 })) ctx
   let snap2 ← LeanIn.Task.Async.ofIO (Backing.Adapter.snapshot rig.adapter)
   let obs2 ← LeanIn.Task.Async.ofIO (rig.platform.snapshot)
   let stats2 ← LeanIn.Task.Async.ofIO (Passthrough.StatsCell.snapshot rig.stats)
@@ -2176,10 +2255,10 @@ private def pass4Scenario14 (ctx : Pump.InterruptContext) (abi : Shim.Abi) :
       (openIoctlScript := [.ok 21])
       (closeIoctlScript := [.ok 0]))
   let mut cases : List CheckCase := []
-  let lookupBRes ← LeanIn.Task.Async.ofIO (sp4Lookup rig ctx 0x2401 1 "backing")
+  let lookupBRes ← sp4Lookup rig ctx 0x2401 1 "backing"
   let (cs1, nBacking) := sp4Take "PASS4.14 lookup backing" cases lookupBRes
   cases := cs1
-  let open1Res ← LeanIn.Task.Async.ofIO (sp4OpenAt rig ctx 0x2402 nBacking)
+  let open1Res ← sp4OpenAt rig ctx 0x2402 nBacking
   let (cs2, out1) := sp4Take "PASS4.14 open backing first handle" cases open1Res
   cases := cs2
   cases := cases ++
@@ -2187,7 +2266,7 @@ private def pass4Scenario14 (ctx : Pump.InterruptContext) (abi : Shim.Abi) :
         abi.fopenPassthrough out1.openFlags
     , checkEq "PASS4.14 first backing open binds kernel id 21"
         (Int32.ofUInt32 21) out1.backingId ]
-  let open2Res ← LeanIn.Task.Async.ofIO (sp4OpenAt rig ctx 0x2403 nBacking)
+  let open2Res ← sp4OpenAt rig ctx 0x2403 nBacking
   let (cs3, out2) := sp4Take "PASS4.14 open backing second handle" cases open2Res
   cases := cs3
   cases := cases ++
@@ -2195,7 +2274,7 @@ private def pass4Scenario14 (ctx : Pump.InterruptContext) (abi : Shim.Abi) :
         (Int32.ofUInt32 21) out2.backingId
     , checkCond "PASS4.14 second backing open allocates fresh fh"
         (out2.fh != out1.fh) s!"first {out1.fh}, second {out2.fh}" ]
-  let rel1Res ← LeanIn.Task.Async.ofIO (sp4ReleaseAt rig ctx 0x2404 nBacking out1.fh)
+  let rel1Res ← sp4ReleaseAt rig ctx 0x2404 nBacking out1.fh
   let (cs4, _) := sp4Take "PASS4.14 release first backing handle" cases rel1Res
   cases := cs4
   let snapRel1 ← LeanIn.Task.Async.ofIO (Backing.Adapter.snapshot rig.adapter)
@@ -2205,46 +2284,46 @@ private def pass4Scenario14 (ctx : Pump.InterruptContext) (abi : Shim.Abi) :
         (match snapRel1.entries with | [entry] => entry.refs | _ => 0)
     , checkEq "PASS4.14 first backing release issues no close ioctl" (0 : Nat)
         obsRel1.closeIoctls.length ]
-  let lookupVRes ← LeanIn.Task.Async.ofIO (sp4Lookup rig ctx 0x2405 1 "virtual")
+  let lookupVRes ← sp4Lookup rig ctx 0x2405 1 "virtual"
   let (cs5, nVirtual) := sp4Take "PASS4.14 lookup virtual" cases lookupVRes
   cases := cs5
-  let openVRes ← LeanIn.Task.Async.ofIO (sp4OpenAt rig ctx 0x2406 nVirtual)
+  let openVRes ← sp4OpenAt rig ctx 0x2406 nVirtual
   let (cs6, outV) := sp4Take "PASS4.14 open virtual" cases openVRes
   cases := cs6
   cases := cases ++
     [ checkEq "PASS4.14 virtual openFlags equals 0" (0 : UInt32) outV.openFlags
     , checkEq "PASS4.14 virtual backingId equals 0" (0 : Int32) outV.backingId ]
-  let readBRes ← LeanIn.Task.Async.ofIO (rig.handler.handle
+  let readBRes ← rig.handler.handle
     (mkRequest 0x2407 nBacking
       (.read { fh := out2.fh, offset := 0, size := 64, readFlags := 0,
-               lockOwner := 0, flags := 0, padding := 0 })) ctx)
+               lockOwner := 0, flags := 0, padding := 0 })) ctx
   cases := cases ++
     [ checkEq "PASS4.14 backing read returns nosys"
         (Except.error Fuse.Errno.nosys : Except Fuse.Errno Fuse.Reply) readBRes ]
-  let readVRes ← LeanIn.Task.Async.ofIO (sp4ReadAt rig ctx 0x2408 nVirtual outV.fh 0 64)
+  let readVRes ← sp4ReadAt rig ctx 0x2408 nVirtual outV.fh 0 64
   let (cs7, bytesV) := sp4Take "PASS4.14 read virtual" cases readVRes
   cases := cs7
   cases := cases ++
     [ checkByteEq "PASS4.14 virtual read returns exact content bytes"
         "hello-virtual".toUTF8 bytesV ]
-  let getVRes ← LeanIn.Task.Async.ofIO (sp4GetattrAt rig ctx 0x2409 nVirtual)
+  let getVRes ← sp4GetattrAt rig ctx 0x2409 nVirtual
   let (cs8, attrV) := sp4Take "PASS4.14 getattr virtual" cases getVRes
   cases := cs8
   cases := cases ++
     [ checkEq "PASS4.14 getattr virtual ino equals node id" nVirtual attrV.attr.ino ]
-  let lookupDRes ← LeanIn.Task.Async.ofIO (sp4Lookup rig ctx 0x240A 1 "denied")
+  let lookupDRes ← sp4Lookup rig ctx 0x240A 1 "denied"
   let (cs9, nDenied) := sp4Take "PASS4.14 lookup denied" cases lookupDRes
   cases := cs9
-  let openDRes ← LeanIn.Task.Async.ofIO (rig.handler.handle
-    (mkRequest 0x240B nDenied (.open { flags := 0, openFlags := 0 })) ctx)
+  let openDRes ← rig.handler.handle
+    (mkRequest 0x240B nDenied (.open { flags := 0, openFlags := 0 })) ctx
   cases := cases ++
     [ checkEq "PASS4.14 denied open returns acces"
         (Except.error Fuse.Errno.acces : Except Fuse.Errno Fuse.Reply) openDRes ]
-  LeanIn.Task.Async.ofIO (rig.handler.forget 1 1)
-  let relBRes ← LeanIn.Task.Async.ofIO (sp4ReleaseAt rig ctx 0x240C nBacking out2.fh)
+  rig.handler.forget 1 1
+  let relBRes ← sp4ReleaseAt rig ctx 0x240C nBacking out2.fh
   let (cs10, _) := sp4Take "PASS4.14 release second backing handle" cases relBRes
   cases := cs10
-  let relVRes ← LeanIn.Task.Async.ofIO (sp4ReleaseAt rig ctx 0x240D nVirtual outV.fh)
+  let relVRes ← sp4ReleaseAt rig ctx 0x240D nVirtual outV.fh
   let (cs11, _) := sp4Take "PASS4.14 release virtual handle" cases relVRes
   cases := cs11
   let stats1 ← LeanIn.Task.Async.ofIO (Passthrough.StatsCell.snapshot rig.stats)
@@ -2296,25 +2375,21 @@ private def pass4HandlerEquivalence (ctx : Pump.InterruptContext) (abi : Shim.Ab
   let state ← LeanIn.Task.Async.ofIO (Std.Mutex.new sp4BaseState)
   let handler ← LeanIn.Task.Async.ofIO (Passthrough.handler state adapter)
   let mut cases : List CheckCase := []
-  let lookupBRaw ← LeanIn.Task.Async.ofIO
-    (handler.handle (mkRequest 0x2101 1 (.lookup "backing".toUTF8)) ctx)
+  let lookupBRaw ← handler.handle (mkRequest 0x2101 1 (.lookup "backing".toUTF8)) ctx
   let (cs1, nBacking) := sp4Take "PASS4 handler lookup backing" cases
     (parseLookupReply lookupBRaw)
   cases := cs1
-  let openBRaw ← LeanIn.Task.Async.ofIO
-    (handler.handle (mkRequest 0x2102 nBacking
-      (.open { flags := 0, openFlags := 0 })) ctx)
+  let openBRaw ← handler.handle (mkRequest 0x2102 nBacking
+    (.open { flags := 0, openFlags := 0 })) ctx
   let (cs2, outB) := sp4Take "PASS4 handler open backing" cases
     (parseOpenReply openBRaw)
   cases := cs2
-  let lookupVRaw ← LeanIn.Task.Async.ofIO
-    (handler.handle (mkRequest 0x2103 1 (.lookup "virtual".toUTF8)) ctx)
+  let lookupVRaw ← handler.handle (mkRequest 0x2103 1 (.lookup "virtual".toUTF8)) ctx
   let (cs3, nVirtual) := sp4Take "PASS4 handler lookup virtual" cases
     (parseLookupReply lookupVRaw)
   cases := cs3
-  let openVRaw ← LeanIn.Task.Async.ofIO
-    (handler.handle (mkRequest 0x2104 nVirtual
-      (.open { flags := 0, openFlags := 0 })) ctx)
+  let openVRaw ← handler.handle (mkRequest 0x2104 nVirtual
+    (.open { flags := 0, openFlags := 0 })) ctx
   let (cs4, outV) := sp4Take "PASS4 handler open virtual" cases
     (parseOpenReply openVRaw)
   cases := cs4
@@ -2358,10 +2433,11 @@ private def captureInterruptContext : LeanIn.Task.Async (Option Pump.InterruptCo
     (Std.Mutex.new (none : Option Pump.InterruptContext))
   let captureHandler : Pump.Handler :=
     { handle := fun _ ctx => do
-        ctxCell.atomically do
-          let current ← get
-          if current.isNone then
-            set (some ctx)
+        LeanIn.Task.Async.ofIO do
+          ctxCell.atomically do
+            let current ← get
+            if current.isNone then
+              set (some ctx)
         pure (.ok .empty) }
   let fuseS ← LeanIn.Task.Async.ofIO (ScriptedSource.new (some 7))
   let stopS ← LeanIn.Task.Async.ofIO (ScriptedSource.new (some 9))
@@ -2434,6 +2510,7 @@ private def sharedSpawnRoute {α : Type} (sharedRoute : LeanIn.Task.Item → Bas
 private def getattrRequestFrame (unique nodeid fh : UInt64) : ByteArray :=
   Fuse.encodeRequest (mkRequest unique nodeid
     (.getattr { getattrFlags := 1, dummy := 2, fh := fh }))
+-- PASS9: Passthrough.handlerWithStats/handler with optional BlockingRunner --------------------
 
 private def nth? {α : Type} (xs : List α) (n : Nat) : Option α :=
   (xs.drop n).head?
@@ -2442,6 +2519,8 @@ private def passFrameUnique? (frame : ByteArray) : Option UInt64 :=
   match Fuse.decodeOutHeader frame with
   | .ok header => some header.unique
   | .error _ => none
+
+private def frameUnique? (frame : ByteArray) : Option UInt64 := passFrameUnique? frame
 
 private def passDescribeFrame (frame : ByteArray) : String :=
   match Fuse.decodeOutHeader frame with
@@ -2486,9 +2565,9 @@ private def notificationCount (inv : Fuse.Invalidation) (frames : List ByteArray
       | .ok observed => if observed == inv then 1 else 0
       | .error _ => 0)) 0
 
--- PASS9: adapter notification ENOENT suppression continues later frames -----------------------
+-- PASS23: adapter notification ENOENT suppression continues later frames -----------------------
 
-private def pass9Group (sharedRoute : LeanIn.Task.Item → BaseIO Unit) :
+private def pass23Group (sharedRoute : LeanIn.Task.Item → BaseIO Unit) :
     LeanIn.Task.Async CheckGroup := do
   let name := "PASS9 adapter notification ENOENT suppression continues later frames"
   let u0 : UInt64 := 0xC01
@@ -2641,7 +2720,7 @@ private def pass9Group (sharedRoute : LeanIn.Task.Item → BaseIO Unit) :
         , checkEq "final adapter pendingUniques is empty" ([] : List UInt64)
             adapterSnap.pendingUniques ] }
 
--- PASS10: fatal adapter write regressions drop later queued frames ----------------------------
+-- PASS24: fatal adapter write regressions drop later queued frames ----------------------------
 
 private def pass10NonNotificationEnoent (sharedRoute : LeanIn.Task.Item → BaseIO Unit) :
     LeanIn.Task.Async (List CheckCase) := do
@@ -2839,9 +2918,9 @@ private def pass10NotificationFatal (sharedRoute : LeanIn.Task.Item → BaseIO U
     , checkEq s!"{label}: final adapter queuedReplies is 0" (0 : Nat)
         adapterSnap.queuedReplies ]
 
-private def pass10Group (sharedRoute : LeanIn.Task.Item → BaseIO Unit) :
+private def pass24Group (sharedRoute : LeanIn.Task.Item → BaseIO Unit) :
     LeanIn.Task.Async CheckGroup := do
-  let name := "PASS10 fatal adapter write regressions drop later queued frames"
+  let name := "PASS24 fatal adapter write regressions drop later queued frames"
   let mut cases : List CheckCase := []
   cases := cases ++ (← pass10NonNotificationEnoent sharedRoute)
   cases := cases ++ (← pass10NotificationFatal sharedRoute "notification EIO (-5)"
@@ -2849,6 +2928,1469 @@ private def pass10Group (sharedRoute : LeanIn.Task.Item → BaseIO Unit) :
   cases := cases ++ (← pass10NotificationFatal sharedRoute "notification io disk gone"
     "disk gone" "disk gone")
   pure { name, cases }
+private def uniquesOfFrames (frames : List ByteArray) : List UInt64 :=
+  frames.foldl (fun acc frame =>
+    match frameUnique? frame with
+    | some u => acc ++ [u]
+    | none => acc) []
+
+private def containsU (u : UInt64) (us : List UInt64) : Bool :=
+  us.foldl (fun b x => b || x == u) false
+
+private def countU (u : UInt64) (us : List UInt64) : Nat :=
+  us.foldl (fun n x => if x == u then n + 1 else n) 0
+
+private def describeOutHeader (frame : ByteArray) : String :=
+  match Fuse.decodeOutHeader frame with
+  | .ok header =>
+      s!"len={header.len.toNat} error={header.error} unique={header.unique} size={frame.size}"
+  | .error e => s!"decode-failed {repr e} size={frame.size}"
+
+private def p9FrameHeader? (frame : ByteArray) : Option Fuse.OutHeader :=
+  match Fuse.decodeOutHeader frame with
+  | .ok header => some header
+  | .error _ => none
+
+private def p9FramePayload (frame : ByteArray) : ByteArray :=
+  frame.extract Fuse.outHeaderSize frame.size
+
+private def p9DecodeOpen (frame : ByteArray) : Option Fuse.OpenOut :=
+  match Fuse.decodeOpenOut (p9FramePayload frame) with
+  | .ok out => some out
+  | .error _ => none
+
+private def p9NewJoinUnit : IO (LeanIn.Task.Join Unit) :=
+  (LeanIn.Task.Join.new : IO (LeanIn.Task.Join Unit))
+
+private def p9AwaitJoin {α : Type} (j : LeanIn.Task.Join α) : LeanIn.Task.Async α :=
+  ⟨fun k ctx => LeanIn.Task.Join.onReady j ctx k⟩
+
+private def p9SharedSpawnRoute {α : Type} (sharedRoute : LeanIn.Task.Item → BaseIO Unit)
+    (a : LeanIn.Task.Async α) : LeanIn.Task.Async α :=
+  ⟨fun k ctx => a.step k { ctx with resume := sharedRoute }⟩
+
+private structure P9WriteState where
+  count : Nat := 0
+  waiters : List (Nat × LeanIn.Task.Join Unit) := []
+
+private structure P9WriteWatch where
+  state : Std.Mutex P9WriteState
+  push : LeanIn.Task.Item → BaseIO Unit
+
+private def P9WriteWatch.new (push : LeanIn.Task.Item → BaseIO Unit) :
+    IO P9WriteWatch := do
+  let state ← Std.Mutex.new ({} : P9WriteState)
+  pure { state := state, push := push }
+
+private def P9WriteWatch.note (w : P9WriteWatch) : IO Unit := do
+  let resolved ← w.state.atomically do
+    let st ← get
+    let next := st.count + 1
+    let now := st.waiters.filter (fun (target, _) => target <= next)
+    let later := st.waiters.filter (fun (target, _) => !(target <= next))
+    set { st with count := next, waiters := later }
+    pure now
+  for (_, j) in resolved do
+    LeanIn.Task.Join.resolveFirst j w.push ()
+
+private def P9WriteWatch.awaitAtLeast (w : P9WriteWatch) (n : Nat) :
+    LeanIn.Task.Async Unit := do
+  let join ← LeanIn.Task.Async.ofIO p9NewJoinUnit
+  let registered ← LeanIn.Task.Async.ofIO do
+    w.state.atomically do
+      let st ← get
+      if st.count >= n then
+        pure false
+      else
+        set { st with waiters := st.waiters ++ [(n, join)] }
+        pure true
+  if registered then
+    p9AwaitJoin join
+  else
+    pure ()
+
+private def p9WrapWriteWatch (w : P9WriteWatch) (base : Source) : Source :=
+  { base with
+    write := fun bytes => do
+      let r ← base.write bytes
+      match r with
+      | .ok _ => LeanIn.Task.Async.ofIO (w.note)
+      | .error _ => pure ()
+      pure r }
+
+private def p9PushReadIO (s : ScriptedSource) (bytes : ByteArray) : LeanIn.Task.Async Unit := do
+  let _ ← LeanIn.Task.Async.ofIO (s.pushRead bytes)
+  pure ()
+
+private def p9PushEofIO (s : ScriptedSource) : LeanIn.Task.Async Unit := do
+  let _ ← LeanIn.Task.Async.ofIO (s.pushEof)
+  pure ()
+
+private def pass9Group (sharedRoute : LeanIn.Task.Item → BaseIO Unit) :
+    LeanIn.Task.Async CheckGroup := do
+  let name := "PASS9 Passthrough optional BlockingRunner offloads adapter blocking calls"
+  let mut cases : List CheckCase := []
+  let abi ← LeanIn.Task.Async.ofIO Shim.abi
+  let ctx? ← captureInterruptContext
+  match ctx? with
+  | none =>
+      pure { name := name,
+             cases := [failCase "PASS9 obtain handler context" "no request captured context"] }
+  | some ctx =>
+      -- blocking := none control preserves PASS4 inline adapter behavior.
+      let rigNone ← LeanIn.Task.Async.ofIO
+        (sp4Rig abi sp4BaseState
+          (openScript := [.ok 101])
+          (closeScript := [.ok ()])
+          (openIoctlScript := [.ok 21]))
+      let lookupNoneRes ← sp4Lookup rigNone ctx 0x3011 1 "backing"
+      let (csNone0, nNone) := sp4Take "PASS9 none lookup backing" cases lookupNoneRes
+      cases := csNone0
+      let openNoneRes ← sp4OpenAt rigNone ctx 0x3012 nNone
+      let (csNone1, outNone) := sp4Take "PASS9 none open backing" cases openNoneRes
+      cases := csNone1
+      let obsNone ← LeanIn.Task.Async.ofIO (rigNone.platform.snapshot)
+      let statsNone ← LeanIn.Task.Async.ofIO (Passthrough.StatsCell.snapshot rigNone.stats)
+      let snapNone ← LeanIn.Task.Async.ofIO (Backing.Adapter.snapshot rigNone.adapter)
+      cases := cases ++
+        [ checkEq "blocking=none openFlags equals abi.fopenPassthrough"
+            abi.fopenPassthrough outNone.openFlags
+        , checkEq "blocking=none backingId equals kernel id 21"
+            (Int32.ofUInt32 21) outNone.backingId
+        , checkEq "blocking=none openBacking key 5" [5] obsNone.openKeys
+        , checkEq "blocking=none adapter entry binds node id and kernel id"
+            ([{ nodeId := nNone, logicalId := 5, kernelBackingId := 21, refs := 1 }] :
+              List Backing.Entry) snapNone.entries
+        , checkEq "blocking=none stats opensBacking = 1" (1 : Nat) statsNone.opensBacking ] ++
+        checkOpenObsAt "PASS9 none" abi obsNone 0 101
+
+      -- handler accepts optional blocking := some runner.
+      let runnerH ← LeanIn.Task.Async.ofIO (Pump.BlockingRunner.new 1)
+      let (platformH, fpH, adapterH, _stateH, handlerH) ← LeanIn.Task.Async.ofIO do
+        let (platform, fp) ← mkFakePlatform abi
+          (openScript := [.ok 102])
+          (closeScript := [.ok ()])
+          (openIoctlScript := [.ok 22])
+        let (adapter, _errors) ← newCapturingAdapter platform (negotiated := false)
+        Backing.Adapter.setProtocol adapter abi.fuseInitExt abi.fusePassthroughFlags2 1
+        let state ← Std.Mutex.new sp4BaseState
+        let handler ← Passthrough.handler state adapter abi (some runnerH)
+        pure (platform, fp, adapter, state, handler)
+      let lookupHRes ← handlerH.handle (mkRequest 0x3021 1 (.lookup "backing".toUTF8)) ctx
+      let (csH0, nH) := sp4Take "PASS9 handler lookup backing" cases
+        (parseLookupReply lookupHRes)
+      cases := csH0
+      let openHRes ← handlerH.handle
+        (mkRequest 0x3022 nH (.open { flags := 0, openFlags := 0 })) ctx
+      let (csH1, outH) := sp4Take "PASS9 handler open backing" cases
+        (parseOpenReply openHRes)
+      cases := csH1
+      let obsH ← LeanIn.Task.Async.ofIO (fpH.snapshot)
+      let snapH ← LeanIn.Task.Async.ofIO (Backing.Adapter.snapshot adapterH)
+      cases := cases ++
+        [ checkEq "handler blocking=some openFlags passthrough"
+            abi.fopenPassthrough outH.openFlags
+        , checkEq "handler blocking=some backingId equals kernel id 22"
+            (Int32.ofUInt32 22) outH.backingId
+        , checkEq "handler blocking=some openBacking key 5" [5] obsH.openKeys
+        , checkEq "handler blocking=some adapter entry binds kernel id"
+            ([{ nodeId := nH, logicalId := 5, kernelBackingId := 22, refs := 1 }] :
+              List Backing.Entry) snapH.entries ] ++
+        checkOpenObsAt "PASS9 handler" abi obsH 0 102
+      LeanIn.Task.Async.ofIO (Pump.BlockingRunner.shutdown runnerH)
+
+      -- Main pump scenario with gated openBacking, backing-open ioctl, and close ioctl.
+      let openGate ← LeanIn.Task.Async.ofIO ReleaseGate.new
+      let openIoctlGate ← LeanIn.Task.Async.ofIO ReleaseGate.new
+      let closeIoctlGate ← LeanIn.Task.Async.ofIO ReleaseGate.new
+      let openEntered ← LeanIn.Task.Async.ofIO p9NewJoinUnit
+      let openIoctlEntered ← LeanIn.Task.Async.ofIO p9NewJoinUnit
+      let closeEntered ← LeanIn.Task.Async.ofIO p9NewJoinUnit
+      let gates : PlatformGates :=
+        { openBacking := some
+            { gate := openGate, enteredJoin := some openEntered, push := some sharedRoute }
+          openIoctl := some
+            { gate := openIoctlGate, enteredJoin := some openIoctlEntered,
+              push := some sharedRoute }
+          closeIoctl := some
+            { gate := closeIoctlGate, enteredJoin := some closeEntered,
+              push := some sharedRoute } }
+      let runner ← LeanIn.Task.Async.ofIO (Pump.BlockingRunner.new 1)
+      let rig ← LeanIn.Task.Async.ofIO
+        (sp4Rig abi sp4BaseState
+          (openScript := [.ok 101])
+          (closeScript := [.ok ()])
+          (openIoctlScript := [.ok 21])
+          (closeIoctlScript := [.ok 0])
+          (blocking := some runner)
+          (gates := some gates))
+      let lookupBRes ← sp4Lookup rig ctx 0x3111 1 "backing"
+      let (csB0, nBacking) := sp4Take "PASS9 pump lookup backing" cases lookupBRes
+      cases := csB0
+      let lookupVRes ← sp4Lookup rig ctx 0x3112 1 "virtual"
+      let (csB1, nVirtual) := sp4Take "PASS9 pump lookup virtual" cases lookupVRes
+      cases := csB1
+      let fuseS ← LeanIn.Task.Async.ofIO (ScriptedSource.new)
+      let stopS ← LeanIn.Task.Async.ofIO (ScriptedSource.new)
+      let watch ← LeanIn.Task.Async.ofIO (P9WriteWatch.new sharedRoute)
+      let pump ← LeanIn.Task.Async.ofIO
+        (Pump.new { maxInFlight := 4, maxQueuedReplies := 8 }
+          (p9WrapWriteWatch watch fuseS.source) stopS.source rig.handler)
+      let task ← LeanIn.Task.Async.spawn (p9SharedSpawnRoute sharedRoute pump.runAsync)
+      let uInit : UInt64 := 0x3201
+      let uOpenB : UInt64 := 0x3202
+      let uOpenV : UInt64 := 0x3203
+      let uGetV : UInt64 := 0x3204
+      let uReadB : UInt64 := 0x3205
+      let uRelB : UInt64 := 0x3206
+      let uGetV2 : UInt64 := 0x3207
+
+      p9PushReadIO fuseS (initRequestFrame uInit 0 0)
+      LeanIn.Task.Async.ofIO fuseS.signalReadable
+      let _ ← watch.awaitAtLeast 1
+      p9PushReadIO fuseS
+        (Fuse.encodeRequest (mkRequest uOpenB nBacking (.open { flags := 0, openFlags := 0 })))
+      let _ ← p9AwaitJoin openEntered
+      let _ ← fuseS.awaitReadPending
+      p9PushReadIO fuseS
+        (Fuse.encodeRequest (mkRequest uOpenV nVirtual (.open { flags := 0, openFlags := 0 })))
+      let _ ← watch.awaitAtLeast 2
+      let snapV ← LeanIn.Task.Async.ofIO fuseS.snapshot
+      let frameOpenV := nth? snapV.writes 1 |>.getD ByteArray.empty
+      LeanIn.Task.Async.ofIO openGate.open
+      let _ ← p9AwaitJoin openIoctlEntered
+      let _ ← fuseS.awaitReadPending
+      p9PushReadIO fuseS
+        (Fuse.encodeRequest (mkRequest uGetV nVirtual
+          (.getattr { getattrFlags := 0, dummy := 0, fh := 0 })))
+      let _ ← watch.awaitAtLeast 3
+      let snapGetV ← LeanIn.Task.Async.ofIO fuseS.snapshot
+      let frameGetV := nth? snapGetV.writes 2 |>.getD ByteArray.empty
+      LeanIn.Task.Async.ofIO openIoctlGate.open
+      let _ ← watch.awaitAtLeast 4
+      let snapOpenB ← LeanIn.Task.Async.ofIO fuseS.snapshot
+      let frameOpenB := nth? snapOpenB.writes 3 |>.getD ByteArray.empty
+      let outOpenB? := p9DecodeOpen frameOpenB
+      let snapAdapter ← LeanIn.Task.Async.ofIO (Backing.Adapter.snapshot rig.adapter)
+      let obsPump ← LeanIn.Task.Async.ofIO (rig.platform.snapshot)
+      let statsPump ← LeanIn.Task.Async.ofIO (Passthrough.StatsCell.snapshot rig.stats)
+      match outOpenB? with
+      | none =>
+          cases := cases ++ [failCase "PASS9 backing OPEN reply decodes" (describeOutHeader frameOpenB)]
+      | some outB =>
+          cases := cases ++
+            [ checkEq "carrier progresses: virtual OPEN reply written while openBacking gated"
+                (match p9FrameHeader? frameOpenV, p9DecodeOpen frameOpenV with
+                  | some h, some o => h.unique == uOpenV && h.error == 0 &&
+                      o.openFlags == 0 && o.backingId == 0
+                  | _, _ => false) true
+            , checkEq "carrier progresses: GETATTR reply written while backing-open ioctl gated"
+                (match p9FrameHeader? frameGetV with
+                  | some h => h.unique == uGetV && h.error == 0
+                  | none => false) true
+            , checkCond "backing open reply binds requester unique, passthrough flags, kernel id"
+                (match p9FrameHeader? frameOpenB with
+                  | some h => h.unique == uOpenB && h.error == 0 &&
+                      outB.openFlags == abi.fopenPassthrough &&
+                      outB.backingId == Int32.ofUInt32 21
+                  | none => false) (describeOutHeader frameOpenB)
+            , checkEq "adapter entry binds node id, logical id, kernel id, refs"
+                ([{ nodeId := nBacking, logicalId := 5, kernelBackingId := 21, refs := 1 }] :
+                  List Backing.Entry) snapAdapter.entries
+            , checkEq "adapter handle binds open fh to node/kernel binding"
+                ([{ fh := outB.fh, nodeId := nBacking, logicalId := 5, kernelBackingId := 21 }] :
+                  List Backing.HandleBinding) snapAdapter.handles
+            , checkEq "openBacking key is 5" [5] obsPump.openKeys
+            , checkEq "openBacking called once" (1 : Nat) obsPump.openCalls
+            , checkEq "closeBacking closes descriptor 101" [101] obsPump.closedFds
+            , checkEq "closeBacking called once" (1 : Nat) obsPump.closeCalls
+            , checkEq "backing-open ioctl observed once" (1 : Nat) obsPump.openIoctls.length
+            , checkEq "stats opensBacking = 1" (1 : Nat) statsPump.opensBacking
+            , checkEq "stats opensVirtual = 1" (1 : Nat) statsPump.opensVirtual ] ++
+            checkOpenObsAt "PASS9 pump" abi obsPump 0 101
+
+          let _ ← fuseS.awaitReadPending
+          p9PushReadIO fuseS
+            (Fuse.encodeRequest (mkRequest uReadB nBacking
+              (.read { fh := outB.fh, offset := 0, size := 64, readFlags := 0,
+                       lockOwner := 0, flags := 0, padding := 0 })))
+          let _ ← watch.awaitAtLeast 5
+          let snapRead ← LeanIn.Task.Async.ofIO fuseS.snapshot
+          let frameRead := nth? snapRead.writes 4 |>.getD ByteArray.empty
+          cases := cases ++
+            [ checkCond "backing READ stays typed ENOSYS correlated to requester"
+                (match p9FrameHeader? frameRead with
+                  | some h => h.unique == uReadB && h.error == Fuse.Errno.nosys.toInt32 &&
+                      h.len.toNat == Fuse.outHeaderSize && frameRead.size == Fuse.outHeaderSize
+                  | none => false) (describeOutHeader frameRead) ]
+
+          let _ ← fuseS.awaitReadPending
+          p9PushReadIO fuseS
+            (Fuse.encodeRequest (mkRequest uRelB nBacking
+              (.release { fh := outB.fh, flags := 0, releaseFlags := 0, lockOwner := 0 })))
+          let _ ← p9AwaitJoin closeEntered
+          let _ ← fuseS.awaitReadPending
+          p9PushReadIO fuseS
+            (Fuse.encodeRequest (mkRequest uGetV2 nVirtual
+              (.getattr { getattrFlags := 0, dummy := 0, fh := 0 })))
+          let _ ← watch.awaitAtLeast 6
+          let snapGetV2 ← LeanIn.Task.Async.ofIO fuseS.snapshot
+          let frameGetV2 := nth? snapGetV2.writes 5 |>.getD ByteArray.empty
+          LeanIn.Task.Async.ofIO closeIoctlGate.open
+          let _ ← watch.awaitAtLeast 7
+          let snapRel ← LeanIn.Task.Async.ofIO fuseS.snapshot
+          let frameRel := nth? snapRel.writes 6 |>.getD ByteArray.empty
+          let snapAfterRel ← LeanIn.Task.Async.ofIO (Backing.Adapter.snapshot rig.adapter)
+          let obsAfterRel ← LeanIn.Task.Async.ofIO (rig.platform.snapshot)
+          let statsAfterRel ← LeanIn.Task.Async.ofIO (Passthrough.StatsCell.snapshot rig.stats)
+          let _ ← fuseS.awaitReadPending
+          p9PushEofIO fuseS
+          let result ← LeanIn.Task.Async.await task
+          let fsFinal ← LeanIn.Task.Async.ofIO fuseS.snapshot
+          let ssFinal ← LeanIn.Task.Async.ofIO stopS.snapshot
+          LeanIn.Task.Async.ofIO (Pump.BlockingRunner.shutdown runner)
+          let uniques := uniquesOfFrames fsFinal.writes
+          cases := cases ++
+            [ checkEq "carrier progresses: GETATTR reply written while close ioctl gated"
+                (match p9FrameHeader? frameGetV2 with
+                  | some h => h.unique == uGetV2 && h.error == 0
+                  | none => false) true
+            , checkCond "release reply correlates to requester with success"
+                (match p9FrameHeader? frameRel with
+                  | some h => h.unique == uRelB && h.error == 0 &&
+                      h.len.toNat == Fuse.outHeaderSize
+                  | none => false) (describeOutHeader frameRel)
+            , checkEq "release removes adapter entries" ([] : List Backing.Entry)
+                snapAfterRel.entries
+            , checkEq "release removes adapter handles" ([] : List Backing.HandleBinding)
+                snapAfterRel.handles
+            , checkEq "kernel close counted once" (1 : Nat) snapAfterRel.kernelCloses
+            , checkEq "closeBacking called once" (1 : Nat) obsAfterRel.closeCalls
+            , checkEq "backing-close ioctl observed once" (1 : Nat)
+                obsAfterRel.closeIoctls.length
+            , checkEq "release failure count zero" (0 : Nat) statsAfterRel.releaseFailures
+            , checkEq "releases stat equals 1" (1 : Nat) statsAfterRel.releases
+            , checkEq "final write order is INIT, virtual open, getattr, backing open, read, getattr, release"
+                [uInit, uOpenV, uGetV, uOpenB, uReadB, uGetV2, uRelB] uniques
+            , checkCond "pump returns ok after gated blocked callbacks released"
+                (pumpSucceeded result) (describePumpResult result)
+            , checkEq "fuse closed once" (1 : Nat) fsFinal.closeCalls
+            , checkEq "stop closed once" (1 : Nat) ssFinal.closeCalls ] ++
+            checkCloseObsAt "PASS9 pump" abi obsAfterRel 0 21
+
+      -- Failing blocking job maps to .error .io with lastError describing the failure.
+      let runnerFail ← LeanIn.Task.Async.ofIO (Pump.BlockingRunner.new 1)
+      let rigFail ← LeanIn.Task.Async.ofIO
+        (sp4Rig abi sp4BaseState
+          (blocking := some runnerFail)
+          (throwOpenBacking := some "backing open boom"))
+      let lookupFailRes ← sp4Lookup rigFail ctx 0x3301 1 "backing"
+      let (csF0, nFail) := sp4Take "PASS9 failing-job lookup backing" cases lookupFailRes
+      cases := csF0
+      let (_, hBefore) ← LeanIn.Task.Async.ofIO (sp4MemHandleInfo rigFail.state)
+      let failOpen ← rigFail.handler.handle
+        (mkRequest 0x3302 nFail (.open { flags := 0, openFlags := 0 })) ctx
+      let (_, hAfter) ← LeanIn.Task.Async.ofIO (sp4MemHandleInfo rigFail.state)
+      let statsFail ← LeanIn.Task.Async.ofIO (Passthrough.StatsCell.snapshot rigFail.stats)
+      let obsFail ← LeanIn.Task.Async.ofIO (rigFail.platform.snapshot)
+      let snapFail ← LeanIn.Task.Async.ofIO (Backing.Adapter.snapshot rigFail.adapter)
+      LeanIn.Task.Async.ofIO (Pump.BlockingRunner.shutdown runnerFail)
+      cases := cases ++
+        [ checkEq "failed blocking job maps handler reply to typed .error .io"
+            (Except.error Fuse.Errno.io : Except Fuse.Errno Fuse.Reply) failOpen
+        , checkEq "failed blocking open rolls back allocated Mem handle" hBefore hAfter
+        , checkEq "failed blocking open records registerFailures = 1"
+            (1 : Nat) statsFail.registerFailures
+        , checkCond "failed blocking open lastError describes blocking failure"
+            (optionStringContains statsFail.lastError "blocking job failed" &&
+              optionStringContains statsFail.lastError "backing open boom")
+            s!"lastError {repr statsFail.lastError}"
+        , checkEq "failed blocking open recorded one openBacking call"
+            (1 : Nat) obsFail.openCalls
+        , checkEq "failed blocking open leaves adapter entries empty"
+            ([] : List Backing.Entry) snapFail.entries ]
+
+      -- Release close failure preserves PASS4 typed error/statistics/lastError under blocking.
+      let runnerRel ← LeanIn.Task.Async.ofIO (Pump.BlockingRunner.new 1)
+      let rigRel ← LeanIn.Task.Async.ofIO
+        (sp4Rig abi sp4BaseState
+          (openScript := [.ok 101])
+          (closeScript := [.ok ()])
+          (openIoctlScript := [.ok 21])
+          (closeIoctlScript := [.error 5])
+          (blocking := some runnerRel))
+      let lookupRelRes ← sp4Lookup rigRel ctx 0x3401 1 "backing"
+      let (csR0, nRel) := sp4Take "PASS9 release-failure lookup backing" cases lookupRelRes
+      cases := csR0
+      let openRelRes ← sp4OpenAt rigRel ctx 0x3402 nRel
+      let (csR1, outRel) := sp4Take "PASS9 release-failure open backing" cases openRelRes
+      cases := csR1
+      let rel1 ← rigRel.handler.handle
+        (mkRequest 0x3403 nRel
+          (.release { fh := outRel.fh, flags := 0, releaseFlags := 0, lockOwner := 0 })) ctx
+      let snapRelFail ← LeanIn.Task.Async.ofIO (Backing.Adapter.snapshot rigRel.adapter)
+      let statsRelFail ← LeanIn.Task.Async.ofIO (Passthrough.StatsCell.snapshot rigRel.stats)
+      let obsRelFail1 ← LeanIn.Task.Async.ofIO (rigRel.platform.snapshot)
+      let rel2 ← rigRel.handler.handle
+        (mkRequest 0x3404 nRel
+          (.release { fh := outRel.fh, flags := 0, releaseFlags := 0, lockOwner := 0 })) ctx
+      let obsRelFail2 ← LeanIn.Task.Async.ofIO (rigRel.platform.snapshot)
+      LeanIn.Task.Async.ofIO (Pump.BlockingRunner.shutdown runnerRel)
+      cases := cases ++
+        [ checkEq "blocking release close failure replies typed .error .io"
+            (Except.error Fuse.Errno.io : Except Fuse.Errno Fuse.Reply) rel1
+        , checkEq "blocking release failure removes entries" ([] : List Backing.Entry)
+            snapRelFail.entries
+        , checkEq "blocking release failure records releaseFailures = 1"
+            (1 : Nat) statsRelFail.releaseFailures
+        , checkCond "blocking release failure lastError names errno 5"
+            (optionStringContains statsRelFail.lastError "errno 5")
+            s!"lastError {repr statsRelFail.lastError}"
+        , checkEq "blocking release failure keeps closeFailures = 1"
+            (1 : Nat) snapRelFail.closeFailures
+        , checkEq "blocking release failure kernelCloses = 0"
+            (0 : Nat) snapRelFail.kernelCloses
+        , checkEq "second blocking release replies .ok .empty"
+            (Except.ok .empty : Except Fuse.Errno Fuse.Reply) rel2
+        , checkEq "second release issues no further closeBacking call"
+            obsRelFail1.closeCalls obsRelFail2.closeCalls ]
+      pure { name := name, cases := cases }
+
+-- PASS10-PASS16: device-layer writable backing open, refusals, EPERM, and userspace path -------
+
+private def sp10Entry (path : List String) (kind : Fuse.Projection.NodeKind)
+    (mode : UInt32) (size : UInt64) (openPolicy : Fuse.Projection.OpenPolicy)
+    (writable : Bool := false) (uid : UInt32 := 1000) (gid : UInt32 := 1000) :
+    Fuse.Provider.Entry :=
+  { path := path
+    kind := kind
+    attr :=
+      { ino := 0
+        size := size
+        mode := mode
+        nlink := 1
+        uid := uid
+        gid := gid
+        mtime := 0
+        mtimeNsec := 0 }
+    openPolicy := openPolicy
+    writable := writable }
+
+private def sp10MemState (state : Std.Mutex Fuse.Mem.State) :
+    IO Fuse.Mem.State :=
+  state.atomically do pure (← get)
+
+private def sp10OpenRaw (rig : Sp4Rig) (ctx : Pump.InterruptContext)
+    (unique nodeId : UInt64) (flags : UInt32) :
+    LeanIn.Task.Async (Except Fuse.Errno Fuse.Reply) :=
+  rig.handler.handle
+    (mkRequest unique nodeId (.open { flags := flags, openFlags := 0 })) ctx
+
+private def parseWriteReply : Except Fuse.Errno Fuse.Reply → Except String Fuse.WriteOut
+  | .ok (.write out) => .ok out
+  | .ok other => .error s!"expected write reply, observed {repr other}"
+  | .error err => .error s!"write failed: {repr err}"
+
+private def parseEntryReply : Except Fuse.Errno Fuse.Reply → Except String Fuse.EntryOut
+  | .ok (.entry out) => .ok out
+  | .ok other => .error s!"expected entry reply, observed {repr other}"
+  | .error err => .error s!"entry request failed: {repr err}"
+
+private def parseCreateReply : Except Fuse.Errno Fuse.Reply →
+    Except String (Fuse.EntryOut × Fuse.OpenOut)
+  | .ok (.create entry out) => .ok (entry, out)
+  | .ok other => .error s!"expected create reply, observed {repr other}"
+  | .error err => .error s!"create failed: {repr err}"
+
+private def pass10Group (ctx : Pump.InterruptContext) (abi : Shim.Abi) :
+    LeanIn.Task.Async CheckGroup := do
+  let name :=
+    "PASS10 write-intent OPEN on writable backing registers kernel id, replies passthrough, RELEASE closes"
+  let state := Fuse.Mem.putBaseEntry Fuse.Mem.empty
+    (sp10Entry ["backing-w"] (.backing 5) 0o644 0 .allow (writable := true))
+  let rig ← LeanIn.Task.Async.ofIO
+    (sp4Rig abi state
+      (openScript := [.ok 101])
+      (closeScript := [.ok ()])
+      (openIoctlScript := [.ok 21])
+      (closeIoctlScript := [.ok 0]))
+  let mut cases : List CheckCase := []
+  let lookupRes ← sp4Lookup rig ctx 0x5011 1 "backing-w"
+  let (cs1, nW) := sp4Take "PASS10 lookup backing-w" cases lookupRes
+  cases := cs1
+  let beforeInfo ← LeanIn.Task.Async.ofIO (sp4MemHandleInfo rig.state)
+  let statsAfterLookup ← LeanIn.Task.Async.ofIO (Passthrough.StatsCell.snapshot rig.stats)
+  let openRaw ← sp10OpenRaw rig ctx 0x5012 nW Fuse.oRDWR
+  let (cs2, out) := sp4Take "PASS10 write-intent open backing-w" cases
+    (parseOpenReply openRaw)
+  cases := cs2
+  let handlesAfterOpen ← LeanIn.Task.Async.ofIO (sp4MemHandles rig.state)
+  let afterOpenInfo ← LeanIn.Task.Async.ofIO (sp4MemHandleInfo rig.state)
+  let snapAfterOpen ← LeanIn.Task.Async.ofIO (Backing.Adapter.snapshot rig.adapter)
+  let errorsAfterOpen ← LeanIn.Task.Async.ofIO (captureErrorList rig.errors)
+  let obsAfterOpen ← LeanIn.Task.Async.ofIO (rig.platform.snapshot)
+  let statsAfterOpen ← LeanIn.Task.Async.ofIO (Passthrough.StatsCell.snapshot rig.stats)
+  cases := cases ++
+    [ checkEq "PASS10 OPEN reply openFlags equals abi.fopenPassthrough"
+        abi.fopenPassthrough out.openFlags
+    , checkEq "PASS10 OPEN reply backingId equals kernel id 21"
+        (Int32.ofUInt32 21) out.backingId
+    , checkEq "PASS10 OPEN reply fh is freshly allocated beforeNextFh"
+        beforeInfo.1 out.fh
+    , checkEq "PASS10 Mem holds one passthrough handle bound to opened fh and node"
+        ([{ fh := out.fh, nodeId := nW, payload := .passthrough 5 }] :
+          List Fuse.Projection.Handle) handlesAfterOpen
+    , checkEq "PASS10 Mem nextFh increments by one"
+        (beforeInfo.1 + 1) afterOpenInfo.1
+    , checkEq "PASS10 adapter negotiated true" true snapAfterOpen.negotiated
+    , checkEq "PASS10 adapter kernelOpens = 1" (1 : Nat) snapAfterOpen.kernelOpens
+    , checkEq "PASS10 adapter reuses = 0" (0 : Nat) snapAfterOpen.reuses
+    , checkEq "PASS10 adapter kernelCloses = 0" (0 : Nat) snapAfterOpen.kernelCloses
+    , checkEq "PASS10 adapter registerFailures = 0" (0 : Nat)
+        snapAfterOpen.registerFailures
+    , checkEq "PASS10 adapter releases = 0" (0 : Nat) snapAfterOpen.releases
+    , checkEq "PASS10 adapter activeEntries = 1" (1 : Nat) snapAfterOpen.activeEntries
+    , checkEq "PASS10 adapter activeHandles = 1" (1 : Nat) snapAfterOpen.activeHandles
+    , checkEq "PASS10 adapter entry binds node, logical id, kernel id, refs"
+        ([{ nodeId := nW, logicalId := 5, kernelBackingId := 21, refs := 1 }] :
+          List Backing.Entry) snapAfterOpen.entries
+    , checkEq "PASS10 adapter handle binds fh, node, logical id, kernel id"
+        ([{ fh := out.fh, nodeId := nW, logicalId := 5, kernelBackingId := 21 }] :
+          List Backing.HandleBinding) snapAfterOpen.handles
+    , checkEq "PASS10 adapter onError captures no errors"
+        ([] : List Backing.Error) errorsAfterOpen
+    , checkEq "PASS10 platform openCalls = 1" (1 : Nat) obsAfterOpen.openCalls
+    , checkEq "PASS10 platform openKeys = [logicalIdKey 5]"
+        [Backing.logicalIdKey 5] obsAfterOpen.openKeys
+    , checkEq "PASS10 platform openIoctls length 1" (1 : Nat)
+        obsAfterOpen.openIoctls.length
+    , checkEq "PASS10 platform closeCalls = 1" (1 : Nat) obsAfterOpen.closeCalls
+    , checkEq "PASS10 platform closedFds = [101]" [101] obsAfterOpen.closedFds
+    , checkEq "PASS10 platform closeIoctls empty" (0 : Nat)
+        obsAfterOpen.closeIoctls.length
+    , checkEq "PASS10 platform ioctlCalls = 1" (1 : Nat) obsAfterOpen.ioctlCalls
+    , checkEq "PASS10 stats opensBacking = 1" (1 : Nat) statsAfterOpen.opensBacking
+    , checkEq "PASS10 stats deniedOpens = 0" (0 : Nat) statsAfterOpen.deniedOpens
+    , checkEq "PASS10 stats readsBacking = 0" (0 : Nat) statsAfterOpen.readsBacking
+    , checkEq "PASS10 stats releases = 0" (0 : Nat) statsAfterOpen.releases
+    , checkEq "PASS10 OPEN adds no metadataRequests"
+        statsAfterLookup.metadataRequests statsAfterOpen.metadataRequests ] ++
+    checkOpenObsAt "PASS10 open" abi obsAfterOpen 0 101
+  let releaseRes ← rig.handler.handle
+    (mkRequest 0x5013 nW
+      (.release { fh := out.fh, flags := 0, releaseFlags := 0, lockOwner := 0 })) ctx
+  let handlesAfterRel ← LeanIn.Task.Async.ofIO (sp4MemHandles rig.state)
+  let afterRelInfo ← LeanIn.Task.Async.ofIO (sp4MemHandleInfo rig.state)
+  let snapAfterRel ← LeanIn.Task.Async.ofIO (Backing.Adapter.snapshot rig.adapter)
+  let obsAfterRel ← LeanIn.Task.Async.ofIO (rig.platform.snapshot)
+  let statsAfterRel ← LeanIn.Task.Async.ofIO (Passthrough.StatsCell.snapshot rig.stats)
+  cases := cases ++
+    [ checkEq "PASS10 RELEASE reply is ok empty"
+        (Except.ok Fuse.Reply.empty : Except Fuse.Errno Fuse.Reply) releaseRes
+    , checkEq "PASS10 RELEASE clears Mem handles"
+        ([] : List Fuse.Projection.Handle) handlesAfterRel
+    , checkEq "PASS10 RELEASE leaves Mem nextFh unchanged"
+        afterOpenInfo.1 afterRelInfo.1
+    , checkEq "PASS10 RELEASE clears adapter entries"
+        ([] : List Backing.Entry) snapAfterRel.entries
+    , checkEq "PASS10 RELEASE clears adapter handles"
+        ([] : List Backing.HandleBinding) snapAfterRel.handles
+    , checkEq "PASS10 RELEASE activeEntries = 0" (0 : Nat) snapAfterRel.activeEntries
+    , checkEq "PASS10 RELEASE activeHandles = 0" (0 : Nat) snapAfterRel.activeHandles
+    , checkEq "PASS10 RELEASE kernelOpens stays 1" (1 : Nat) snapAfterRel.kernelOpens
+    , checkEq "PASS10 RELEASE kernelCloses = 1" (1 : Nat) snapAfterRel.kernelCloses
+    , checkEq "PASS10 RELEASE adapter releases = 1" (1 : Nat) snapAfterRel.releases
+    , checkEq "PASS10 RELEASE closeFailures = 0" (0 : Nat) snapAfterRel.closeFailures
+    , checkEq "PASS10 RELEASE platform closeCalls stays 1"
+        (1 : Nat) obsAfterRel.closeCalls
+    , checkEq "PASS10 RELEASE platform closeIoctls length 1"
+        (1 : Nat) obsAfterRel.closeIoctls.length
+    , checkEq "PASS10 RELEASE platform ioctlCalls = 2"
+        (2 : Nat) obsAfterRel.ioctlCalls
+    , checkEq "PASS10 RELEASE stats releases = 1" (1 : Nat) statsAfterRel.releases
+    , checkEq "PASS10 RELEASE stats opensBacking stays 1"
+        (1 : Nat) statsAfterRel.opensBacking
+    , checkEq "PASS10 RELEASE stats readsBacking stays 0"
+        (0 : Nat) statsAfterRel.readsBacking
+    , checkEq "PASS10 RELEASE adds no metadataRequests"
+        statsAfterOpen.metadataRequests statsAfterRel.metadataRequests ] ++
+    checkCloseObsAt "PASS10 release" abi obsAfterRel 0 21
+  pure { name := name, cases := cases }
+
+private def pass11Group (ctx : Pump.InterruptContext) (abi : Shim.Abi) :
+    LeanIn.Task.Async CheckGroup := do
+  let name :=
+    "PASS11 read-intent and write-intent opens on writable backing share kernel id and close on last RELEASE"
+  let state := Fuse.Mem.putBaseEntry Fuse.Mem.empty
+    (sp10Entry ["backing-w"] (.backing 5) 0o644 0 .allow (writable := true))
+  let rig ← LeanIn.Task.Async.ofIO
+    (sp4Rig abi state
+      (openScript := [.ok 101])
+      (closeScript := [.ok ()])
+      (openIoctlScript := [.ok 21])
+      (closeIoctlScript := [.ok 0]))
+  let mut cases : List CheckCase := []
+  let lookupRes ← sp4Lookup rig ctx 0x5111 1 "backing-w"
+  let (cs1, nW) := sp4Take "PASS11 lookup backing-w" cases lookupRes
+  cases := cs1
+  let openR ← sp10OpenRaw rig ctx 0x5112 nW 0
+  let (cs2, outR) := sp4Take "PASS11 read-intent open backing-w" cases
+    (parseOpenReply openR)
+  cases := cs2
+  cases := cases ++
+    [ checkEq "PASS11 read-intent openFlags equals abi.fopenPassthrough"
+        abi.fopenPassthrough outR.openFlags
+    , checkEq "PASS11 read-intent backingId equals kernel id 21"
+        (Int32.ofUInt32 21) outR.backingId ]
+  let openW ← sp10OpenRaw rig ctx 0x5113 nW Fuse.oRDWR
+  let (cs3, outW) := sp4Take "PASS11 write-intent open backing-w" cases
+    (parseOpenReply openW)
+  cases := cs3
+  let handlesAfterBoth ← LeanIn.Task.Async.ofIO (sp4MemHandles rig.state)
+  let snapAfterBoth ← LeanIn.Task.Async.ofIO (Backing.Adapter.snapshot rig.adapter)
+  let obsAfterBoth ← LeanIn.Task.Async.ofIO (rig.platform.snapshot)
+  let statsAfterBoth ← LeanIn.Task.Async.ofIO (Passthrough.StatsCell.snapshot rig.stats)
+  cases := cases ++
+    [ checkEq "PASS11 write-intent openFlags equals abi.fopenPassthrough"
+        abi.fopenPassthrough outW.openFlags
+    , checkEq "PASS11 write-intent backingId equals kernel id 21"
+        (Int32.ofUInt32 21) outW.backingId
+    , checkCond "PASS11 both opens allocate distinct fresh fh"
+        (outW.fh != outR.fh) s!"read {outR.fh}, write {outW.fh}"
+    , checkEq "PASS11 Mem holds both passthrough handles"
+        ([{ fh := outR.fh, nodeId := nW, payload := .passthrough 5 },
+          { fh := outW.fh, nodeId := nW, payload := .passthrough 5 }] :
+            List Fuse.Projection.Handle) handlesAfterBoth
+    , checkEq "PASS11 adapter entry refs = 2"
+        ([{ nodeId := nW, logicalId := 5, kernelBackingId := 21, refs := 2 }] :
+          List Backing.Entry) snapAfterBoth.entries
+    , checkEq "PASS11 adapter handles bind both fhs"
+        ([{ fh := outR.fh, nodeId := nW, logicalId := 5, kernelBackingId := 21 },
+          { fh := outW.fh, nodeId := nW, logicalId := 5, kernelBackingId := 21 }] :
+            List Backing.HandleBinding) snapAfterBoth.handles
+    , checkEq "PASS11 adapter kernelOpens = 1" (1 : Nat) snapAfterBoth.kernelOpens
+    , checkEq "PASS11 adapter reuses = 1" (1 : Nat) snapAfterBoth.reuses
+    , checkEq "PASS11 adapter kernelCloses = 0" (0 : Nat) snapAfterBoth.kernelCloses
+    , checkEq "PASS11 adapter releases = 0" (0 : Nat) snapAfterBoth.releases
+    , checkEq "PASS11 platform openCalls stays 1" (1 : Nat) obsAfterBoth.openCalls
+    , checkEq "PASS11 platform openIoctls stays 1" (1 : Nat)
+        obsAfterBoth.openIoctls.length
+    , checkEq "PASS11 platform closeCalls stays 1" (1 : Nat) obsAfterBoth.closeCalls
+    , checkEq "PASS11 platform closedFds stays [101]" [101] obsAfterBoth.closedFds
+    , checkEq "PASS11 platform closeIoctls stays empty" (0 : Nat)
+        obsAfterBoth.closeIoctls.length
+    , checkEq "PASS11 stats opensBacking = 2" (2 : Nat) statsAfterBoth.opensBacking
+    , checkEq "PASS11 stats deniedOpens = 0" (0 : Nat) statsAfterBoth.deniedOpens
+    , checkEq "PASS11 stats readsBacking = 0" (0 : Nat) statsAfterBoth.readsBacking ]
+  let relW ← rig.handler.handle
+    (mkRequest 0x5114 nW
+      (.release { fh := outW.fh, flags := 0, releaseFlags := 0, lockOwner := 0 })) ctx
+  let snapAfterRelW ← LeanIn.Task.Async.ofIO (Backing.Adapter.snapshot rig.adapter)
+  let obsAfterRelW ← LeanIn.Task.Async.ofIO (rig.platform.snapshot)
+  cases := cases ++
+    [ checkEq "PASS11 first RELEASE reply is ok empty"
+        (Except.ok Fuse.Reply.empty : Except Fuse.Errno Fuse.Reply) relW
+    , checkEq "PASS11 first RELEASE leaves entry with refs = 1"
+        ([{ nodeId := nW, logicalId := 5, kernelBackingId := 21, refs := 1 }] :
+          List Backing.Entry) snapAfterRelW.entries
+    , checkEq "PASS11 first RELEASE leaves only read handle"
+        ([{ fh := outR.fh, nodeId := nW, logicalId := 5, kernelBackingId := 21 }] :
+          List Backing.HandleBinding) snapAfterRelW.handles
+    , checkEq "PASS11 first RELEASE kernelCloses = 0" (0 : Nat)
+        snapAfterRelW.kernelCloses
+    , checkEq "PASS11 first RELEASE releases = 1" (1 : Nat) snapAfterRelW.releases
+    , checkEq "PASS11 first RELEASE issues no kernel close ioctl" (0 : Nat)
+        obsAfterRelW.closeIoctls.length ]
+  let relR ← rig.handler.handle
+    (mkRequest 0x5115 nW
+      (.release { fh := outR.fh, flags := 0, releaseFlags := 0, lockOwner := 0 })) ctx
+  let handlesAfterRelR ← LeanIn.Task.Async.ofIO (sp4MemHandles rig.state)
+  let snapAfterRelR ← LeanIn.Task.Async.ofIO (Backing.Adapter.snapshot rig.adapter)
+  let obsAfterRelR ← LeanIn.Task.Async.ofIO (rig.platform.snapshot)
+  let statsAfterRelR ← LeanIn.Task.Async.ofIO (Passthrough.StatsCell.snapshot rig.stats)
+  cases := cases ++
+    [ checkEq "PASS11 second RELEASE reply is ok empty"
+        (Except.ok Fuse.Reply.empty : Except Fuse.Errno Fuse.Reply) relR
+    , checkEq "PASS11 second RELEASE clears Mem handles"
+        ([] : List Fuse.Projection.Handle) handlesAfterRelR
+    , checkEq "PASS11 second RELEASE clears adapter entries"
+        ([] : List Backing.Entry) snapAfterRelR.entries
+    , checkEq "PASS11 second RELEASE clears adapter handles"
+        ([] : List Backing.HandleBinding) snapAfterRelR.handles
+    , checkEq "PASS11 second RELEASE kernelOpens stays 1" (1 : Nat)
+        snapAfterRelR.kernelOpens
+    , checkEq "PASS11 second RELEASE kernelCloses = 1" (1 : Nat)
+        snapAfterRelR.kernelCloses
+    , checkEq "PASS11 second RELEASE releases = 2" (2 : Nat) snapAfterRelR.releases
+    , checkEq "PASS11 second RELEASE closeFailures = 0" (0 : Nat)
+        snapAfterRelR.closeFailures
+    , checkEq "PASS11 second RELEASE platform closeCalls stays 1" (1 : Nat)
+        obsAfterRelR.closeCalls
+    , checkEq "PASS11 second RELEASE platform closeIoctls length 1" (1 : Nat)
+        obsAfterRelR.closeIoctls.length
+    , checkEq "PASS11 second RELEASE stats releases = 2" (2 : Nat)
+        statsAfterRelR.releases
+    , checkEq "PASS11 second RELEASE stats opensBacking = 2" (2 : Nat)
+        statsAfterRelR.opensBacking ] ++
+    checkCloseObsAt "PASS11 release" abi obsAfterRelR 0 21
+  pure { name := name, cases := cases }
+
+private def pass12RefusalCase (ctx : Pump.InterruptContext) (rig : Sp4Rig)
+    (entryName : String) (uniqueLookup uniqueOpen : UInt64) (flags : UInt32)
+    (expectedErrno : Fuse.Errno) (expectedDeniedDelta : Nat) :
+    LeanIn.Task.Async (List CheckCase) := do
+  let label := s!"PASS12 {entryName}"
+  let mut cases : List CheckCase := []
+  let lookupRes ← sp4Lookup rig ctx uniqueLookup 1 entryName
+  let (cs, n) := sp4Take s!"{label} lookup" cases lookupRes
+  cases := cs
+  let beforeState ← LeanIn.Task.Async.ofIO (sp10MemState rig.state)
+  let beforeStats ← LeanIn.Task.Async.ofIO (Passthrough.StatsCell.snapshot rig.stats)
+  let beforeSnap ← LeanIn.Task.Async.ofIO (Backing.Adapter.snapshot rig.adapter)
+  let beforeHandles ← LeanIn.Task.Async.ofIO (sp4MemHandles rig.state)
+  let beforeInfo ← LeanIn.Task.Async.ofIO (sp4MemHandleInfo rig.state)
+  let reply ← sp10OpenRaw rig ctx uniqueOpen n flags
+  let afterState ← LeanIn.Task.Async.ofIO (sp10MemState rig.state)
+  let afterStats ← LeanIn.Task.Async.ofIO (Passthrough.StatsCell.snapshot rig.stats)
+  let afterSnap ← LeanIn.Task.Async.ofIO (Backing.Adapter.snapshot rig.adapter)
+  let afterObs ← LeanIn.Task.Async.ofIO (rig.platform.snapshot)
+  let afterHandles ← LeanIn.Task.Async.ofIO (sp4MemHandles rig.state)
+  let afterInfo ← LeanIn.Task.Async.ofIO (sp4MemHandleInfo rig.state)
+  cases := cases ++
+    [ checkEq s!"{label}: reply is typed {repr expectedErrno}"
+        (Except.error expectedErrno : Except Fuse.Errno Fuse.Reply) reply
+    , checkEq s!"{label}: Mem state unchanged" beforeState afterState
+    , checkEq s!"{label}: Mem handles unchanged and zero" beforeHandles afterHandles
+    , checkEq s!"{label}: Mem handles are empty"
+        ([] : List Fuse.Projection.Handle) afterHandles
+    , checkEq s!"{label}: Mem nextFh unchanged" beforeInfo.1 afterInfo.1
+    , checkEq s!"{label}: deniedOpens delta = {expectedDeniedDelta}"
+        (beforeStats.deniedOpens + expectedDeniedDelta) afterStats.deniedOpens
+    , checkEq s!"{label}: platform openCalls = 0" (0 : Nat) afterObs.openCalls
+    , checkEq s!"{label}: platform ioctlCalls = 0" (0 : Nat) afterObs.ioctlCalls
+    , checkEq s!"{label}: platform closeCalls = 0" (0 : Nat) afterObs.closeCalls
+    , checkEq s!"{label}: adapter entries stay empty"
+        ([] : List Backing.Entry) afterSnap.entries
+    , checkEq s!"{label}: adapter handles stay empty"
+        ([] : List Backing.HandleBinding) afterSnap.handles
+    , checkEq s!"{label}: adapter registerFailures stays 0" (0 : Nat)
+        afterSnap.registerFailures
+    , checkEq s!"{label}: adapter snapshot unchanged" beforeSnap afterSnap
+    , checkEq s!"{label}: lastError unchanged none"
+        (none : Option String) afterStats.lastError
+    , checkEq s!"{label}: lastError equals before"
+        beforeStats.lastError afterStats.lastError ]
+  pure cases
+
+private def pass12Group (ctx : Pump.InterruptContext) (abi : Shim.Abi) :
+    LeanIn.Task.Async CheckGroup := do
+  let name := "PASS12 writable backing write-intent refusals reply exact errno without state/platform change"
+  let state :=
+    let s := Fuse.Mem.empty
+    let s := Fuse.Mem.putBaseEntry s
+      (sp10Entry ["b-trunc"] (.backing 6) 0o644 0 .allow (writable := true))
+    let s := Fuse.Mem.putBaseEntry s
+      (sp10Entry ["b-deny-perm"] (.backing 7) 0o644 0 (.deny .perm) (writable := true))
+    let s := Fuse.Mem.putBaseEntry s
+      (sp10Entry ["b-deny-acces"] (.backing 8) 0o644 0 (.deny .acces) (writable := true))
+    let s := Fuse.Mem.putBaseEntry s
+      (sp10Entry ["b-mode"] (.backing 9) 0o444 0 .mode (writable := true))
+    let s := Fuse.Mem.putBaseEntry s
+      (sp10Entry ["b-ro"] (.backing 10) 0o644 0 .allow (writable := false))
+    s
+  let rig ← LeanIn.Task.Async.ofIO (sp4Rig abi state)
+  let mut cases : List CheckCase := []
+  cases := cases ++ (← pass12RefusalCase ctx rig "b-trunc" 0x5211 0x5212
+    (Fuse.oRDWR ||| Fuse.oTRUNC) .rofs 0)
+  cases := cases ++ (← pass12RefusalCase ctx rig "b-deny-perm" 0x5213 0x5214
+    Fuse.oRDWR .perm 0)
+  cases := cases ++ (← pass12RefusalCase ctx rig "b-deny-acces" 0x5215 0x5216
+    Fuse.oWRONLY .acces 0)
+  cases := cases ++ (← pass12RefusalCase ctx rig "b-mode" 0x5217 0x5218
+    Fuse.oRDWR .acces 0)
+  cases := cases ++ (← pass12RefusalCase ctx rig "b-ro" 0x5219 0x521A
+    Fuse.oRDWR .rofs 1)
+  pure { name := name, cases := cases }
+
+private def pass13Common (label : String) (reply : Except Fuse.Errno Fuse.Reply)
+    (beforeState afterState : Fuse.Mem.State) : List CheckCase :=
+  [ checkEq s!"{label}: reply is EPERM" (Except.error Fuse.Errno.perm : Except Fuse.Errno Fuse.Reply)
+      reply
+  , checkEq s!"{label}: Mem handle list unchanged"
+      beforeState.handles.handles afterState.handles.handles
+  , checkEq s!"{label}: Mem nextFh monotonic +1"
+      (beforeState.handles.nextFh + 1) afterState.handles.nextFh
+  , checkEq s!"{label}: provider unchanged"
+      beforeState.provider afterState.provider
+  , checkEq s!"{label}: node bindings unchanged"
+      beforeState.nodes afterState.nodes
+  , checkEq s!"{label}: zero live Mem handles"
+      ([] : List Fuse.Projection.Handle) afterState.handles.handles ]
+
+private def pass13Group (ctx : Pump.InterruptContext) (abi : Shim.Abi) :
+    LeanIn.Task.Async CheckGroup := do
+  let name :=
+    "PASS13 unnegotiated and EPERM registration failures reply perm with Mem rollback and exact records"
+  let state := Fuse.Mem.putBaseEntry Fuse.Mem.empty
+    (sp10Entry ["backing-w"] (.backing 5) 0o644 0 .allow (writable := true))
+  let mut cases : List CheckCase := []
+  -- A: unnegotiated adapter.
+  let rigA ← LeanIn.Task.Async.ofIO (sp4Rig abi state (negotiate := false))
+  let lookupA ← sp4Lookup rigA ctx 0x5311 1 "backing-w"
+  let (csA0, nA) := sp4Take "PASS13 A lookup backing-w" cases lookupA
+  cases := csA0
+  let beforeStateA ← LeanIn.Task.Async.ofIO (sp10MemState rigA.state)
+  let openA ← sp10OpenRaw rigA ctx 0x5312 nA Fuse.oRDWR
+  let afterStateA ← LeanIn.Task.Async.ofIO (sp10MemState rigA.state)
+  let snapA ← LeanIn.Task.Async.ofIO (Backing.Adapter.snapshot rigA.adapter)
+  let obsA ← LeanIn.Task.Async.ofIO (rigA.platform.snapshot)
+  let statsA ← LeanIn.Task.Async.ofIO (Passthrough.StatsCell.snapshot rigA.stats)
+  let errorsA ← LeanIn.Task.Async.ofIO (captureErrorList rigA.errors)
+  cases := cases ++ pass13Common "PASS13 A" openA beforeStateA afterStateA ++
+    [ checkEq "PASS13 A platform openCalls = 0" (0 : Nat) obsA.openCalls
+    , checkEq "PASS13 A platform ioctlCalls = 0" (0 : Nat) obsA.ioctlCalls
+    , checkEq "PASS13 A platform closeCalls = 0" (0 : Nat) obsA.closeCalls
+    , checkEq "PASS13 A adapter negotiated = false" false snapA.negotiated
+    , checkEq "PASS13 A adapter registerFailures = 1" (1 : Nat) snapA.registerFailures
+    , checkEq "PASS13 A adapter kernelOpens = 0" (0 : Nat) snapA.kernelOpens
+    , checkEq "PASS13 A adapter kernelCloses = 0" (0 : Nat) snapA.kernelCloses
+    , checkEq "PASS13 A adapter entries empty" ([] : List Backing.Entry) snapA.entries
+    , checkEq "PASS13 A adapter handles empty"
+        ([] : List Backing.HandleBinding) snapA.handles
+    , checkEq "PASS13 A onError captured notNegotiated"
+        [Backing.Error.notNegotiated] errorsA
+    , checkEq "PASS13 A stats registerFailures = 1" (1 : Nat) statsA.registerFailures
+    , checkEq "PASS13 A stats deniedOpens = 0" (0 : Nat) statsA.deniedOpens
+    , checkEq "PASS13 A stats opensBacking = 0" (0 : Nat) statsA.opensBacking
+    , checkEq "PASS13 A stats lastError exact"
+        (some s!"open backing fh={beforeStateA.handles.nextFh} node={nA}: passthrough was not negotiated for this session (errno 1)")
+        statsA.lastError ]
+  -- B: backing-open ioctl EPERM.
+  let rigB ← LeanIn.Task.Async.ofIO
+    (sp4Rig abi state
+      (openScript := [.ok 101])
+      (closeScript := [.ok ()])
+      (openIoctlScript := [.error 1]))
+  let lookupB ← sp4Lookup rigB ctx 0x5321 1 "backing-w"
+  let (csB0, nB) := sp4Take "PASS13 B lookup backing-w" cases lookupB
+  cases := csB0
+  let beforeStateB ← LeanIn.Task.Async.ofIO (sp10MemState rigB.state)
+  let openB ← sp10OpenRaw rigB ctx 0x5322 nB Fuse.oRDWR
+  let afterStateB ← LeanIn.Task.Async.ofIO (sp10MemState rigB.state)
+  let snapB ← LeanIn.Task.Async.ofIO (Backing.Adapter.snapshot rigB.adapter)
+  let obsB ← LeanIn.Task.Async.ofIO (rigB.platform.snapshot)
+  let statsB ← LeanIn.Task.Async.ofIO (Passthrough.StatsCell.snapshot rigB.stats)
+  let errorsB ← LeanIn.Task.Async.ofIO (captureErrorList rigB.errors)
+  cases := cases ++ pass13Common "PASS13 B" openB beforeStateB afterStateB ++
+    [ checkEq "PASS13 B platform openCalls = 1" (1 : Nat) obsB.openCalls
+    , checkEq "PASS13 B platform openKeys = [5]" [5] obsB.openKeys
+    , checkEq "PASS13 B platform openIoctls length 1" (1 : Nat)
+        obsB.openIoctls.length
+    , checkEq "PASS13 B platform closeCalls = 1" (1 : Nat) obsB.closeCalls
+    , checkEq "PASS13 B platform closedFds = [101]" [101] obsB.closedFds
+    , checkEq "PASS13 B platform closeIoctls empty" (0 : Nat)
+        obsB.closeIoctls.length
+    , checkEq "PASS13 B platform ioctlCalls = 1" (1 : Nat) obsB.ioctlCalls
+    , checkEq "PASS13 B adapter registerFailures = 1" (1 : Nat) snapB.registerFailures
+    , checkEq "PASS13 B adapter kernelOpens = 0" (0 : Nat) snapB.kernelOpens
+    , checkEq "PASS13 B adapter kernelCloses = 0" (0 : Nat) snapB.kernelCloses
+    , checkEq "PASS13 B adapter closeFailures = 0" (0 : Nat) snapB.closeFailures
+    , checkEq "PASS13 B adapter entries empty" ([] : List Backing.Entry) snapB.entries
+    , checkEq "PASS13 B adapter handles empty"
+        ([] : List Backing.HandleBinding) snapB.handles
+    , checkEq "PASS13 B onError captured registerFailed 5 1 none"
+        [Backing.Error.registerFailed 5 1 none] errorsB
+    , checkEq "PASS13 B stats registerFailures = 1" (1 : Nat) statsB.registerFailures
+    , checkEq "PASS13 B stats deniedOpens = 0" (0 : Nat) statsB.deniedOpens
+    , checkEq "PASS13 B stats opensBacking = 0" (0 : Nat) statsB.opensBacking
+    , checkEq "PASS13 B stats lastError exact"
+        (some s!"open backing fh={beforeStateB.handles.nextFh} node={nB}: registering backing file for logical id 5 failed: errno 1 (errno 1)")
+        statsB.lastError ] ++
+    checkOpenObsAt "PASS13 B" abi obsB 0 101
+  -- C: backing-file open EPERM.
+  let rigC ← LeanIn.Task.Async.ofIO
+    (sp4Rig abi state (openScript := [.error 1]))
+  let lookupC ← sp4Lookup rigC ctx 0x5331 1 "backing-w"
+  let (csC0, nC) := sp4Take "PASS13 C lookup backing-w" cases lookupC
+  cases := csC0
+  let beforeStateC ← LeanIn.Task.Async.ofIO (sp10MemState rigC.state)
+  let openC ← sp10OpenRaw rigC ctx 0x5332 nC Fuse.oRDWR
+  let afterStateC ← LeanIn.Task.Async.ofIO (sp10MemState rigC.state)
+  let snapC ← LeanIn.Task.Async.ofIO (Backing.Adapter.snapshot rigC.adapter)
+  let obsC ← LeanIn.Task.Async.ofIO (rigC.platform.snapshot)
+  let statsC ← LeanIn.Task.Async.ofIO (Passthrough.StatsCell.snapshot rigC.stats)
+  let errorsC ← LeanIn.Task.Async.ofIO (captureErrorList rigC.errors)
+  cases := cases ++ pass13Common "PASS13 C" openC beforeStateC afterStateC ++
+    [ checkEq "PASS13 C platform openCalls = 1" (1 : Nat) obsC.openCalls
+    , checkEq "PASS13 C platform openKeys = [5]" [5] obsC.openKeys
+    , checkEq "PASS13 C platform openIoctls empty" (0 : Nat)
+        obsC.openIoctls.length
+    , checkEq "PASS13 C platform closeCalls = 0" (0 : Nat) obsC.closeCalls
+    , checkEq "PASS13 C platform ioctlCalls = 0" (0 : Nat) obsC.ioctlCalls
+    , checkEq "PASS13 C adapter registerFailures = 1" (1 : Nat) snapC.registerFailures
+    , checkEq "PASS13 C adapter kernelOpens = 0" (0 : Nat) snapC.kernelOpens
+    , checkEq "PASS13 C adapter kernelCloses = 0" (0 : Nat) snapC.kernelCloses
+    , checkEq "PASS13 C adapter closeFailures = 0" (0 : Nat) snapC.closeFailures
+    , checkEq "PASS13 C adapter entries empty" ([] : List Backing.Entry) snapC.entries
+    , checkEq "PASS13 C adapter handles empty"
+        ([] : List Backing.HandleBinding) snapC.handles
+    , checkEq "PASS13 C onError captured openBackingFailed 5 1"
+        [Backing.Error.openBackingFailed 5 1] errorsC
+    , checkEq "PASS13 C stats registerFailures = 1" (1 : Nat) statsC.registerFailures
+    , checkEq "PASS13 C stats deniedOpens = 0" (0 : Nat) statsC.deniedOpens
+    , checkEq "PASS13 C stats opensBacking = 0" (0 : Nat) statsC.opensBacking
+    , checkEq "PASS13 C stats lastError exact"
+        (some s!"open backing fh={beforeStateC.handles.nextFh} node={nC}: opening backing file for logical id 5 failed: errno 1 (errno 1)")
+        statsC.lastError ]
+  pure { name := name, cases := cases }
+
+private def sp14DeltaCheck (label : String) (before after : Passthrough.Stats) :
+    CheckCase :=
+  checkEq s!"{label}: metadataRequests delta 0"
+    before.metadataRequests after.metadataRequests
+
+private def pass14Group (ctx : Pump.InterruptContext) (abi : Shim.Abi) :
+    LeanIn.Task.Async CheckGroup := do
+  let name :=
+    "PASS14 writable virtual userspace delegation and backing passthrough WRITE ENOSYS"
+  let mut cases : List CheckCase := []
+  -- Part A: writable virtual file and directory.
+  let stateA :=
+    let s := Fuse.Mem.empty
+    let s := Fuse.Mem.putBaseEntry s
+      (sp10Entry ["wfile"] (.virtual { version := 1, data := "hello".toUTF8 })
+        0o644 5 .allow (writable := true))
+    let s := Fuse.Mem.putBaseEntry s
+      (sp10Entry ["wdir"] .directory 0o755 0 .mode (writable := true))
+    s
+  let rigA ← LeanIn.Task.Async.ofIO (sp4Rig abi stateA)
+  let lookupDir ← sp4Lookup rigA ctx 0x6011 1 "wdir"
+  let (csA0, nDir) := sp4Take "PASS14 part A lookup wdir" cases lookupDir
+  cases := csA0
+  let lookupFile ← sp4Lookup rigA ctx 0x6012 1 "wfile"
+  let (csA1, nFile) := sp4Take "PASS14 part A lookup wfile" cases lookupFile
+  cases := csA1
+  let openFStatsBefore ← LeanIn.Task.Async.ofIO (Passthrough.StatsCell.snapshot rigA.stats)
+  let openFRaw ← sp10OpenRaw rigA ctx 0x6013 nFile Fuse.oRDWR
+  let openFStatsAfter ← LeanIn.Task.Async.ofIO (Passthrough.StatsCell.snapshot rigA.stats)
+  let (csA2, outF) := sp4Take "PASS14 part A write-intent open wfile" cases
+    (parseOpenReply openFRaw)
+  cases := csA2
+  let handlesAfterOpenF ← LeanIn.Task.Async.ofIO (sp4MemHandles rigA.state)
+  let obsAfterOpenF ← LeanIn.Task.Async.ofIO (rigA.platform.snapshot)
+  let payloadOk :=
+    match handlesAfterOpenF.find? (fun h => h.fh == outF.fh) with
+    | some h => h.payload == Fuse.Projection.HandlePayload.writableVirtual false
+    | none => false
+  cases := cases ++
+    [ checkEq "PASS14 part A virtual OPEN openFlags = 0" (0 : UInt32) outF.openFlags
+    , checkEq "PASS14 part A virtual OPEN backingId = 0"
+        (0 : Int32) outF.backingId
+    , checkCond "PASS14 part A OPEN handle payload is writableVirtual false"
+        payloadOk s!"handles {repr handlesAfterOpenF}"
+    , checkEq "PASS14 part A opensVirtual = 1 after first OPEN"
+        (1 : Nat) openFStatsAfter.opensVirtual
+    , sp14DeltaCheck "PASS14 part A virtual OPEN" openFStatsBefore openFStatsAfter
+    , checkEq "PASS14 part A OPEN makes no platform calls"
+        (0 : Nat) (obsAfterOpenF.openCalls + obsAfterOpenF.ioctlCalls +
+          obsAfterOpenF.closeCalls) ]
+  -- WRITE 1: "XYZ" at offset 1 -> "hXYZo".
+  let w1Before ← LeanIn.Task.Async.ofIO (Passthrough.StatsCell.snapshot rigA.stats)
+  let w1Reply ← rigA.handler.handle
+    (mkRequest 0x6014 nFile
+      (.write { fh := outF.fh, offset := 1, size := 3, writeFlags := 0,
+                lockOwner := 0, flags := 0, padding := 0 } "XYZ".toUTF8)) ctx
+  let w1After ← LeanIn.Task.Async.ofIO (Passthrough.StatsCell.snapshot rigA.stats)
+  cases := cases ++
+    [ checkEq "PASS14 part A WRITE reply exact"
+        (Except.ok (Fuse.Reply.write { size := 3, padding := 0 }) :
+          Except Fuse.Errno Fuse.Reply) w1Reply
+    , sp14DeltaCheck "PASS14 part A WRITE" w1Before w1After ]
+  let r1Before ← LeanIn.Task.Async.ofIO (Passthrough.StatsCell.snapshot rigA.stats)
+  let r1Res ← sp4ReadAt rigA ctx 0x6015 nFile outF.fh 0 8
+  let (csA3, bytes1) := sp4Take "PASS14 part A READ after WRITE" cases r1Res
+  cases := csA3
+  let r1After ← LeanIn.Task.Async.ofIO (Passthrough.StatsCell.snapshot rigA.stats)
+  cases := cases ++
+    [ checkByteEq "PASS14 part A READ returns hXYZo" "hXYZo".toUTF8 bytes1
+    , sp14DeltaCheck "PASS14 part A READ" r1Before r1After ]
+  -- SETATTR truncate to size 2 -> "hX".
+  let saBefore ← LeanIn.Task.Async.ofIO (Passthrough.StatsCell.snapshot rigA.stats)
+  let setattrReply ← rigA.handler.handle
+    (mkRequest 0x6016 nFile
+      (.setattr
+        { valid := Fuse.fattrSize ||| Fuse.fattrFh
+          padding := 0
+          fh := outF.fh
+          size := 2
+          lockOwner := 0
+          atime := 0
+          mtime := 0
+          ctime := 0
+          atimensec := 0
+          mtimensec := 0
+          ctimensec := 0
+          mode := 0
+          unused4 := 0
+          uid := 0
+          gid := 0
+          unused5 := 0 })) ctx
+  let saAfter ← LeanIn.Task.Async.ofIO (Passthrough.StatsCell.snapshot rigA.stats)
+  let (csA4, attrOut) := sp4Take "PASS14 part A SETATTR truncate" cases
+    (parseAttrReply setattrReply)
+  cases := csA4
+  cases := cases ++
+    [ checkEq "PASS14 part A SETATTR reply attr.size = 2"
+        (2 : UInt64) attrOut.attr.size
+    , sp14DeltaCheck "PASS14 part A SETATTR" saBefore saAfter ]
+  let r2Before ← LeanIn.Task.Async.ofIO (Passthrough.StatsCell.snapshot rigA.stats)
+  let r2Res ← sp4ReadAt rigA ctx 0x6017 nFile outF.fh 0 8
+  let (csA5, bytes2) := sp4Take "PASS14 part A READ after SETATTR" cases r2Res
+  cases := csA5
+  let r2After ← LeanIn.Task.Async.ofIO (Passthrough.StatsCell.snapshot rigA.stats)
+  cases := cases ++
+    [ checkByteEq "PASS14 part A READ returns hX" "hX".toUTF8 bytes2
+    , sp14DeltaCheck "PASS14 part A READ after SETATTR" r2Before r2After ]
+  -- CREATE new.txt on wdir.
+  let crBefore ← LeanIn.Task.Async.ofIO (Passthrough.StatsCell.snapshot rigA.stats)
+  let createReply ← rigA.handler.handle
+    (mkRequest 0x6018 nDir
+      (.create { flags := Fuse.oRDWR ||| Fuse.oCREAT, mode := 0o644,
+                 umask := 0, openFlags := 0 } "new.txt".toUTF8)) ctx
+  let crAfter ← LeanIn.Task.Async.ofIO (Passthrough.StatsCell.snapshot rigA.stats)
+  let (csA6, created) := sp4Take "PASS14 part A CREATE new.txt" cases
+    (parseCreateReply createReply)
+  cases := csA6
+  let entryOut := created.1
+  let outC := created.2
+  cases := cases ++
+    [ checkEq "PASS14 part A CREATE entry mode bits = 0o644"
+        (0o644 : UInt32) (entryOut.attr.mode &&& 0xFFF)
+    , checkEq "PASS14 part A CREATE entry uid = 1000"
+        (1000 : UInt32) entryOut.attr.uid
+    , checkEq "PASS14 part A CREATE entry gid = 1000"
+        (1000 : UInt32) entryOut.attr.gid
+    , checkEq "PASS14 part A CREATE entry size = 0"
+        (0 : UInt64) entryOut.attr.size
+    , checkEq "PASS14 part A CREATE openFlags = 0" (0 : UInt32) outC.openFlags
+    , checkEq "PASS14 part A CREATE backingId = 0" (0 : Int32) outC.backingId
+    , checkCond "PASS14 part A CREATE nodeid nonzero" (entryOut.nodeid != 0)
+        s!"nodeid {entryOut.nodeid}"
+    , sp14DeltaCheck "PASS14 part A CREATE" crBefore crAfter
+    , checkEq "PASS14 part A opensVirtual remains 1 after CREATE"
+        (1 : Nat) crAfter.opensVirtual ]
+  let cwBefore ← LeanIn.Task.Async.ofIO (Passthrough.StatsCell.snapshot rigA.stats)
+  let cwReply ← rigA.handler.handle
+    (mkRequest 0x6019 entryOut.nodeid
+      (.write { fh := outC.fh, offset := 0, size := 3, writeFlags := 0,
+                lockOwner := 0, flags := 0, padding := 0 } "abc".toUTF8)) ctx
+  let cwAfter ← LeanIn.Task.Async.ofIO (Passthrough.StatsCell.snapshot rigA.stats)
+  cases := cases ++
+    [ checkEq "PASS14 part A CREATE WRITE reply exact"
+        (Except.ok (Fuse.Reply.write { size := 3, padding := 0 }) :
+          Except Fuse.Errno Fuse.Reply) cwReply
+    , sp14DeltaCheck "PASS14 part A CREATE WRITE" cwBefore cwAfter ]
+  let crReadBefore ← LeanIn.Task.Async.ofIO (Passthrough.StatsCell.snapshot rigA.stats)
+  let crReadRes ← sp4ReadAt rigA ctx 0x601A entryOut.nodeid outC.fh 0 8
+  let (csA7, bytes3) := sp4Take "PASS14 part A READ created file" cases crReadRes
+  cases := csA7
+  let crReadAfter ← LeanIn.Task.Async.ofIO (Passthrough.StatsCell.snapshot rigA.stats)
+  cases := cases ++
+    [ checkByteEq "PASS14 part A created READ returns abc" "abc".toUTF8 bytes3
+    , sp14DeltaCheck "PASS14 part A READ created" crReadBefore crReadAfter ]
+  -- MKDIR sub.
+  let mdBefore ← LeanIn.Task.Async.ofIO (Passthrough.StatsCell.snapshot rigA.stats)
+  let mkdirReply ← rigA.handler.handle
+    (mkRequest 0x601B nDir (.mkdir { mode := 0o755, umask := 0 } "sub".toUTF8)) ctx
+  let mdAfter ← LeanIn.Task.Async.ofIO (Passthrough.StatsCell.snapshot rigA.stats)
+  let (csA8, mkdirEntry) := sp4Take "PASS14 part A MKDIR sub" cases
+    (parseEntryReply mkdirReply)
+  cases := csA8
+  let lookupSub ← sp4Lookup rigA ctx 0x601C nDir "sub"
+  let (csA9, subNode) := sp4Take "PASS14 part A lookup sub" cases lookupSub
+  cases := csA9
+  cases := cases ++
+    [ checkCond "PASS14 part A MKDIR nodeid nonzero" (mkdirEntry.nodeid != 0)
+        s!"nodeid {mkdirEntry.nodeid}"
+    , checkEq "PASS14 part A lookup sub binds to MKDIR nodeid"
+        mkdirEntry.nodeid subNode
+    , sp14DeltaCheck "PASS14 part A MKDIR" mdBefore mdAfter ]
+  -- RENAME new.txt -> renamed.txt.
+  let rnBefore ← LeanIn.Task.Async.ofIO (Passthrough.StatsCell.snapshot rigA.stats)
+  let renameReply ← rigA.handler.handle
+    (mkRequest 0x601D nDir
+      (.rename { newdir := nDir } "new.txt".toUTF8 "renamed.txt".toUTF8)) ctx
+  let rnAfter ← LeanIn.Task.Async.ofIO (Passthrough.StatsCell.snapshot rigA.stats)
+  let renameLookup ← sp4Lookup rigA ctx 0x601E nDir "renamed.txt"
+  let (csA10, _renamedNode) := sp4Take "PASS14 part A lookup renamed.txt" cases
+    renameLookup
+  cases := csA10
+  let oldLookup ← rigA.handler.handle
+    (mkRequest 0x601F nDir (.lookup "new.txt".toUTF8)) ctx
+  cases := cases ++
+    [ checkEq "PASS14 part A RENAME reply exact"
+        (Except.ok Fuse.Reply.empty : Except Fuse.Errno Fuse.Reply) renameReply
+    , checkEq "PASS14 part A lookup new.txt returns noent"
+        (Except.error Fuse.Errno.noent : Except Fuse.Errno Fuse.Reply) oldLookup
+    , sp14DeltaCheck "PASS14 part A RENAME" rnBefore rnAfter ]
+  -- UNLINK renamed.txt.
+  let ulBefore ← LeanIn.Task.Async.ofIO (Passthrough.StatsCell.snapshot rigA.stats)
+  let unlinkReply ← rigA.handler.handle
+    (mkRequest 0x6020 nDir (.unlink "renamed.txt".toUTF8)) ctx
+  let ulAfter ← LeanIn.Task.Async.ofIO (Passthrough.StatsCell.snapshot rigA.stats)
+  let goneLookup ← rigA.handler.handle
+    (mkRequest 0x6021 nDir (.lookup "renamed.txt".toUTF8)) ctx
+  cases := cases ++
+    [ checkEq "PASS14 part A UNLINK reply exact"
+        (Except.ok Fuse.Reply.empty : Except Fuse.Errno Fuse.Reply) unlinkReply
+    , checkEq "PASS14 part A lookup unlinked name returns noent"
+        (Except.error Fuse.Errno.noent : Except Fuse.Errno Fuse.Reply) goneLookup
+    , sp14DeltaCheck "PASS14 part A UNLINK" ulBefore ulAfter ]
+  -- RMDIR sub.
+  let rdBefore ← LeanIn.Task.Async.ofIO (Passthrough.StatsCell.snapshot rigA.stats)
+  let rmdirReply ← rigA.handler.handle
+    (mkRequest 0x6022 nDir (.rmdir "sub".toUTF8)) ctx
+  let rdAfter ← LeanIn.Task.Async.ofIO (Passthrough.StatsCell.snapshot rigA.stats)
+  let subGone ← rigA.handler.handle
+    (mkRequest 0x6023 nDir (.lookup "sub".toUTF8)) ctx
+  cases := cases ++
+    [ checkEq "PASS14 part A RMDIR reply exact"
+        (Except.ok Fuse.Reply.empty : Except Fuse.Errno Fuse.Reply) rmdirReply
+    , checkEq "PASS14 part A lookup rmdir name returns noent"
+        (Except.error Fuse.Errno.noent : Except Fuse.Errno Fuse.Reply) subGone
+    , sp14DeltaCheck "PASS14 part A RMDIR" rdBefore rdAfter ]
+  -- FLUSH, FSYNC, RELEASE on the original handle.
+  let flBefore ← LeanIn.Task.Async.ofIO (Passthrough.StatsCell.snapshot rigA.stats)
+  let flushReply ← rigA.handler.handle
+    (mkRequest 0x6024 nFile
+      (.flush { fh := outF.fh, unused := 0, padding := 0, lockOwner := 0 })) ctx
+  let flAfter ← LeanIn.Task.Async.ofIO (Passthrough.StatsCell.snapshot rigA.stats)
+  cases := cases ++
+    [ checkEq "PASS14 part A FLUSH reply exact"
+        (Except.ok Fuse.Reply.empty : Except Fuse.Errno Fuse.Reply) flushReply
+    , sp14DeltaCheck "PASS14 part A FLUSH" flBefore flAfter ]
+  let fsBefore ← LeanIn.Task.Async.ofIO (Passthrough.StatsCell.snapshot rigA.stats)
+  let fsyncReply ← rigA.handler.handle
+    (mkRequest 0x6025 nFile
+      (.fsync { fh := outF.fh, fsyncFlags := 0, padding := 0 })) ctx
+  let fsAfter ← LeanIn.Task.Async.ofIO (Passthrough.StatsCell.snapshot rigA.stats)
+  cases := cases ++
+    [ checkEq "PASS14 part A FSYNC reply exact"
+        (Except.ok Fuse.Reply.empty : Except Fuse.Errno Fuse.Reply) fsyncReply
+    , sp14DeltaCheck "PASS14 part A FSYNC" fsBefore fsAfter ]
+  let rlBefore ← LeanIn.Task.Async.ofIO (Passthrough.StatsCell.snapshot rigA.stats)
+  let releaseReply ← rigA.handler.handle
+    (mkRequest 0x6026 nFile
+      (.release { fh := outF.fh, flags := 0, releaseFlags := 0, lockOwner := 0 })) ctx
+  let rlAfter ← LeanIn.Task.Async.ofIO (Passthrough.StatsCell.snapshot rigA.stats)
+  let snapAEnd ← LeanIn.Task.Async.ofIO (Backing.Adapter.snapshot rigA.adapter)
+  let obsAEnd ← LeanIn.Task.Async.ofIO (rigA.platform.snapshot)
+  cases := cases ++
+    [ checkEq "PASS14 part A RELEASE reply exact"
+        (Except.ok Fuse.Reply.empty : Except Fuse.Errno Fuse.Reply) releaseReply
+    , sp14DeltaCheck "PASS14 part A RELEASE" rlBefore rlAfter
+    , checkEq "PASS14 part A readsVirtual = 3" (3 : Nat) rlAfter.readsVirtual
+    , checkEq "PASS14 part A opensVirtual = 1" (1 : Nat) rlAfter.opensVirtual
+    , checkEq "PASS14 part A releases = 1" (1 : Nat) rlAfter.releases
+    , checkEq "PASS14 part A deniedOpens = 0" (0 : Nat) rlAfter.deniedOpens
+    , checkEq "PASS14 part A no platform open calls" (0 : Nat) obsAEnd.openCalls
+    , checkEq "PASS14 part A no platform ioctl calls" (0 : Nat) obsAEnd.ioctlCalls
+    , checkEq "PASS14 part A no platform close calls" (0 : Nat) obsAEnd.closeCalls
+    , checkEq "PASS14 part A adapter entries empty"
+        ([] : List Backing.Entry) snapAEnd.entries
+    , checkEq "PASS14 part A adapter handles empty"
+        ([] : List Backing.HandleBinding) snapAEnd.handles
+    , checkEq "PASS14 part A adapter kernelOpens = 0" (0 : Nat) snapAEnd.kernelOpens
+    , checkEq "PASS14 part A adapter registerFailures = 0" (0 : Nat)
+        snapAEnd.registerFailures ]
+  -- Part B: backing passthrough handle WRITE is ENOSYS with no fallback.
+  let stateB := Fuse.Mem.putBaseEntry Fuse.Mem.empty
+    (sp10Entry ["b-w"] (.backing 5) 0o644 0 .allow (writable := true))
+  let rigB ← LeanIn.Task.Async.ofIO
+    (sp4Rig abi stateB
+      (openScript := [.ok 101])
+      (closeScript := [.ok ()])
+      (openIoctlScript := [.ok 21])
+      (closeIoctlScript := [.ok 0]))
+  let lookupB ← sp4Lookup rigB ctx 0x6111 1 "b-w"
+  let (csB0, nB) := sp4Take "PASS14 part B lookup b-w" cases lookupB
+  cases := csB0
+  let openB ← sp10OpenRaw rigB ctx 0x6112 nB Fuse.oRDWR
+  let (csB1, outB) := sp4Take "PASS14 part B write-intent open b-w" cases
+    (parseOpenReply openB)
+  cases := csB1
+  let snapAfterOpenB ← LeanIn.Task.Async.ofIO (Backing.Adapter.snapshot rigB.adapter)
+  cases := cases ++
+    [ checkEq "PASS14 part B openFlags equals abi.fopenPassthrough"
+        abi.fopenPassthrough outB.openFlags
+    , checkEq "PASS14 part B backingId equals kernel id 21"
+        (Int32.ofUInt32 21) outB.backingId
+    , checkEq "PASS14 part B adapter entry binds node, logical id, kernel id, refs"
+        ([{ nodeId := nB, logicalId := 5, kernelBackingId := 21, refs := 1 }] :
+          List Backing.Entry) snapAfterOpenB.entries ]
+  let stateBeforeW ← LeanIn.Task.Async.ofIO (sp10MemState rigB.state)
+  let statsBeforeW ← LeanIn.Task.Async.ofIO (Passthrough.StatsCell.snapshot rigB.stats)
+  let writeBRes ← rigB.handler.handle
+    (mkRequest 0x6113 nB
+      (.write { fh := outB.fh, offset := 0, size := 3, writeFlags := 0,
+                lockOwner := 0, flags := 0, padding := 0 } "abc".toUTF8)) ctx
+  let stateAfterW ← LeanIn.Task.Async.ofIO (sp10MemState rigB.state)
+  let statsAfterW ← LeanIn.Task.Async.ofIO (Passthrough.StatsCell.snapshot rigB.stats)
+  let snapAfterW ← LeanIn.Task.Async.ofIO (Backing.Adapter.snapshot rigB.adapter)
+  let obsAfterW ← LeanIn.Task.Async.ofIO (rigB.platform.snapshot)
+  cases := cases ++
+    [ checkEq "PASS14 part B WRITE on passthrough handle returns ENOSYS"
+        (Except.error Fuse.Errno.nosys : Except Fuse.Errno Fuse.Reply) writeBRes
+    , checkEq "PASS14 part B WRITE leaves Mem state unchanged"
+        stateBeforeW stateAfterW
+    , checkEq "PASS14 part B WRITE adds no metadataRequests"
+        statsBeforeW.metadataRequests statsAfterW.metadataRequests
+    , checkEq "PASS14 part B stats opensBacking = 1"
+        (1 : Nat) statsAfterW.opensBacking
+    , checkEq "PASS14 part B stats deniedOpens = 0"
+        (0 : Nat) statsAfterW.deniedOpens
+    , checkEq "PASS14 part B stats readsBacking = 0"
+        (0 : Nat) statsAfterW.readsBacking
+    , checkEq "PASS14 part B platform openCalls = 1"
+        (1 : Nat) obsAfterW.openCalls
+    , checkEq "PASS14 part B platform openIoctls length 1"
+        (1 : Nat) obsAfterW.openIoctls.length
+    , checkEq "PASS14 part B platform closeCalls = 1"
+        (1 : Nat) obsAfterW.closeCalls
+    , checkEq "PASS14 part B platform closedFds = [101]"
+        [101] obsAfterW.closedFds
+    , checkEq "PASS14 part B platform closeIoctls empty"
+        (0 : Nat) obsAfterW.closeIoctls.length
+    , checkEq "PASS14 part B platform ioctlCalls = 1"
+        (1 : Nat) obsAfterW.ioctlCalls
+    , checkEq "PASS14 part B adapter entry still bound"
+        ([{ nodeId := nB, logicalId := 5, kernelBackingId := 21, refs := 1 }] :
+          List Backing.Entry) snapAfterW.entries
+    , checkEq "PASS14 part B adapter handle still bound"
+        ([{ fh := outB.fh, nodeId := nB, logicalId := 5, kernelBackingId := 21 }] :
+          List Backing.HandleBinding) snapAfterW.handles
+    , checkEq "PASS14 part B adapter kernelOpens = 1"
+        (1 : Nat) snapAfterW.kernelOpens
+    , checkEq "PASS14 part B adapter kernelCloses = 0"
+        (0 : Nat) snapAfterW.kernelCloses
+    , checkEq "PASS14 part B adapter registerFailures = 0"
+        (0 : Nat) snapAfterW.registerFailures ]
+  pure { name := name, cases := cases }
+
+private def pass15Group (ctx : Pump.InterruptContext) (abi : Shim.Abi) :
+    LeanIn.Task.Async CheckGroup := do
+  let name :=
+    "PASS15 blocking runner preserves writable backing grant and EPERM rollback records"
+  let state := Fuse.Mem.putBaseEntry Fuse.Mem.empty
+    (sp10Entry ["backing-w"] (.backing 5) 0o644 0 .allow (writable := true))
+  let mut cases : List CheckCase := []
+  let runner ← LeanIn.Task.Async.ofIO (Pump.BlockingRunner.new 1)
+  -- Success rig.
+  let rigOk ← LeanIn.Task.Async.ofIO
+    (sp4Rig abi state
+      (openScript := [.ok 101])
+      (closeScript := [.ok ()])
+      (openIoctlScript := [.ok 21])
+      (closeIoctlScript := [.ok 0])
+      (blocking := some runner))
+  let lookupOk ← sp4Lookup rigOk ctx 0x6211 1 "backing-w"
+  let (csOk0, nOk) := sp4Take "PASS15 success lookup backing-w" cases lookupOk
+  cases := csOk0
+  let openOkRaw ← sp10OpenRaw rigOk ctx 0x6212 nOk Fuse.oRDWR
+  let (csOk1, outOk) := sp4Take "PASS15 success open backing-w" cases
+    (parseOpenReply openOkRaw)
+  cases := csOk1
+  let handlesOk ← LeanIn.Task.Async.ofIO (sp4MemHandles rigOk.state)
+  let snapOk ← LeanIn.Task.Async.ofIO (Backing.Adapter.snapshot rigOk.adapter)
+  let obsOk ← LeanIn.Task.Async.ofIO (rigOk.platform.snapshot)
+  let statsOk ← LeanIn.Task.Async.ofIO (Passthrough.StatsCell.snapshot rigOk.stats)
+  cases := cases ++
+    [ checkEq "PASS15 success openFlags equals abi.fopenPassthrough"
+        abi.fopenPassthrough outOk.openFlags
+    , checkEq "PASS15 success backingId equals kernel id 21"
+        (Int32.ofUInt32 21) outOk.backingId
+    , checkEq "PASS15 success Mem handle bound to fh, node, passthrough 5"
+        ([{ fh := outOk.fh, nodeId := nOk, payload := .passthrough 5 }] :
+          List Fuse.Projection.Handle) handlesOk
+    , checkEq "PASS15 success adapter entry binds node, logical id, kernel id, refs"
+        ([{ nodeId := nOk, logicalId := 5, kernelBackingId := 21, refs := 1 }] :
+          List Backing.Entry) snapOk.entries
+    , checkEq "PASS15 success adapter handle binds fh"
+        ([{ fh := outOk.fh, nodeId := nOk, logicalId := 5, kernelBackingId := 21 }] :
+          List Backing.HandleBinding) snapOk.handles
+    , checkEq "PASS15 success adapter kernelOpens = 1" (1 : Nat) snapOk.kernelOpens
+    , checkEq "PASS15 success adapter registerFailures = 0" (0 : Nat)
+        snapOk.registerFailures
+    , checkEq "PASS15 success platform openCalls = 1" (1 : Nat) obsOk.openCalls
+    , checkEq "PASS15 success platform openKeys = [5]" [5] obsOk.openKeys
+    , checkEq "PASS15 success platform openIoctls length 1" (1 : Nat)
+        obsOk.openIoctls.length
+    , checkEq "PASS15 success platform closeCalls = 1" (1 : Nat) obsOk.closeCalls
+    , checkEq "PASS15 success platform closedFds = [101]" [101] obsOk.closedFds
+    , checkEq "PASS15 success stats opensBacking = 1" (1 : Nat) statsOk.opensBacking
+    , checkEq "PASS15 success stats deniedOpens = 0" (0 : Nat) statsOk.deniedOpens
+    , checkEq "PASS15 success stats readsBacking = 0" (0 : Nat) statsOk.readsBacking ] ++
+    checkOpenObsAt "PASS15 success" abi obsOk 0 101
+  let relOk ← rigOk.handler.handle
+    (mkRequest 0x6213 nOk
+      (.release { fh := outOk.fh, flags := 0, releaseFlags := 0, lockOwner := 0 })) ctx
+  let snapOkRel ← LeanIn.Task.Async.ofIO (Backing.Adapter.snapshot rigOk.adapter)
+  let obsOkRel ← LeanIn.Task.Async.ofIO (rigOk.platform.snapshot)
+  let statsOkRel ← LeanIn.Task.Async.ofIO (Passthrough.StatsCell.snapshot rigOk.stats)
+  cases := cases ++
+    [ checkEq "PASS15 success RELEASE reply exact"
+        (Except.ok Fuse.Reply.empty : Except Fuse.Errno Fuse.Reply) relOk
+    , checkEq "PASS15 success RELEASE clears adapter entries"
+        ([] : List Backing.Entry) snapOkRel.entries
+    , checkEq "PASS15 success RELEASE clears adapter handles"
+        ([] : List Backing.HandleBinding) snapOkRel.handles
+    , checkEq "PASS15 success RELEASE kernelCloses = 1" (1 : Nat)
+        snapOkRel.kernelCloses
+    , checkEq "PASS15 success RELEASE releases = 1" (1 : Nat)
+        snapOkRel.releases
+    , checkEq "PASS15 success RELEASE closeIoctls length 1" (1 : Nat)
+        obsOkRel.closeIoctls.length
+    , checkEq "PASS15 success RELEASE stats releases = 1" (1 : Nat)
+        statsOkRel.releases ] ++
+    checkCloseObsAt "PASS15 success release" abi obsOkRel 0 21
+  -- EPERM rig.
+  let rigErr ← LeanIn.Task.Async.ofIO
+    (sp4Rig abi state
+      (openScript := [.ok 101])
+      (closeScript := [.ok ()])
+      (openIoctlScript := [.error 1])
+      (blocking := some runner))
+  let lookupErr ← sp4Lookup rigErr ctx 0x6221 1 "backing-w"
+  let (csErr0, nErr) := sp4Take "PASS15 EPERM lookup backing-w" cases lookupErr
+  cases := csErr0
+  let beforeHandlesErr ← LeanIn.Task.Async.ofIO (sp4MemHandles rigErr.state)
+  let beforeStateErr ← LeanIn.Task.Async.ofIO (sp10MemState rigErr.state)
+  let openErr ← sp10OpenRaw rigErr ctx 0x6222 nErr Fuse.oRDWR
+  let handlesAfterErr ← LeanIn.Task.Async.ofIO (sp4MemHandles rigErr.state)
+  let afterStateErr ← LeanIn.Task.Async.ofIO (sp10MemState rigErr.state)
+  let snapErr ← LeanIn.Task.Async.ofIO (Backing.Adapter.snapshot rigErr.adapter)
+  let obsErr ← LeanIn.Task.Async.ofIO (rigErr.platform.snapshot)
+  let statsErr ← LeanIn.Task.Async.ofIO (Passthrough.StatsCell.snapshot rigErr.stats)
+  let errorsErr ← LeanIn.Task.Async.ofIO (captureErrorList rigErr.errors)
+  LeanIn.Task.Async.ofIO (Pump.BlockingRunner.shutdown runner)
+  cases := cases ++
+    [ checkEq "PASS15 EPERM reply is perm"
+        (Except.error Fuse.Errno.perm : Except Fuse.Errno Fuse.Reply) openErr
+    , checkEq "PASS15 EPERM Mem handle list unchanged"
+        beforeHandlesErr handlesAfterErr
+    , checkEq "PASS15 EPERM Mem nextFh monotonic +1"
+        (beforeStateErr.handles.nextFh + 1) afterStateErr.handles.nextFh
+    , checkEq "PASS15 EPERM adapter registerFailures = 1" (1 : Nat)
+        snapErr.registerFailures
+    , checkEq "PASS15 EPERM adapter kernelOpens = 0" (0 : Nat) snapErr.kernelOpens
+    , checkEq "PASS15 EPERM adapter kernelCloses = 0" (0 : Nat)
+        snapErr.kernelCloses
+    , checkEq "PASS15 EPERM adapter entries empty"
+        ([] : List Backing.Entry) snapErr.entries
+    , checkEq "PASS15 EPERM adapter handles empty"
+        ([] : List Backing.HandleBinding) snapErr.handles
+    , checkEq "PASS15 EPERM onError captured registerFailed 5 1 none"
+        [Backing.Error.registerFailed 5 1 none] errorsErr
+    , checkEq "PASS15 EPERM platform openCalls = 1" (1 : Nat) obsErr.openCalls
+    , checkEq "PASS15 EPERM platform openKeys = [5]" [5] obsErr.openKeys
+    , checkEq "PASS15 EPERM platform openIoctls length 1" (1 : Nat)
+        obsErr.openIoctls.length
+    , checkEq "PASS15 EPERM platform closeCalls = 1" (1 : Nat) obsErr.closeCalls
+    , checkEq "PASS15 EPERM platform closedFds = [101]" [101] obsErr.closedFds
+    , checkEq "PASS15 EPERM platform closeIoctls empty" (0 : Nat)
+        obsErr.closeIoctls.length
+    , checkEq "PASS15 EPERM stats registerFailures = 1" (1 : Nat)
+        statsErr.registerFailures
+    , checkEq "PASS15 EPERM stats deniedOpens = 0" (0 : Nat) statsErr.deniedOpens
+    , checkEq "PASS15 EPERM stats opensBacking = 0" (0 : Nat) statsErr.opensBacking
+    , checkEq "PASS15 EPERM stats lastError exact"
+        (some s!"open backing fh={beforeStateErr.handles.nextFh} node={nErr}: registering backing file for logical id 5 failed: errno 1 (errno 1)")
+        statsErr.lastError ] ++
+    checkOpenObsAt "PASS15 EPERM" abi obsErr 0 101
+  pure { name := name, cases := cases }
+
+private def pass16ReadSource? (paths : List String) : IO (Option String) := do
+  let rec go : List String → IO (Option String)
+    | [] => pure none
+    | path :: rest => do
+      try
+        pure (some (← IO.FS.readFile path))
+      catch _ => go rest
+  go paths
+
+private def pass16TokenCase (label token text : String) : CheckCase :=
+  if text.contains token then
+    okCase label
+  else
+    failCase label s!"literal token {repr token} not found"
+
+private def pass16GroupIO : IO CheckGroup := do
+  let name :=
+    "PASS16 additive writable-path Stats fields declared with zero defaults and incremented"
+  match ← pass16ReadSource? ["LeanInFuseDevice/Passthrough.lean",
+                              "packages/leanin-fuse-device/LeanInFuseDevice/Passthrough.lean"] with
+  | none =>
+      pure { name := name,
+             cases := [failCase "PASS16 read Passthrough.lean"
+               "source file not found at either path"] }
+  | some source =>
+      let declTokens : List String :=
+        [ "opensBackingWritable : Nat := 0"
+        , "writeRequests : Nat := 0"
+        , "userspaceWrites : Nat := 0"
+        , "backingWriteRefusals : Nat := 0" ]
+      let useTokens : List String :=
+        [ "opensBackingWritable :="
+        , "writeRequests :="
+        , "userspaceWrites :="
+        , "backingWriteRefusals :=" ]
+      let preservedTokens : List String :=
+        [ "opensBacking : Nat := 0"
+        , "readsBacking : Nat := 0"
+        , "metadataRequests : Nat := 0"
+        , "deniedOpens : Nat := 0"
+        , "structure Stats" ]
+      let control := String.intercalate "\n" (declTokens ++ useTokens ++ preservedTokens)
+      let mut cases : List CheckCase := []
+      for tok in declTokens do
+        cases := cases ++
+          [ pass16TokenCase s!"PASS16 final source declares {tok}" tok source
+          , pass16TokenCase s!"PASS16 control string matches {tok}" tok control ]
+      for tok in useTokens do
+        cases := cases ++
+          [ pass16TokenCase s!"PASS16 final source updates {tok}" tok source
+          , pass16TokenCase s!"PASS16 control string matches {tok}" tok control ]
+      for tok in preservedTokens do
+        cases := cases ++
+          [ pass16TokenCase s!"PASS16 final source preserves {tok}" tok source ]
+      pure { name := name, cases := cases }
+
+private def pass10To16Groups : LeanIn.Task.Async (List CheckGroup) := do
+  let a ← LeanIn.Task.Async.ofIO Shim.abi
+  let ctx? ← captureInterruptContext
+  let g16 ← LeanIn.Task.Async.ofIO pass16GroupIO
+  match ctx? with
+  | none =>
+      let missing (label : String) : CheckGroup :=
+        { name := label,
+          cases := [failCase s!"{label} obtain handler context"
+            "no request reached the capturing handler"] }
+      pure
+        [ missing "PASS10 write-intent OPEN on writable backing registers kernel id, replies passthrough, RELEASE closes"
+        , missing "PASS11 read-intent and write-intent opens on writable backing share kernel id and close on last RELEASE"
+        , missing "PASS12 writable backing write-intent refusals reply exact errno without state/platform change"
+        , missing "PASS13 unnegotiated and EPERM registration failures reply perm with Mem rollback and exact records"
+        , missing "PASS14 writable virtual userspace delegation and backing passthrough WRITE ENOSYS"
+        , missing "PASS15 blocking runner preserves writable backing grant and EPERM rollback records"
+        , g16 ]
+  | some ctx =>
+      let g10 ← pass10Group ctx a
+      let g11 ← pass11Group ctx a
+      let g12 ← pass12Group ctx a
+      let g13 ← pass13Group ctx a
+      let g14 ← pass14Group ctx a
+      let g15 ← pass15Group ctx a
+      pure [g10, g11, g12, g13, g14, g15, g16]
 
 -- Main ----------------------------------------------------------------------------------------
 
@@ -2860,8 +4402,10 @@ private def allGroups (sharedRoute : LeanIn.Task.Item → BaseIO Unit) :
   let pass2 ← LeanIn.Task.Async.ofIO pass2GroupIO
   let pass4 ← pass4Group
   let pass9 ← pass9Group sharedRoute
-  let pass10 ← pass10Group sharedRoute
-  pure [pass3, pass8, pass1, pass2, pass4, pass9, pass10]
+  let pass23 ← pass23Group sharedRoute
+  let pass24 ← pass24Group sharedRoute
+  let c4 ← pass10To16Groups
+  pure ([pass3, pass8, pass1, pass2, pass4, pass9] ++ c4 ++ [pass23, pass24])
 
 def main : IO UInt32 := do
   let e ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 3

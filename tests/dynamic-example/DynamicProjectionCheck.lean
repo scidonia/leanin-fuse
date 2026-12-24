@@ -355,7 +355,7 @@ private def captureInterruptContext :
     (Std.Mutex.new (none : Option LeanInFuseDevice.Pump.InterruptContext))
   let captureHandler : LeanInFuseDevice.Pump.Handler :=
     { handle := fun _ ctx => do
-        ctxCell.atomically do
+        LeanIn.Task.Async.ofIO <| ctxCell.atomically do
           let current ← get
           if current.isNone then
             set (some ctx)
@@ -787,7 +787,7 @@ private def dp2Group (root : System.FilePath)
 
     let refresh0 ← LeanIn.Task.Async.ofIO
       (StateCell.refresh p.cell scopeA (ProviderPlan.ofLayout l1 scopeA))
-    let docsStatic ← LeanIn.Task.Async.ofIO
+    let docsStatic ← 
       (handler.handle (lookupReq scopeA 0x7201 1 "docs") ctx)
     let docsProjector ← LeanIn.Task.Async.ofIO
       (Projector.handleRequest p (lookupReq scopeA 0x7202 1 "docs"))
@@ -806,7 +806,7 @@ private def dp2Group (root : System.FilePath)
         [ failCase "both docs lookups return entries"
             s!"static={describeResult docsStatic}, projector={describeResult docsProjector}" ]
     let docsNode := ((entryOut? docsStatic).map (fun e => e.nodeid)).getD 0
-    let fileStatic ← LeanIn.Task.Async.ofIO
+    let fileStatic ← 
       (handler.handle (lookupReq scopeA 0x7203 docsNode "file") ctx)
     let fileProjector ← LeanIn.Task.Async.ofIO
       (Projector.handleRequest p (lookupReq scopeA 0x7204 docsNode "file"))
@@ -837,7 +837,7 @@ private def dp2Group (root : System.FilePath)
 
     let refresh1 ← LeanIn.Task.Async.ofIO
       (StateCell.refresh p.cell scopeA (ProviderPlan.ofLayout l2 scopeA))
-    let fileStatic2 ← LeanIn.Task.Async.ofIO
+    let fileStatic2 ← 
       (handler.handle (lookupReq scopeA 0x7205 docsNode "file") ctx)
     let fileProjector2 ← LeanIn.Task.Async.ofIO
       (Projector.handleRequest p (lookupReq scopeA 0x7206 docsNode "file"))
@@ -861,7 +861,7 @@ private def dp2Group (root : System.FilePath)
       , checkBool "old file node id is permanently retired" (Fuse.Mem.isRetiredNodeId st4 oldFileId)
           s!"retired={repr st4.retiredNodeIds}, old={oldFileId}"
       , checkEq "StateCell reports fresh file node id" (some freshFileId) cellFileId ]
-    let openStatic ← LeanIn.Task.Async.ofIO
+    let openStatic ← 
       (handler.handle (openReq scopeA 0x7207 freshFileId 0) ctx)
     let o1? := openOut? openStatic
     let o1Fh := (o1?.map (fun o => o.fh)).getD 0
@@ -887,9 +887,9 @@ private def dp2Group (root : System.FilePath)
       (Projector.handleRequest p (openReq scopeA 0x7209 freshFileId 0))
     let o2? := openOut? openProjector
     let o2Fh := (o2?.map (fun o => o.fh)).getD 0
-    let readViaStatic ← LeanIn.Task.Async.ofIO
+    let readViaStatic ← 
       (handler.handle (readReq scopeA 0x720A freshFileId o2Fh 0 4) ctx)
-    let releaseStatic ← LeanIn.Task.Async.ofIO
+    let releaseStatic ← 
       (handler.handle (releaseReq scopeA 0x720B freshFileId o2Fh) ctx)
     let st6 ← LeanIn.Task.Async.ofIO (StateCell.state p.cell)
     let step6Cases : List CheckCase :=
@@ -2527,20 +2527,20 @@ private def dp8Program (r : System.FilePath)
 
   -- Step 3: lookups, static handler and projector opens.
   let memH := LeanInFuseDevice.Pump.memHandler server.projector.mutex
-  let docsA ← LeanIn.Task.Async.ofIO (memH.handle (lookupReq scopeA 0x7801 1 "docs") ctx)
+  let docsA ←  (memH.handle (lookupReq scopeA 0x7801 1 "docs") ctx)
   let docsNode := ((entryOut? docsA).map (fun e => e.nodeid)).getD 0
-  let keepA ← LeanIn.Task.Async.ofIO
+  let keepA ← 
     (memH.handle (lookupReq scopeA 0x7802 docsNode "keep") ctx)
   let keepNode := ((entryOut? keepA).map (fun e => e.nodeid)).getD 0
-  let removedA ← LeanIn.Task.Async.ofIO
+  let removedA ← 
     (memH.handle (lookupReq scopeA 0x7803 docsNode "removed") ctx)
   let removedNode := ((entryOut? removedA).map (fun e => e.nodeid)).getD 0
-  let bB ← LeanIn.Task.Async.ofIO (memH.handle (lookupReq scopeB 0x7804 1 "b") ctx)
+  let bB ←  (memH.handle (lookupReq scopeB 0x7804 1 "b") ctx)
   let bNode := ((entryOut? bB).map (fun e => e.nodeid)).getD 0
-  let fileB ← LeanIn.Task.Async.ofIO
+  let fileB ← 
     (memH.handle (lookupReq scopeB 0x7805 bNode "file") ctx)
   let bFileNode := ((entryOut? fileB).map (fun e => e.nodeid)).getD 0
-  let metaLookup1 ← LeanIn.Task.Async.ofIO
+  let metaLookup1 ← 
     (memH.handle (lookupReq scopeA 0x7806 docsNode ".metadata.json") ctx)
   let metaNode1 := ((entryOut? metaLookup1).map (fun e => e.nodeid)).getD 0
   let stateStep3 ← LeanIn.Task.Async.ofIO
@@ -2551,11 +2551,11 @@ private def dp8Program (r : System.FilePath)
   let bBinding3 := Fuse.Mem.nodeId? stateStep3 ["b"]
   let bFileBinding3 := Fuse.Mem.nodeId? stateStep3 ["b", "file"]
 
-  let metaOpen1 ← LeanIn.Task.Async.ofIO
+  let metaOpen1 ← 
     (server.handler.handle (openReq scopeA 0x7807 metaNode1 0) ctx)
   let outMeta1? := openOut? metaOpen1
   let metaFh := (outMeta1?.map (fun o => o.fh)).getD 0
-  let keepOpen ← LeanIn.Task.Async.ofIO
+  let keepOpen ← 
     (server.handler.handle (openReq scopeA 0x7808 keepNode 0) ctx)
   let outKeep? := openOut? keepOpen
   let keepFh := (outKeep?.map (fun o => o.fh)).getD 0
@@ -2657,17 +2657,17 @@ private def dp8Program (r : System.FilePath)
     (Projector.handleRequest server.projector
       (readReq scopeA 0x7810 metaNode1 metaFh 0
         (UInt32.ofNat renderedA1.size)))
-  let metaLookup2 ← LeanIn.Task.Async.ofIO
+  let metaLookup2 ← 
     (memH.handle (lookupReq scopeA 0x7811 docsNode ".metadata.json") ctx)
   let metaNode2 := ((entryOut? metaLookup2).map (fun e => e.nodeid)).getD 0
-  let changedLookup ← LeanIn.Task.Async.ofIO
+  let changedLookup ← 
     (memH.handle (lookupReq scopeA 0x7812 docsNode "changed") ctx)
   let changedNode := ((entryOut? changedLookup).map (fun e => e.nodeid)).getD 0
-  let metaOpen2 ← LeanIn.Task.Async.ofIO
+  let metaOpen2 ← 
     (server.handler.handle (openReq scopeA 0x7813 metaNode2 0) ctx)
   let outMeta2? := openOut? metaOpen2
   let meta2Fh := (outMeta2?.map (fun o => o.fh)).getD 0
-  let changedOpen ← LeanIn.Task.Async.ofIO
+  let changedOpen ← 
     (server.handler.handle (openReq scopeA 0x7814 changedNode 0) ctx)
   let outChanged? := openOut? changedOpen
   let changedFh := (outChanged?.map (fun o => o.fh)).getD 0

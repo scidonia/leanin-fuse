@@ -8,10 +8,13 @@
  * Lean's own encoder/decoder round trip is not the layout authority.
  */
 
+#define _GNU_SOURCE
 #include <inttypes.h>
 #include <stddef.h>
 #include <stdio.h>
 #include <string.h>
+#include <fcntl.h>
+#include <linux/fs.h>
 #include <linux/fuse.h>
 
 static void print_hex(const char *name, const void *p, size_t n) {
@@ -151,6 +154,58 @@ int main(void) {
     O(fuse_dirent, namelen);
     O(fuse_dirent, type);
     O(fuse_dirent, name);
+
+    S(fuse_write_in);
+    O(fuse_write_in, fh);
+    O(fuse_write_in, offset);
+    O(fuse_write_in, size);
+    O(fuse_write_in, write_flags);
+    O(fuse_write_in, lock_owner);
+    O(fuse_write_in, flags);
+    O(fuse_write_in, padding);
+    S(fuse_write_out);
+    O(fuse_write_out, size);
+    O(fuse_write_out, padding);
+    S(fuse_setattr_in);
+    O(fuse_setattr_in, valid);
+    O(fuse_setattr_in, padding);
+    O(fuse_setattr_in, fh);
+    O(fuse_setattr_in, size);
+    O(fuse_setattr_in, lock_owner);
+    O(fuse_setattr_in, atime);
+    O(fuse_setattr_in, mtime);
+    O(fuse_setattr_in, ctime);
+    O(fuse_setattr_in, atimensec);
+    O(fuse_setattr_in, mtimensec);
+    O(fuse_setattr_in, ctimensec);
+    O(fuse_setattr_in, mode);
+    O(fuse_setattr_in, unused4);
+    O(fuse_setattr_in, uid);
+    O(fuse_setattr_in, gid);
+    O(fuse_setattr_in, unused5);
+    S(fuse_create_in);
+    O(fuse_create_in, flags);
+    O(fuse_create_in, mode);
+    O(fuse_create_in, umask);
+    O(fuse_create_in, open_flags);
+    S(fuse_mkdir_in);
+    O(fuse_mkdir_in, mode);
+    O(fuse_mkdir_in, umask);
+    S(fuse_rename_in);
+    O(fuse_rename_in, newdir);
+    S(fuse_rename2_in);
+    O(fuse_rename2_in, newdir);
+    O(fuse_rename2_in, flags);
+    O(fuse_rename2_in, padding);
+    S(fuse_flush_in);
+    O(fuse_flush_in, fh);
+    O(fuse_flush_in, unused);
+    O(fuse_flush_in, padding);
+    O(fuse_flush_in, lock_owner);
+    S(fuse_fsync_in);
+    O(fuse_fsync_in, fh);
+    O(fuse_fsync_in, fsync_flags);
+    O(fuse_fsync_in, padding);
 
     struct fuse_in_header in_header = {
         .len = 0x11223344u,
@@ -296,6 +351,68 @@ int main(void) {
     struct fuse_statfs_out statfs_out = { .st = kstatfs };
     print_hex("fuse_statfs_out", &statfs_out, sizeof(statfs_out));
 
+    struct fuse_write_in write_in = {
+        .fh = UINT64_C(0x0102030405060708),
+        .offset = UINT64_C(0x1112131415161718),
+        .size = 0x21222324u,
+        .write_flags = 0x31323334u,
+        .lock_owner = UINT64_C(0x4142434445464748),
+        .flags = 0x51525354u,
+        .padding = 0x61626364u,
+    };
+    print_hex("fuse_write_in", &write_in, sizeof(write_in));
+    struct fuse_write_out write_out = { .size = 0x11223344u, .padding = 0x55667788u };
+    print_hex("fuse_write_out", &write_out, sizeof(write_out));
+    struct fuse_setattr_in setattr_in = {
+        .valid = 0x11223344u,
+        .padding = 0x55667788u,
+        .fh = UINT64_C(0x0102030405060708),
+        .size = UINT64_C(0x1112131415161718),
+        .lock_owner = UINT64_C(0x2122232425262728),
+        .atime = UINT64_C(0x3132333435363738),
+        .mtime = UINT64_C(0x4142434445464748),
+        .ctime = UINT64_C(0x5152535455565758),
+        .atimensec = 0x61626364u,
+        .mtimensec = 0x71727374u,
+        .ctimensec = 0x81828384u,
+        .mode = 0x91929394u,
+        .unused4 = 0xa1a2a3a4u,
+        .uid = 0xb1b2b3b4u,
+        .gid = 0xc1c2c3c4u,
+        .unused5 = 0xd1d2d3d4u,
+    };
+    print_hex("fuse_setattr_in", &setattr_in, sizeof(setattr_in));
+    struct fuse_create_in create_in = {
+        .flags = 0x11223344u,
+        .mode = 0x55667788u,
+        .umask = 0x99aabbccu,
+        .open_flags = 0xddeeff00u,
+    };
+    print_hex("fuse_create_in", &create_in, sizeof(create_in));
+    struct fuse_mkdir_in mkdir_in = { .mode = 0x11223344u, .umask = 0x55667788u };
+    print_hex("fuse_mkdir_in", &mkdir_in, sizeof(mkdir_in));
+    struct fuse_rename_in rename_in = { .newdir = UINT64_C(0x0102030405060708) };
+    print_hex("fuse_rename_in", &rename_in, sizeof(rename_in));
+    struct fuse_rename2_in rename2_in = {
+        .newdir = UINT64_C(0x0102030405060708),
+        .flags = 0x11223344u,
+        .padding = 0x55667788u,
+    };
+    print_hex("fuse_rename2_in", &rename2_in, sizeof(rename2_in));
+    struct fuse_flush_in flush_in = {
+        .fh = UINT64_C(0x0102030405060708),
+        .unused = 0x11223344u,
+        .padding = 0x55667788u,
+        .lock_owner = UINT64_C(0x2122232425262728),
+    };
+    print_hex("fuse_flush_in", &flush_in, sizeof(flush_in));
+    struct fuse_fsync_in fsync_in = {
+        .fh = UINT64_C(0x0102030405060708),
+        .fsync_flags = 0x11223344u,
+        .padding = 0x55667788u,
+    };
+    print_hex("fuse_fsync_in", &fsync_in, sizeof(fsync_in));
+
     unsigned char dirent[32] = {0};
     struct fuse_dirent *fd = (struct fuse_dirent *)dirent;
     fd->ino = UINT64_C(0x0102030405060708);
@@ -315,6 +432,50 @@ int main(void) {
     print_hex("fuse_access_in", &access_in, sizeof(access_in));
     printf("const.FUSE_ACCESS=%" PRIu32 "\n", (uint32_t)FUSE_ACCESS);
     printf("const.FUSE_PASSTHROUGH_FLAGS2=%" PRIu32 "\n", (uint32_t)(FUSE_PASSTHROUGH >> 32));
+    printf("const.FUSE_SETATTR=%" PRIu32 "\n", (uint32_t)FUSE_SETATTR);
+    printf("const.FUSE_MKDIR=%" PRIu32 "\n", (uint32_t)FUSE_MKDIR);
+    printf("const.FUSE_UNLINK=%" PRIu32 "\n", (uint32_t)FUSE_UNLINK);
+    printf("const.FUSE_RMDIR=%" PRIu32 "\n", (uint32_t)FUSE_RMDIR);
+    printf("const.FUSE_RENAME=%" PRIu32 "\n", (uint32_t)FUSE_RENAME);
+    printf("const.FUSE_WRITE=%" PRIu32 "\n", (uint32_t)FUSE_WRITE);
+    printf("const.FUSE_FSYNC=%" PRIu32 "\n", (uint32_t)FUSE_FSYNC);
+    printf("const.FUSE_FLUSH=%" PRIu32 "\n", (uint32_t)FUSE_FLUSH);
+    printf("const.FUSE_CREATE=%" PRIu32 "\n", (uint32_t)FUSE_CREATE);
+    printf("const.FUSE_RENAME2=%" PRIu32 "\n", (uint32_t)FUSE_RENAME2);
+    printf("const.FATTR_MODE=%" PRIu32 "\n", (uint32_t)FATTR_MODE);
+    printf("const.FATTR_UID=%" PRIu32 "\n", (uint32_t)FATTR_UID);
+    printf("const.FATTR_GID=%" PRIu32 "\n", (uint32_t)FATTR_GID);
+    printf("const.FATTR_SIZE=%" PRIu32 "\n", (uint32_t)FATTR_SIZE);
+    printf("const.FATTR_ATIME=%" PRIu32 "\n", (uint32_t)FATTR_ATIME);
+    printf("const.FATTR_MTIME=%" PRIu32 "\n", (uint32_t)FATTR_MTIME);
+    printf("const.FATTR_FH=%" PRIu32 "\n", (uint32_t)FATTR_FH);
+    printf("const.FATTR_ATIME_NOW=%" PRIu32 "\n", (uint32_t)FATTR_ATIME_NOW);
+    printf("const.FATTR_MTIME_NOW=%" PRIu32 "\n", (uint32_t)FATTR_MTIME_NOW);
+    printf("const.FATTR_LOCKOWNER=%" PRIu32 "\n", (uint32_t)FATTR_LOCKOWNER);
+    printf("const.FATTR_CTIME=%" PRIu32 "\n", (uint32_t)FATTR_CTIME);
+    printf("const.FATTR_KILL_SUIDGID=%" PRIu32 "\n", (uint32_t)FATTR_KILL_SUIDGID);
+    printf("const.FOPEN_DIRECT_IO=%" PRIu32 "\n", (uint32_t)FOPEN_DIRECT_IO);
+    printf("const.FOPEN_KEEP_CACHE=%" PRIu32 "\n", (uint32_t)FOPEN_KEEP_CACHE);
+    printf("const.FOPEN_NONSEEKABLE=%" PRIu32 "\n", (uint32_t)FOPEN_NONSEEKABLE);
+    printf("const.FOPEN_CACHE_DIR=%" PRIu32 "\n", (uint32_t)FOPEN_CACHE_DIR);
+    printf("const.FOPEN_STREAM=%" PRIu32 "\n", (uint32_t)FOPEN_STREAM);
+    printf("const.FOPEN_NOFLUSH=%" PRIu32 "\n", (uint32_t)FOPEN_NOFLUSH);
+    printf("const.FOPEN_PARALLEL_DIRECT_WRITES=%" PRIu32 "\n", (uint32_t)FOPEN_PARALLEL_DIRECT_WRITES);
+    printf("const.FOPEN_PASSTHROUGH=%" PRIu32 "\n", (uint32_t)FOPEN_PASSTHROUGH);
+    printf("const.RENAME_NOREPLACE=%" PRIu32 "\n", (uint32_t)RENAME_NOREPLACE);
+    printf("const.RENAME_EXCHANGE=%" PRIu32 "\n", (uint32_t)RENAME_EXCHANGE);
+    printf("const.RENAME_WHITEOUT=%" PRIu32 "\n", (uint32_t)RENAME_WHITEOUT);
+    printf("const.O_RDONLY=%" PRIu32 "\n", (uint32_t)O_RDONLY);
+    printf("const.O_WRONLY=%" PRIu32 "\n", (uint32_t)O_WRONLY);
+    printf("const.O_RDWR=%" PRIu32 "\n", (uint32_t)O_RDWR);
+    printf("const.O_CREAT=%" PRIu32 "\n", (uint32_t)O_CREAT);
+    printf("const.O_EXCL=%" PRIu32 "\n", (uint32_t)O_EXCL);
+    printf("const.O_TRUNC=%" PRIu32 "\n", (uint32_t)O_TRUNC);
+    printf("const.O_APPEND=%" PRIu32 "\n", (uint32_t)O_APPEND);
+    printf("const.O_CLOEXEC=%" PRIu32 "\n", (uint32_t)O_CLOEXEC);
+    printf("const.O_DIRECTORY=%" PRIu32 "\n", (uint32_t)O_DIRECTORY);
+    printf("const.O_NOFOLLOW=%" PRIu32 "\n", (uint32_t)O_NOFOLLOW);
+    printf("const.O_DIRECT=%" PRIu32 "\n", (uint32_t)O_DIRECT);
 
     S(fuse_notify_inval_inode_out);
     O(fuse_notify_inval_inode_out, ino);

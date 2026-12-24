@@ -5,8 +5,9 @@ Lean bindings for the native Linux FUSE device shim in `c/fuse_device_shim.c`.
 
 The shim exposes the pieces the pure `Fuse` library and LeanIn's `IoSource` do not own:
 
-- the read-only `fusermount3` mount using its `_FUSE_COMMFD` socketpair and `SCM_RIGHTS` descriptor
-  handshake, with the helper tool name and version retrieval;
+- the read-only and writable `fusermount3` mounts using its `_FUSE_COMMFD` socketpair and
+  `SCM_RIGHTS` descriptor handshake, with the helper tool name and version retrieval, and the
+  read-only and writable backing path open helpers (`openReadOnly`/`openWritable`);
 - the idempotent `fusermount3 --unmount --quiet --lazy --` unmount helper;
 - the separate stop eventfd descriptor (nonblocking, close-on-exec) and optional SIGINT/SIGTERM
   handlers that write to it;
@@ -42,6 +43,8 @@ structure Abi where
   fuseInitExt : UInt32
   /-- `FOPEN_PASSTHROUGH` from `<linux/fuse.h>`. -/
   fopenPassthrough : UInt32
+  /-- `FOPEN_DIRECT_IO` from `<linux/fuse.h>`. -/
+  fopenDirectIo : UInt32
   /-- `FUSE_PASSTHROUGH` shifted into the 32-bit `flags2` word. -/
   fusePassthroughFlags2 : UInt32
   /-- `FUSE_WRITEBACK_CACHE` from `<linux/fuse.h>`. -/
@@ -77,6 +80,7 @@ inductive Error where
 @[extern "lf_shim_abi_fuse_init_out_size"] private opaque abiFuseInitOutSize : BaseIO UInt64
 @[extern "lf_shim_abi_fuse_init_ext"] private opaque abiFuseInitExt : BaseIO UInt32
 @[extern "lf_shim_abi_fopen_passthrough"] private opaque abiFopenPassthrough : BaseIO UInt32
+@[extern "lf_shim_abi_fopen_direct_io"] private opaque abiFopenDirectIo : BaseIO UInt32
 @[extern "lf_shim_abi_fuse_passthrough_flags2"] private opaque abiFusePassthroughFlags2 :
   BaseIO UInt32
 @[extern "lf_shim_abi_fuse_writeback_cache"] private opaque abiFuseWritebackCache : BaseIO UInt32
@@ -99,6 +103,7 @@ def abi : IO Abi := do
   let fuseInitOutSize ← abiFuseInitOutSize
   let fuseInitExt ← abiFuseInitExt
   let fopenPassthrough ← abiFopenPassthrough
+  let fopenDirectIo ← abiFopenDirectIo
   let fusePassthroughFlags2 ← abiFusePassthroughFlags2
   let fuseWritebackCache ← abiFuseWritebackCache
   pure
@@ -117,11 +122,14 @@ def abi : IO Abi := do
       fuseInitOutSize := fuseInitOutSize.toNat
       fuseInitExt := fuseInitExt
       fopenPassthrough := fopenPassthrough
+      fopenDirectIo := fopenDirectIo
       fusePassthroughFlags2 := fusePassthroughFlags2
       fuseWritebackCache := fuseWritebackCache }
 
 @[extern "lf_shim_mount"] private opaque mountRaw (mountpoint : @& String) (fsname : @& String) :
   BaseIO UInt64
+@[extern "lf_shim_mount_writable"] private opaque mountWritableRaw
+  (mountpoint : @& String) (fsname : @& String) : BaseIO UInt64
 @[extern "lf_shim_unmount"] private opaque unmountRaw (fuseFd : Int32) (mountpoint : @& String) :
   BaseIO UInt64
 @[extern "lf_shim_result_kind"] private opaque resultKind (ptr : UInt64) : BaseIO Int32
@@ -161,6 +169,8 @@ def abi : IO Abi := do
 @[extern "lf_shim_u32_get"] private opaque u32GetRaw (ptr : UInt64) : BaseIO UInt32
 @[extern "lf_shim_u32_free"] private opaque u32FreeRaw (ptr : UInt64) : BaseIO Unit
 @[extern "lf_shim_open_read_only"] private opaque openReadOnlyRaw (path : @& String) :
+  BaseIO Int32
+@[extern "lf_shim_open_writable"] private opaque openWritableRaw (path : @& String) :
   BaseIO Int32
 @[extern "lf_shim_pipe_pair"] private opaque pipePairRaw : BaseIO UInt64
 @[extern "lf_shim_socket_pair"] private opaque socketPairRaw : BaseIO UInt64
@@ -328,6 +338,15 @@ def openReadOnly (path : String) : IO (Except Int32 UInt32) := do
   else
     pure (.error (-rc))
 
+/-- Open `path` read-write (`O_RDWR`) with `FD_CLOEXEC`, returning the raw descriptor or a typed
+errno. -/
+def openWritable (path : String) : IO (Except Int32 UInt32) := do
+  let rc ← openWritableRaw path
+  if rc >= 0 then
+    pure (.ok rc.toUInt32)
+  else
+    pure (.error (-rc))
+
 /-- Close a raw descriptor once. Returns a typed errno on failure. -/
 def closeFd (rawFd : UInt32) : IO (Except Int32 Unit) := do
   let rc ← fdCloseRaw rawFd.toInt32
@@ -343,8 +362,8 @@ def fdIsNonblocking (rawFd : UInt32) : IO (Except Int32 Bool) := do
   let rc ← fdIsNonblockingRaw rawFd.toInt32
   if rc >= 0 then pure (.ok (rc == 1)) else pure (.error (-rc))
 
-/-- A live read-only mount returned by `mount`. It owns the fuse descriptor and records the
-mountpoint and helper tool name. -/
+/-- A live mount returned by `mount` (read-only) or `mountWritable` (writable). It owns the fuse
+descriptor and records the mountpoint and helper tool name. -/
 structure Mounted where
   fd : OwnedFd
   mountpoint : String
@@ -364,11 +383,11 @@ def close (m : Mounted) : IO (Except Int32 Unit) := m.fd.close
 
 end Mounted
 
-/-- Mount `mountpoint` read-only through `fusermount3` and its `_FUSE_COMMFD` / `SCM_RIGHTS`
-handshake. The options sent to the helper are `ro,nosuid,nodev,fsname=<fsname>`. -/
-def mount (mountpoint : String) (fsname : String := "leanin-fuse") :
-    IO (Except Error Mounted) := do
-  let ptr ← mountRaw mountpoint fsname
+/-- Mount `mountpoint` through `fusermount3` and its `_FUSE_COMMFD` / `SCM_RIGHTS` handshake using
+the given option string prefix, returning the live mount or a typed error. -/
+private def mountWithOptions (mountpoint : String) (fsname : String)
+    (raw : String → String → BaseIO UInt64) : IO (Except Error Mounted) := do
+  let ptr ← raw mountpoint fsname
   if ptr == 0 then
     pure (.error (.system 12 "mount: allocating the shim result failed"))
   else
@@ -381,6 +400,18 @@ def mount (mountpoint : String) (fsname : String := "leanin-fuse") :
         pure (.ok { fd, mountpoint, tool := mountTool })
     else
       pure (.error (resultError r))
+
+/-- Mount `mountpoint` read-only through `fusermount3` and its `_FUSE_COMMFD` / `SCM_RIGHTS`
+handshake. The options sent to the helper are `ro,nosuid,nodev,fsname=<fsname>`. -/
+def mount (mountpoint : String) (fsname : String := "leanin-fuse") :
+    IO (Except Error Mounted) :=
+  mountWithOptions mountpoint fsname mountRaw
+
+/-- Mount `mountpoint` read-write through `fusermount3` and its `_FUSE_COMMFD` / `SCM_RIGHTS`
+handshake. The options sent to the helper are `rw,nosuid,nodev,fsname=<fsname>`. -/
+def mountWritable (mountpoint : String) (fsname : String := "leanin-fuse") :
+    IO (Except Error Mounted) :=
+  mountWithOptions mountpoint fsname mountWritableRaw
 
 /-- Unmount `mountpoint`. If a mount's owned descriptor is supplied it is closed first (via the
 C shim) before the helper runs; the descriptor's `rawFd?` becomes `none` regardless of the helper

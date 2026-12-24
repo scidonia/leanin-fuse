@@ -3,7 +3,7 @@
 Behavior of the mounted cached-projection server and host-blocker probe under
 `tests/mounted/`, expressed through the public `tests/mounted/host_blocker.sh` boundary, the
 built `leanin-fuse-mounted-projection` server executable over `/dev/fuse` and `fusermount3`, the
-deterministic fixture tree in `MountedProjection.Fixture`, the synchronous control lookup channel,
+deterministic fixture tree in `MountedProjection.Fixture`, the control lookup channel,
 the machine-readable report lines (`READY`, `CONTROL`, `BLOCKED`, `STATS`, `DONE`), and
 `/proc/self/mountinfo`.
 
@@ -349,9 +349,9 @@ actions, the relation that must hold, and the requirement intent.
   the flake dev shell; inside the privileged NixOS VM the guest-root client driver acts as users
   D `(4001,4001)`, E `(5001,5001)`, F `(6001,6001)`, plus A/B for serialized isolation.
 - **Boundary:** `bash tests/mounted/run.sh` stdout/stderr/exit status; printed raw
-  `READY`/`STATS`/`DONE`, `GUEST-PASS`, and S4 guest `ok mounted-vm: s4-*` evidence lines; real
+  `READY`/`STATS`/`DONE`, `GUEST-PASS`, and guest `ok mounted-vm: s4-*` evidence lines; real
   VM/kernel/mount and per-user cache root.
-- **Given:** S4 worktree contents; worktree root with root flake/lock; accessible `/dev/kvm`;
+- **Given:** worktree contents; worktree root with root flake/lock; accessible `/dev/kvm`;
   `nix`, `qemu-system-x86_64`, `python3`; unprivileged host; temporary trees outside repo;
   deterministic per-scope fixture bytes and cache layout.
 - **When:** the contract script runs `timeout 900 bash tests/mounted/run.sh` from the worktree
@@ -388,9 +388,9 @@ actions, the relation that must hold, and the requirement intent.
   the flake dev shell; inside the privileged NixOS VM the guest-root client driver runs 8-thread
   same-scope opens, two-fd same-scope reuse, both-direction held-handle different-scope opens,
   and concurrent virtual/metadata opens across users.
-- **Boundary:** `bash tests/mounted/run.sh` stdout/stderr/exit status; S4 concurrency evidence
+- **Boundary:** `bash tests/mounted/run.sh` stdout/stderr/exit status; concurrency evidence
   lines, raw `STATS`, `s4-final-relations`, `DONE`, and clean host state.
-- **Given:** S4 worktree; same host/VM prerequisites; deterministic per-scope bytes; users
+- **Given:** worktree; same host/VM prerequisites; deterministic per-scope bytes; users
   A/B/C/F as above.
 - **When:** the contract script runs `timeout 900 bash tests/mounted/run.sh` from the worktree
   root under a bounded watchdog.
@@ -436,9 +436,9 @@ actions, the relation that must hold, and the requirement intent.
   the flake dev shell; inside the privileged NixOS VM the guest-root client driver acts as users
   A/B/C/root on `fail-fetch.bin`, `broken-metadata/.metadata.json`, read-only write-intent
   opens, and `/definitely-missing`.
-- **Boundary:** `bash tests/mounted/run.sh` stdout/stderr/exit status and S4 error evidence lines
+- **Boundary:** `bash tests/mounted/run.sh` stdout/stderr/exit status and error evidence lines
   (`s4-fail-fetch`, `s4-broken-metadata`, `s4-readonly`, `s4-missing`), plus clean host state.
-- **Given:** S4 worktree; same host/VM prerequisites; deterministic error fixtures and temporary
+- **Given:** worktree; same host/VM prerequisites; deterministic error fixtures and temporary
   cache root.
 - **When:** the contract script runs `timeout 900 bash tests/mounted/run.sh` from the worktree
   root under a bounded watchdog.
@@ -473,7 +473,7 @@ actions, the relation that must hold, and the requirement intent.
 - **Boundary:** `bash tests/mounted/run.sh` stdout/stderr/exit status; parsed guest
   `ok mounted-vm: measurement phase=started/finished` lines and `ok mounted-vm: METRIC ...`
   evidence lines; raw report `READY`/`STATS`/`DONE`; mountinfo/process state.
-- **Given:** S5 worktree; worktree root with root flake/lock; accessible `/dev/kvm`; `nix`,
+- **Given:** worktree; worktree root with root flake/lock; accessible `/dev/kvm`; `nix`,
   `qemu-system-x86_64`, `python3`; unprivileged host; deterministic fixture sizes
   (`backing.bin` 262144 bytes, `virtual.txt` 32 bytes, A metadata v10 110 bytes); temporary trees
   under `${TMPDIR:-/tmp}` outside the repository.
@@ -525,7 +525,7 @@ actions, the relation that must hold, and the requirement intent.
 - **Boundary:** `bash tests/mounted/run.sh` stdout/stderr/exit status; parsed
   `ok mounted-vm: measurement-summary ...` line, raw report `READY`/`STATS`/`DONE`, and clean
   host state.
-- **Given:** S5 worktree; same host/VM prerequisites; deterministic fixture sizes and scope
+- **Given:** worktree; same host/VM prerequisites; deterministic fixture sizes and scope
   layout.
 - **When:** the contract script runs `timeout 900 bash tests/mounted/run.sh` from the worktree
   root under a bounded watchdog.
@@ -560,7 +560,7 @@ actions, the relation that must hold, and the requirement intent.
 - **Why:** the measurement phase must not change fetch/failure/metadata/denial counters, must
   leave backing inode registrations balanced with no active handles/fd leaks, must report the
   negotiated mount/protocol/pump and fixture sizes, and final report counters must reconcile
-  with the S4 checkpoint plus measurement deltas.
+  with the prior checkpoint plus measurement deltas.
 
 ### P7S6A
 
@@ -569,16 +569,20 @@ actions, the relation that must hold, and the requirement intent.
 - **Boundary:** `bash tests/mounted/scope_audit.sh` stdout/stderr and exit status, and the
   repository `git status --porcelain=v1 -uall` before/after the invocation (read-only
   invariant).
-- **Given:** the S6 worktree contents; base revision `866e99cc` reachable in the worktree; all
-  changed/untracked paths confined to `tests/mounted/`; root/shared surfaces unchanged; nested
-  VM flake lock and root lock both pin nixpkgs `151fa4e8ddfdd8dd25d945ad94ed54a13de9f6e4`;
-  temporary files only outside the repository.
+- **Given:** the worktree contents; base revision `a4d164bd0813801ad49b166dcc1ce298289a488d`
+  reachable in the worktree; all changed/untracked paths confined to the permitted change
+  prefixes (`packages/leanin-fuse-device/LeanInFuseDevice/`,
+  `packages/leanin-fuse-device/README.md`, `packages/leanin-fuse-device/tests/`,
+  `examples/cached-projection/`, `tests/example/`, `tests/device/`, `tests/passthrough/`,
+  `tests/mounted/`); root/shared surfaces outside those prefixes unchanged; nested VM flake
+  lock and root lock both pin nixpkgs `151fa4e8ddfdd8dd25d945ad94ed54a13de9f6e4`; temporary
+  files only outside the repository.
 - **When:** the contract script records `git status --porcelain=v1 -uall`, runs
   `bash tests/mounted/scope_audit.sh` under a bounded watchdog, records exit/output, and records
   `git status --porcelain=v1 -uall` again.
 - **Then:**
   1. the audit exits 0 and prints no `FAIL SCOPE` line; its final line is
-     `ok SCOPE (34 checks)` and the count `34` equals the number of distinct `ok SCOPE/<label>`
+     `ok SCOPE (44 checks)` and the count `44` equals the number of distinct `ok SCOPE/<label>`
      lines printed;
   2. each required static check label appears exactly once:
      `base-reachable`, `scope-path-confinement`, `shared-surface-unstaged-unchanged`,
@@ -588,7 +592,17 @@ actions, the relation that must hold, and the requirement intent.
      `client-thread-allowlisted`, `no-package-thread-mechanisms`,
      `handler-passthrough-anchors`, `openreadonly-platform-anchor`,
      `openreadonly-no-outside-platform`, `fallback-detector-positive-control`,
-     `no-memhandler-or-fallback-handler`, `handler-read-branch-bridge-only`,
+     `no-memhandler-or-fallback-handler`, `handler-read-branch-async-service`,
+     `cached-projection-bridge-detector-positive-control`,
+     `no-cached-projection-bridge-in-mounted-server-or-example`,
+     `control-executor-detector-positive-control`,
+     `no-control-executor-in-mounted-server-or-example`,
+     `runtime-handle-submit-detector-positive-control`,
+     `no-runtime-handle-submit-in-mounted-server-or-example`,
+     `sched-executor-detector-positive-control`,
+     `no-sched-executor-in-mounted-server-or-example`,
+     `start-carriers-detector-positive-control`,
+     `no-start-carriers-in-mounted-server-or-example`,
      `packages-examples-no-p7-fallback`, `eperm-not-masked-blocked-emit`,
      `external-lock-detector-positive-control`,
      `no-external-lock-token-in-runner-scripts`, `skip-detector-positive-control`,
@@ -598,14 +612,22 @@ actions, the relation that must hold, and the requirement intent.
      `sleep-devfuse-detector-positive-control`, `no-server-sleep-or-dev-fuse`,
      `guest-runner-dev-fuse-allowlisted`, `server-composition-anchors`,
      `readonly-git-status-unchanged`;
-  3. static mode prints no `ok SCOPE/runtime-*` label (runtime checks are gated on `--runtime`);
+     the old label `handler-read-branch-bridge-only` appears zero times;
+  3. static mode prints none of the 18 runtime-evidence check labels
+     (`runtime-host-log-present`, `runtime-host-outcome`, `runtime-guest-log-present`,
+     `runtime-guest-kernel-config`, `runtime-guest-device-module`,
+     `runtime-guest-ready-fields`, `runtime-guest-ready-flags2-passthrough-bit`,
+     `runtime-guest-stats-safety`, `runtime-metrics-control-delta-zero`,
+     `runtime-metrics-required-shapes`, `runtime-measurement-control-seq`,
+     `runtime-guest-done-clean-unmount`, `runtime-report-present`,
+     `runtime-report-ready-fields`, `runtime-report-ready-flags2-passthrough-bit`,
+     `runtime-report-stats-safety`, `runtime-report-stats-release-balance`,
+     `runtime-report-done-clean-unmount`) (runtime checks are gated on `--runtime`);
   4. `git status --porcelain=v1 -uall` before and after is byte-identical (the audit is
      read-only and leaves no tracked/untracked/ignored temp artifacts under the repository);
-  5. no `FAIL SCOPE` line and no `fatal`/git error line appears in stdout/stderr.
-- **Why:** the final verification evidence must prove P7 stayed inside `tests/mounted/`, left
-  all existing/root surface files and both flake pins intact, contains no dedicated
-  reader/writer/foreign-thread or userspace backing fallback or EPERM masking, carries
-  affirmative controls for each absence detector, and is itself read-only.
+  5. no `FAIL SCOPE` line and no `fatal`/`error`/git error line appears in stdout/stderr.
+- **Why:** the standalone audit must pin the single-runtime/async/no-Bridge composition anchors
+  and permitted-path confinement with affirmative controls, and remain read-only.
 
 ### P7S6B
 
@@ -614,7 +636,7 @@ actions, the relation that must hold, and the requirement intent.
 - **Boundary:** `bash tests/mounted/run.sh` stdout/stderr and exit status, including the final
   `== scope audit` step's `ok SCOPE/...` runtime labels and final summary, raw `READY`/`STATS`/
   `DONE`, `/proc/self/mountinfo`, and leftover-process state.
-- **Given:** S6 worktree; worktree root with root flake/lock; accessible `/dev/kvm`; `nix`,
+- **Given:** the worktree; worktree root with root flake/lock; accessible `/dev/kvm`; `nix`,
   `qemu-system-x86_64`, `python3`; unprivileged host; deterministic fixture sizes and scopes;
   temporary trees under `${TMPDIR:-/tmp}` outside the repository.
 - **When:** the contract script runs `bash tests/mounted/run.sh` under a bounded watchdog.
@@ -625,8 +647,8 @@ actions, the relation that must hold, and the requirement intent.
      example`, `== build leanin-fuse-device package`, `== build mounted projection server`,
      `== host evidence`, `== privileged VM passthrough` with `ok host evidence` and
      `ok privileged VM passthrough`; `== scope audit` appears after the VM step and prints
-     `ok scope audit` and the final `ok SCOPE (52 checks)` line (runtime mode count = 34 static
-     + 18 runtime checks, with 52 equal to the number of `ok SCOPE/` labels);
+     `ok scope audit` and the final `ok SCOPE (62 checks)` line (runtime mode count = 44 static
+     + 18 runtime checks, with 62 equal to the number of `ok SCOPE/` labels);
   3. the runtime audit prints each required runtime label exactly once:
      `runtime-host-log-present`, `runtime-host-outcome`, `runtime-guest-log-present`,
      `runtime-guest-kernel-config`, `runtime-guest-device-module`,
@@ -636,23 +658,73 @@ actions, the relation that must hold, and the requirement intent.
      `runtime-guest-done-clean-unmount`, `runtime-report-present`,
      `runtime-report-ready-fields`, `runtime-report-ready-flags2-passthrough-bit`,
      `runtime-report-stats-safety`, `runtime-report-stats-release-balance`,
-     `runtime-report-done-clean-unmount`; static labels including `scope-path-confinement`,
-     `shared-surface-unstaged-unchanged`, `shared-surface-staged-unchanged`,
-     `shared-no-untracked-outside`, `nixpkgs-lock-rev-equal`,
-     `no-server-thread-mechanisms`, `no-memhandler-or-fallback-handler`,
-     `no-external-lock-token-in-runner-scripts`, `run-sh-no-critical-mask`,
-     `server-composition-anchors`, and `readonly-git-status-unchanged` are also present from
-     the same runtime invocation;
-  4. raw report/guest evidence remains present in the gate output: exactly one raw
+     `runtime-report-done-clean-unmount`; and the required static subset appears once from the
+     same invocation: `scope-path-confinement`, `shared-surface-unstaged-unchanged`,
+     `shared-surface-staged-unchanged`, `shared-no-untracked-outside`,
+     `nixpkgs-lock-rev-equal`, `no-server-thread-mechanisms`,
+     `no-memhandler-or-fallback-handler`, `no-external-lock-token-in-runner-scripts`,
+     `run-sh-no-critical-mask`, `server-composition-anchors`,
+     `readonly-git-status-unchanged`, `handler-read-branch-async-service`,
+     `no-cached-projection-bridge-in-mounted-server-or-example`,
+     `no-control-executor-in-mounted-server-or-example`,
+     `no-runtime-handle-submit-in-mounted-server-or-example`,
+     `no-sched-executor-in-mounted-server-or-example`,
+     `no-start-carriers-in-mounted-server-or-example`;
+  4. raw report/guest evidence remains present in gate output: exactly one raw
      `READY`/`STATS`/`DONE`, `GUEST-PASS mounted-vm`, `GUEST-KERNEL-CONFIG
      CONFIG_FUSE_FS=m|y`, `GUEST-KERNEL-CONFIG CONFIG_FUSE_PASSTHROUGH=y`,
      `GUEST-DEVICE /dev/fuse char=1`, `GUEST-MODULE fuse loaded=1`, and runtime labels confirm
      host blocker/privileged host evidence, guest safety, metrics control isolation, and report
      safety/release balance;
-  5. clean host state: no gate mountinfo entry, no leftover gate/VM process, and `compare` of
+  5. clean host state: no gate mountinfo entry, no leftover gate/VM process, and comparison of
      `git status --porcelain=v1 -uall` before/after the gate is unchanged (the gate's audit is
      read-only; temp trees cleaned).
-- **Why:** the root gate must run the scope/absence audit over the actual host log, guest log,
-  and report captured by the same run, after the host/VM steps, without losing any existing
-  step or success claim; the runtime labels prove the audit observed real evidence rather than
-  static tokens alone.
+- **Why:** the root gate must run the updated audit over the actual run evidence and keep all
+  existing steps/success claims without losing the async/single-runtime absence anchors.
+
+### P7S7
+
+- **Actor:** a deterministic host caller running `bash tests/mounted/contracts/p7s7_composition.sh`
+  from the worktree root (no mount, no KVM, and no privilege required).
+- **Boundary:** the mounted harness and cached-projection example Lean source files under
+  `tests/mounted/MountedProjection.lean`, `tests/mounted/MountedProjection/*.lean`,
+  `tests/mounted/ServerMain.lean`, `examples/cached-projection/CachedProjection.lean`,
+  `examples/cached-projection/CachedProjection/*.lean`, and temporary detector-control fixture
+  files outside the repository; stdout/stderr and exit status.
+- **Given:** the worktree (or an isolated extraction named by `LEANIN_FUSE_WORKTREE`);
+  temporary affirmative-control and clean negative fixture files under a temporary directory
+  outside the repository; source files read-only.
+- **When:** the script scans the composition source set with grep/awk detectors, extracts the
+  mounted Handler `.read` branch and `Context`, checks the Control and Server anchors, and runs
+  every absence detector on its affirmative and clean fixtures.
+- **Then:**
+  1. the script exits 0 with no `FAIL` line and each check prints `ok p7s7/...` exactly once;
+  2. **absent mechanisms (each separately checked with affirmative and clean controls):**
+     `CachedProjection.Bridge`, `Control.Executor`, `Runtime.Handle.submit`, `Sched.Executor`,
+     and `startCarriers` each report zero matches in the composition source set; each
+     affirmative-control fixture matches its token and each clean fixture matches nothing;
+  3. **mounted Handler direct async Service:** the `.read` branch extracted from
+     `tests/mounted/MountedProjection/Handler.lean` (from `.read` through the line before
+     `.release`) contains `CachedProjection.Service.handleRequestAsync` and contains none of
+     `CachedProjection.Bridge`, `openReadOnly`, `readBinFile`, `IO.FS.readFile`, `cachePath`;
+     surrounding `Handler.lean` awaits `Control.applyLine` in the control lookup and contains
+     `Pump.runBlocking` with each of `IO.FS.readFile ctx.controlFile`,
+     `Backing.Adapter.register`, and `Backing.Adapter.release`; `Context` contains
+     `blocking : Pump.BlockingRunner` and has no `bridge :`/`controlExec :` field;
+  4. **mounted Control async without Executor:** `tests/mounted/MountedProjection/Control.lean`
+     defines `applyCommand` and `applyLine` returning `LeanIn.Task.Async`, and contains none of
+     `structure Executor`, `namespace Executor`, `LeanIn.Sched.Executor`,
+     `Runtime.Handle.submit`, `startCarriers`;
+  5. **mounted Server single runtime and startup hook:** `tests/mounted/MountedProjection/Server.lean`
+     contains `onStart :=`, `Fixture.setup`, `Pump.BlockingRunner.new`,
+     `Pump.BlockingRunner.shutdown`, `Device.runMounted`, `Pump.Config`/`Pump.Handler`/
+     `Pump.Hooks`, `onFuseSource`, `Backing.passthroughSessionConfig`,
+     `Backing.passthroughEnabled`, and contains none of `Bridge.new`, `bridge.close`,
+     `Control.Executor`, `controlExec.close`;
+  6. **read-only:** the script performs no repository writes and leaves
+     `git status --porcelain=v1 -uall` byte-identical before/after; temporary fixtures live
+     under a temporary directory outside the repository and are removed by an exit trap.
+- **Why:** the single-runtime, direct-`Service.handleRequestAsync`, async-control,
+  blocking-pool placement, and startup-hook composition anchors are pinned deterministically on
+  an unprivileged host, while the same absence tokens are proven absent from the mounted server
+  and example sources with affirmative and clean controls.

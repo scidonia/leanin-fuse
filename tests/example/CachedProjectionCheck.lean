@@ -574,6 +574,8 @@ private def replyPayloadSize : Fuse.Reply → Nat
   | .directory entries =>
     entries.foldl (fun acc d => acc + Fuse.direntSize d.name.size) 0
   | .statfs _ => Fuse.statfsOutSize
+  | .write _ => Fuse.writeOutSize
+  | .create _ _ => Fuse.entryOutSize + Fuse.openOutSize
   | .empty => 0
 
 private partial def decodeDirentList (bytes : ByteArray) (off : Nat) :
@@ -628,6 +630,21 @@ private def replyFrameChecks (unique : UInt64)
         match Fuse.decodeStatfsOut frame Fuse.outHeaderSize with
         | .ok decoded => [checkEq s!"reply {unique} statfs payload" out decoded]
         | .error e => [failCase s!"reply {unique} statfs payload decodes" s!"{repr e}"]
+      | .ok (.write out) =>
+        match Fuse.decodeWriteOut frame Fuse.outHeaderSize with
+        | .ok decoded => [checkEq s!"reply {unique} write payload" out decoded]
+        | .error e => [failCase s!"reply {unique} write payload decodes" s!"{repr e}"]
+      | .ok (.create entry open') =>
+        match Fuse.decodeEntryOut frame Fuse.outHeaderSize with
+        | .error e =>
+          [failCase s!"reply {unique} create entry payload decodes" s!"{repr e}"]
+        | .ok decodedEntry =>
+          match Fuse.decodeOpenOut frame (Fuse.outHeaderSize + Fuse.entryOutSize) with
+          | .error e =>
+            [failCase s!"reply {unique} create open payload decodes" s!"{repr e}"]
+          | .ok decodedOpen =>
+            [ checkEq s!"reply {unique} create entry payload" entry decodedEntry
+            , checkEq s!"reply {unique} create open payload" open' decodedOpen ]
       | .ok (.data bytes) =>
         [checkBytesEq s!"reply {unique} data payload"
           bytes (frame.extract Fuse.outHeaderSize frame.size)]
@@ -3246,11 +3263,13 @@ private def cp1Group (root : System.FilePath)
 
 -- CP13 -------------------------------------------------------------------------------------
 
-private def mountedHandlerShape (bridge : Bridge) :
-    Fuse.Request → IO (Except Fuse.Errno Fuse.Reply) :=
-  Bridge.handle bridge
+/-- Direct composition shape: the example exposes no separate handler bridge; callers await
+`Service.handleRequestAsync` directly on their own LeanIn carriers. -/
+private def directHandlerShape (svc : Service) :
+    Fuse.Request → LeanIn.Task.Async (Except Fuse.Errno Fuse.Reply) :=
+  Service.handleRequestAsync svc
 
-private structure Cp13Side where
+private structure Cp13Sequence where
   steps : List (String × Except Fuse.Errno Fuse.Reply)
   dirNode : UInt64
   fileNode : UInt64
@@ -3267,10 +3286,10 @@ private structure Cp13Side where
   metaBytesOk : Bool
   noTmp : Bool
 
-private def cp13RunSide (rootDir : System.FilePath) (config : Config)
+private def cp13RunSequence (rootDir : System.FilePath) (config : Config)
     (svc : Service) (fetcher : FakeFetcher) (metaSrc : FakeMetadataSource)
-    (send : Fuse.Request → LeanIn.Task.Async (Except Fuse.Errno Fuse.Reply))
-    (metaBytes : ByteArray) : LeanIn.Task.Async Cp13Side := do
+    (metaBytes : ByteArray) : LeanIn.Task.Async Cp13Sequence := do
+  let send := directHandlerShape svc
   let backingPath := (cachePath? config scopeA ["dir", "file"]).getD ""
   let metaPath := (cachePath? config scopeA ["dir", ".metadata.json"]).getD ""
   let rDir ← send (lookupReq scopeA 1 "dir")
@@ -3336,73 +3355,36 @@ private def cp13RunSide (rootDir : System.FilePath) (config : Config)
       filesBeforePolicy := filesBefore, filesAfterPolicy := filesAfter
       backingBytesOk := backingBytesOk, metaBytesOk := metaBytesOk, noTmp := noTmp }
 
-private def cp13Step? (side : Cp13Side) (label : String) :
+private def cp13Step? (seq : Cp13Sequence) (label : String) :
     Option (Except Fuse.Errno Fuse.Reply) :=
-  (side.steps.find? (fun p => p.1 == label)).map (fun p => p.2)
+  (seq.steps.find? (fun p => p.1 == label)).map (fun p => p.2)
 
-private def cp13CheckBoth (checkLabel stepLabel : String) (a b : Cp13Side)
+private def cp13Check (checkLabel stepLabel : String) (seq : Cp13Sequence)
     (pred : Except Fuse.Errno Fuse.Reply → Bool) : CheckCase :=
-  match cp13Step? a stepLabel, cp13Step? b stepLabel with
-  | some ra, some rb =>
-    checkBool checkLabel (pred ra && pred rb)
-      s!"bridge={describeResult ra}, direct={describeResult rb}"
-  | _, _ => failCase checkLabel s!"step missing: {stepLabel}"
-
-private def cp13ParityCases (a b : List (String × Except Fuse.Errno Fuse.Reply)) :
-    List CheckCase :=
-  let countCase := checkEq "CP13 parity step count" a.length b.length
-  let pairCases := (a.zip b).map (fun pair =>
-    checkBool s!"CP13 parity {pair.1.1}"
-      (pair.1.1 == pair.2.1 && resultEq pair.1.2 pair.2.2)
-      s!"bridge {pair.1.1}={describeResult pair.1.2}, direct {pair.2.1}={describeResult pair.2.2}")
-  countCase :: pairCases
+  match cp13Step? seq stepLabel with
+  | some r => checkBool checkLabel (pred r) s!"{describeResult r}"
+  | none => failCase checkLabel s!"step missing: {stepLabel}"
 
 private def cp13Cases (root : System.FilePath) : LeanIn.Task.Async (List CheckCase) := do
-  let base := root / "CP13"
-  let rootBridge := base / "bridge"
-  let rootDirect := base / "direct"
-  LeanIn.Task.Async.ofIO (ensureDir rootBridge)
-  LeanIn.Task.Async.ofIO (ensureDir rootDirect)
+  let sub := root / "CP13"
+  LeanIn.Task.Async.ofIO (ensureDir sub)
   let bytes5 := filledBytes 5 0x61
   let meta1 : Provider.Metadata := { version := 1, entries := [("k", "v")] }
   let rendered := Provider.Metadata.renderJson meta1
-  let configBridge : Config := { cacheRoot := rootBridge, blockingWorkers := 2 }
-  let configDirect : Config := { cacheRoot := rootDirect, blockingWorkers := 2 }
-  let fetcherBridge ← LeanIn.Task.Async.ofIO <| FakeFetcher.new fun _ _ => pure (.ok bytes5)
-  let metaBridge ← LeanIn.Task.Async.ofIO <| FakeMetadataSource.new fun _ _ =>
+  let config : Config := { cacheRoot := sub, blockingWorkers := 2 }
+  let fetcher ← LeanIn.Task.Async.ofIO <| FakeFetcher.new fun _ _ => pure (.ok bytes5)
+  let metaSrc ← LeanIn.Task.Async.ofIO <| FakeMetadataSource.new fun _ _ =>
     pure (.ok (some meta1))
-  let fetcherDirect ← LeanIn.Task.Async.ofIO <| FakeFetcher.new fun _ _ => pure (.ok bytes5)
-  let metaDirect ← LeanIn.Task.Async.ofIO <| FakeMetadataSource.new fun _ _ =>
-    pure (.ok (some meta1))
-  let svcBridge ← newService rootBridge fetcherBridge metaBridge 2
-  let _ ← putEntry svcBridge (dirEntry ["dir"] 0x1ed 0 0)
-  let _ ← putEntry svcBridge (backingEntry ["dir", "file"] 7 5 0x124 1000 1000)
-  let svcDirect ← newService rootDirect fetcherDirect metaDirect 2
-  let _ ← putEntry svcDirect (dirEntry ["dir"] 0x1ed 0 0)
-  let _ ← putEntry svcDirect (backingEntry ["dir", "file"] 7 5 0x124 1000 1000)
-  let bridgeB ← LeanIn.Task.Async.ofIO (Bridge.new svcBridge 2)
-  let bridgeD ← LeanIn.Task.Async.ofIO (Bridge.new svcDirect 2)
-  let sendBridge : Fuse.Request → LeanIn.Task.Async (Except Fuse.Errno Fuse.Reply) :=
-    fun request => LeanIn.Task.Async.ofIO (mountedHandlerShape bridgeB request)
-  let sendDirect : Fuse.Request → LeanIn.Task.Async (Except Fuse.Errno Fuse.Reply) :=
-    fun request => Service.handleRequestAsync svcDirect request
-  let bridgeSide ← cp13RunSide rootBridge configBridge svcBridge fetcherBridge metaBridge
-    sendBridge rendered
-  let directSide ← cp13RunSide rootDirect configDirect svcDirect fetcherDirect metaDirect
-    sendDirect rendered
-  let shapeEquiv ← LeanIn.Task.Async.ofIO do
-    let r1 ← Bridge.handle bridgeB (lookupReq scopeA 1 "dir")
-    let r2 ← mountedHandlerShape bridgeB (lookupReq scopeA 1 "dir")
-    pure (resultEq r1 r2)
+  let svc ← newService sub fetcher metaSrc 2
+  let _ ← putEntry svc (dirEntry ["dir"] 0x1ed 0 0)
+  let _ ← putEntry svc (backingEntry ["dir", "file"] 7 5 0x124 1000 1000)
+  let seq ← cp13RunSequence sub config svc fetcher metaSrc rendered
+  let rShape1 ← Service.handleRequestAsync svc (lookupReq scopeA 1 "dir")
+  let rShape2 ← directHandlerShape svc (lookupReq scopeA 1 "dir")
+  let shapeEquiv := resultEq rShape1 rShape2
   let closeOk ← LeanIn.Task.Async.ofIO <| (try
-      Bridge.close bridgeB
-      Bridge.close bridgeB
-      Bridge.close bridgeD
-      Bridge.close bridgeD
-      Service.close svcBridge
-      Service.close svcBridge
-      Service.close svcDirect
-      Service.close svcDirect
+      Service.close svc
+      Service.close svc
       pure true
     catch _ => pure false)
   let call5 : FetchCall := { scope := scopeA, path := ["dir", "file"], size := 5 }
@@ -3411,101 +3393,78 @@ private def cp13Cases (root : System.FilePath) : LeanIn.Task.Async (List CheckCa
   let expectedStats : Stats :=
     { fetches := 1, cacheHits := 0, fetchFailures := 0
       metadataLoads := 3, metadataPersists := 1, readOnlyRefusals := 2 }
-  let backingPathB := (cachePath? configBridge scopeA ["dir", "file"]).getD ""
-  let metaPathB := (cachePath? configBridge scopeA ["dir", ".metadata.json"]).getD ""
-  let backingPathD := (cachePath? configDirect scopeA ["dir", "file"]).getD ""
-  let metaPathD := (cachePath? configDirect scopeA ["dir", ".metadata.json"]).getD ""
-  let expectedBeforeB := sortStrings [backingPathB.toString, metaPathB.toString]
-  let expectedBeforeD := sortStrings [backingPathD.toString, metaPathD.toString]
-  let expectedAfterB := [metaPathB.toString]
-  let expectedAfterD := [metaPathD.toString]
+  let backingPath := (cachePath? config scopeA ["dir", "file"]).getD ""
+  let metaPath := (cachePath? config scopeA ["dir", ".metadata.json"]).getD ""
+  let expectedBefore := sortStrings [backingPath.toString, metaPath.toString]
+  let expectedAfter := [metaPath.toString]
   let cases :=
-    [ checkBool "CP13 mountedHandlerShape equals Bridge.handle" shapeEquiv
-        "shape and direct handle replies differ"
-    , checkBool "CP13 lookup dir/file/metadata node ids identical"
-        (bridgeSide.dirNode != 0 && bridgeSide.dirNode == directSide.dirNode &&
-          bridgeSide.fileNode != 0 && bridgeSide.fileNode == directSide.fileNode &&
-          bridgeSide.metaNode != 0 && bridgeSide.metaNode == directSide.metaNode)
-        s!"bridge=({bridgeSide.dirNode},{bridgeSide.fileNode},{bridgeSide.metaNode}) direct=({directSide.dirNode},{directSide.fileNode},{directSide.metaNode})"
-    , cp13CheckBoth "CP13 open dir returns isdir" "open dir" bridgeSide directSide
+    [ checkBool "CP13 direct handler shape composes Service.handleRequestAsync" shapeEquiv
+        "direct handler shape and Service.handleRequestAsync differ"
+    , checkBool "CP13 lookup dir/file/metadata node ids nonzero"
+        (seq.dirNode != 0 && seq.fileNode != 0 && seq.metaNode != 0)
+        s!"({seq.dirNode},{seq.fileNode},{seq.metaNode})"
+    , cp13Check "CP13 open dir returns isdir" "open dir" seq
         (fun r => isErrResult r .isdir)
-    , cp13CheckBoth "CP13 allowed open backing fh 1 backingId 7" "open file"
-        bridgeSide directSide (fun r => openOutMatches r 1 7)
-    , cp13CheckBoth "CP13 backing read returns nosys" "read backing"
-        bridgeSide directSide (fun r => isErrResult r .nosys)
-    , cp13CheckBoth "CP13 backing release ok empty" "release backing"
-        bridgeSide directSide isOkEmpty
-    , cp13CheckBoth "CP13 metadata lookup returns entry" "lookup metadata"
-        bridgeSide directSide (fun r => (entryOut? r).isSome)
-    , cp13CheckBoth "CP13 metadata getattr returns attr" "getattr metadata"
-        bridgeSide directSide (fun r => (attrOut? r).isSome)
-    , cp13CheckBoth "CP13 metadata open backingId 0" "open metadata"
-        bridgeSide directSide (fun r => match openOut? r with
-          | some o => o.openFlags == 0 && o.backingId == 0
-          | none => false)
-    , checkEq "CP13 bridge metadata read bytes" (some rendered)
-        ((cp13Step? bridgeSide "read metadata").bind dataOut?)
-    , checkEq "CP13 direct metadata read bytes" (some rendered)
-        ((cp13Step? directSide "read metadata").bind dataOut?)
-    , cp13CheckBoth "CP13 metadata release ok empty" "release metadata"
-        bridgeSide directSide isOkEmpty
-    , cp13CheckBoth "CP13 write-intent file open returns rofs" "write-intent file open"
-        bridgeSide directSide (fun r => isErrResult r .rofs)
-    , cp13CheckBoth "CP13 write-intent metadata open returns rofs"
-        "write-intent metadata open" bridgeSide directSide
+    , cp13Check "CP13 allowed open backing fh 1 backingId 7" "open file" seq
+        (fun r => openOutMatches r 1 7)
+    , cp13Check "CP13 backing read returns nosys" "read backing" seq
+        (fun r => isErrResult r .nosys)
+    , cp13Check "CP13 backing release ok empty" "release backing" seq isOkEmpty
+    , cp13Check "CP13 metadata lookup returns entry" "lookup metadata" seq
+        (fun r => (entryOut? r).isSome)
+    , cp13Check "CP13 metadata getattr returns attr" "getattr metadata" seq
+        (fun r => (attrOut? r).isSome)
+    , cp13Check "CP13 metadata open backingId 0" "open metadata" seq (fun r =>
+        match openOut? r with
+        | some o => o.openFlags == 0 && o.backingId == 0
+        | none => false)
+    , checkEq "CP13 metadata read bytes" (some rendered)
+        ((cp13Step? seq "read metadata").bind dataOut?)
+    , cp13Check "CP13 metadata release ok empty" "release metadata" seq isOkEmpty
+    , cp13Check "CP13 write-intent file open returns rofs" "write-intent file open" seq
         (fun r => isErrResult r .rofs)
-    , cp13CheckBoth "CP13 lookup dot returns inval" "lookup dot"
-        bridgeSide directSide (fun r => isErrResult r .inval)
-    , cp13CheckBoth "CP13 lookup dotdot returns inval" "lookup dotdot"
-        bridgeSide directSide (fun r => isErrResult r .inval)
-    , cp13CheckBoth "CP13 lookup slash returns inval" "lookup slash"
-        bridgeSide directSide (fun r => isErrResult r .inval)
-    , cp13CheckBoth "CP13 lookup missing returns noent" "lookup missing"
-        bridgeSide directSide (fun r => isErrResult r .noent)
-    , cp13CheckBoth "CP13 access read ok empty" "access read"
-        bridgeSide directSide isOkEmpty
-    , cp13CheckBoth "CP13 access write returns rofs" "access write"
-        bridgeSide directSide (fun r => isErrResult r .rofs)
-    , cp13CheckBoth "CP13 statfs returns statfs" "statfs"
-        bridgeSide directSide (fun r => match r with
-          | .ok (.statfs _) => true
-          | _ => false)
-    , cp13CheckBoth "CP13 opendir returns open" "opendir"
-        bridgeSide directSide (fun r => (openOut? r).isSome)
-    , cp13CheckBoth "CP13 readdir includes metadata dirent type 8" "readdir"
-        bridgeSide directSide (fun r => match dirOut? r with
-          | some entries =>
-            match findDirent ".metadata.json" entries with
-            | some d => d.direntType == 8
-            | none => false
-          | none => false)
-    , cp13CheckBoth "CP13 releasedir ok empty" "releasedir"
-        bridgeSide directSide isOkEmpty
-    , cp13CheckBoth "CP13 release unknown handle ok empty" "release unknown"
-        bridgeSide directSide isOkEmpty
-    , cp13CheckBoth "CP13 getattr unknown nodeid returns noent" "getattr unknown"
-        bridgeSide directSide (fun r => isErrResult r .noent)
-    , cp13CheckBoth "CP13 denied open returns perm" "denied open"
-        bridgeSide directSide (fun r => isErrResult r .perm)
-    , checkEq "CP13 bridge final stats" expectedStats bridgeSide.stats
-    , checkEq "CP13 direct final stats" expectedStats directSide.stats
-    , checkEq "CP13 final stats parity" bridgeSide.stats directSide.stats
-    , checkEq "CP13 bridge fetcher ledger" [call5] bridgeSide.fetchCalls
-    , checkEq "CP13 direct fetcher ledger" [call5] directSide.fetchCalls
-    , checkEq "CP13 bridge metadata ledger" metaCallsExpected bridgeSide.metaCalls
-    , checkEq "CP13 direct metadata ledger" metaCallsExpected directSide.metaCalls
-    , checkBool "CP13 bridge backing bytes exact" bridgeSide.backingBytesOk s!"{backingPathB}"
-    , checkBool "CP13 direct backing bytes exact" directSide.backingBytesOk s!"{backingPathD}"
-    , checkBool "CP13 bridge metadata bytes exact" bridgeSide.metaBytesOk s!"{metaPathB}"
-    , checkBool "CP13 direct metadata bytes exact" directSide.metaBytesOk s!"{metaPathD}"
-    , checkEq "CP13 bridge files before policy" expectedBeforeB bridgeSide.filesBeforePolicy
-    , checkEq "CP13 direct files before policy" expectedBeforeD directSide.filesBeforePolicy
-    , checkEq "CP13 bridge files after policy" expectedAfterB bridgeSide.filesAfterPolicy
-    , checkEq "CP13 direct files after policy" expectedAfterD directSide.filesAfterPolicy
-    , checkBool "CP13 bridge no temp files" bridgeSide.noTmp ""
-    , checkBool "CP13 direct no temp files" directSide.noTmp ""
-    , checkBool "CP13 close calls succeed" closeOk "Bridge.close or Service.close threw" ]
-  pure (cp13ParityCases bridgeSide.steps directSide.steps ++ cases)
+    , cp13Check "CP13 write-intent metadata open returns rofs"
+        "write-intent metadata open" seq (fun r => isErrResult r .rofs)
+    , cp13Check "CP13 lookup dot returns inval" "lookup dot" seq
+        (fun r => isErrResult r .inval)
+    , cp13Check "CP13 lookup dotdot returns inval" "lookup dotdot" seq
+        (fun r => isErrResult r .inval)
+    , cp13Check "CP13 lookup slash returns inval" "lookup slash" seq
+        (fun r => isErrResult r .inval)
+    , cp13Check "CP13 lookup missing returns noent" "lookup missing" seq
+        (fun r => isErrResult r .noent)
+    , cp13Check "CP13 access read ok empty" "access read" seq isOkEmpty
+    , cp13Check "CP13 access write returns rofs" "access write" seq
+        (fun r => isErrResult r .rofs)
+    , cp13Check "CP13 statfs returns statfs" "statfs" seq (fun r =>
+        match r with
+        | .ok (.statfs _) => true
+        | _ => false)
+    , cp13Check "CP13 opendir returns open" "opendir" seq
+        (fun r => (openOut? r).isSome)
+    , cp13Check "CP13 readdir includes metadata dirent type 8" "readdir" seq (fun r =>
+        match dirOut? r with
+        | some entries =>
+          match findDirent ".metadata.json" entries with
+          | some d => d.direntType == 8
+          | none => false
+        | none => false)
+    , cp13Check "CP13 releasedir ok empty" "releasedir" seq isOkEmpty
+    , cp13Check "CP13 release unknown handle ok empty" "release unknown" seq isOkEmpty
+    , cp13Check "CP13 getattr unknown nodeid returns noent" "getattr unknown" seq
+        (fun r => isErrResult r .noent)
+    , cp13Check "CP13 denied open returns perm" "denied open" seq
+        (fun r => isErrResult r .perm)
+    , checkEq "CP13 final stats" expectedStats seq.stats
+    , checkEq "CP13 fetcher ledger" [call5] seq.fetchCalls
+    , checkEq "CP13 metadata ledger" metaCallsExpected seq.metaCalls
+    , checkBool "CP13 backing bytes exact" seq.backingBytesOk s!"{backingPath}"
+    , checkBool "CP13 metadata bytes exact" seq.metaBytesOk s!"{metaPath}"
+    , checkEq "CP13 files before policy" expectedBefore seq.filesBeforePolicy
+    , checkEq "CP13 files after policy" expectedAfter seq.filesAfterPolicy
+    , checkBool "CP13 no temp files" seq.noTmp ""
+    , checkBool "CP13 close twice succeeds" closeOk "Service.close threw" ]
+  pure cases
 
 private def cp13Group (root : System.FilePath)
     (_push : LeanIn.Task.Item → BaseIO Unit) : LeanIn.Task.Async CheckGroup := do
@@ -3538,381 +3497,176 @@ private def cp14Setup (subroot : System.FilePath) : LeanIn.Task.Async Cp14Env :=
     { config := { cacheRoot := subroot, blockingWorkers := 2 }
       fetcher := fetcher, metaSrc := metaSrc, svc := svc }
 
-private def cp14CrossCases (sub : System.FilePath) :
-    LeanIn.Task.Async (List CheckCase) := do
-  LeanIn.Task.Async.ofIO (ensureDir sub)
-  let bytes4 := filledBytes 4 0x62
-  let meta1 : Provider.Metadata := { version := 1, entries := [("k", "v")] }
-  let rendered := Provider.Metadata.renderJson meta1
-  let fetcher ← LeanIn.Task.Async.ofIO <| FakeFetcher.new fun _ _ => pure (.ok bytes4)
-  let metaSrc ← LeanIn.Task.Async.ofIO <| FakeMetadataSource.new fun _ _ =>
-    pure (.ok (some meta1))
-  let e2 ← LeanIn.Task.Async.ofIO (LeanIn.Sched.Executor.new LeanIn.Task.Item 256 2)
-  let setupAction : LeanIn.Task.Async Service := do
-    let s ← newService sub fetcher metaSrc 2
-    let _ ← putEntry s (dirEntry ["dir"] 0x1ed 0 0)
-    let _ ← putEntry s (backingEntry ["dir", "file"] 8 4 0x124 0 0)
-    pure s
-  let svc? ← LeanIn.Task.Async.ofIO <| (try
-      let (_, s) ← LeanIn.Runtime.runCarriersWait e2 2 setupAction
-      pure (some s)
-    catch _ => pure (none : Option Service))
-  match svc? with
-  | none => pure [failCase "CP14(e) cross-executor setup" "runCarriersWait threw"]
-  | some svc => do
-    let bridge ← LeanIn.Task.Async.ofIO (Bridge.new svc 2)
-    let rDir ← LeanIn.Task.Async.ofIO (Bridge.handle bridge (lookupReq scopeA 1 "dir"))
-    let dirNode := nodeIdOrZero rDir
-    let rFile ← LeanIn.Task.Async.ofIO (Bridge.handle bridge (lookupReq scopeA dirNode "file"))
-    let fileNode := nodeIdOrZero rFile
-    let rOpenFile ← LeanIn.Task.Async.ofIO (Bridge.handle bridge (openReq scopeA fileNode 0))
-    let backingFh := (openOut? rOpenFile).map (fun o => o.fh) |>.getD 0
-    let rMetaLookup ← LeanIn.Task.Async.ofIO
-      (Bridge.handle bridge (lookupReq scopeA dirNode ".metadata.json"))
-    let metaNode := nodeIdOrZero rMetaLookup
-    let rMetaGetattr ← LeanIn.Task.Async.ofIO
-      (Bridge.handle bridge (getattrReq scopeA metaNode))
-    let rMetaOpen ← LeanIn.Task.Async.ofIO
-      (Bridge.handle bridge (openReq scopeA metaNode 0))
-    let metaFh := (openOut? rMetaOpen).map (fun o => o.fh) |>.getD 0
-    let rMetaRead ← LeanIn.Task.Async.ofIO
-      (Bridge.handle bridge (readReq scopeA metaNode metaFh 0 4096))
-    let rReleaseMeta ← LeanIn.Task.Async.ofIO
-      (Bridge.handle bridge (releaseReq scopeA metaNode metaFh))
-    let rReleaseBacking ← LeanIn.Task.Async.ofIO
-      (Bridge.handle bridge (releaseReq scopeA fileNode backingFh))
-    let closeBridgeOk ← LeanIn.Task.Async.ofIO <| (try
-        Bridge.close bridge
-        Bridge.close bridge
-        pure true
-      catch _ => pure false)
-    let statsBeforeDirect ← LeanIn.Task.Async.ofIO (Service.stats svc)
-    let directOpen ← sendReq svc (openReq scopeA fileNode 0)
-    let statsAfterDirect ← LeanIn.Task.Async.ofIO (Service.stats svc)
-    let fetchCalls ← LeanIn.Task.Async.ofIO fetcher.callList
-    let metaCalls ← LeanIn.Task.Async.ofIO metaSrc.callList
-    let config : Config := { cacheRoot := sub, blockingWorkers := 2 }
-    let backingPath := (cachePath? config scopeA ["dir", "file"]).getD ""
-    let metaPath := (cachePath? config scopeA ["dir", ".metadata.json"]).getD ""
-    let backingBytesOk ← LeanIn.Task.Async.ofIO (fileHasBytes backingPath bytes4)
-    let metaBytesOk ← LeanIn.Task.Async.ofIO (fileHasBytes metaPath rendered)
-    let files ← LeanIn.Task.Async.ofIO (fileSet sub)
-    let noTmp ← LeanIn.Task.Async.ofIO (noTmpUnder sub)
-    let closeServiceOk ← LeanIn.Task.Async.ofIO <| (try
-        Service.close svc
-        Service.close svc
-        pure true
-      catch _ => pure false)
-    let expectedBeforeDirect : Stats :=
-      { fetches := 1, cacheHits := 0, fetchFailures := 0
-        metadataLoads := 3, metadataPersists := 1, readOnlyRefusals := 0 }
-    let expectedAfterDirect : Stats :=
-      { fetches := 1, cacheHits := 1, fetchFailures := 0
-        metadataLoads := 3, metadataPersists := 1, readOnlyRefusals := 0 }
-    let callE : FetchCall := { scope := scopeA, path := ["dir", "file"], size := 4 }
-    let metaCall : MetaCall := { scope := scopeA, dir := ["dir"] }
-    let expectedFiles := sortStrings [backingPath.toString, metaPath.toString]
-    pure
-      [ checkBool "CP14(e) lookup dir/file entries"
-          ((entryOut? rDir).isSome && (entryOut? rFile).isSome)
-          s!"dir={describeResult rDir}, file={describeResult rFile}"
-      , checkBool "CP14(e) bridge open backing fh 1 backingId 8"
-          (openOutMatches rOpenFile 1 8) (describeResult rOpenFile)
-      , checkEq "CP14(e) stats before direct open" expectedBeforeDirect statsBeforeDirect
-      , checkBool "CP14(e) metadata lookup returns entry"
-          ((entryOut? rMetaLookup).isSome) (describeResult rMetaLookup)
-      , checkBool "CP14(e) metadata getattr returns attr"
-          ((attrOut? rMetaGetattr).isSome) (describeResult rMetaGetattr)
-      , checkBool "CP14(e) metadata open fh 2 backingId 0"
-          (match openOut? rMetaOpen with
-            | some o => o.fh == 2 && o.openFlags == 0 && o.backingId == 0
-            | none => false)
-          (describeResult rMetaOpen)
-      , checkEq "CP14(e) metadata read exact rendered bytes" (some rendered)
-          (dataOut? rMetaRead)
-      , checkBool "CP14(e) metadata release ok empty" (isOkEmpty rReleaseMeta)
-          (describeResult rReleaseMeta)
-      , checkBool "CP14(e) backing release ok empty" (isOkEmpty rReleaseBacking)
-          (describeResult rReleaseBacking)
-      , checkBool "CP14(e) bridge close twice succeeds" closeBridgeOk "Bridge.close threw"
-      , checkBool "CP14(e) direct open fh 3 backingId 8"
-          (openOutMatches directOpen 3 8) (describeResult directOpen)
-      , checkEq "CP14(e) stats after direct open" expectedAfterDirect statsAfterDirect
-      , checkEq "CP14(e) fetcher ledger exact" [callE] fetchCalls
-      , checkEq "CP14(e) metadata ledger exact" [metaCall, metaCall, metaCall] metaCalls
-      , checkBool "CP14(e) backing file exact bytes" backingBytesOk s!"{backingPath}"
-      , checkBool "CP14(e) metadata file exact bytes" metaBytesOk s!"{metaPath}"
-      , checkEq "CP14(e) file set under subroot" expectedFiles files
-      , checkBool "CP14(e) no temp file" noTmp ""
-      , checkBool "CP14(e) service close twice succeeds" closeServiceOk "Service.close threw" ]
-
 private def cp14Cases (root : System.FilePath) : LeanIn.Task.Async (List CheckCase) := do
   let base := root / "CP14"
 
-  -- (a) zero-worker validation
-  let envA ← cp14Setup (base / "validate")
-  let expectedMsg :=
-    "CachedProjection: invalid configuration: bridge workers must be positive (got 0)"
-  let validationProblem? ← LeanIn.Task.Async.ofIO <| (try
-      let _ ← Bridge.new envA.svc 0
-      pure (some "Bridge.new service 0 unexpectedly succeeded")
-    catch e =>
-      match e with
-      | .userError m =>
-        pure (if m == expectedMsg then none else some s!"wrong userError: {m}")
-      | _ => pure (some s!"wrong error kind: {toString e}"))
-  let statsA ← LeanIn.Task.Async.ofIO (Service.stats envA.svc)
-  let fetchCallsA ← LeanIn.Task.Async.ofIO envA.fetcher.callList
-  let metaCallsA ← LeanIn.Task.Async.ofIO envA.metaSrc.callList
-  let filesA ← LeanIn.Task.Async.ofIO (fileSet (base / "validate"))
-  let bridgeA ← LeanIn.Task.Async.ofIO (Bridge.new envA.svc 2)
-  let lookupA ← LeanIn.Task.Async.ofIO (Bridge.handle bridgeA (lookupReq scopeA 1 "dir"))
+  -- (a) idempotent close and post-close closed gate on requests and setup operations
+  let subA := base / "closegate"
+  let envA ← cp14Setup subA
+  let rDirA ← sendReq envA.svc (lookupReq scopeA 1 "dir")
+  let dirNodeA := nodeIdOrZero rDirA
+  let rFileA ← sendReq envA.svc (lookupReq scopeA dirNodeA "file")
+  let fileNodeA := nodeIdOrZero rFileA
+  let openA ← sendReq envA.svc (openReq scopeA fileNodeA 0)
+  let statsBeforeA ← LeanIn.Task.Async.ofIO (Service.stats envA.svc)
+  let fetchBeforeA ← LeanIn.Task.Async.ofIO envA.fetcher.callList
+  let metaBeforeA ← LeanIn.Task.Async.ofIO envA.metaSrc.callList
+  let filesBeforeA ← LeanIn.Task.Async.ofIO (fileSet subA)
+  let backingPathA := (cachePath? envA.config scopeA ["dir", "file"]).getD ""
+  let bytesOkA ← LeanIn.Task.Async.ofIO (fileHasBytes backingPathA (filledBytes 4 0x62))
+  let noTmpA1 ← LeanIn.Task.Async.ofIO (noTmpUnder subA)
   let closeA ← LeanIn.Task.Async.ofIO <| (try
-      Bridge.close bridgeA
-      Bridge.close bridgeA
       Service.close envA.svc
       Service.close envA.svc
       pure true
     catch _ => pure false)
-  let casesA :=
-    [ checkBool "CP14(a) zero workers rejected with exact userError"
-        validationProblem?.isNone (validationProblem?.getD "")
-    , checkEq "CP14(a) stats zero after rejected Bridge.new" zeroStats statsA
-    , checkEq "CP14(a) no fetcher calls" (0 : Nat) fetchCallsA.length
-    , checkEq "CP14(a) no metadata calls" (0 : Nat) metaCallsA.length
-    , checkEq "CP14(a) no files created" ([] : List String) filesA
-    , checkBool "CP14(a) service usable after validation"
-        ((entryOut? lookupA).isSome) (describeResult lookupA)
-    , checkBool "CP14(a) bridge and service close twice succeed" closeA
-        "close threw" ]
-
-  -- (b) idempotent close and post-close gate
-  let subB := base / "close"
-  let envB ← cp14Setup subB
-  let bridgeB ← LeanIn.Task.Async.ofIO (Bridge.new envB.svc 2)
-  let rDirB ← LeanIn.Task.Async.ofIO (Bridge.handle bridgeB (lookupReq scopeA 1 "dir"))
-  let dirNodeB := nodeIdOrZero rDirB
-  let rFileB ← LeanIn.Task.Async.ofIO
-    (Bridge.handle bridgeB (lookupReq scopeA dirNodeB "file"))
-  let fileNodeB := nodeIdOrZero rFileB
-  let openB ← LeanIn.Task.Async.ofIO (Bridge.handle bridgeB (openReq scopeA fileNodeB 0))
-  let statsBeforeB ← LeanIn.Task.Async.ofIO (Service.stats envB.svc)
-  let fetchBeforeB ← LeanIn.Task.Async.ofIO envB.fetcher.callList
-  let metaBeforeB ← LeanIn.Task.Async.ofIO envB.metaSrc.callList
-  let filesBeforeB ← LeanIn.Task.Async.ofIO (fileSet subB)
-  let backingPathB := (cachePath? envB.config scopeA ["dir", "file"]).getD ""
-  let bytesOkB ← LeanIn.Task.Async.ofIO (fileHasBytes backingPathB (filledBytes 4 0x62))
-  let noTmpB1 ← LeanIn.Task.Async.ofIO (noTmpUnder subB)
-  let bridgeCloseB ← LeanIn.Task.Async.ofIO <| (try
-      Bridge.close bridgeB
-      Bridge.close bridgeB
+  let postOpenA ← sendReq envA.svc (openReq scopeA fileNodeA 0)
+  let postLookupA ← sendReq envA.svc (lookupReq scopeA dirNodeA ".metadata.json")
+  let postWriteA ← sendReq envA.svc (openReq scopeA fileNodeA 1)
+  let postPutBaseA ← putEntry envA.svc (dirEntry ["dir", "late"] 0x1ed 0 0)
+  let postPutShadowA ← putShadow envA.svc (backingEntry ["dir", "late"] 99 4 0x124 0 0)
+  let postPolicyA ← putPolicyCall envA.svc ["dir", "file"] (.allow)
+  let postMetaA ← putMetadataCall envA.svc scopeA ["dir"]
+    { version := 1, entries := [("k", "v")] }
+  let postRemapA ← Service.putRemap envA.svc { source := ["alias"], target := ["dir"] }
+  let postInvalidateA ← invalidateCall envA.svc scopeA ["dir", "file"]
+  let postInvalidateScopeA ← invalidateScopeCall envA.svc scopeA
+  let statsAfterA ← LeanIn.Task.Async.ofIO (Service.stats envA.svc)
+  let fetchAfterA ← LeanIn.Task.Async.ofIO envA.fetcher.callList
+  let metaAfterA ← LeanIn.Task.Async.ofIO envA.metaSrc.callList
+  let filesAfterA ← LeanIn.Task.Async.ofIO (fileSet subA)
+  let noTmpA2 ← LeanIn.Task.Async.ofIO (noTmpUnder subA)
+  let closeAgainA ← LeanIn.Task.Async.ofIO <| (try
+      Service.close envA.svc
       pure true
     catch _ => pure false)
-  let postOpenB ← LeanIn.Task.Async.ofIO
-    (Bridge.handle bridgeB (openReq scopeA fileNodeB 0))
-  let postLookupB ← LeanIn.Task.Async.ofIO
-    (Bridge.handle bridgeB (lookupReq scopeA dirNodeB ".metadata.json"))
-  let postWriteB ← LeanIn.Task.Async.ofIO
-    (Bridge.handle bridgeB (openReq scopeA fileNodeB 1))
-  let statsAfterB ← LeanIn.Task.Async.ofIO (Service.stats envB.svc)
-  let fetchAfterB ← LeanIn.Task.Async.ofIO envB.fetcher.callList
-  let metaAfterB ← LeanIn.Task.Async.ofIO envB.metaSrc.callList
-  let filesAfterB ← LeanIn.Task.Async.ofIO (fileSet subB)
-  let noTmpB2 ← LeanIn.Task.Async.ofIO (noTmpUnder subB)
-  let serviceCloseB ← LeanIn.Task.Async.ofIO <| (try
-      Service.close envB.svc
-      Service.close envB.svc
-      pure true
-    catch _ => pure false)
-  let expectedStatsB : Stats :=
+  let expectedStatsA : Stats :=
     { fetches := 1, cacheHits := 0, fetchFailures := 0
       metadataLoads := 0, metadataPersists := 0, readOnlyRefusals := 0 }
+  let casesA :=
+    [ checkBool "CP14(a) first open fh 1 backingId 8"
+        (openOutMatches openA 1 8) (describeResult openA)
+    , checkEq "CP14(a) stats after first open" expectedStatsA statsBeforeA
+    , checkEq "CP14(a) fetcher calls after first open" (1 : Nat) fetchBeforeA.length
+    , checkEq "CP14(a) metadata calls after first open" (0 : Nat) metaBeforeA.length
+    , checkEq "CP14(a) files after first open" [backingPathA.toString] filesBeforeA
+    , checkBool "CP14(a) cache file exact bytes" bytesOkA s!"{backingPathA}"
+    , checkBool "CP14(a) no temp file after first open" noTmpA1 ""
+    , checkBool "CP14(a) service close twice succeeds" closeA "Service.close threw"
+    , checkErr "CP14(a) post-close open returns io" .io postOpenA
+    , checkErr "CP14(a) post-close metadata lookup returns io" .io postLookupA
+    , checkErr "CP14(a) post-close write-intent open returns io" .io postWriteA
+    , checkErrUnit "CP14(a) post-close putBaseEntry returns io" .io postPutBaseA
+    , checkErrUnit "CP14(a) post-close putShadowEntry returns io" .io postPutShadowA
+    , checkErrUnit "CP14(a) post-close putPolicy returns io" .io postPolicyA
+    , checkErrUnit "CP14(a) post-close putMetadata returns io" .io postMetaA
+    , checkErrUnit "CP14(a) post-close putRemap returns io" .io postRemapA
+    , checkErrUnit "CP14(a) post-close invalidate returns io" .io postInvalidateA
+    , checkErrUnit "CP14(a) post-close invalidateScope returns io" .io postInvalidateScopeA
+    , checkEq "CP14(a) stats unchanged after post-close" statsBeforeA statsAfterA
+    , checkEq "CP14(a) fetcher call list unchanged" fetchBeforeA fetchAfterA
+    , checkEq "CP14(a) metadata call list unchanged" metaBeforeA metaAfterA
+    , checkEq "CP14(a) files unchanged after post-close" filesBeforeA filesAfterA
+    , checkBool "CP14(a) no temp file after post-close" noTmpA2 ""
+    , checkBool "CP14(a) close again succeeds" closeAgainA "Service.close threw" ]
+
+  -- (b) closed service before any request
+  let subB := base / "closedservice"
+  let envB ← cp14Setup subB
+  let closeB ← LeanIn.Task.Async.ofIO <| (try
+      Service.close envB.svc
+      Service.close envB.svc
+      pure true
+    catch _ => pure false)
+  let openB ← sendReq envB.svc (openReq scopeA 1 0)
+  let lookupB ← sendReq envB.svc (lookupReq scopeA 1 "dir")
+  let writeB ← sendReq envB.svc (openReq scopeA 1 1)
+  let statsB ← LeanIn.Task.Async.ofIO (Service.stats envB.svc)
+  let fetchB ← LeanIn.Task.Async.ofIO envB.fetcher.callList
+  let metaB ← LeanIn.Task.Async.ofIO envB.metaSrc.callList
+  let filesB ← LeanIn.Task.Async.ofIO (fileSet subB)
+  let noTmpB ← LeanIn.Task.Async.ofIO (noTmpUnder subB)
   let casesB :=
-    [ checkBool "CP14(b) first open fh 1 backingId 8"
-        (openOutMatches openB 1 8) (describeResult openB)
-    , checkEq "CP14(b) stats after first open" expectedStatsB statsBeforeB
-    , checkEq "CP14(b) fetcher calls after first open" (1 : Nat) fetchBeforeB.length
-    , checkEq "CP14(b) metadata calls after first open" (0 : Nat) metaBeforeB.length
-    , checkEq "CP14(b) files after first open" [backingPathB.toString] filesBeforeB
-    , checkBool "CP14(b) cache file exact bytes" bytesOkB s!"{backingPathB}"
-    , checkBool "CP14(b) no temp file after first open" noTmpB1 ""
-    , checkBool "CP14(b) bridge close twice succeeds" bridgeCloseB "Bridge.close threw"
-    , checkErr "CP14(b) post-close open returns io" .io postOpenB
-    , checkErr "CP14(b) post-close metadata lookup returns io" .io postLookupB
-    , checkErr "CP14(b) post-close write-intent open returns io" .io postWriteB
-    , checkEq "CP14(b) stats unchanged after post-close requests"
-        statsBeforeB statsAfterB
-    , checkEq "CP14(b) fetcher call count remains one" (1 : Nat) fetchAfterB.length
-    , checkEq "CP14(b) metadata call count remains zero" (0 : Nat) metaAfterB.length
-    , checkEq "CP14(b) files unchanged after post-close" filesBeforeB filesAfterB
-    , checkBool "CP14(b) no temp file after post-close" noTmpB2 ""
-    , checkBool "CP14(b) service close twice succeeds" serviceCloseB
-        "Service.close threw" ]
+    [ checkBool "CP14(b) service close twice succeeds" closeB "Service.close threw"
+    , checkErr "CP14(b) open returns io" .io openB
+    , checkErr "CP14(b) lookup returns io" .io lookupB
+    , checkErr "CP14(b) write-intent open returns io" .io writeB
+    , checkEq "CP14(b) stats zero" zeroStats statsB
+    , checkEq "CP14(b) no fetcher calls" (0 : Nat) fetchB.length
+    , checkEq "CP14(b) no metadata calls" (0 : Nat) metaB.length
+    , checkEq "CP14(b) no files" ([] : List String) filesB
+    , checkBool "CP14(b) no temp files" noTmpB "" ]
 
-  -- (c) service independence, two live bridges, and direct service use
-  let subC := base / "reuse"
-  let envC ← cp14Setup subC
-  let bridgeC1 ← LeanIn.Task.Async.ofIO (Bridge.new envC.svc 2)
-  let bridgeC2 ← LeanIn.Task.Async.ofIO (Bridge.new envC.svc 2)
-  let rDirC ← LeanIn.Task.Async.ofIO (Bridge.handle bridgeC1 (lookupReq scopeA 1 "dir"))
-  let dirNodeC := nodeIdOrZero rDirC
-  let rFileC ← LeanIn.Task.Async.ofIO
-    (Bridge.handle bridgeC1 (lookupReq scopeA dirNodeC "file"))
-  let fileNodeC := nodeIdOrZero rFileC
-  let openC1 ← LeanIn.Task.Async.ofIO (Bridge.handle bridgeC1 (openReq scopeA fileNodeC 0))
-  let openC2 ← LeanIn.Task.Async.ofIO (Bridge.handle bridgeC2 (openReq scopeA fileNodeC 0))
-  let missingC ← LeanIn.Task.Async.ofIO
-    (Bridge.handle bridgeC2 (lookupReq scopeA dirNodeC "missing"))
-  let statsEarlyC ← LeanIn.Task.Async.ofIO (Service.stats envC.svc)
+  -- (c) two services over the same cache root: closing one leaves the other usable
+  let subC := base / "twoservices"
+  LeanIn.Task.Async.ofIO (ensureDir subC)
+  let bytesC := filledBytes 4 0x62
+  let configC : Config := { cacheRoot := subC, blockingWorkers := 2 }
+  let backingPathC := (cachePath? configC scopeA ["dir", "file"]).getD ""
+  let fetcherC1 ← LeanIn.Task.Async.ofIO <| FakeFetcher.new fun _ _ => pure (.ok bytesC)
+  let metaC1 ← LeanIn.Task.Async.ofIO <| FakeMetadataSource.new fun _ _ => pure (.ok none)
+  let svcC1 ← newService subC fetcherC1 metaC1 2
+  let _ ← putEntry svcC1 (dirEntry ["dir"] 0x1ed 0 0)
+  let _ ← putEntry svcC1 (backingEntry ["dir", "file"] 8 4 0x124 0 0)
+  let dirC1 ← lookupNode svcC1 scopeA 1 "dir"
+  let fileC1 ← lookupNode svcC1 scopeA dirC1 "file"
+  let openC1 ← sendReq svcC1 (openReq scopeA fileC1 0)
+  let statsC1 ← LeanIn.Task.Async.ofIO (Service.stats svcC1)
+  let bytesOkC1 ← LeanIn.Task.Async.ofIO (fileHasBytes backingPathC bytesC)
+  let fetcherC2 ← LeanIn.Task.Async.ofIO <| FakeFetcher.new fun _ _ => pure (.ok bytesC)
+  let metaC2 ← LeanIn.Task.Async.ofIO <| FakeMetadataSource.new fun _ _ => pure (.ok none)
+  let svcC2 ← newService subC fetcherC2 metaC2 2
+  let _ ← putEntry svcC2 (dirEntry ["dir"] 0x1ed 0 0)
+  let _ ← putEntry svcC2 (backingEntry ["dir", "file"] 8 4 0x124 0 0)
+  let dirC2 ← lookupNode svcC2 scopeA 1 "dir"
+  let fileC2 ← lookupNode svcC2 scopeA dirC2 "file"
+  let openC2 ← sendReq svcC2 (openReq scopeA fileC2 0)
+  let statsC2 ← LeanIn.Task.Async.ofIO (Service.stats svcC2)
+  let callsC2 ← LeanIn.Task.Async.ofIO fetcherC2.callList
   let closeC1 ← LeanIn.Task.Async.ofIO <| (try
-      Bridge.close bridgeC1
-      Bridge.close bridgeC1
+      Service.close svcC1
+      Service.close svcC1
       pure true
     catch _ => pure false)
-  let afterCloseC1 ← LeanIn.Task.Async.ofIO
-    (Bridge.handle bridgeC1 (openReq scopeA fileNodeC 0))
-  let openC3 ← LeanIn.Task.Async.ofIO (Bridge.handle bridgeC2 (openReq scopeA fileNodeC 0))
-  let closeC2 ← LeanIn.Task.Async.ofIO <| (try
-      Bridge.close bridgeC2
-      Bridge.close bridgeC2
-      pure true
-    catch _ => pure false)
-  let directOpenC ← sendReq envC.svc (openReq scopeA fileNodeC 0)
-  let statsC ← LeanIn.Task.Async.ofIO (Service.stats envC.svc)
-  let fetchCallsC ← LeanIn.Task.Async.ofIO envC.fetcher.callList
-  let metaCallsC ← LeanIn.Task.Async.ofIO envC.metaSrc.callList
-  let backingPathC := (cachePath? envC.config scopeA ["dir", "file"]).getD ""
-  let bytesOkC ← LeanIn.Task.Async.ofIO (fileHasBytes backingPathC (filledBytes 4 0x62))
+  let openC3 ← sendReq svcC2 (openReq scopeA fileC2 0)
+  let statsC3 ← LeanIn.Task.Async.ofIO (Service.stats svcC2)
+  let callsC3 ← LeanIn.Task.Async.ofIO fetcherC2.callList
+  let bytesOkC2 ← LeanIn.Task.Async.ofIO (fileHasBytes backingPathC bytesC)
   let noTmpC ← LeanIn.Task.Async.ofIO (noTmpUnder subC)
-  let closeSvcC ← LeanIn.Task.Async.ofIO <| (try
-      Service.close envC.svc
-      Service.close envC.svc
+  let closeC2 ← LeanIn.Task.Async.ofIO <| (try
+      Service.close svcC2
+      Service.close svcC2
       pure true
     catch _ => pure false)
-  let expectedEarlyC : Stats :=
-    { fetches := 1, cacheHits := 1, fetchFailures := 0
+  let expectedC1 : Stats :=
+    { fetches := 1, cacheHits := 0, fetchFailures := 0
       metadataLoads := 0, metadataPersists := 0, readOnlyRefusals := 0 }
-  let expectedC : Stats :=
-    { fetches := 1, cacheHits := 3, fetchFailures := 0
+  let expectedC2 : Stats :=
+    { fetches := 0, cacheHits := 1, fetchFailures := 0
       metadataLoads := 0, metadataPersists := 0, readOnlyRefusals := 0 }
-  let callC : FetchCall := { scope := scopeA, path := ["dir", "file"], size := 4 }
+  let expectedC3 : Stats :=
+    { fetches := 0, cacheHits := 2, fetchFailures := 0
+      metadataLoads := 0, metadataPersists := 0, readOnlyRefusals := 0 }
   let casesC :=
-    [ checkBool "CP14(c) bridge1 open fh 1 backingId 8"
+    [ checkBool "CP14(c) first service open fh 1 backingId 8"
         (openOutMatches openC1 1 8) (describeResult openC1)
-    , checkBool "CP14(c) bridge2 open fh 2 backingId 8"
-        (openOutMatches openC2 2 8) (describeResult openC2)
-    , checkErr "CP14(c) missing lookup returns noent" .noent missingC
-    , checkEq "CP14(c) stats after two opens" expectedEarlyC statsEarlyC
-    , checkBool "CP14(c) bridge1 close twice succeeds" closeC1 "Bridge.close threw"
-    , checkErr "CP14(c) closed bridge1 handle returns io" .io afterCloseC1
-    , checkBool "CP14(c) bridge2 open fh 3 backingId 8"
-        (openOutMatches openC3 3 8) (describeResult openC3)
-    , checkBool "CP14(c) bridge2 close twice succeeds" closeC2 "Bridge.close threw"
-    , checkBool "CP14(c) direct open fh 4 backingId 8"
-        (openOutMatches directOpenC 4 8) (describeResult directOpenC)
-    , checkEq "CP14(c) final stats" expectedC statsC
-    , checkEq "CP14(c) fetcher ledger exact" [callC] fetchCallsC
-    , checkEq "CP14(c) no metadata calls" (0 : Nat) metaCallsC.length
-    , checkBool "CP14(c) cache file exact bytes" bytesOkC s!"{backingPathC}"
+    , checkEq "CP14(c) first service stats" expectedC1 statsC1
+    , checkBool "CP14(c) cache file exact bytes after first service" bytesOkC1
+        s!"{backingPathC}"
+    , checkBool "CP14(c) second service open fh 1 backingId 8 is cache hit"
+        (openOutMatches openC2 1 8) (describeResult openC2)
+    , checkEq "CP14(c) second service stats" expectedC2 statsC2
+    , checkEq "CP14(c) second service fetcher not called" (0 : Nat) callsC2.length
+    , checkBool "CP14(c) first service close twice succeeds" closeC1 "Service.close threw"
+    , checkBool "CP14(c) second service open after first close fh 2 backingId 8"
+        (openOutMatches openC3 2 8) (describeResult openC3)
+    , checkEq "CP14(c) second service stats after first close" expectedC3 statsC3
+    , checkEq "CP14(c) second service fetcher still not called" (0 : Nat) callsC3.length
+    , checkBool "CP14(c) cache file exact bytes after second service" bytesOkC2
+        s!"{backingPathC}"
     , checkBool "CP14(c) no temp file" noTmpC ""
-    , checkBool "CP14(c) service close twice succeeds" closeSvcC "Service.close threw" ]
-
-  -- (d) closed Service through a bridge
-  let subD1 := base / "closedservice"
-  let envD1 ← cp14Setup subD1
-  let rDirD1 ← sendReq envD1.svc (lookupReq scopeA 1 "dir")
-  let dirNodeD1 := nodeIdOrZero rDirD1
-  let rFileD1 ← sendReq envD1.svc (lookupReq scopeA dirNodeD1 "file")
-  let fileNodeD1 := nodeIdOrZero rFileD1
-  let closeD1Svc ← LeanIn.Task.Async.ofIO <| (try
-      Service.close envD1.svc
-      Service.close envD1.svc
-      pure true
-    catch _ => pure false)
-  let bridgeD1? ← LeanIn.Task.Async.ofIO <| (try
-      let b ← Bridge.new envD1.svc 2
-      pure (some b)
-    catch _ => pure (none : Option Bridge))
-  let (openD1, lookupD1, closeD1Bridge) ← match bridgeD1? with
-    | some b => do
-      let o ← LeanIn.Task.Async.ofIO (Bridge.handle b (openReq scopeA fileNodeD1 0))
-      let l ← LeanIn.Task.Async.ofIO (Bridge.handle b (lookupReq scopeA 1 "dir"))
-      let c ← LeanIn.Task.Async.ofIO <| (try
-          Bridge.close b
-          Bridge.close b
-          pure true
-        catch _ => pure false)
-      pure (o, l, c)
-    | none =>
-      pure ((.error .io : Except Fuse.Errno Fuse.Reply),
-        (.error .io : Except Fuse.Errno Fuse.Reply), false)
-  let statsD1 ← LeanIn.Task.Async.ofIO (Service.stats envD1.svc)
-  let fetchD1 ← LeanIn.Task.Async.ofIO envD1.fetcher.callList
-  let metaD1 ← LeanIn.Task.Async.ofIO envD1.metaSrc.callList
-  let filesD1 ← LeanIn.Task.Async.ofIO (fileSet subD1)
-  let noTmpD1 ← LeanIn.Task.Async.ofIO (noTmpUnder subD1)
-  let casesD1 :=
-    [ checkBool "CP14(d) closedservice service close twice succeeds" closeD1Svc
-        "Service.close threw"
-    , checkBool "CP14(d) closedservice bridge new succeeds" bridgeD1?.isSome
-        "Bridge.new threw"
-    , checkErr "CP14(d) closedservice open returns io" .io openD1
-    , checkErr "CP14(d) closedservice lookup returns io" .io lookupD1
-    , checkBool "CP14(d) closedservice bridge close twice succeeds" closeD1Bridge
-        "Bridge.close threw"
-    , checkEq "CP14(d) closedservice stats zero" zeroStats statsD1
-    , checkEq "CP14(d) closedservice no fetcher calls" (0 : Nat) fetchD1.length
-    , checkEq "CP14(d) closedservice no metadata calls" (0 : Nat) metaD1.length
-    , checkEq "CP14(d) closedservice no files" ([] : List String) filesD1
-    , checkBool "CP14(d) closedservice no temp files" noTmpD1 "" ]
-
-  let subD2 := base / "closedservice2"
-  let envD2 ← cp14Setup subD2
-  let rDirD2 ← sendReq envD2.svc (lookupReq scopeA 1 "dir")
-  let dirNodeD2 := nodeIdOrZero rDirD2
-  let rFileD2 ← sendReq envD2.svc (lookupReq scopeA dirNodeD2 "file")
-  let fileNodeD2 := nodeIdOrZero rFileD2
-  let bridgeD2? ← LeanIn.Task.Async.ofIO <| (try
-      let b ← Bridge.new envD2.svc 2
-      pure (some b)
-    catch _ => pure (none : Option Bridge))
-  let closeD2Svc ← LeanIn.Task.Async.ofIO <| (try
-      Service.close envD2.svc
-      Service.close envD2.svc
-      pure true
-    catch _ => pure false)
-  let (openD2, closeD2Bridge) ← match bridgeD2? with
-    | some b => do
-      let o ← LeanIn.Task.Async.ofIO (Bridge.handle b (openReq scopeA fileNodeD2 0))
-      let c ← LeanIn.Task.Async.ofIO <| (try
-          Bridge.close b
-          Bridge.close b
-          pure true
-        catch _ => pure false)
-      pure (o, c)
-    | none => pure ((.error .io : Except Fuse.Errno Fuse.Reply), false)
-  let statsD2 ← LeanIn.Task.Async.ofIO (Service.stats envD2.svc)
-  let fetchD2 ← LeanIn.Task.Async.ofIO envD2.fetcher.callList
-  let metaD2 ← LeanIn.Task.Async.ofIO envD2.metaSrc.callList
-  let filesD2 ← LeanIn.Task.Async.ofIO (fileSet subD2)
-  let noTmpD2 ← LeanIn.Task.Async.ofIO (noTmpUnder subD2)
-  let casesD2 :=
-    [ checkBool "CP14(d) closedservice2 bridge new succeeds" bridgeD2?.isSome
-        "Bridge.new threw"
-    , checkBool "CP14(d) closedservice2 service close twice succeeds" closeD2Svc
-        "Service.close threw"
-    , checkErr "CP14(d) closedservice2 open returns io" .io openD2
-    , checkBool "CP14(d) closedservice2 bridge close twice succeeds" closeD2Bridge
-        "Bridge.close threw"
-    , checkEq "CP14(d) closedservice2 stats zero" zeroStats statsD2
-    , checkEq "CP14(d) closedservice2 no fetcher calls" (0 : Nat) fetchD2.length
-    , checkEq "CP14(d) closedservice2 no metadata calls" (0 : Nat) metaD2.length
-    , checkEq "CP14(d) closedservice2 no files" ([] : List String) filesD2
-    , checkBool "CP14(d) closedservice2 no temp files" noTmpD2 "" ]
-
-  -- (e) cross-executor Service construction/setup and handling
-  let casesE ← cp14CrossCases (base / "crossexec")
-  pure (casesA ++ casesB ++ casesC ++ casesD1 ++ casesD2 ++ casesE)
+    , checkBool "CP14(c) second service close twice succeeds" closeC2 "Service.close threw" ]
+  pure (casesA ++ casesB ++ casesC)
 
 private def cp14Group (root : System.FilePath)
     (_push : LeanIn.Task.Item → BaseIO Unit) : LeanIn.Task.Async CheckGroup := do
@@ -3922,6 +3676,8 @@ private def cp14Group (root : System.FilePath)
 -- CP15 -------------------------------------------------------------------------------------
 
 private structure Cp15Cycle where
+  rConcDir : Except Fuse.Errno Fuse.Reply
+  rConcMissing : Except Fuse.Errno Fuse.Reply
   rDir : Except Fuse.Errno Fuse.Reply
   rFile : Except Fuse.Errno Fuse.Reply
   rOpen : Except Fuse.Errno Fuse.Reply
@@ -3930,54 +3686,39 @@ private structure Cp15Cycle where
   rStatfs : Except Fuse.Errno Fuse.Reply
   rMissing : Except Fuse.Errno Fuse.Reply
   fileNode : UInt64
-  closeOk : Bool
-  postOpen : Except Fuse.Errno Fuse.Reply
-  postLookup : Except Fuse.Errno Fuse.Reply
-  statsBeforeClose : Stats
-  statsAfterPost : Stats
-  filesBeforeClose : List String
-  filesAfterPost : List String
+  statsAfter : Stats
+  filesAfter : List String
 
-private def cp15RunCycle (sub : System.FilePath) (svc : Service) (workers : Nat) :
+private def cp15RunCycle (sub : System.FilePath) (svc : Service) :
     LeanIn.Task.Async Cp15Cycle := do
-  let bridge ← LeanIn.Task.Async.ofIO (Bridge.new svc workers)
-  let rDir ← LeanIn.Task.Async.ofIO (Bridge.handle bridge (lookupReq scopeA 1 "dir"))
+  let tDir ← LeanIn.Task.Async.spawn (sendReq svc (lookupReq scopeA 1 "dir"))
+  let tMissing ← LeanIn.Task.Async.spawn (sendReq svc (lookupReq scopeA 1 "missing"))
+  let rConcDir ← LeanIn.Task.Async.await tDir
+  let rConcMissing ← LeanIn.Task.Async.await tMissing
+  let rDir ← sendReq svc (lookupReq scopeA 1 "dir")
   let dirNode := nodeIdOrZero rDir
-  let rFile ← LeanIn.Task.Async.ofIO (Bridge.handle bridge (lookupReq scopeA dirNode "file"))
+  let rFile ← sendReq svc (lookupReq scopeA dirNode "file")
   let fileNode := nodeIdOrZero rFile
-  let rOpen ← LeanIn.Task.Async.ofIO (Bridge.handle bridge (openReq scopeA fileNode 0))
+  let rOpen ← sendReq svc (openReq scopeA fileNode 0)
   let fh := (openOut? rOpen).map (fun o => o.fh) |>.getD 0
-  let rRead ← LeanIn.Task.Async.ofIO
-    (Bridge.handle bridge (readReq scopeA fileNode fh 0 4))
-  let rRelease ← LeanIn.Task.Async.ofIO
-    (Bridge.handle bridge (releaseReq scopeA fileNode fh))
-  let rStatfs ← LeanIn.Task.Async.ofIO (Bridge.handle bridge (statfsReq scopeA 1))
-  let rMissing ← LeanIn.Task.Async.ofIO
-    (Bridge.handle bridge (lookupReq scopeA dirNode "missing"))
-  let statsBefore ← LeanIn.Task.Async.ofIO (Service.stats svc)
-  let filesBefore ← LeanIn.Task.Async.ofIO (fileSet sub)
-  let closeOk ← LeanIn.Task.Async.ofIO <| (try
-      Bridge.close bridge
-      Bridge.close bridge
-      pure true
-    catch _ => pure false)
-  let postOpen ← LeanIn.Task.Async.ofIO
-    (Bridge.handle bridge (openReq scopeA fileNode 0))
-  let postLookup ← LeanIn.Task.Async.ofIO
-    (Bridge.handle bridge (lookupReq scopeA 1 "dir"))
+  let rRead ← sendReq svc (readReq scopeA fileNode fh 0 4)
+  let rRelease ← sendReq svc (releaseReq scopeA fileNode fh)
+  let rStatfs ← sendReq svc (statfsReq scopeA 1)
+  let rMissing ← sendReq svc (lookupReq scopeA dirNode "missing")
   let statsAfter ← LeanIn.Task.Async.ofIO (Service.stats svc)
   let filesAfter ← LeanIn.Task.Async.ofIO (fileSet sub)
   pure
-    { rDir := rDir, rFile := rFile, rOpen := rOpen, rRead := rRead
+    { rConcDir := rConcDir, rConcMissing := rConcMissing
+      rDir := rDir, rFile := rFile, rOpen := rOpen, rRead := rRead
       rRelease := rRelease, rStatfs := rStatfs, rMissing := rMissing
-      fileNode := fileNode, closeOk := closeOk, postOpen := postOpen
-      postLookup := postLookup, statsBeforeClose := statsBefore
-      statsAfterPost := statsAfter, filesBeforeClose := filesBefore
-      filesAfterPost := filesAfter }
+      fileNode := fileNode, statsAfter := statsAfter, filesAfter := filesAfter }
 
 private def cp15CycleCases (label : String) (cycle : Cp15Cycle) (expectedFh : UInt64)
     (expectedStats : Stats) (expectedFiles : List String) : List CheckCase :=
-  [ checkBool s!"{label} lookup dir returns entry"
+  [ checkBool s!"{label} concurrent lookup dir returns entry"
+      ((entryOut? cycle.rConcDir).isSome) (describeResult cycle.rConcDir)
+  , checkErr s!"{label} concurrent lookup missing returns noent" .noent cycle.rConcMissing
+  , checkBool s!"{label} lookup dir returns entry"
       ((entryOut? cycle.rDir).isSome) (describeResult cycle.rDir)
   , checkBool s!"{label} lookup file returns entry"
       ((entryOut? cycle.rFile).isSome) (describeResult cycle.rFile)
@@ -3992,15 +3733,8 @@ private def cp15CycleCases (label : String) (cycle : Cp15Cycle) (expectedFh : UI
         | _ => false)
       (describeResult cycle.rStatfs)
   , checkErr s!"{label} lookup missing returns noent" .noent cycle.rMissing
-  , checkEq s!"{label} stats after cycle" expectedStats cycle.statsBeforeClose
-  , checkEq s!"{label} files after cycle" expectedFiles cycle.filesBeforeClose
-  , checkBool s!"{label} close twice succeeds" cycle.closeOk "Bridge.close threw"
-  , checkErr s!"{label} post-close open returns io" .io cycle.postOpen
-  , checkErr s!"{label} post-close lookup returns io" .io cycle.postLookup
-  , checkEq s!"{label} post-close stats unchanged"
-      cycle.statsBeforeClose cycle.statsAfterPost
-  , checkEq s!"{label} post-close files unchanged"
-      cycle.filesBeforeClose cycle.filesAfterPost ]
+  , checkEq s!"{label} stats after cycle" expectedStats cycle.statsAfter
+  , checkEq s!"{label} files after cycle" expectedFiles cycle.filesAfter ]
 
 private def cp15Cases (root : System.FilePath) : LeanIn.Task.Async (List CheckCase) := do
   let sub := root / "CP15"
@@ -4026,10 +3760,10 @@ private def cp15Cases (root : System.FilePath) : LeanIn.Task.Async (List CheckCa
   let statsCycle4 : Stats :=
     { fetches := 1, cacheHits := 3, fetchFailures := 0
       metadataLoads := 0, metadataPersists := 0, readOnlyRefusals := 0 }
-  let c1 ← cp15RunCycle sub svc 2
-  let c2 ← cp15RunCycle sub svc 1
-  let c3 ← cp15RunCycle sub svc 3
-  let c4 ← cp15RunCycle sub svc 2
+  let c1 ← cp15RunCycle sub svc
+  let c2 ← cp15RunCycle sub svc
+  let c3 ← cp15RunCycle sub svc
+  let c4 ← cp15RunCycle sub svc
   let statsFinal ← LeanIn.Task.Async.ofIO (Service.stats svc)
   let fetchCalls ← LeanIn.Task.Async.ofIO fetcher.callList
   let metaCalls ← LeanIn.Task.Async.ofIO metaSrc.callList
@@ -4042,20 +3776,6 @@ private def cp15Cases (root : System.FilePath) : LeanIn.Task.Async (List CheckCa
       pure true
     catch _ => pure false)
   let directAfterClose ← sendReq svc (openReq scopeA c4.fileNode 0)
-  let bridgeAfter? ← LeanIn.Task.Async.ofIO <| (try
-      let b ← Bridge.new svc 2
-      pure (some b)
-    catch _ => pure (none : Option Bridge))
-  let (bridgeAfterOpen, bridgeAfterCloseOk) ← match bridgeAfter? with
-    | some b => do
-      let o ← LeanIn.Task.Async.ofIO (Bridge.handle b (openReq scopeA c4.fileNode 0))
-      let c ← LeanIn.Task.Async.ofIO <| (try
-          Bridge.close b
-          Bridge.close b
-          pure true
-        catch _ => pure false)
-      pure (o, c)
-    | none => pure ((.error .io : Except Fuse.Errno Fuse.Reply), false)
   let statsPost ← LeanIn.Task.Async.ofIO (Service.stats svc)
   let fetchCallsPost ← LeanIn.Task.Async.ofIO fetcher.callList
   let metaCallsPost ← LeanIn.Task.Async.ofIO metaSrc.callList
@@ -4075,11 +3795,6 @@ private def cp15Cases (root : System.FilePath) : LeanIn.Task.Async (List CheckCa
     , checkBool "CP15 no temp file" noTmpFinal ""
     , checkBool "CP15 service close twice succeeds" closeSvcOk "Service.close threw"
     , checkErr "CP15 direct request after service close returns io" .io directAfterClose
-    , checkBool "CP15 bridge after service close created" bridgeAfter?.isSome
-        "Bridge.new threw"
-    , checkErr "CP15 bridge request after service close returns io" .io bridgeAfterOpen
-    , checkBool "CP15 final bridge close twice succeeds" bridgeAfterCloseOk
-        "Bridge.close threw"
     , checkEq "CP15 stats unchanged after closed requests" statsFinal statsPost
     , checkEq "CP15 fetcher calls unchanged after closed requests"
         fetchCalls.length fetchCallsPost.length

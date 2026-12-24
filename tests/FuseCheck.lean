@@ -218,6 +218,41 @@ def sampleDirent : Fuse.Dirent :=
   { ino := 0x0102030405060708, off := 0x1112131415161718,
     direntType := 0x21222324, name := "abc".toUTF8 }
 
+def sampleWriteIn : Fuse.WriteIn :=
+  { fh := 0x0102030405060708, offset := 0x1112131415161718, size := 0x21222324,
+    writeFlags := 0x31323334, lockOwner := 0x4142434445464748, flags := 0x51525354,
+    padding := 0x61626364 }
+
+def sampleWriteOut : Fuse.WriteOut :=
+  { size := 0x11223344, padding := 0x55667788 }
+
+def sampleSetattrIn : Fuse.SetattrIn :=
+  { valid := 0x11223344, padding := 0x55667788, fh := 0x0102030405060708,
+    size := 0x1112131415161718, lockOwner := 0x2122232425262728,
+    atime := 0x3132333435363738, mtime := 0x4142434445464748,
+    ctime := 0x5152535455565758, atimensec := 0x61626364,
+    mtimensec := 0x71727374, ctimensec := 0x81828384, mode := 0x91929394,
+    unused4 := 0xa1a2a3a4, uid := 0xb1b2b3b4, gid := 0xc1c2c3c4,
+    unused5 := 0xd1d2d3d4 }
+
+def sampleCreateIn : Fuse.CreateIn :=
+  { flags := 0x11223344, mode := 0x55667788, umask := 0x99aabbcc,
+    openFlags := 0xddeeff00 }
+
+def sampleMkdirIn : Fuse.MkdirIn := { mode := 0x11223344, umask := 0x55667788 }
+
+def sampleRenameIn : Fuse.RenameIn := { newdir := 0x0102030405060708 }
+
+def sampleRename2In : Fuse.Rename2In :=
+  { newdir := 0x0102030405060708, flags := 0x11223344, padding := 0x55667788 }
+
+def sampleFlushIn : Fuse.FlushIn :=
+  { fh := 0x0102030405060708, unused := 0x11223344, padding := 0x55667788,
+    lockOwner := 0x2122232425262728 }
+
+def sampleFsyncIn : Fuse.FsyncIn :=
+  { fh := 0x0102030405060708, fsyncFlags := 0x11223344, padding := 0x55667788 }
+
 def checkTruncated (label : String) (result : Except Fuse.DecodeError α) : CheckCase :=
   match result with
   | .error (.truncated _ _) => { label, passed := true, detail := "" }
@@ -284,6 +319,27 @@ def truncatedAtCheck (label : String) (expectedNeeded expectedAvailable : Nat)
   | .error (.malformed reason) =>
     { label, passed := false, detail := s!"expected truncated, observed malformed ({reason})" }
   | .ok _ => { label, passed := false, detail := "expected truncated, observed ok" }
+
+def zeroBytes (n : Nat) : ByteArray :=
+  ByteArray.mk (Array.replicate n (0 : UInt8))
+
+def roundTripCheck [BEq α] [Repr α] (label : String)
+    (decode : ByteArray → Except Fuse.DecodeError α) (encode : α → ByteArray)
+    (sample : α) : CheckCase :=
+  checkEq label (Except.ok sample) (decode (encode sample))
+
+def hexFixtureSizeCheck (pairs : List (String × String)) (hexKey sizeKey : String) :
+    CheckCase :=
+  let label := s!"hex length {hexKey}"
+  match fixtureBytes pairs hexKey with
+  | none => { label, passed := false, detail := s!"fixture {hexKey} missing or malformed" }
+  | some bytes =>
+    match lookup? pairs sizeKey with
+    | none => { label, passed := false, detail := s!"missing {sizeKey} line" }
+    | some s =>
+      match s.toNat? with
+      | none => { label, passed := false, detail := s!"{sizeKey} is not a number: {s}" }
+      | some expected => checkEq label expected bytes.size
 
 def sampleGroup (pairs : List (String × String)) : CheckGroup :=
   { name := "wire samples"
@@ -448,6 +504,946 @@ def direntGroup (pairs : List (String × String)) : CheckGroup :=
           | .error e => { label := "decode hex.fuse_dirent", passed := false, detail := s!"{repr e}" }
       ] }
 
+def s1WireLayoutsGroup (pairs : List (String × String)) : CheckGroup :=
+  { name := "S1 wire layouts"
+    cases :=
+      [ sizeCheck pairs "fuse_write_in" writeInSize
+      , natFixtureCheck pairs "offset fuse_write_in fh" "offset.fuse_write_in.fh" 0
+      , natFixtureCheck pairs "offset fuse_write_in offset" "offset.fuse_write_in.offset" 8
+      , natFixtureCheck pairs "offset fuse_write_in size" "offset.fuse_write_in.size" 16
+      , natFixtureCheck pairs "offset fuse_write_in write_flags"
+          "offset.fuse_write_in.write_flags" 20
+      , natFixtureCheck pairs "offset fuse_write_in lock_owner"
+          "offset.fuse_write_in.lock_owner" 24
+      , natFixtureCheck pairs "offset fuse_write_in flags" "offset.fuse_write_in.flags" 32
+      , natFixtureCheck pairs "offset fuse_write_in padding" "offset.fuse_write_in.padding" 36
+      , decodeCheck pairs "hex.fuse_write_in" (decodeWriteIn · 0) sampleWriteIn
+      , encodeCheck pairs "hex.fuse_write_in" encodeWriteIn sampleWriteIn
+      , roundTripCheck "round-trip WriteIn" (decodeWriteIn · 0) encodeWriteIn sampleWriteIn
+      , sizeCheck pairs "fuse_write_out" writeOutSize
+      , natFixtureCheck pairs "offset fuse_write_out.size" "offset.fuse_write_out.size" 0
+      , natFixtureCheck pairs "offset fuse_write_out.padding"
+          "offset.fuse_write_out.padding" 4
+      , decodeCheck pairs "hex.fuse_write_out" (decodeWriteOut · 0) sampleWriteOut
+      , encodeCheck pairs "hex.fuse_write_out" encodeWriteOut sampleWriteOut
+      , roundTripCheck "round-trip WriteOut" (decodeWriteOut · 0) encodeWriteOut
+          sampleWriteOut
+      , sizeCheck pairs "fuse_setattr_in" setattrInSize
+      , natFixtureCheck pairs "offset fuse_setattr_in.valid"
+          "offset.fuse_setattr_in.valid" 0
+      , natFixtureCheck pairs "offset fuse_setattr_in.padding"
+          "offset.fuse_setattr_in.padding" 4
+      , natFixtureCheck pairs "offset fuse_setattr_in.fh" "offset.fuse_setattr_in.fh" 8
+      , natFixtureCheck pairs "offset fuse_setattr_in.size" "offset.fuse_setattr_in.size" 16
+      , natFixtureCheck pairs "offset fuse_setattr_in.lock_owner"
+          "offset.fuse_setattr_in.lock_owner" 24
+      , natFixtureCheck pairs "offset fuse_setattr_in.atime"
+          "offset.fuse_setattr_in.atime" 32
+      , natFixtureCheck pairs "offset fuse_setattr_in.mtime"
+          "offset.fuse_setattr_in.mtime" 40
+      , natFixtureCheck pairs "offset fuse_setattr_in.ctime"
+          "offset.fuse_setattr_in.ctime" 48
+      , natFixtureCheck pairs "offset fuse_setattr_in.atimensec"
+          "offset.fuse_setattr_in.atimensec" 56
+      , natFixtureCheck pairs "offset fuse_setattr_in.mtimensec"
+          "offset.fuse_setattr_in.mtimensec" 60
+      , natFixtureCheck pairs "offset fuse_setattr_in.ctimensec"
+          "offset.fuse_setattr_in.ctimensec" 64
+      , natFixtureCheck pairs "offset fuse_setattr_in.mode" "offset.fuse_setattr_in.mode" 68
+      , natFixtureCheck pairs "offset fuse_setattr_in.unused4"
+          "offset.fuse_setattr_in.unused4" 72
+      , natFixtureCheck pairs "offset fuse_setattr_in.uid" "offset.fuse_setattr_in.uid" 76
+      , natFixtureCheck pairs "offset fuse_setattr_in.gid" "offset.fuse_setattr_in.gid" 80
+      , natFixtureCheck pairs "offset fuse_setattr_in.unused5"
+          "offset.fuse_setattr_in.unused5" 84
+      , decodeCheck pairs "hex.fuse_setattr_in" (decodeSetattrIn · 0) sampleSetattrIn
+      , encodeCheck pairs "hex.fuse_setattr_in" encodeSetattrIn sampleSetattrIn
+      , roundTripCheck "round-trip SetattrIn" (decodeSetattrIn · 0) encodeSetattrIn
+          sampleSetattrIn
+      , sizeCheck pairs "fuse_create_in" createInSize
+      , natFixtureCheck pairs "offset fuse_create_in.flags"
+          "offset.fuse_create_in.flags" 0
+      , natFixtureCheck pairs "offset fuse_create_in.mode" "offset.fuse_create_in.mode" 4
+      , natFixtureCheck pairs "offset fuse_create_in.umask" "offset.fuse_create_in.umask" 8
+      , natFixtureCheck pairs "offset fuse_create_in.open_flags"
+          "offset.fuse_create_in.open_flags" 12
+      , decodeCheck pairs "hex.fuse_create_in" (decodeCreateIn · 0) sampleCreateIn
+      , encodeCheck pairs "hex.fuse_create_in" encodeCreateIn sampleCreateIn
+      , roundTripCheck "round-trip CreateIn" (decodeCreateIn · 0) encodeCreateIn
+          sampleCreateIn
+      , sizeCheck pairs "fuse_mkdir_in" mkdirInSize
+      , natFixtureCheck pairs "offset fuse_mkdir_in.mode" "offset.fuse_mkdir_in.mode" 0
+      , natFixtureCheck pairs "offset fuse_mkdir_in.umask" "offset.fuse_mkdir_in.umask" 4
+      , decodeCheck pairs "hex.fuse_mkdir_in" (decodeMkdirIn · 0) sampleMkdirIn
+      , encodeCheck pairs "hex.fuse_mkdir_in" encodeMkdirIn sampleMkdirIn
+      , roundTripCheck "round-trip MkdirIn" (decodeMkdirIn · 0) encodeMkdirIn sampleMkdirIn
+      , sizeCheck pairs "fuse_rename_in" renameInSize
+      , natFixtureCheck pairs "offset fuse_rename_in.newdir"
+          "offset.fuse_rename_in.newdir" 0
+      , decodeCheck pairs "hex.fuse_rename_in" (decodeRenameIn · 0) sampleRenameIn
+      , encodeCheck pairs "hex.fuse_rename_in" encodeRenameIn sampleRenameIn
+      , roundTripCheck "round-trip RenameIn" (decodeRenameIn · 0) encodeRenameIn
+          sampleRenameIn
+      , sizeCheck pairs "fuse_rename2_in" rename2InSize
+      , natFixtureCheck pairs "offset fuse_rename2_in.newdir"
+          "offset.fuse_rename2_in.newdir" 0
+      , natFixtureCheck pairs "offset fuse_rename2_in.flags"
+          "offset.fuse_rename2_in.flags" 8
+      , natFixtureCheck pairs "offset fuse_rename2_in.padding"
+          "offset.fuse_rename2_in.padding" 12
+      , decodeCheck pairs "hex.fuse_rename2_in" (decodeRename2In · 0) sampleRename2In
+      , encodeCheck pairs "hex.fuse_rename2_in" encodeRename2In sampleRename2In
+      , roundTripCheck "round-trip Rename2In" (decodeRename2In · 0) encodeRename2In
+          sampleRename2In
+      , sizeCheck pairs "fuse_flush_in" flushInSize
+      , natFixtureCheck pairs "offset fuse_flush_in.fh" "offset.fuse_flush_in.fh" 0
+      , natFixtureCheck pairs "offset fuse_flush_in.unused" "offset.fuse_flush_in.unused" 8
+      , natFixtureCheck pairs "offset fuse_flush_in.padding"
+          "offset.fuse_flush_in.padding" 12
+      , natFixtureCheck pairs "offset fuse_flush_in.lock_owner"
+          "offset.fuse_flush_in.lock_owner" 16
+      , decodeCheck pairs "hex.fuse_flush_in" (decodeFlushIn · 0) sampleFlushIn
+      , encodeCheck pairs "hex.fuse_flush_in" encodeFlushIn sampleFlushIn
+      , roundTripCheck "round-trip FlushIn" (decodeFlushIn · 0) encodeFlushIn sampleFlushIn
+      , sizeCheck pairs "fuse_fsync_in" fsyncInSize
+      , natFixtureCheck pairs "offset fuse_fsync_in.fh" "offset.fuse_fsync_in.fh" 0
+      , natFixtureCheck pairs "offset fuse_fsync_in.fsync_flags"
+          "offset.fuse_fsync_in.fsync_flags" 8
+      , natFixtureCheck pairs "offset fuse_fsync_in.padding"
+          "offset.fuse_fsync_in.padding" 12
+      , decodeCheck pairs "hex.fuse_fsync_in" (decodeFsyncIn · 0) sampleFsyncIn
+      , encodeCheck pairs "hex.fuse_fsync_in" encodeFsyncIn sampleFsyncIn
+      , roundTripCheck "round-trip FsyncIn" (decodeFsyncIn · 0) encodeFsyncIn sampleFsyncIn
+      ] }
+
+def s1WireConstantsGroup : CheckGroup :=
+  { name := "S1 wire constants"
+    cases :=
+      [ checkEq "writeInSize equals 40" 40 writeInSize
+      , checkEq "writeOutSize equals 8" 8 writeOutSize
+      , checkEq "setattrInSize equals 88" 88 setattrInSize
+      , checkEq "createInSize equals 16" 16 createInSize
+      , checkEq "mkdirInSize equals 8" 8 mkdirInSize
+      , checkEq "renameInSize equals 8" 8 renameInSize
+      , checkEq "rename2InSize equals 16" 16 rename2InSize
+      , checkEq "flushInSize equals 24" 24 flushInSize
+      , checkEq "fsyncInSize equals 16" 16 fsyncInSize
+      , checkEq "oRDONLY equals 0" (0 : UInt32) oRDONLY
+      , checkEq "oWRONLY equals 1" (1 : UInt32) oWRONLY
+      , checkEq "oRDWR equals 2" (2 : UInt32) oRDWR
+      , checkEq "oCREAT equals 0x40" (0x40 : UInt32) oCREAT
+      , checkEq "oEXCL equals 0x80" (0x80 : UInt32) oEXCL
+      , checkEq "oTRUNC equals 0x200" (0x200 : UInt32) oTRUNC
+      , checkEq "oAPPEND equals 0x400" (0x400 : UInt32) oAPPEND
+      , checkEq "oDIRECT equals 0x4000" (0x4000 : UInt32) oDIRECT
+      , checkEq "oDIRECTORY equals 0x10000" (0x10000 : UInt32) oDIRECTORY
+      , checkEq "oNOFOLLOW equals 0x20000" (0x20000 : UInt32) oNOFOLLOW
+      , checkEq "oCLOEXEC equals 0x80000" (0x80000 : UInt32) oCLOEXEC
+      , checkEq "fopenDirectIo equals 0x1" (0x1 : UInt32) fopenDirectIo
+      , checkEq "fopenKeepCache equals 0x2" (0x2 : UInt32) fopenKeepCache
+      , checkEq "fopenNonseekable equals 0x4" (0x4 : UInt32) fopenNonseekable
+      , checkEq "fopenCacheDir equals 0x8" (0x8 : UInt32) fopenCacheDir
+      , checkEq "fopenStream equals 0x10" (0x10 : UInt32) fopenStream
+      , checkEq "fopenNoflush equals 0x20" (0x20 : UInt32) fopenNoflush
+      , checkEq "fopenParallelDirectWrites equals 0x40"
+          (0x40 : UInt32) fopenParallelDirectWrites
+      , checkEq "fopenPassthrough equals 0x80" (0x80 : UInt32) fopenPassthrough
+      , checkEq "fattrMode equals 1" (1 : UInt32) fattrMode
+      , checkEq "fattrUid equals 2" (2 : UInt32) fattrUid
+      , checkEq "fattrGid equals 4" (4 : UInt32) fattrGid
+      , checkEq "fattrSize equals 8" (8 : UInt32) fattrSize
+      , checkEq "fattrAtime equals 16" (16 : UInt32) fattrAtime
+      , checkEq "fattrMtime equals 32" (32 : UInt32) fattrMtime
+      , checkEq "fattrFh equals 64" (64 : UInt32) fattrFh
+      , checkEq "fattrAtimeNow equals 128" (128 : UInt32) fattrAtimeNow
+      , checkEq "fattrMtimeNow equals 256" (256 : UInt32) fattrMtimeNow
+      , checkEq "fattrLockowner equals 512" (512 : UInt32) fattrLockowner
+      , checkEq "fattrCtime equals 1024" (1024 : UInt32) fattrCtime
+      , checkEq "fattrKillSuidgid equals 2048" (2048 : UInt32) fattrKillSuidgid
+      , checkEq "renameNoreplace equals 1" (1 : UInt32) renameNoreplace
+      , checkEq "renameExchange equals 2" (2 : UInt32) renameExchange
+      , checkEq "renameWhiteout equals 4" (4 : UInt32) renameWhiteout
+      , checkEq "passthroughFlags2 equals 32" (32 : UInt32) passthroughFlags2
+      , checkBool "fopenPassthrough differs from passthroughFlags2"
+          (fopenPassthrough != passthroughFlags2)
+      ] }
+
+def s1TruncatedGroup : CheckGroup :=
+  { name := "S1 truncated decode"
+    cases :=
+      [ truncatedAtCheck "WriteIn length 0" 40 0 (decodeWriteIn (zeroBytes 0) 0)
+      , truncatedAtCheck "WriteIn length 39" 40 39 (decodeWriteIn (zeroBytes 39) 0)
+      , truncatedAtCheck "WriteIn offset 1" 41 40 (decodeWriteIn (zeroBytes 40) 1)
+      , truncatedAtCheck "WriteOut length 0" 8 0 (decodeWriteOut (zeroBytes 0) 0)
+      , truncatedAtCheck "WriteOut length 7" 8 7 (decodeWriteOut (zeroBytes 7) 0)
+      , truncatedAtCheck "WriteOut offset 1" 9 8 (decodeWriteOut (zeroBytes 8) 1)
+      , truncatedAtCheck "SetattrIn length 0" 88 0 (decodeSetattrIn (zeroBytes 0) 0)
+      , truncatedAtCheck "SetattrIn length 87" 88 87 (decodeSetattrIn (zeroBytes 87) 0)
+      , truncatedAtCheck "SetattrIn offset 1" 89 88 (decodeSetattrIn (zeroBytes 88) 1)
+      , truncatedAtCheck "CreateIn length 0" 16 0 (decodeCreateIn (zeroBytes 0) 0)
+      , truncatedAtCheck "CreateIn length 15" 16 15 (decodeCreateIn (zeroBytes 15) 0)
+      , truncatedAtCheck "CreateIn offset 1" 17 16 (decodeCreateIn (zeroBytes 16) 1)
+      , truncatedAtCheck "MkdirIn length 0" 8 0 (decodeMkdirIn (zeroBytes 0) 0)
+      , truncatedAtCheck "MkdirIn length 7" 8 7 (decodeMkdirIn (zeroBytes 7) 0)
+      , truncatedAtCheck "MkdirIn offset 1" 9 8 (decodeMkdirIn (zeroBytes 8) 1)
+      , truncatedAtCheck "RenameIn length 0" 8 0 (decodeRenameIn (zeroBytes 0) 0)
+      , truncatedAtCheck "RenameIn length 7" 8 7 (decodeRenameIn (zeroBytes 7) 0)
+      , truncatedAtCheck "RenameIn offset 1" 9 8 (decodeRenameIn (zeroBytes 8) 1)
+      , truncatedAtCheck "Rename2In length 0" 16 0 (decodeRename2In (zeroBytes 0) 0)
+      , truncatedAtCheck "Rename2In length 15" 16 15 (decodeRename2In (zeroBytes 15) 0)
+      , truncatedAtCheck "Rename2In offset 1" 17 16 (decodeRename2In (zeroBytes 16) 1)
+      , truncatedAtCheck "FlushIn length 0" 24 0 (decodeFlushIn (zeroBytes 0) 0)
+      , truncatedAtCheck "FlushIn length 23" 24 23 (decodeFlushIn (zeroBytes 23) 0)
+      , truncatedAtCheck "FlushIn offset 1" 25 24 (decodeFlushIn (zeroBytes 24) 1)
+      , truncatedAtCheck "FsyncIn length 0" 16 0 (decodeFsyncIn (zeroBytes 0) 0)
+      , truncatedAtCheck "FsyncIn length 15" 16 15 (decodeFsyncIn (zeroBytes 15) 0)
+      , truncatedAtCheck "FsyncIn offset 1" 17 16 (decodeFsyncIn (zeroBytes 16) 1)
+      ] }
+
+def s1AbiBindingsGroup (pairs : List (String × String)) : CheckGroup :=
+  { name := "S1 ABI bindings"
+    cases :=
+      [ sizeCheck pairs "fuse_write_in" 40
+      , sizeCheck pairs "fuse_write_out" 8
+      , sizeCheck pairs "fuse_setattr_in" 88
+      , sizeCheck pairs "fuse_create_in" 16
+      , sizeCheck pairs "fuse_mkdir_in" 8
+      , sizeCheck pairs "fuse_rename_in" 8
+      , sizeCheck pairs "fuse_rename2_in" 16
+      , sizeCheck pairs "fuse_flush_in" 24
+      , sizeCheck pairs "fuse_fsync_in" 16
+      , natFixtureCheck pairs "offset fuse_write_in fh" "offset.fuse_write_in.fh" 0
+      , natFixtureCheck pairs "offset fuse_write_in offset"
+          "offset.fuse_write_in.offset" 8
+      , natFixtureCheck pairs "offset fuse_write_in size" "offset.fuse_write_in.size" 16
+      , natFixtureCheck pairs "offset fuse_write_in write_flags"
+          "offset.fuse_write_in.write_flags" 20
+      , natFixtureCheck pairs "offset fuse_write_in lock_owner"
+          "offset.fuse_write_in.lock_owner" 24
+      , natFixtureCheck pairs "offset fuse_write_in flags" "offset.fuse_write_in.flags" 32
+      , natFixtureCheck pairs "offset fuse_write_in padding"
+          "offset.fuse_write_in.padding" 36
+      , natFixtureCheck pairs "offset fuse_write_out.size"
+          "offset.fuse_write_out.size" 0
+      , natFixtureCheck pairs "offset fuse_write_out.padding"
+          "offset.fuse_write_out.padding" 4
+      , natFixtureCheck pairs "offset fuse_setattr_in.valid"
+          "offset.fuse_setattr_in.valid" 0
+      , natFixtureCheck pairs "offset fuse_setattr_in.padding"
+          "offset.fuse_setattr_in.padding" 4
+      , natFixtureCheck pairs "offset fuse_setattr_in.fh" "offset.fuse_setattr_in.fh" 8
+      , natFixtureCheck pairs "offset fuse_setattr_in.size" "offset.fuse_setattr_in.size" 16
+      , natFixtureCheck pairs "offset fuse_setattr_in.lock_owner"
+          "offset.fuse_setattr_in.lock_owner" 24
+      , natFixtureCheck pairs "offset fuse_setattr_in.atime"
+          "offset.fuse_setattr_in.atime" 32
+      , natFixtureCheck pairs "offset fuse_setattr_in.mtime"
+          "offset.fuse_setattr_in.mtime" 40
+      , natFixtureCheck pairs "offset fuse_setattr_in.ctime"
+          "offset.fuse_setattr_in.ctime" 48
+      , natFixtureCheck pairs "offset fuse_setattr_in.atimensec"
+          "offset.fuse_setattr_in.atimensec" 56
+      , natFixtureCheck pairs "offset fuse_setattr_in.mtimensec"
+          "offset.fuse_setattr_in.mtimensec" 60
+      , natFixtureCheck pairs "offset fuse_setattr_in.ctimensec"
+          "offset.fuse_setattr_in.ctimensec" 64
+      , natFixtureCheck pairs "offset fuse_setattr_in.mode"
+          "offset.fuse_setattr_in.mode" 68
+      , natFixtureCheck pairs "offset fuse_setattr_in.unused4"
+          "offset.fuse_setattr_in.unused4" 72
+      , natFixtureCheck pairs "offset fuse_setattr_in.uid" "offset.fuse_setattr_in.uid" 76
+      , natFixtureCheck pairs "offset fuse_setattr_in.gid" "offset.fuse_setattr_in.gid" 80
+      , natFixtureCheck pairs "offset fuse_setattr_in.unused5"
+          "offset.fuse_setattr_in.unused5" 84
+      , natFixtureCheck pairs "offset fuse_create_in.flags"
+          "offset.fuse_create_in.flags" 0
+      , natFixtureCheck pairs "offset fuse_create_in.mode" "offset.fuse_create_in.mode" 4
+      , natFixtureCheck pairs "offset fuse_create_in.umask" "offset.fuse_create_in.umask" 8
+      , natFixtureCheck pairs "offset fuse_create_in.open_flags"
+          "offset.fuse_create_in.open_flags" 12
+      , natFixtureCheck pairs "offset fuse_mkdir_in.mode" "offset.fuse_mkdir_in.mode" 0
+      , natFixtureCheck pairs "offset fuse_mkdir_in.umask" "offset.fuse_mkdir_in.umask" 4
+      , natFixtureCheck pairs "offset fuse_rename_in.newdir"
+          "offset.fuse_rename_in.newdir" 0
+      , natFixtureCheck pairs "offset fuse_rename2_in.newdir"
+          "offset.fuse_rename2_in.newdir" 0
+      , natFixtureCheck pairs "offset fuse_rename2_in.flags"
+          "offset.fuse_rename2_in.flags" 8
+      , natFixtureCheck pairs "offset fuse_rename2_in.padding"
+          "offset.fuse_rename2_in.padding" 12
+      , natFixtureCheck pairs "offset fuse_flush_in.fh" "offset.fuse_flush_in.fh" 0
+      , natFixtureCheck pairs "offset fuse_flush_in.unused" "offset.fuse_flush_in.unused" 8
+      , natFixtureCheck pairs "offset fuse_flush_in.padding"
+          "offset.fuse_flush_in.padding" 12
+      , natFixtureCheck pairs "offset fuse_flush_in.lock_owner"
+          "offset.fuse_flush_in.lock_owner" 16
+      , natFixtureCheck pairs "offset fuse_fsync_in.fh" "offset.fuse_fsync_in.fh" 0
+      , natFixtureCheck pairs "offset fuse_fsync_in.fsync_flags"
+          "offset.fuse_fsync_in.fsync_flags" 8
+      , natFixtureCheck pairs "offset fuse_fsync_in.padding"
+          "offset.fuse_fsync_in.padding" 12
+      , hexFixtureSizeCheck pairs "hex.fuse_write_in" "size.fuse_write_in"
+      , hexFixtureSizeCheck pairs "hex.fuse_write_out" "size.fuse_write_out"
+      , hexFixtureSizeCheck pairs "hex.fuse_setattr_in" "size.fuse_setattr_in"
+      , hexFixtureSizeCheck pairs "hex.fuse_create_in" "size.fuse_create_in"
+      , hexFixtureSizeCheck pairs "hex.fuse_mkdir_in" "size.fuse_mkdir_in"
+      , hexFixtureSizeCheck pairs "hex.fuse_rename_in" "size.fuse_rename_in"
+      , hexFixtureSizeCheck pairs "hex.fuse_rename2_in" "size.fuse_rename2_in"
+      , hexFixtureSizeCheck pairs "hex.fuse_flush_in" "size.fuse_flush_in"
+      , hexFixtureSizeCheck pairs "hex.fuse_fsync_in" "size.fuse_fsync_in"
+      , sizeCheck pairs "fuse_in_header" 40
+      , sizeCheck pairs "fuse_read_in" 40
+      , hexFixtureSizeCheck pairs "hex.fuse_read_in" "size.fuse_read_in"
+      , natFixtureCheck pairs "const FUSE_ACCESS" "const.FUSE_ACCESS" 34
+      , natFixtureCheck pairs "const FUSE_PASSTHROUGH_FLAGS2"
+          "const.FUSE_PASSTHROUGH_FLAGS2" 32
+      ] }
+
+def s1AbiConstantBindingsGroup (pairs : List (String × String)) : CheckGroup :=
+  { name := "S1 ABI constant bindings"
+    cases :=
+      [ natFixtureCheck pairs "const.FUSE_SETATTR" "const.FUSE_SETATTR" 4
+      , natFixtureCheck pairs "const.FUSE_MKDIR" "const.FUSE_MKDIR" 9
+      , natFixtureCheck pairs "const.FUSE_UNLINK" "const.FUSE_UNLINK" 10
+      , natFixtureCheck pairs "const.FUSE_RMDIR" "const.FUSE_RMDIR" 11
+      , natFixtureCheck pairs "const.FUSE_RENAME" "const.FUSE_RENAME" 12
+      , natFixtureCheck pairs "const.FUSE_WRITE" "const.FUSE_WRITE" 16
+      , natFixtureCheck pairs "const.FUSE_FSYNC" "const.FUSE_FSYNC" 20
+      , natFixtureCheck pairs "const.FUSE_FLUSH" "const.FUSE_FLUSH" 25
+      , natFixtureCheck pairs "const.FUSE_CREATE" "const.FUSE_CREATE" 35
+      , natFixtureCheck pairs "const.FUSE_RENAME2" "const.FUSE_RENAME2" 45
+      , natFixtureCheck pairs "const.FATTR_MODE" "const.FATTR_MODE" 1
+      , natFixtureCheck pairs "const.FATTR_UID" "const.FATTR_UID" 2
+      , natFixtureCheck pairs "const.FATTR_GID" "const.FATTR_GID" 4
+      , natFixtureCheck pairs "const.FATTR_SIZE" "const.FATTR_SIZE" 8
+      , natFixtureCheck pairs "const.FATTR_ATIME" "const.FATTR_ATIME" 16
+      , natFixtureCheck pairs "const.FATTR_MTIME" "const.FATTR_MTIME" 32
+      , natFixtureCheck pairs "const.FATTR_FH" "const.FATTR_FH" 64
+      , natFixtureCheck pairs "const.FATTR_ATIME_NOW" "const.FATTR_ATIME_NOW" 128
+      , natFixtureCheck pairs "const.FATTR_MTIME_NOW" "const.FATTR_MTIME_NOW" 256
+      , natFixtureCheck pairs "const.FATTR_LOCKOWNER" "const.FATTR_LOCKOWNER" 512
+      , natFixtureCheck pairs "const.FATTR_CTIME" "const.FATTR_CTIME" 1024
+      , natFixtureCheck pairs "const.FATTR_KILL_SUIDGID" "const.FATTR_KILL_SUIDGID" 2048
+      , natFixtureCheck pairs "const.FOPEN_DIRECT_IO" "const.FOPEN_DIRECT_IO" 1
+      , natFixtureCheck pairs "const.FOPEN_KEEP_CACHE" "const.FOPEN_KEEP_CACHE" 2
+      , natFixtureCheck pairs "const.FOPEN_NONSEEKABLE" "const.FOPEN_NONSEEKABLE" 4
+      , natFixtureCheck pairs "const.FOPEN_CACHE_DIR" "const.FOPEN_CACHE_DIR" 8
+      , natFixtureCheck pairs "const.FOPEN_STREAM" "const.FOPEN_STREAM" 16
+      , natFixtureCheck pairs "const.FOPEN_NOFLUSH" "const.FOPEN_NOFLUSH" 32
+      , natFixtureCheck pairs "const.FOPEN_PARALLEL_DIRECT_WRITES"
+          "const.FOPEN_PARALLEL_DIRECT_WRITES" 64
+      , natFixtureCheck pairs "const.FOPEN_PASSTHROUGH" "const.FOPEN_PASSTHROUGH" 128
+      , natFixtureCheck pairs "const.RENAME_NOREPLACE" "const.RENAME_NOREPLACE" 1
+      , natFixtureCheck pairs "const.RENAME_EXCHANGE" "const.RENAME_EXCHANGE" 2
+      , natFixtureCheck pairs "const.RENAME_WHITEOUT" "const.RENAME_WHITEOUT" 4
+      , natFixtureCheck pairs "const.O_RDONLY" "const.O_RDONLY" 0
+      , natFixtureCheck pairs "const.O_WRONLY" "const.O_WRONLY" 1
+      , natFixtureCheck pairs "const.O_RDWR" "const.O_RDWR" 2
+      , natFixtureCheck pairs "const.O_CREAT" "const.O_CREAT" 64
+      , natFixtureCheck pairs "const.O_EXCL" "const.O_EXCL" 128
+      , natFixtureCheck pairs "const.O_TRUNC" "const.O_TRUNC" 512
+      , natFixtureCheck pairs "const.O_APPEND" "const.O_APPEND" 1024
+      , natFixtureCheck pairs "const.O_CLOEXEC" "const.O_CLOEXEC" 524288
+      , natFixtureCheck pairs "const.O_DIRECTORY" "const.O_DIRECTORY" 65536
+      , natFixtureCheck pairs "const.O_NOFOLLOW" "const.O_NOFOLLOW" 131072
+      , natFixtureCheck pairs "const.O_DIRECT" "const.O_DIRECT" 16384
+      , natFixtureCheck pairs "const.FUSE_PASSTHROUGH_FLAGS2"
+          "const.FUSE_PASSTHROUGH_FLAGS2" 32
+      , natFixtureCheck pairs "const.FUSE_ACCESS" "const.FUSE_ACCESS" 34
+      ] }
+
+def s1AbiComparisonGroup (pairs : List (String × String)) : CheckGroup :=
+  { name := "S1 ABI constant comparisons"
+    cases :=
+      [ sizeCheck pairs "fuse_write_in" writeInSize
+      , sizeCheck pairs "fuse_write_out" writeOutSize
+      , sizeCheck pairs "fuse_setattr_in" setattrInSize
+      , sizeCheck pairs "fuse_create_in" createInSize
+      , sizeCheck pairs "fuse_mkdir_in" mkdirInSize
+      , sizeCheck pairs "fuse_rename_in" renameInSize
+      , sizeCheck pairs "fuse_rename2_in" rename2InSize
+      , sizeCheck pairs "fuse_flush_in" flushInSize
+      , sizeCheck pairs "fuse_fsync_in" fsyncInSize
+      , natFixtureCheck pairs "offset fuse_write_in fh" "offset.fuse_write_in.fh" 0
+      , natFixtureCheck pairs "offset fuse_write_in offset"
+          "offset.fuse_write_in.offset" 8
+      , natFixtureCheck pairs "offset fuse_write_in size" "offset.fuse_write_in.size" 16
+      , natFixtureCheck pairs "offset fuse_write_in write_flags"
+          "offset.fuse_write_in.write_flags" 20
+      , natFixtureCheck pairs "offset fuse_write_in lock_owner"
+          "offset.fuse_write_in.lock_owner" 24
+      , natFixtureCheck pairs "offset fuse_write_in flags" "offset.fuse_write_in.flags" 32
+      , natFixtureCheck pairs "offset fuse_write_in padding"
+          "offset.fuse_write_in.padding" 36
+      , natFixtureCheck pairs "offset fuse_write_out.size"
+          "offset.fuse_write_out.size" 0
+      , natFixtureCheck pairs "offset fuse_write_out.padding"
+          "offset.fuse_write_out.padding" 4
+      , natFixtureCheck pairs "offset fuse_setattr_in.valid"
+          "offset.fuse_setattr_in.valid" 0
+      , natFixtureCheck pairs "offset fuse_setattr_in.padding"
+          "offset.fuse_setattr_in.padding" 4
+      , natFixtureCheck pairs "offset fuse_setattr_in.fh" "offset.fuse_setattr_in.fh" 8
+      , natFixtureCheck pairs "offset fuse_setattr_in.size" "offset.fuse_setattr_in.size" 16
+      , natFixtureCheck pairs "offset fuse_setattr_in.lock_owner"
+          "offset.fuse_setattr_in.lock_owner" 24
+      , natFixtureCheck pairs "offset fuse_setattr_in.atime"
+          "offset.fuse_setattr_in.atime" 32
+      , natFixtureCheck pairs "offset fuse_setattr_in.mtime"
+          "offset.fuse_setattr_in.mtime" 40
+      , natFixtureCheck pairs "offset fuse_setattr_in.ctime"
+          "offset.fuse_setattr_in.ctime" 48
+      , natFixtureCheck pairs "offset fuse_setattr_in.atimensec"
+          "offset.fuse_setattr_in.atimensec" 56
+      , natFixtureCheck pairs "offset fuse_setattr_in.mtimensec"
+          "offset.fuse_setattr_in.mtimensec" 60
+      , natFixtureCheck pairs "offset fuse_setattr_in.ctimensec"
+          "offset.fuse_setattr_in.ctimensec" 64
+      , natFixtureCheck pairs "offset fuse_setattr_in.mode"
+          "offset.fuse_setattr_in.mode" 68
+      , natFixtureCheck pairs "offset fuse_setattr_in.unused4"
+          "offset.fuse_setattr_in.unused4" 72
+      , natFixtureCheck pairs "offset fuse_setattr_in.uid" "offset.fuse_setattr_in.uid" 76
+      , natFixtureCheck pairs "offset fuse_setattr_in.gid" "offset.fuse_setattr_in.gid" 80
+      , natFixtureCheck pairs "offset fuse_setattr_in.unused5"
+          "offset.fuse_setattr_in.unused5" 84
+      , natFixtureCheck pairs "offset fuse_create_in.flags"
+          "offset.fuse_create_in.flags" 0
+      , natFixtureCheck pairs "offset fuse_create_in.mode" "offset.fuse_create_in.mode" 4
+      , natFixtureCheck pairs "offset fuse_create_in.umask" "offset.fuse_create_in.umask" 8
+      , natFixtureCheck pairs "offset fuse_create_in.open_flags"
+          "offset.fuse_create_in.open_flags" 12
+      , natFixtureCheck pairs "offset fuse_mkdir_in.mode" "offset.fuse_mkdir_in.mode" 0
+      , natFixtureCheck pairs "offset fuse_mkdir_in.umask" "offset.fuse_mkdir_in.umask" 4
+      , natFixtureCheck pairs "offset fuse_rename_in.newdir"
+          "offset.fuse_rename_in.newdir" 0
+      , natFixtureCheck pairs "offset fuse_rename2_in.newdir"
+          "offset.fuse_rename2_in.newdir" 0
+      , natFixtureCheck pairs "offset fuse_rename2_in.flags"
+          "offset.fuse_rename2_in.flags" 8
+      , natFixtureCheck pairs "offset fuse_rename2_in.padding"
+          "offset.fuse_rename2_in.padding" 12
+      , natFixtureCheck pairs "offset fuse_flush_in.fh" "offset.fuse_flush_in.fh" 0
+      , natFixtureCheck pairs "offset fuse_flush_in.unused" "offset.fuse_flush_in.unused" 8
+      , natFixtureCheck pairs "offset fuse_flush_in.padding"
+          "offset.fuse_flush_in.padding" 12
+      , natFixtureCheck pairs "offset fuse_flush_in.lock_owner"
+          "offset.fuse_flush_in.lock_owner" 16
+      , natFixtureCheck pairs "offset fuse_fsync_in.fh" "offset.fuse_fsync_in.fh" 0
+      , natFixtureCheck pairs "offset fuse_fsync_in.fsync_flags"
+          "offset.fuse_fsync_in.fsync_flags" 8
+      , natFixtureCheck pairs "offset fuse_fsync_in.padding"
+          "offset.fuse_fsync_in.padding" 12
+      , constCheck pairs "const.FATTR_MODE" "fattrMode.toNat" fattrMode.toNat
+      , constCheck pairs "const.FATTR_UID" "fattrUid.toNat" fattrUid.toNat
+      , constCheck pairs "const.FATTR_GID" "fattrGid.toNat" fattrGid.toNat
+      , constCheck pairs "const.FATTR_SIZE" "fattrSize.toNat" fattrSize.toNat
+      , constCheck pairs "const.FATTR_ATIME" "fattrAtime.toNat" fattrAtime.toNat
+      , constCheck pairs "const.FATTR_MTIME" "fattrMtime.toNat" fattrMtime.toNat
+      , constCheck pairs "const.FATTR_FH" "fattrFh.toNat" fattrFh.toNat
+      , constCheck pairs "const.FATTR_ATIME_NOW" "fattrAtimeNow.toNat"
+          fattrAtimeNow.toNat
+      , constCheck pairs "const.FATTR_MTIME_NOW" "fattrMtimeNow.toNat"
+          fattrMtimeNow.toNat
+      , constCheck pairs "const.FATTR_LOCKOWNER" "fattrLockowner.toNat"
+          fattrLockowner.toNat
+      , constCheck pairs "const.FATTR_CTIME" "fattrCtime.toNat" fattrCtime.toNat
+      , constCheck pairs "const.FATTR_KILL_SUIDGID" "fattrKillSuidgid.toNat"
+          fattrKillSuidgid.toNat
+      , constCheck pairs "const.FOPEN_DIRECT_IO" "fopenDirectIo.toNat" fopenDirectIo.toNat
+      , constCheck pairs "const.FOPEN_KEEP_CACHE" "fopenKeepCache.toNat"
+          fopenKeepCache.toNat
+      , constCheck pairs "const.FOPEN_NONSEEKABLE" "fopenNonseekable.toNat"
+          fopenNonseekable.toNat
+      , constCheck pairs "const.FOPEN_CACHE_DIR" "fopenCacheDir.toNat" fopenCacheDir.toNat
+      , constCheck pairs "const.FOPEN_STREAM" "fopenStream.toNat" fopenStream.toNat
+      , constCheck pairs "const.FOPEN_NOFLUSH" "fopenNoflush.toNat" fopenNoflush.toNat
+      , constCheck pairs "const.FOPEN_PARALLEL_DIRECT_WRITES"
+          "fopenParallelDirectWrites.toNat" fopenParallelDirectWrites.toNat
+      , constCheck pairs "const.FOPEN_PASSTHROUGH" "fopenPassthrough.toNat"
+          fopenPassthrough.toNat
+      , constCheck pairs "const.RENAME_NOREPLACE" "renameNoreplace.toNat"
+          renameNoreplace.toNat
+      , constCheck pairs "const.RENAME_EXCHANGE" "renameExchange.toNat"
+          renameExchange.toNat
+      , constCheck pairs "const.RENAME_WHITEOUT" "renameWhiteout.toNat"
+          renameWhiteout.toNat
+      , constCheck pairs "const.O_RDONLY" "oRDONLY.toNat" oRDONLY.toNat
+      , constCheck pairs "const.O_WRONLY" "oWRONLY.toNat" oWRONLY.toNat
+      , constCheck pairs "const.O_RDWR" "oRDWR.toNat" oRDWR.toNat
+      , constCheck pairs "const.O_CREAT" "oCREAT.toNat" oCREAT.toNat
+      , constCheck pairs "const.O_EXCL" "oEXCL.toNat" oEXCL.toNat
+      , constCheck pairs "const.O_TRUNC" "oTRUNC.toNat" oTRUNC.toNat
+      , constCheck pairs "const.O_APPEND" "oAPPEND.toNat" oAPPEND.toNat
+      , constCheck pairs "const.O_CLOEXEC" "oCLOEXEC.toNat" oCLOEXEC.toNat
+      , constCheck pairs "const.O_DIRECTORY" "oDIRECTORY.toNat" oDIRECTORY.toNat
+      , constCheck pairs "const.O_NOFOLLOW" "oNOFOLLOW.toNat" oNOFOLLOW.toNat
+      , constCheck pairs "const.O_DIRECT" "oDIRECT.toNat" oDIRECT.toNat
+      , constCheck pairs "const.FUSE_ACCESS" "opcodeAccess.toNat" opcodeAccess.toNat
+      , constCheck pairs "const.FUSE_PASSTHROUGH_FLAGS2" "passthroughFlags2.toNat"
+          passthroughFlags2.toNat
+      ] }
+
+def replyUnique : UInt64 := 0x0102030405060708
+
+def outFrame (len : Nat) (error : Int32) (payload : ByteArray) : ByteArray :=
+  (encodeOutHeader { len := UInt32.ofNat len, error := error, unique := replyUnique }).append
+    payload
+
+def replyCheck (label : String) (expected : ByteArray)
+    (result : Except Fuse.Errno Fuse.Reply) : CheckCase :=
+  checkEq label expected.toList (encodeReply replyUnique result).toList
+
+def rawRequestHeader (opcode : UInt32) (bodyLen : Nat) : Fuse.InHeader :=
+  { len := UInt32.ofNat (inHeaderSize + bodyLen)
+    opcode := opcode
+    unique := 0x0102030405060708
+    nodeid := 0x1112131415161718
+    uid := 0x21222324
+    gid := 0x31323334
+    pid := 0x41424344
+    totalExtlen := 0
+    padding := 0 }
+
+def rawRequestBytes (opcode : UInt32) (body : ByteArray) : ByteArray :=
+  (encodeInHeader (rawRequestHeader opcode body.size)).append body
+
+def requestCheck (label : String) (opcode : UInt32) (body : ByteArray)
+    (expectedBody : Fuse.RequestBody) : CheckCase :=
+  let expected : Fuse.Request :=
+    { header := rawRequestHeader opcode body.size, body := expectedBody }
+  checkEq label (Except.ok expected) (decodeRequest (rawRequestBytes opcode body))
+
+def requestEncodeCheck (label : String) (opcode : UInt32) (body : ByteArray)
+    (requestBody : Fuse.RequestBody) : CheckCase :=
+  let header := rawRequestHeader opcode body.size
+  let request : Fuse.Request := { header := header, body := requestBody }
+  let canonical := (encodeInHeader header).append body
+  checkEq label canonical.toList (encodeRequest request).toList
+
+def requestRoundTripCheck (label : String) (opcode : UInt32) (body : ByteArray)
+    (requestBody : Fuse.RequestBody) : CheckCase :=
+  let request : Fuse.Request :=
+    { header := rawRequestHeader opcode body.size, body := requestBody }
+  checkEq label (Except.ok request) (decodeRequest (encodeRequest request))
+
+def requestMalformedCheck (label : String) (opcode : UInt32) (body : ByteArray) : CheckCase :=
+  match decodeRequest (rawRequestBytes opcode body) with
+  | .error (.malformed _) => { label, passed := true, detail := "" }
+  | .error (.truncated needed available) =>
+    { label, passed := false
+      detail := s!"expected malformed, observed truncated {needed} {available}" }
+  | .ok req =>
+    { label, passed := false
+      detail := s!"expected malformed, observed ok {repr req.body}" }
+
+def requestTruncatedCheck (label : String) (needed : Nat) (opcode : UInt32)
+    (body : ByteArray) : CheckCase :=
+  let bytes := rawRequestBytes opcode body
+  truncatedAtCheck label needed bytes.size (decodeRequest bytes)
+
+def sampleWriteData : ByteArray :=
+  ByteArray.mk
+    #[(0x10 : UInt8), (0x20 : UInt8), (0x30 : UInt8), (0x40 : UInt8), (0x55 : UInt8)]
+
+def writeSampleWithData : Fuse.WriteIn :=
+  { sampleWriteIn with size := UInt32.ofNat sampleWriteData.size }
+
+def writeRequestBody : ByteArray :=
+  (encodeWriteIn writeSampleWithData).append sampleWriteData
+
+def writeEmptySample : Fuse.WriteIn := { sampleWriteIn with size := 0 }
+
+def writeEmptyBody : ByteArray := encodeWriteIn writeEmptySample
+
+def nulByte : ByteArray := ByteArray.mk #[(0 : UInt8)]
+
+def trailingByte : ByteArray := ByteArray.mk #[(0x78 : UInt8)]
+
+def sampleCreateName : ByteArray := "hello".toUTF8
+
+def sampleMkdirName : ByteArray := "dir".toUTF8
+
+def sampleNameA : ByteArray := "a".toUTF8
+
+def sampleOldName : ByteArray := "old".toUTF8
+
+def sampleNewName : ByteArray := "new".toUTF8
+
+def sampleCreateBody : ByteArray :=
+  let fixed := encodeCreateIn sampleCreateIn
+  let withName := fixed.append sampleCreateName
+  withName.append nulByte
+
+def sampleMkdirBody : ByteArray :=
+  let fixed := encodeMkdirIn sampleMkdirIn
+  let withName := fixed.append sampleMkdirName
+  withName.append nulByte
+
+def sampleNameBody : ByteArray := sampleNameA.append nulByte
+
+def sampleRenameBody : ByteArray :=
+  let fixed := encodeRenameIn sampleRenameIn
+  let withOld := fixed.append sampleOldName
+  let withOldNul := withOld.append nulByte
+  let withNew := withOldNul.append sampleNewName
+  withNew.append nulByte
+
+def sampleRename2Body : ByteArray :=
+  let fixed := encodeRename2In sampleRename2In
+  let withOld := fixed.append sampleOldName
+  let withOldNul := withOld.append nulByte
+  let withNew := withOldNul.append sampleNewName
+  withNew.append nulByte
+
+def s2OpCodecsGroup : CheckGroup :=
+  { name := "S2 op codecs"
+    cases :=
+      [ requestCheck "decode WRITE request" opcodeWrite writeRequestBody
+          (.write writeSampleWithData sampleWriteData)
+      , requestEncodeCheck "encode WRITE request" opcodeWrite writeRequestBody
+          (.write writeSampleWithData sampleWriteData)
+      , requestRoundTripCheck "round-trip WRITE request" opcodeWrite writeRequestBody
+          (.write writeSampleWithData sampleWriteData)
+      , requestCheck "decode WRITE empty-data request" opcodeWrite writeEmptyBody
+          (.write writeEmptySample (ByteArray.mk #[]))
+      , requestEncodeCheck "encode WRITE empty-data request" opcodeWrite writeEmptyBody
+          (.write writeEmptySample (ByteArray.mk #[]))
+      , requestRoundTripCheck "round-trip WRITE empty-data request" opcodeWrite writeEmptyBody
+          (.write writeEmptySample (ByteArray.mk #[]))
+      , replyCheck "encode WRITE reply"
+          (outFrame (outHeaderSize + writeOutSize) 0 (encodeWriteOut sampleWriteOut))
+          (.ok (.write sampleWriteOut))
+      , requestCheck "decode SETATTR request" opcodeSetattr
+          (encodeSetattrIn sampleSetattrIn) (.setattr sampleSetattrIn)
+      , requestEncodeCheck "encode SETATTR request" opcodeSetattr
+          (encodeSetattrIn sampleSetattrIn) (.setattr sampleSetattrIn)
+      , requestRoundTripCheck "round-trip SETATTR request" opcodeSetattr
+          (encodeSetattrIn sampleSetattrIn) (.setattr sampleSetattrIn)
+      , replyCheck "encode SETATTR attr reply"
+          (outFrame (outHeaderSize + attrOutSize) 0 (encodeAttrOut sampleAttrOut))
+          (.ok (.attr sampleAttrOut))
+      , requestCheck "decode CREATE request" opcodeCreate sampleCreateBody
+          (.create sampleCreateIn sampleCreateName)
+      , requestEncodeCheck "encode CREATE request" opcodeCreate sampleCreateBody
+          (.create sampleCreateIn sampleCreateName)
+      , requestRoundTripCheck "round-trip CREATE request" opcodeCreate sampleCreateBody
+          (.create sampleCreateIn sampleCreateName)
+      , replyCheck "encode CREATE reply"
+          (outFrame (outHeaderSize + entryOutSize + openOutSize) 0
+            ((encodeEntryOut sampleEntryOut).append (encodeOpenOut sampleOpenOut)))
+          (.ok (.create sampleEntryOut sampleOpenOut))
+      , requestCheck "decode MKDIR request" opcodeMkdir sampleMkdirBody
+          (.mkdir sampleMkdirIn sampleMkdirName)
+      , requestEncodeCheck "encode MKDIR request" opcodeMkdir sampleMkdirBody
+          (.mkdir sampleMkdirIn sampleMkdirName)
+      , requestRoundTripCheck "round-trip MKDIR request" opcodeMkdir sampleMkdirBody
+          (.mkdir sampleMkdirIn sampleMkdirName)
+      , replyCheck "encode MKDIR entry reply"
+          (outFrame (outHeaderSize + entryOutSize) 0 (encodeEntryOut sampleEntryOut))
+          (.ok (.entry sampleEntryOut))
+      , requestCheck "decode UNLINK request" opcodeUnlink sampleNameBody
+          (.unlink sampleNameA)
+      , requestEncodeCheck "encode UNLINK request" opcodeUnlink sampleNameBody
+          (.unlink sampleNameA)
+      , requestRoundTripCheck "round-trip UNLINK request" opcodeUnlink sampleNameBody
+          (.unlink sampleNameA)
+      , requestCheck "decode RMDIR request" opcodeRmdir sampleNameBody
+          (.rmdir sampleNameA)
+      , requestEncodeCheck "encode RMDIR request" opcodeRmdir sampleNameBody
+          (.rmdir sampleNameA)
+      , requestRoundTripCheck "round-trip RMDIR request" opcodeRmdir sampleNameBody
+          (.rmdir sampleNameA)
+      , replyCheck "encode UNLINK empty reply"
+          (outFrame outHeaderSize 0 (ByteArray.mk #[])) (.ok .empty)
+      , replyCheck "encode RMDIR empty reply"
+          (outFrame outHeaderSize 0 (ByteArray.mk #[])) (.ok .empty)
+      , requestCheck "decode RENAME request" opcodeRename sampleRenameBody
+          (.rename sampleRenameIn sampleOldName sampleNewName)
+      , requestEncodeCheck "encode RENAME request" opcodeRename sampleRenameBody
+          (.rename sampleRenameIn sampleOldName sampleNewName)
+      , requestRoundTripCheck "round-trip RENAME request" opcodeRename sampleRenameBody
+          (.rename sampleRenameIn sampleOldName sampleNewName)
+      , requestCheck "decode RENAME2 request" opcodeRename2 sampleRename2Body
+          (.rename2 sampleRename2In sampleOldName sampleNewName)
+      , requestEncodeCheck "encode RENAME2 request" opcodeRename2 sampleRename2Body
+          (.rename2 sampleRename2In sampleOldName sampleNewName)
+      , requestRoundTripCheck "round-trip RENAME2 request" opcodeRename2 sampleRename2Body
+          (.rename2 sampleRename2In sampleOldName sampleNewName)
+      , replyCheck "encode RENAME empty reply"
+          (outFrame outHeaderSize 0 (ByteArray.mk #[])) (.ok .empty)
+      , replyCheck "encode RENAME2 empty reply"
+          (outFrame outHeaderSize 0 (ByteArray.mk #[])) (.ok .empty)
+      , requestCheck "decode FLUSH request" opcodeFlush (encodeFlushIn sampleFlushIn)
+          (.flush sampleFlushIn)
+      , requestEncodeCheck "encode FLUSH request" opcodeFlush (encodeFlushIn sampleFlushIn)
+          (.flush sampleFlushIn)
+      , requestRoundTripCheck "round-trip FLUSH request" opcodeFlush
+          (encodeFlushIn sampleFlushIn) (.flush sampleFlushIn)
+      , replyCheck "encode FLUSH empty reply"
+          (outFrame outHeaderSize 0 (ByteArray.mk #[])) (.ok .empty)
+      , requestCheck "decode FSYNC request" opcodeFsync (encodeFsyncIn sampleFsyncIn)
+          (.fsync sampleFsyncIn)
+      , requestEncodeCheck "encode FSYNC request" opcodeFsync (encodeFsyncIn sampleFsyncIn)
+          (.fsync sampleFsyncIn)
+      , requestRoundTripCheck "round-trip FSYNC request" opcodeFsync
+          (encodeFsyncIn sampleFsyncIn) (.fsync sampleFsyncIn)
+      , replyCheck "encode FSYNC empty reply"
+          (outFrame outHeaderSize 0 (ByteArray.mk #[])) (.ok .empty)
+      ] }
+
+def s2MalformedGroup : CheckGroup :=
+  let writeSize5Data2 :=
+    (encodeWriteIn { sampleWriteIn with size := 5 }).append
+      (ByteArray.mk #[(0x10 : UInt8), (0x20 : UInt8)])
+  let writeSize2Data5 :=
+    (encodeWriteIn { sampleWriteIn with size := 2 }).append sampleWriteData
+  let createMissingNul := (encodeCreateIn sampleCreateIn).append "abc".toUTF8
+  let createEmptyName := (encodeCreateIn sampleCreateIn).append nulByte
+  let createTrailing :=
+    (((encodeCreateIn sampleCreateIn).append "abc".toUTF8).append nulByte).append
+      trailingByte
+  let mkdirMissingNul := (encodeMkdirIn sampleMkdirIn).append "dir".toUTF8
+  let mkdirEmptyName := (encodeMkdirIn sampleMkdirIn).append nulByte
+  let mkdirTrailing :=
+    (((encodeMkdirIn sampleMkdirIn).append "dir".toUTF8).append nulByte).append
+      trailingByte
+  let unlinkMissingNul := sampleNameA
+  let unlinkEmptyName := nulByte
+  let unlinkTrailing := sampleNameBody.append trailingByte
+  let renameOldMissingNul := (encodeRenameIn sampleRenameIn).append sampleOldName
+  let renameNewMissingNul :=
+    (((encodeRenameIn sampleRenameIn).append sampleOldName).append nulByte).append
+      sampleNewName
+  let renameEmptyOld :=
+    (((encodeRenameIn sampleRenameIn).append nulByte).append sampleNewName).append nulByte
+  let renameEmptyNew :=
+    (((encodeRenameIn sampleRenameIn).append sampleOldName).append nulByte).append nulByte
+  let renameTrailing := sampleRenameBody.append trailingByte
+  let rename2OldMissingNul := (encodeRename2In sampleRename2In).append sampleOldName
+  let rename2NewMissingNul :=
+    (((encodeRename2In sampleRename2In).append sampleOldName).append nulByte).append
+      sampleNewName
+  let rename2EmptyOld :=
+    (((encodeRename2In sampleRename2In).append nulByte).append sampleNewName).append nulByte
+  let rename2EmptyNew :=
+    (((encodeRename2In sampleRename2In).append sampleOldName).append nulByte).append nulByte
+  let rename2Trailing := sampleRename2Body.append trailingByte
+  { name := "S2 malformed op bodies"
+    cases :=
+      [ requestTruncatedCheck "WRITE short fixed body" (inHeaderSize + writeInSize)
+          opcodeWrite (zeroBytes 39)
+      , requestMalformedCheck "WRITE declared size 5 with 2 data bytes" opcodeWrite
+          writeSize5Data2
+      , requestMalformedCheck "WRITE declared size 2 with 5 data bytes" opcodeWrite
+          writeSize2Data5
+      , requestTruncatedCheck "SETATTR short body" (inHeaderSize + setattrInSize)
+          opcodeSetattr (zeroBytes 87)
+      , requestMalformedCheck "SETATTR overlong body" opcodeSetattr
+          ((encodeSetattrIn sampleSetattrIn).append trailingByte)
+      , requestTruncatedCheck "CREATE short fixed body" (inHeaderSize + createInSize)
+          opcodeCreate (zeroBytes 15)
+      , requestMalformedCheck "CREATE missing name NUL" opcodeCreate createMissingNul
+      , requestMalformedCheck "CREATE empty name" opcodeCreate createEmptyName
+      , requestMalformedCheck "CREATE trailing byte after name NUL" opcodeCreate createTrailing
+      , requestTruncatedCheck "MKDIR short fixed body" (inHeaderSize + mkdirInSize)
+          opcodeMkdir (zeroBytes 7)
+      , requestMalformedCheck "MKDIR missing name NUL" opcodeMkdir mkdirMissingNul
+      , requestMalformedCheck "MKDIR empty name" opcodeMkdir mkdirEmptyName
+      , requestMalformedCheck "MKDIR trailing byte after name NUL" opcodeMkdir mkdirTrailing
+      , requestMalformedCheck "UNLINK empty body" opcodeUnlink (ByteArray.mk #[])
+      , requestMalformedCheck "UNLINK missing name NUL" opcodeUnlink unlinkMissingNul
+      , requestMalformedCheck "UNLINK empty name" opcodeUnlink unlinkEmptyName
+      , requestMalformedCheck "UNLINK trailing byte after name NUL" opcodeUnlink
+          unlinkTrailing
+      , requestMalformedCheck "RMDIR empty body" opcodeRmdir (ByteArray.mk #[])
+      , requestMalformedCheck "RMDIR missing name NUL" opcodeRmdir unlinkMissingNul
+      , requestMalformedCheck "RMDIR empty name" opcodeRmdir unlinkEmptyName
+      , requestMalformedCheck "RMDIR trailing byte after name NUL" opcodeRmdir
+          unlinkTrailing
+      , requestTruncatedCheck "RENAME short fixed body" (inHeaderSize + renameInSize)
+          opcodeRename (zeroBytes 7)
+      , requestMalformedCheck "RENAME missing oldname NUL" opcodeRename renameOldMissingNul
+      , requestMalformedCheck "RENAME missing newname NUL" opcodeRename renameNewMissingNul
+      , requestMalformedCheck "RENAME empty oldname" opcodeRename renameEmptyOld
+      , requestMalformedCheck "RENAME empty newname" opcodeRename renameEmptyNew
+      , requestMalformedCheck "RENAME trailing byte after final NUL" opcodeRename
+          renameTrailing
+      , requestTruncatedCheck "RENAME2 short fixed body" (inHeaderSize + rename2InSize)
+          opcodeRename2 (zeroBytes 15)
+      , requestMalformedCheck "RENAME2 missing oldname NUL" opcodeRename2 rename2OldMissingNul
+      , requestMalformedCheck "RENAME2 missing newname NUL" opcodeRename2 rename2NewMissingNul
+      , requestMalformedCheck "RENAME2 empty oldname" opcodeRename2 rename2EmptyOld
+      , requestMalformedCheck "RENAME2 empty newname" opcodeRename2 rename2EmptyNew
+      , requestMalformedCheck "RENAME2 trailing byte after final NUL" opcodeRename2
+          rename2Trailing
+      , requestTruncatedCheck "FLUSH short body" (inHeaderSize + flushInSize) opcodeFlush
+          (zeroBytes 23)
+      , requestMalformedCheck "FLUSH overlong body" opcodeFlush
+          ((encodeFlushIn sampleFlushIn).append trailingByte)
+      , requestTruncatedCheck "FSYNC short body" (inHeaderSize + fsyncInSize) opcodeFsync
+          (zeroBytes 15)
+      , requestMalformedCheck "FSYNC overlong body" opcodeFsync
+          ((encodeFsyncIn sampleFsyncIn).append trailingByte)
+      ] }
+
+def s2ErrnoGroup : CheckGroup :=
+  { name := "S2 errno"
+    cases :=
+      [ checkEq "busy toInt32" (-16 : Int32) Errno.busy.toInt32
+      , checkEq "xdev toInt32" (-18 : Int32) Errno.xdev.toInt32
+      , checkEq "fbig toInt32" (-27 : Int32) Errno.fbig.toInt32
+      , checkEq "nospc toInt32" (-28 : Int32) Errno.nospc.toInt32
+      , checkEq "dquot toInt32" (-122 : Int32) Errno.dquot.toInt32
+      , replyCheck "busy error reply" (outFrame outHeaderSize (-16) (ByteArray.mk #[]))
+          (.error .busy)
+      , replyCheck "xdev error reply" (outFrame outHeaderSize (-18) (ByteArray.mk #[]))
+          (.error .xdev)
+      , replyCheck "fbig error reply" (outFrame outHeaderSize (-27) (ByteArray.mk #[]))
+          (.error .fbig)
+      , replyCheck "nospc error reply" (outFrame outHeaderSize (-28) (ByteArray.mk #[]))
+          (.error .nospc)
+      , replyCheck "dquot error reply" (outFrame outHeaderSize (-122) (ByteArray.mk #[]))
+          (.error .dquot)
+      , checkEq "perm toInt32" (-1 : Int32) Errno.perm.toInt32
+      , checkEq "noent toInt32" (-2 : Int32) Errno.noent.toInt32
+      , checkEq "io toInt32" (-5 : Int32) Errno.io.toInt32
+      , checkEq "badf toInt32" (-9 : Int32) Errno.badf.toInt32
+      , checkEq "again toInt32" (-11 : Int32) Errno.again.toInt32
+      , checkEq "nomem toInt32" (-12 : Int32) Errno.nomem.toInt32
+      , checkEq "acces toInt32" (-13 : Int32) Errno.acces.toInt32
+      , checkEq "exist toInt32" (-17 : Int32) Errno.exist.toInt32
+      , checkEq "notdir toInt32" (-20 : Int32) Errno.notdir.toInt32
+      , checkEq "isdir toInt32" (-21 : Int32) Errno.isdir.toInt32
+      , checkEq "inval toInt32" (-22 : Int32) Errno.inval.toInt32
+      , checkEq "rofs toInt32" (-30 : Int32) Errno.rofs.toInt32
+      , checkEq "nametoolong toInt32" (-36 : Int32) Errno.nametoolong.toInt32
+      , checkEq "nosys toInt32" (-38 : Int32) Errno.nosys.toInt32
+      , checkEq "notempty toInt32" (-39 : Int32) Errno.notempty.toInt32
+      , checkEq "proto toInt32" (-71 : Int32) Errno.proto.toInt32
+      , checkEq "overflow toInt32" (-75 : Int32) Errno.overflow.toInt32
+      , checkEq "notsupp toInt32" (-95 : Int32) Errno.notsupp.toInt32
+      , replyCheck "notempty error reply" (outFrame outHeaderSize (-39) (ByteArray.mk #[]))
+          (.error .notempty)
+      ] }
+
+def s2SampleFlagWords : List UInt32 :=
+  [ oWRONLY, oRDWR, oCREAT, oTRUNC, oAPPEND
+  , oRDONLY, oDIRECT, oDIRECTORY, oNOFOLLOW, oCLOEXEC
+  , oWRONLY ||| oCLOEXEC, oRDWR ||| oCREAT
+  , oRDONLY ||| oCREAT, oRDONLY ||| oTRUNC, oRDONLY ||| oAPPEND
+  , oDIRECT ||| oDIRECTORY ||| oNOFOLLOW ||| oCLOEXEC ]
+
+def s2WriteIntentWrapperCases : List CheckCase :=
+  s2SampleFlagWords.foldl
+    (fun acc f =>
+      acc ++
+        [ checkEq s!"openInWriteIntent flags {f}" (writeIntent f)
+            (openInWriteIntent { sampleOpenIn with flags := f })
+        , checkEq s!"createInWriteIntent flags {f}" (writeIntent f)
+            (createInWriteIntent { sampleCreateIn with flags := f })
+        ])
+    []
+
+def s2WriteIntentGroup : CheckGroup :=
+  { name := "S2 write intent"
+    cases :=
+      [ checkEq "openAccess oWRONLY" (1 : UInt32) (openAccess oWRONLY)
+      , checkEq "openAccess oRDWR" (2 : UInt32) (openAccess oRDWR)
+      , checkEq "openAccess oRDONLY" (0 : UInt32) (openAccess oRDONLY)
+      , checkEq "openAccess oWRONLY ||| oCREAT" (1 : UInt32)
+          (openAccess (oWRONLY ||| oCREAT))
+      , checkEq "openAccess oRDWR ||| oCLOEXEC" (2 : UInt32)
+          (openAccess (oRDWR ||| oCLOEXEC))
+      , checkEq "openAccess oRDONLY ||| oDIRECT" (0 : UInt32)
+          (openAccess (oRDONLY ||| oDIRECT))
+      , checkEq "openAccess oRDONLY ||| oDIRECTORY" (0 : UInt32)
+          (openAccess (oRDONLY ||| oDIRECTORY))
+      , checkEq "openAccess oRDONLY ||| oCLOEXEC" (0 : UInt32)
+          (openAccess (oRDONLY ||| oCLOEXEC))
+      , checkEq "writeIntent oWRONLY" true (writeIntent oWRONLY)
+      , checkEq "writeIntent oRDWR" true (writeIntent oRDWR)
+      , checkEq "writeIntent oCREAT" true (writeIntent oCREAT)
+      , checkEq "writeIntent oTRUNC" true (writeIntent oTRUNC)
+      , checkEq "writeIntent oAPPEND" true (writeIntent oAPPEND)
+      , checkEq "writeIntent oWRONLY ||| oDIRECT" true (writeIntent (oWRONLY ||| oDIRECT))
+      , checkEq "writeIntent oRDWR ||| oEXCL" true (writeIntent (oRDWR ||| oEXCL))
+      , checkEq "writeIntent oCREAT ||| oCLOEXEC" true
+          (writeIntent (oCREAT ||| oCLOEXEC))
+      , checkEq "writeIntent oTRUNC ||| oDIRECTORY" true
+          (writeIntent (oTRUNC ||| oDIRECTORY))
+      , checkEq "writeIntent oAPPEND ||| oNOFOLLOW" true
+          (writeIntent (oAPPEND ||| oNOFOLLOW))
+      , checkEq "writeIntent oCREAT ||| oTRUNC ||| oAPPEND" true
+          (writeIntent (oCREAT ||| oTRUNC ||| oAPPEND))
+      , checkEq "writeIntent oWRONLY ||| oRDWR ||| oCREAT ||| oDIRECT" true
+          (writeIntent (oWRONLY ||| oRDWR ||| oCREAT ||| oDIRECT))
+      , checkEq "writeIntent oRDONLY" false (writeIntent oRDONLY)
+      , checkEq "writeIntent oDIRECT" false (writeIntent oDIRECT)
+      , checkEq "writeIntent oDIRECTORY" false (writeIntent oDIRECTORY)
+      , checkEq "writeIntent oNOFOLLOW" false (writeIntent oNOFOLLOW)
+      , checkEq "writeIntent oCLOEXEC" false (writeIntent oCLOEXEC)
+      , checkEq "writeIntent oEXCL" false (writeIntent oEXCL)
+      , checkEq "writeIntent oDIRECT ||| oDIRECTORY" false
+          (writeIntent (oDIRECT ||| oDIRECTORY))
+      , checkEq "writeIntent oDIRECTORY ||| oNOFOLLOW ||| oCLOEXEC" false
+          (writeIntent (oDIRECTORY ||| oNOFOLLOW ||| oCLOEXEC))
+      , checkEq "writeIntent oEXCL ||| oDIRECT" false (writeIntent (oEXCL ||| oDIRECT))
+      , checkEq "writeIntent oDIRECT ||| oDIRECTORY ||| oNOFOLLOW ||| oCLOEXEC" false
+          (writeIntent (oDIRECT ||| oDIRECTORY ||| oNOFOLLOW ||| oCLOEXEC))
+      , checkEq "round-trip OpenIn" (Except.ok sampleOpenIn)
+          (decodeOpenIn (encodeOpenIn sampleOpenIn) 0)
+      , checkEq "round-trip OpenOut" (Except.ok sampleOpenOut)
+          (decodeOpenOut (encodeOpenOut sampleOpenOut) 0)
+      ] ++ s2WriteIntentWrapperCases }
+
+def s2OutOfScopeBody : ByteArray :=
+  ByteArray.mk #[(1 : UInt8), (2 : UInt8), (3 : UInt8)]
+
+def s2OutOfScopeGuardCases : List CheckCase :=
+  ([5, 6, 8, 13, 21, 22, 23, 24, 43, 47] : List UInt32).map
+    (fun op =>
+      requestCheck s!"out-of-scope opcode {op} decodes as unknown" op s2OutOfScopeBody
+        (.unknown op))
+
+def s2OutOfScopeGroup : CheckGroup :=
+  { name := "S2 out-of-scope opcodes"
+    cases :=
+      s2OutOfScopeGuardCases ++
+        [ requestCheck "paired WRITE opcode 16 decodes typed" opcodeWrite writeRequestBody
+            (.write writeSampleWithData sampleWriteData)
+        ] }
+
+def s2AbiOpcodeComparisonsGroup (pairs : List (String × String)) : CheckGroup :=
+  { name := "S2 ABI opcode comparisons"
+    cases :=
+      [ checkEq "opcodeSetattr equals 4" (4 : UInt32) opcodeSetattr
+      , checkEq "opcodeMkdir equals 9" (9 : UInt32) opcodeMkdir
+      , checkEq "opcodeUnlink equals 10" (10 : UInt32) opcodeUnlink
+      , checkEq "opcodeRmdir equals 11" (11 : UInt32) opcodeRmdir
+      , checkEq "opcodeRename equals 12" (12 : UInt32) opcodeRename
+      , checkEq "opcodeWrite equals 16" (16 : UInt32) opcodeWrite
+      , checkEq "opcodeFsync equals 20" (20 : UInt32) opcodeFsync
+      , checkEq "opcodeFlush equals 25" (25 : UInt32) opcodeFlush
+      , checkEq "opcodeCreate equals 35" (35 : UInt32) opcodeCreate
+      , checkEq "opcodeRename2 equals 45" (45 : UInt32) opcodeRename2
+      , constCheck pairs "const.FUSE_SETATTR" "opcodeSetattr.toNat" opcodeSetattr.toNat
+      , constCheck pairs "const.FUSE_MKDIR" "opcodeMkdir.toNat" opcodeMkdir.toNat
+      , constCheck pairs "const.FUSE_UNLINK" "opcodeUnlink.toNat" opcodeUnlink.toNat
+      , constCheck pairs "const.FUSE_RMDIR" "opcodeRmdir.toNat" opcodeRmdir.toNat
+      , constCheck pairs "const.FUSE_RENAME" "opcodeRename.toNat" opcodeRename.toNat
+      , constCheck pairs "const.FUSE_WRITE" "opcodeWrite.toNat" opcodeWrite.toNat
+      , constCheck pairs "const.FUSE_FSYNC" "opcodeFsync.toNat" opcodeFsync.toNat
+      , constCheck pairs "const.FUSE_FLUSH" "opcodeFlush.toNat" opcodeFlush.toNat
+      , constCheck pairs "const.FUSE_CREATE" "opcodeCreate.toNat" opcodeCreate.toNat
+      , constCheck pairs "const.FUSE_RENAME2" "opcodeRename2.toNat" opcodeRename2.toNat
+      , checkEq "opcodeAccess equals 34" (34 : UInt32) opcodeAccess
+      , checkEq "passthroughFlags2 equals 32" (32 : UInt32) passthroughFlags2
+      , constCheck pairs "const.FUSE_ACCESS" "opcodeAccess.toNat" opcodeAccess.toNat
+      , constCheck pairs "const.FUSE_PASSTHROUGH_FLAGS2" "passthroughFlags2.toNat"
+          passthroughFlags2.toNat
+      ] }
+
 def main : IO Unit := do
   let pairs ← runAbiFixture
   let groups :=
@@ -463,6 +1459,18 @@ def main : IO Unit := do
           ] }
     , malformedGroup
     , fs23Group pairs
+    , s1WireLayoutsGroup pairs
+    , s1WireConstantsGroup
+    , s1TruncatedGroup
+    , s1AbiBindingsGroup pairs
+    , s1AbiConstantBindingsGroup pairs
+    , s1AbiComparisonGroup pairs
+    , s2OpCodecsGroup
+    , s2MalformedGroup
+    , s2ErrnoGroup
+    , s2WriteIntentGroup
+    , s2OutOfScopeGroup
+    , s2AbiOpcodeComparisonsGroup pairs
     ]
   let ok ← runGroups groups
   if !ok then IO.Process.exit 1

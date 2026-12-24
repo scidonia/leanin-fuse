@@ -1,4 +1,5 @@
 import Std
+import Lean.Data.Json
 import LeanIn
 import LeanIn.Runtime.Io
 import Fuse.Op
@@ -11,6 +12,7 @@ import LeanInFuseDevice
 
 Executable behavior contract for the device pump, its generic `Source` boundary, the deterministic
 `ScriptedSource`, and the real LeanIn `IoSource` bridge. Groups PUMP1 through PUMP11 exercise the
+`ScriptedSource`, and the real LeanIn `IoSource` bridge. Groups PUMP1 through PUMP22 exercise the
 public `LeanInFuseDevice` API:
 
 - PUMP1: invalid configuration refused before source or handler contact;
@@ -22,10 +24,29 @@ public `LeanInFuseDevice` API:
 - PUMP7: interrupt target signaling and absent-target `EAGAIN`;
 - PUMP8: shutdown drain across stop/EOF/read-failure/DESTROY/write-failure and cleanup errors;
 - PUMP9: real descriptor `IoSource` bridge under `Runtime.withCarrierLoop`/`runOn`;
-- PUMP10: a valid notification write failing with libuv `ENOENT` is suppressed while later frames
+- PUMP23: a valid notification write failing with libuv `ENOENT` is suppressed while later frames
   are delivered, and the pump continues;
-- PUMP11: fatal regressions — a non-notification `ENOENT` reply failure, a notification failure
+- PUMP24: fatal regressions — a non-notification `ENOENT` reply failure, a notification failure
   with a non-`ENOENT` failure, and a notification short write abort with queued frames dropped.
+- PUMP10: async `Pump.Handler` awaited directly with bounded admission and suspended handlers;
+- PUMP11: `Handler.ofIO` sync-to-async adaptation and typed thrown-error mapping;
+- PUMP12: `BlockingRunner`/`Handler.ofBlockingIO` off-carrier blocking handlers;
+- PUMP13: `Pump.runBlocking` per-operation offload inside an async handler;
+- PUMP14: cooperative `InterruptContext.awaitSignal` interrupt and stop wakeups;
+- PUMP15: LeanIn `v0.34.0` pin, zero `#311` markers, and zero raw `LeanIn.Task.Cancel` usage audit;
+- PUMP16: `Pump.Hooks.onStart` async startup ordering, success, typed failure, cleanup, and error
+  precedence;
+- PUMP17: write-intent OPEN and WRITE frames decode through `Pump.Handler` and return whole
+  correlated typed reply frames through `Source.write`;
+- PUMP18: SETATTR truncate, FLUSH, and FSYNC frames decode and return typed `attr`/`empty` replies;
+- PUMP19: CREATE, MKDIR, UNLINK, RMDIR, RENAME, and RENAME2 frames decode and return typed
+  `create`/`entry`/`empty` replies;
+- PUMP20: bounded write admission with `maxInFlight = 1` reads the second WRITE only after the
+  first settles and drains cleanly;
+- PUMP21: matched INTERRUPT on a pending WRITE task yields cooperative `interrupted = true`, one
+  correlated write reply, no fabricated interrupt reply, and clean drain;
+- PUMP22: write replies travel over `Source.write` with no dedicated thread or foreign-thread
+  mechanism.
 
 Each failing case prints `FAIL` and each group prints `ok` or `FAIL`; the process exits nonzero on
 any failure. No case is skipped silently.
@@ -239,21 +260,6 @@ private def sharedSpawnRoute {α : Type} (sharedRoute : LeanIn.Task.Item → Bas
     (a : LeanIn.Task.Async α) : LeanIn.Task.Async α :=
   ⟨fun k ctx => a.step k { ctx with resume := sharedRoute }⟩
 
-/-- Await a LeanIn `Join` from a synchronous `IO` handler by parking the handler's carrier on a
-condition variable until the Join resolves. -/
-private def joinWaitIO (j : LeanIn.Task.Join Unit) : IO Unit := do
-  let signal ← Std.Mutex.new (false : Bool)
-  let cv ← Std.Condvar.new
-  let cancel ← LeanIn.Task.Cancel.new
-  let ctx := LeanIn.Task.Ctx.unbound cancel
-    (fun (_ : LeanIn.Task.Item) => (pure () : BaseIO Unit))
-  LeanIn.Task.Join.onReady j ctx (fun () _ => do
-    signal.atomically do set true
-    cv.notifyAll)
-  let _ ← signal.atomicallyOnce cv
-    (pred := do return (← get))
-    (k := do return ())
-
 private def newJoinUnit : IO (LeanIn.Task.Join Unit) :=
   (LeanIn.Task.Join.new : IO (LeanIn.Task.Join Unit))
 
@@ -422,11 +428,11 @@ private def pump1Group (sharedRoute : LeanIn.Task.Item → BaseIO Unit) :
   let name := "PUMP1 invalid configuration refused before contact"
   let handlerCalls ← LeanIn.Task.Async.ofIO (Std.Mutex.new (0 : Nat))
   let handler : Pump.Handler :=
-    { handle := fun _ _ => do
-        handlerCalls.atomically do
-          let n ← get
-          set (n + 1)
-        pure (.ok .empty) }
+    Pump.Handler.ofIO (fun _ _ => do
+      handlerCalls.atomically do
+        let n ← get
+        set (n + 1)
+      pure (.ok .empty))
   let runOne (config : Pump.Config) : LeanIn.Task.Async (List CheckCase) := do
     let fuseS ← LeanIn.Task.Async.ofIO (ScriptedSource.new)
     let stopS ← LeanIn.Task.Async.ofIO (ScriptedSource.new)
@@ -483,9 +489,9 @@ private def pump2ProtocolCase (sharedRoute : LeanIn.Task.Item → BaseIO Unit)
     (label : String) (malformed : ByteArray) : LeanIn.Task.Async (List CheckCase) := do
   let calls ← LeanIn.Task.Async.ofIO (Std.Mutex.new (0 : Nat))
   let handler : Pump.Handler :=
-    { handle := fun _ _ => do
-        calls.atomically do let n ← get; set (n + 1)
-        pure (.ok .empty) }
+    Pump.Handler.ofIO (fun _ _ => do
+      calls.atomically do let n ← get; set (n + 1)
+      pure (.ok .empty))
   withFreshPump sharedRoute { maxInFlight := 4, maxQueuedReplies := 4 } handler {} false
     fun fuseS stopS _probe _pump task => do
       signalFuseReady fuseS stopS
@@ -528,11 +534,11 @@ private def pump2Group (sharedRoute : LeanIn.Task.Item → BaseIO Unit) :
         s!"base {baseSize}, observed {Pump.readBufferSizeFor baseSize none}" ]
   let seen ← LeanIn.Task.Async.ofIO (Std.Mutex.new ([] : List UInt64))
   let handler : Pump.Handler :=
-    { handle := fun req _ => do
-        seen.atomically do
-          let xs ← get
-          set (xs ++ [req.header.unique])
-        pure (.ok .empty) }
+    Pump.Handler.ofIO (fun req _ => do
+      seen.atomically do
+        let xs ← get
+        set (xs ++ [req.header.unique])
+      pure (.ok .empty))
   let valid ← withFreshPump sharedRoute { maxInFlight := 4, maxQueuedReplies := 4 } handler {} false
     fun fuseS stopS probe _pump task => do
       let u0 : UInt64 := 0x201
@@ -676,10 +682,10 @@ private def pump3Group (sharedRoute : LeanIn.Task.Item → BaseIO Unit) :
   let shortHandler : Pump.Handler :=
     { handle := fun req ctx => do
         if req.header.unique == uS then
-          LeanIn.Task.Join.resolve enteredU1 sharedRoute ()
-          joinWaitIO releaseU1
-          let i ← ctx.interrupted
-          interruptedU1.atomically do set i
+          LeanIn.Task.Async.ofIO (LeanIn.Task.Join.resolve enteredU1 sharedRoute ())
+          let _ ← awaitJoin releaseU1
+          let i ← LeanIn.Task.Async.ofIO ctx.interrupted
+          LeanIn.Task.Async.ofIO (interruptedU1.atomically do set i)
           pure (.ok .empty)
         else
           pure (.ok .empty) }
@@ -850,18 +856,22 @@ private def pump5Group (sharedRoute : LeanIn.Task.Item → BaseIO Unit) :
   let handler : Pump.Handler :=
     { handle := fun req _ => do
         let u := req.header.unique
-        seen.atomically do let xs ← get; set (xs ++ [u])
-        active.atomically do let n ← get; set (n + 1)
-        active.atomically do
+        LeanIn.Task.Async.ofIO (seen.atomically do let xs ← get; set (xs ++ [u]))
+        LeanIn.Task.Async.ofIO (active.atomically do let n ← get; set (n + 1))
+        LeanIn.Task.Async.ofIO (active.atomically do
           let n ← get
           maxActive.atomically do
             let m ← get
-            if n > m then set n
-        if u == u1 then LeanIn.Task.Join.resolve entered1 sharedRoute ()
-        else if u == u2 then LeanIn.Task.Join.resolve entered2 sharedRoute ()
-        else if u == u3 then LeanIn.Task.Join.resolve entered3 sharedRoute ()
-        joinWaitIO (if u == u1 then release1 else if u == u2 then release2 else release3)
-        active.atomically do let n ← get; set (n - 1)
+            if n > m then set n)
+        if u == u1 then
+          LeanIn.Task.Async.ofIO (LeanIn.Task.Join.resolve entered1 sharedRoute ())
+        else if u == u2 then
+          LeanIn.Task.Async.ofIO (LeanIn.Task.Join.resolve entered2 sharedRoute ())
+        else if u == u3 then
+          LeanIn.Task.Async.ofIO (LeanIn.Task.Join.resolve entered3 sharedRoute ())
+        let _ ← awaitJoin
+          (if u == u1 then release1 else if u == u2 then release2 else release3)
+        LeanIn.Task.Async.ofIO (active.atomically do let n ← get; set (n - 1))
         pure (.ok .empty) }
   let cases ← withFreshPump sharedRoute { maxInFlight := 2, maxQueuedReplies := 8 } handler {} false
     fun fuseS stopS probe _pump task => do
@@ -949,22 +959,22 @@ private def pump6Group (sharedRoute : LeanIn.Task.Item → BaseIO Unit) :
   let handler : Pump.Handler :=
     { handle := fun req _ => do
         if req.header.unique == u1 then
-          active.atomically do let n ← get; set (n + 1)
-          active.atomically do
+          LeanIn.Task.Async.ofIO (active.atomically do let n ← get; set (n + 1))
+          LeanIn.Task.Async.ofIO (active.atomically do
             let n ← get
-            maxActive.atomically do let m ← get; if n > m then set n
-          LeanIn.Task.Join.resolve entered1 sharedRoute ()
-          joinWaitIO release1
-          active.atomically do let n ← get; set (n - 1)
+            maxActive.atomically do let m ← get; if n > m then set n)
+          LeanIn.Task.Async.ofIO (LeanIn.Task.Join.resolve entered1 sharedRoute ())
+          let _ ← awaitJoin release1
+          LeanIn.Task.Async.ofIO (active.atomically do let n ← get; set (n - 1))
           pure (.ok (.data payload1))
         else if req.header.unique == u2 then
-          active.atomically do let n ← get; set (n + 1)
-          active.atomically do
+          LeanIn.Task.Async.ofIO (active.atomically do let n ← get; set (n + 1))
+          LeanIn.Task.Async.ofIO (active.atomically do
             let n ← get
-            maxActive.atomically do let m ← get; if n > m then set n
-          LeanIn.Task.Join.resolve entered2 sharedRoute ()
-          joinWaitIO release2
-          active.atomically do let n ← get; set (n - 1)
+            maxActive.atomically do let m ← get; if n > m then set n)
+          LeanIn.Task.Async.ofIO (LeanIn.Task.Join.resolve entered2 sharedRoute ())
+          let _ ← awaitJoin release2
+          LeanIn.Task.Async.ofIO (active.atomically do let n ← get; set (n - 1))
           pure (.ok (.data payload2))
         else
           pure (.ok .empty) }
@@ -1038,9 +1048,10 @@ private def pump6Group (sharedRoute : LeanIn.Task.Item → BaseIO Unit) :
   let forgetHandler : Pump.Handler :=
     { handle := fun _ _ => pure (.ok .empty)
       forget := fun nodeid nlookup =>
-        forgetPairs.atomically do
-          let ps ← get
-          set (ps ++ [(nodeid, nlookup)]) }
+        LeanIn.Task.Async.ofIO do
+          forgetPairs.atomically do
+            let ps ← get
+            set (ps ++ [(nodeid, nlookup)]) }
   let uf : UInt64 := 0x611
   let ub : UInt64 := 0x612
   let forgetCases ← withFreshPump sharedRoute { maxInFlight := 4, maxQueuedReplies := 4 }
@@ -1087,10 +1098,10 @@ private def pump7Group (sharedRoute : LeanIn.Task.Item → BaseIO Unit) :
   let handler1 : Pump.Handler :=
     { handle := fun req ctx => do
         if req.header.unique == u1 then
-          LeanIn.Task.Join.resolve entered1 sharedRoute ()
-          joinWaitIO release1
-          let i ← ctx.interrupted
-          interrupted1.atomically do set i
+          LeanIn.Task.Async.ofIO (LeanIn.Task.Join.resolve entered1 sharedRoute ())
+          let _ ← awaitJoin release1
+          let i ← LeanIn.Task.Async.ofIO ctx.interrupted
+          LeanIn.Task.Async.ofIO (interrupted1.atomically do set i)
           pure (.ok .empty)
         else
           pure (.ok .empty) }
@@ -1139,9 +1150,9 @@ private def pump7Group (sharedRoute : LeanIn.Task.Item → BaseIO Unit) :
   -- Absent target produces EAGAIN correlated to the interrupt requester's unique.
   let callCountAbsent ← LeanIn.Task.Async.ofIO (Std.Mutex.new (0 : Nat))
   let absentHandler : Pump.Handler :=
-    { handle := fun _ _ => do
-        callCountAbsent.atomically do let n ← get; set (n + 1)
-        pure (.ok .empty) }
+    Pump.Handler.ofIO (fun _ _ => do
+      callCountAbsent.atomically do let n ← get; set (n + 1)
+      pure (.ok .empty))
   let absentCases ← withFreshPump sharedRoute { maxInFlight := 4, maxQueuedReplies := 4 }
       absentHandler {} false
     fun fuseS stopS probe _pump task => do
@@ -1504,9 +1515,9 @@ private def startGatedPump (sharedRoute : LeanIn.Task.Item → BaseIO Unit)
   let (pump, task) ← startPump sharedRoute config fuse stop handler
   pure { fuseS, stopS, probe, gate, pump, task }
 
-private def pump10Group (sharedRoute : LeanIn.Task.Item → BaseIO Unit) :
+private def pump23Group (sharedRoute : LeanIn.Task.Item → BaseIO Unit) :
     LeanIn.Task.Async CheckGroup := do
-  let name := "PUMP10 notification ENOENT suppression continues later frames"
+  let name := "PUMP23 notification ENOENT suppression continues later frames"
   let u0 : UInt64 := 0xA01
   let u1 : UInt64 := 0xA02
   let inv1 : Fuse.Invalidation := .inode 41 0 0
@@ -1517,7 +1528,7 @@ private def pump10Group (sharedRoute : LeanIn.Task.Item → BaseIO Unit) :
     { handle := fun req _ => do
         if req.header.unique == u1 then
           LeanIn.Task.Join.resolve enteredU1 sharedRoute ()
-          joinWaitIO releaseU1
+          let _ ← awaitJoin releaseU1
           pure (.ok .empty)
         else
           pure (.ok .empty) }
@@ -1732,9 +1743,9 @@ private def pump11ShortWrite (sharedRoute : LeanIn.Task.Item → BaseIO Unit) :
     , checkEq "stop source closed once" (1 : Nat) ss.closeCalls
     , checkEq "no write after close" (0 : Nat) writesAfter ]
 
-private def pump11Group (sharedRoute : LeanIn.Task.Item → BaseIO Unit) :
+private def pump24Group (sharedRoute : LeanIn.Task.Item → BaseIO Unit) :
     LeanIn.Task.Async CheckGroup := do
-  let name := "PUMP11 fatal write regressions drop later queued frames"
+  let name := "PUMP24 fatal write regressions drop later queued frames"
   let mut cases : List CheckCase := []
   cases := cases ++ (← pump11NonNotificationEnoent sharedRoute)
   cases := cases ++ (← pump11NotificationFailure sharedRoute "notification EIO (-5)"
@@ -1947,6 +1958,2037 @@ private def pump9Group : IO CheckGroup := do
   | .error detail =>
       pure { name, cases := [failCase "PUMP9 real-descriptor program completes" detail] }
 
+-- Shared helpers for PUMP10-PUMP15 -------------------------------------------------------------
+
+private def frameHeader? (frame : ByteArray) : Option Fuse.OutHeader :=
+  match Fuse.decodeOutHeader frame with
+  | .ok header => some header
+  | .error _ => none
+
+private def framePayload (frame : ByteArray) : ByteArray :=
+  frame.extract Fuse.outHeaderSize frame.size
+
+private structure ReleaseGate where
+  cell : Std.Mutex Bool
+  cv : Std.Condvar
+
+private def ReleaseGate.new : IO ReleaseGate := do
+  let cell ← Std.Mutex.new (false : Bool)
+  let cv ← Std.Condvar.new
+  pure { cell := cell, cv := cv }
+
+private def ReleaseGate.wait (g : ReleaseGate) : IO Unit := do
+  let mut opened := false
+  while !opened do
+    let current ← g.cell.atomically do pure (← get)
+    opened := current
+  pure ()
+
+private def ReleaseGate.open (g : ReleaseGate) : IO Unit :=
+  g.cell.atomically do
+    set true
+    g.cv.notifyAll
+
+-- PUMP10: async handler awaited directly, bounded and responsive --------------------------------
+
+private def pump10Group (sharedRoute : LeanIn.Task.Item → BaseIO Unit) :
+    LeanIn.Task.Async CheckGroup := do
+  let name := "PUMP10 async handler awaited directly, bounded and responsive"
+  let mut cases : List CheckCase := []
+  let u0 : UInt64 := 0xA01
+  let u1 : UInt64 := 0xA02
+  let u2 : UInt64 := 0xA03
+  let u3 : UInt64 := 0xA04
+  let payload1 := bytesOf [0x31, 0x32]
+  let payload2 := bytesOf [0x41, 0x42, 0x43]
+  let payload3 := bytesOf [0x51]
+  let entered1 ← LeanIn.Task.Async.ofIO newJoinUnit
+  let entered2 ← LeanIn.Task.Async.ofIO newJoinUnit
+  let entered3 ← LeanIn.Task.Async.ofIO newJoinUnit
+  let release1 ← LeanIn.Task.Async.ofIO newJoinUnit
+  let release2 ← LeanIn.Task.Async.ofIO newJoinUnit
+  let release3 ← LeanIn.Task.Async.ofIO newJoinUnit
+  let active ← LeanIn.Task.Async.ofIO (Std.Mutex.new (0 : Nat))
+  let maxActive ← LeanIn.Task.Async.ofIO (Std.Mutex.new (0 : Nat))
+  let seen ← LeanIn.Task.Async.ofIO (Std.Mutex.new ([] : List UInt64))
+  let handler : Pump.Handler :=
+    { handle := fun req _ => do
+        let u := req.header.unique
+        LeanIn.Task.Async.ofIO (seen.atomically do let xs ← get; set (xs ++ [u]))
+        LeanIn.Task.Async.ofIO (active.atomically do let n ← get; set (n + 1))
+        LeanIn.Task.Async.ofIO (active.atomically do
+          let n ← get
+          maxActive.atomically do
+            let m ← get
+            if n > m then set n)
+        if u == u1 then
+          LeanIn.Task.Async.ofIO (LeanIn.Task.Join.resolve entered1 sharedRoute ())
+          let _ ← awaitJoin release1
+          LeanIn.Task.Async.ofIO (active.atomically do let n ← get; set (n - 1))
+          pure (.ok (.data payload1))
+        else if u == u2 then
+          LeanIn.Task.Async.ofIO (LeanIn.Task.Join.resolve entered2 sharedRoute ())
+          let _ ← awaitJoin release2
+          LeanIn.Task.Async.ofIO (active.atomically do let n ← get; set (n - 1))
+          pure (.ok (.data payload2))
+        else if u == u3 then
+          LeanIn.Task.Async.ofIO (LeanIn.Task.Join.resolve entered3 sharedRoute ())
+          let _ ← awaitJoin release3
+          LeanIn.Task.Async.ofIO (active.atomically do let n ← get; set (n - 1))
+          pure (.ok (.data payload3))
+        else
+          LeanIn.Task.Async.ofIO (active.atomically do let n ← get; set (n - 1))
+          pure (.ok .empty) }
+  let hookCount ← LeanIn.Task.Async.ofIO (Std.Mutex.new (0 : Nat))
+  let concCases ← withFreshPump sharedRoute { maxInFlight := 2, maxQueuedReplies := 8 }
+      handler (countingHook hookCount) false
+    fun fuseS stopS probe pump task => do
+      signalFuseReady fuseS stopS
+      let _ ← fuseS.awaitReadPending
+      pushReadIO fuseS (initRequestFrame u0)
+      let _ ← probe.tracker.awaitAtLeast 1
+      let _ ← fuseS.awaitReadPending
+      pushReadIO fuseS (getattrRequestFrame u1 10 1)
+      let _ ← awaitJoin entered1
+      let _ ← fuseS.awaitReadPending
+      pushReadIO fuseS (getattrRequestFrame u2 20 2)
+      let _ ← awaitJoin entered2
+      let _ ← stopS.awaitWaitersAtLeast 1
+      let _ ← LeanIn.Task.Async.ofIO (fuseS.pushRead (getattrRequestFrame u3 30 3))
+      let fsMid ← LeanIn.Task.Async.ofIO fuseS.snapshot
+      let pMid ← LeanIn.Task.Async.ofIO pump.snapshot
+      let activeMid ← LeanIn.Task.Async.ofIO (active.atomically do pure (← get))
+      let maxMid ← LeanIn.Task.Async.ofIO (maxActive.atomically do pure (← get))
+      LeanIn.Task.Async.ofIO fuseS.clearReady
+      LeanIn.Task.Async.ofIO (LeanIn.Task.Join.resolve release2 sharedRoute ())
+      let _ ← probe.tracker.awaitAtLeast 2
+      let pAfterU2 ← LeanIn.Task.Async.ofIO pump.snapshot
+      let fsAfterU2 ← LeanIn.Task.Async.ofIO fuseS.snapshot
+      let frameU2 := nth? fsAfterU2.writes 1 |>.getD ByteArray.empty
+      let headerU2? := frameHeader? frameU2
+      let payloadU2 := framePayload frameU2
+      LeanIn.Task.Async.ofIO fuseS.signalReadable
+      let _ ← awaitJoin entered3
+      let fsAfterU3 ← LeanIn.Task.Async.ofIO fuseS.snapshot
+      LeanIn.Task.Async.ofIO fuseS.clearReady
+      LeanIn.Task.Async.ofIO (LeanIn.Task.Join.resolve release1 sharedRoute ())
+      let _ ← probe.tracker.awaitAtLeast 3
+      let fsAfterU1 ← LeanIn.Task.Async.ofIO fuseS.snapshot
+      let frameU1 := nth? fsAfterU1.writes 2 |>.getD ByteArray.empty
+      let headerU1? := frameHeader? frameU1
+      let payloadU1 := framePayload frameU1
+      LeanIn.Task.Async.ofIO (LeanIn.Task.Join.resolve release3 sharedRoute ())
+      let _ ← probe.tracker.awaitAtLeast 4
+      let _ ← stopS.awaitWaitersAtLeast 1
+      LeanIn.Task.Async.ofIO stopS.signalReadable
+      let result ← LeanIn.Task.Async.await task
+      let fsFinal ← LeanIn.Task.Async.ofIO fuseS.snapshot
+      let ss ← LeanIn.Task.Async.ofIO stopS.snapshot
+      let seenFinal ← LeanIn.Task.Async.ofIO (seen.atomically do pure (← get))
+      let activeFinal ← LeanIn.Task.Async.ofIO (active.atomically do pure (← get))
+      let maxFinal ← LeanIn.Task.Async.ofIO (maxActive.atomically do pure (← get))
+      let hooksRan ← hookCountOf hookCount
+      let uniquesFinal := uniquesOfFrames fsFinal.writes
+      let frameU3 := nth? fsFinal.writes 3 |>.getD ByteArray.empty
+      let payloadU3 := framePayload frameU3
+      pure
+        [ checkEq "two suspended handlers pending: pendingUniques is [u1,u2]"
+            [u1, u2] pMid.pendingUniques
+        , checkEq "two suspended handlers inFlight = 2" (2 : Nat) pMid.inFlight
+        , checkEq "two suspended handlers active = 2" (2 : Nat) activeMid
+        , checkEq "maximum active handlers = 2" (2 : Nat) maxMid
+        , checkEq "third request read only after slot frees (3 reads at bound)"
+            (3 : Nat) fsMid.readCalls.length
+        , checkEq "third request queued unread at bound (1)" (1 : Nat) fsMid.queuedReadOutcomes
+        , checkCond "releasing second-settled writes u2 frame bound to unique/payload"
+            (match headerU2? with
+              | some h => h.unique == u2 && h.error == 0 &&
+                  h.len.toNat == frameU2.size && payloadU2 == payload2
+              | none => false)
+            s!"{describeOutHeader frameU2}, payload {describeBytes payloadU2}"
+        , checkEq "after u2 settles only u1 remains pending" [u1] pAfterU2.pendingUniques
+        , checkEq "after u2 settles inFlight = 1" (1 : Nat) pAfterU2.inFlight
+        , checkEq "third request read after slot frees (4 reads)"
+            (4 : Nat) fsAfterU3.readCalls.length
+        , checkCond "releasing first writes correlated u1 frame and order [INIT,U2,U1]"
+            (match headerU1? with
+              | some h => h.unique == u1 && h.error == 0 &&
+                  h.len.toNat == frameU1.size && payloadU1 == payload1 &&
+                  uniquesOfFrames fsAfterU1.writes == [u0, u2, u1]
+              | none => false)
+            s!"{describeOutHeader frameU1}, writes {describeReplyFrames fsAfterU1.writes}"
+        , checkCond "u3 reply frame binds unique/payload"
+            (match frameHeader? frameU3 with
+              | some h => h.unique == u3 && h.error == 0 &&
+                  h.len.toNat == frameU3.size && payloadU3 == payload3
+              | none => false) (describeOutHeader frameU3)
+        , checkEq "complete write order is [INIT,U2,U1,U3]" [u0, u2, u1, u3] uniquesFinal
+        , checkCond "all replies are whole frames with len = size = 16 + payload"
+            (framesFramingOk fsFinal.writes) (describeReplyFrames fsFinal.writes)
+        , checkEq "all three request handlers observed in dispatch order"
+            [u1, u2, u3] seenFinal
+        , checkEq "final active handlers is 0" (0 : Nat) activeFinal
+        , checkEq "final maximum active handlers is 2" (2 : Nat) maxFinal
+        , checkCond "pump returns ok" (pumpSucceeded result) (describePumpResult result)
+        , checkEq "fuse closed once" (1 : Nat) fsFinal.closeCalls
+        , checkEq "stop closed once" (1 : Nat) ss.closeCalls
+        , checkEq "onShutdown hook ran once" (1 : Nat) hooksRan ]
+  cases := cases ++ concCases
+
+  let forgetPairs ← LeanIn.Task.Async.ofIO (Std.Mutex.new ([] : List (UInt64 × UInt64)))
+  let forgetHandler : Pump.Handler :=
+    { handle := fun _ _ => pure (.ok .empty)
+      forget := fun nodeid nlookup => do
+        LeanIn.Task.Async.ofIO do
+          forgetPairs.atomically do
+            let ps ← get
+            set (ps ++ [(nodeid, nlookup)]) }
+  let uf : UInt64 := 0xA11
+  let ub : UInt64 := 0xA12
+  let forgetCases ← withFreshPump sharedRoute { maxInFlight := 4, maxQueuedReplies := 4 }
+      forgetHandler {} false
+    fun fuseS stopS probe _pump task => do
+      let items : List Fuse.ForgetOne :=
+        [{ nodeid := 12, nlookup := 120 }, { nodeid := 13, nlookup := 130 }]
+      signalFuseReady fuseS stopS
+      let _ ← fuseS.awaitReadPending
+      pushReadIO fuseS (initRequestFrame u0)
+      let _ ← probe.tracker.awaitAtLeast 1
+      let _ ← fuseS.awaitReadPending
+      pushReadIO fuseS (forgetRequestFrame uf 11 110)
+      let _ ← fuseS.awaitReadPending
+      let _ ← LeanIn.Task.Async.ofIO stopS.signalReadable
+      pushReadIO fuseS (batchForgetRequestFrame ub items)
+      let result ← LeanIn.Task.Async.await task
+      let fs ← LeanIn.Task.Async.ofIO fuseS.snapshot
+      let ss := stopS
+      let ssSnap ← LeanIn.Task.Async.ofIO ss.snapshot
+      let recorded ← LeanIn.Task.Async.ofIO (forgetPairs.atomically do pure (← get))
+      let uniques := uniquesOfFrames fs.writes
+      pure
+        [ checkEq "async forget callback observes exact decoded (nodeid,nlookup) sequence"
+            [(11, 110), (12, 120), (13, 130)] recorded
+        , checkEq "no reply for forget or batchForget (only INIT reply)" [u0] uniques
+        , checkCond "pump returns ok" (pumpSucceeded result) (describePumpResult result)
+        , checkEq "fuse closed once" (1 : Nat) fs.closeCalls
+        , checkEq "stop closed once" (1 : Nat) ssSnap.closeCalls ]
+  cases := cases ++ forgetCases
+  pure { name, cases }
+
+-- PUMP11: Handler.ofIO adaptation --------------------------------------------------------------
+
+private def pump11Group (sharedRoute : LeanIn.Task.Item → BaseIO Unit) :
+    LeanIn.Task.Async CheckGroup := do
+  let name := "PUMP11 Handler.ofIO adapts synchronous handlers"
+  let mut cases : List CheckCase := []
+  let u0 : UInt64 := 0xB01
+  let u1 : UInt64 := 0xB02
+  let u2 : UInt64 := 0xB03
+  let uf : UInt64 := 0xB04
+  let payload := bytesOf [0x71, 0x72, 0x73]
+  let calls ← LeanIn.Task.Async.ofIO (Std.Mutex.new (0 : Nat))
+  let forgetPairs ← LeanIn.Task.Async.ofIO (Std.Mutex.new ([] : List (UInt64 × UInt64)))
+  let pureHandler : Pump.Handler := Pump.Handler.ofIO
+    (fun req _ => do
+      calls.atomically do let n ← get; set (n + 1)
+      if req.header.unique == u1 then
+        pure (.ok (.data payload))
+      else if req.header.unique == u2 then
+        pure (.error .inval)
+      else
+        pure (.ok .empty))
+    (fun nodeid nlookup => do
+      forgetPairs.atomically do
+        let ps ← get
+        set (ps ++ [(nodeid, nlookup)]))
+  let pureCases ← withFreshPump sharedRoute { maxInFlight := 4, maxQueuedReplies := 4 }
+      pureHandler {} false
+    fun fuseS stopS probe _pump task => do
+      signalFuseReady fuseS stopS
+      let _ ← fuseS.awaitReadPending
+      pushReadIO fuseS (initRequestFrame u0)
+      let _ ← probe.tracker.awaitAtLeast 1
+      let _ ← fuseS.awaitReadPending
+      pushReadIO fuseS (getattrRequestFrame u1 10 1)
+      let _ ← probe.tracker.awaitAtLeast 2
+      let _ ← fuseS.awaitReadPending
+      pushReadIO fuseS (getattrRequestFrame u2 20 2)
+      let _ ← probe.tracker.awaitAtLeast 3
+      let _ ← fuseS.awaitReadPending
+      pushReadIO fuseS (forgetRequestFrame uf 11 110)
+      let _ ← fuseS.awaitReadPending
+      pushEofIO fuseS
+      let result ← LeanIn.Task.Async.await task
+      let fs ← LeanIn.Task.Async.ofIO fuseS.snapshot
+      let ss ← LeanIn.Task.Async.ofIO stopS.snapshot
+      let recorded ← LeanIn.Task.Async.ofIO (forgetPairs.atomically do pure (← get))
+      let callCount ← LeanIn.Task.Async.ofIO (calls.atomically do pure (← get))
+      let frameU1 := nth? fs.writes 1 |>.getD ByteArray.empty
+      let frameU2 := nth? fs.writes 2 |>.getD ByteArray.empty
+      let uniques := uniquesOfFrames fs.writes
+      pure
+        [ checkCond "ofIO data reply correlates unique and exact payload"
+            (match frameHeader? frameU1 with
+              | some h => h.unique == u1 && h.error == 0 &&
+                  h.len.toNat == frameU1.size && framePayload frameU1 == payload
+              | none => false) (describeOutHeader frameU1)
+        , checkCond "ofIO error reply maps typed inval to 16-byte -22 frame"
+            (match frameHeader? frameU2 with
+              | some h => h.unique == u2 && h.error == Fuse.Errno.inval.toInt32 &&
+                  h.len.toNat == Fuse.outHeaderSize && frameU2.size == Fuse.outHeaderSize
+              | none => false) (describeOutHeader frameU2)
+        , checkEq "forget callback receives decoded (nodeid,nlookup) once"
+            [(11, 110)] recorded
+        , checkCond "no reply written for forget unique"
+            (!containsU uf uniques) s!"reply uniques {repr uniques}"
+        , checkEq "sync handle called once per request (2)" (2 : Nat) callCount
+        , checkCond "pump returns ok" (pumpSucceeded result) (describePumpResult result)
+        , checkEq "fuse closed once" (1 : Nat) fs.closeCalls
+        , checkEq "stop closed once" (1 : Nat) ss.closeCalls ]
+  cases := cases ++ pureCases
+
+  let throwHandler : Pump.Handler := Pump.Handler.ofIO
+    (fun (_ : Fuse.Request) (_ : Pump.InterruptContext) =>
+      (throw (IO.userError "sync handler blew up") :
+        IO (Except Fuse.Errno Fuse.Reply)))
+  let throwCases ← withFreshPump sharedRoute { maxInFlight := 4, maxQueuedReplies := 4 }
+      throwHandler {} false
+    fun fuseS stopS probe _pump task => do
+      signalFuseReady fuseS stopS
+      let _ ← fuseS.awaitReadPending
+      pushReadIO fuseS (initRequestFrame u0)
+      let _ ← probe.tracker.awaitAtLeast 1
+      let _ ← fuseS.awaitReadPending
+      pushReadIO fuseS (getattrRequestFrame u1 10 1)
+      let _ ← probe.tracker.awaitAtLeast 2
+      let _ ← fuseS.awaitReadPending
+      pushEofIO fuseS
+      let result ← LeanIn.Task.Async.await task
+      let fs ← LeanIn.Task.Async.ofIO fuseS.snapshot
+      let ss ← LeanIn.Task.Async.ofIO stopS.snapshot
+      let frame := nth? fs.writes 1 |>.getD ByteArray.empty
+      pure
+        [ checkCond "thrown IO.Error maps to typed Fuse.Errno.io reply"
+            (match frameHeader? frame with
+              | some h => h.unique == u1 && h.error == Fuse.Errno.io.toInt32 &&
+                  h.len.toNat == Fuse.outHeaderSize && frame.size == Fuse.outHeaderSize
+              | none => false) (describeOutHeader frame)
+        , checkCond "pump returns ok with no failed task" (pumpSucceeded result)
+            (describePumpResult result)
+        , checkEq "fuse closed once" (1 : Nat) fs.closeCalls
+        , checkEq "stop closed once" (1 : Nat) ss.closeCalls ]
+  cases := cases ++ throwCases
+  pure { name, cases }
+
+-- PUMP12: BlockingRunner / Handler.ofBlockingIO -----------------------------------------------
+
+private def pump12Group (sharedRoute : LeanIn.Task.Item → BaseIO Unit) :
+    LeanIn.Task.Async CheckGroup := do
+  let name := "PUMP12 BlockingRunner and Handler.ofBlockingIO off-carrier"
+  let mut cases : List CheckCase := []
+  let zeroRefused ← LeanIn.Task.Async.ofIO <| do
+    try
+      let _ ← Pump.BlockingRunner.new 0
+      pure false
+    catch _ => pure true
+  cases := cases ++
+    [ checkEq "BlockingRunner.new 0 refuses a no-worker pool" true zeroRefused ]
+
+  let u0 : UInt64 := 0xC01
+  let u1 : UInt64 := 0xC02
+  let u2 : UInt64 := 0xC03
+  let uf : UInt64 := 0xC04
+  let payload := bytesOf [0x81, 0x82]
+  let runner ← LeanIn.Task.Async.ofIO (Pump.BlockingRunner.new 1)
+  let gate ← LeanIn.Task.Async.ofIO ReleaseGate.new
+  let entered ← LeanIn.Task.Async.ofIO newJoinUnit
+  let callbackCalls ← LeanIn.Task.Async.ofIO (Std.Mutex.new (0 : Nat))
+  let callbackFinished ← LeanIn.Task.Async.ofIO (Std.Mutex.new (false : Bool))
+  let forgetPairs ← LeanIn.Task.Async.ofIO (Std.Mutex.new ([] : List (UInt64 × UInt64)))
+  let handler : Pump.Handler := Pump.Handler.ofBlockingIO runner.pool runner.hooks
+    (fun req _ => do
+      callbackCalls.atomically do let n ← get; set (n + 1)
+      if req.header.unique == u1 then
+        LeanIn.Task.Join.resolveFirst entered sharedRoute ()
+        gate.wait
+        callbackFinished.atomically do set true
+        pure (.ok (.data payload))
+      else
+        pure (.ok .empty))
+    (fun nodeid nlookup => do
+      forgetPairs.atomically do
+        let ps ← get
+        set (ps ++ [(nodeid, nlookup)]))
+  let blockingCases ← withFreshPump sharedRoute { maxInFlight := 4, maxQueuedReplies := 8 }
+      handler {} false
+    fun fuseS stopS probe pump task => do
+      signalFuseReady fuseS stopS
+      let _ ← fuseS.awaitReadPending
+      pushReadIO fuseS (initRequestFrame u0)
+      let _ ← probe.tracker.awaitAtLeast 1
+      let _ ← fuseS.awaitReadPending
+      pushReadIO fuseS (getattrRequestFrame u1 10 1)
+      let _ ← awaitJoin entered
+      let _ ← fuseS.awaitReadPending
+      LeanIn.Task.Async.ofIO fuseS.clearReady
+      pushReadIO fuseS (getattrRequestFrame u2 20 2)
+      let _ ← stopS.awaitWaitersAtLeast 1
+      let pMid ← LeanIn.Task.Async.ofIO pump.snapshot
+      let fsMid ← LeanIn.Task.Async.ofIO fuseS.snapshot
+      let callsMid ← LeanIn.Task.Async.ofIO (callbackCalls.atomically do pure (← get))
+      LeanIn.Task.Async.ofIO gate.open
+      let _ ← probe.tracker.awaitAtLeast 3
+      LeanIn.Task.Async.ofIO fuseS.signalReadable
+      let _ ← fuseS.awaitReadPending
+      LeanIn.Task.Async.ofIO fuseS.clearReady
+      pushReadIO fuseS (forgetRequestFrame uf 11 110)
+      let _ ← stopS.awaitWaitersAtLeast 1
+      let recorded ← LeanIn.Task.Async.ofIO (forgetPairs.atomically do pure (← get))
+      LeanIn.Task.Async.ofIO stopS.signalReadable
+      let result ← LeanIn.Task.Async.await task
+      let fs ← LeanIn.Task.Async.ofIO fuseS.snapshot
+      let ss ← LeanIn.Task.Async.ofIO stopS.snapshot
+      let frameU1 := nth? fs.writes 1 |>.getD ByteArray.empty
+      let frameU2 := nth? fs.writes 2 |>.getD ByteArray.empty
+      let uniques := uniquesOfFrames fs.writes
+      LeanIn.Task.Async.ofIO (Pump.BlockingRunner.shutdown runner)
+      let finished ← LeanIn.Task.Async.ofIO (callbackFinished.atomically do pure (← get))
+      pure
+        [ checkCond "blocking callback polled off carrier: pump reads/dispatches u2 while gate held"
+            (pMid.pendingUniques.contains u1 && pMid.pendingUniques.contains u2 &&
+              fsMid.readCalls.length == 3)
+            s!"pending {repr pMid.pendingUniques}, reads {fsMid.readCalls.length}"
+        , checkEq "single blocking worker prevents second callback entering while gated (1)"
+            (1 : Nat) callsMid
+        , checkCond "released blocking reply correlates unique and exact payload"
+            (match frameHeader? frameU1 with
+              | some h => h.unique == u1 && h.error == 0 &&
+                  h.len.toNat == frameU1.size && framePayload frameU1 == payload
+              | none => false) (describeOutHeader frameU1)
+        , checkCond "second request reply correlates to u2 with empty payload"
+            (match frameHeader? frameU2 with
+              | some h => h.unique == u2 && h.error == 0 &&
+                  h.len.toNat == Fuse.outHeaderSize
+              | none => false) (describeOutHeader frameU2)
+        , checkEq "reply order was INIT, u1, u2" [u0, u1, u2] uniques
+        , checkEq "blocking forget callback records decoded pair" [(11, 110)] recorded
+        , checkEq "shutdown returns only after gated blocking job finished"
+            true finished
+        , checkCond "pump returns ok" (pumpSucceeded result) (describePumpResult result)
+        , checkEq "fuse closed once" (1 : Nat) fs.closeCalls
+        , checkEq "stop closed once" (1 : Nat) ss.closeCalls ]
+  cases := cases ++ blockingCases
+
+  let runner2 ← LeanIn.Task.Async.ofIO (Pump.BlockingRunner.new 1)
+  let throwHandler : Pump.Handler := Pump.Handler.ofBlockingIO runner2.pool runner2.hooks
+    (fun (_ : Fuse.Request) (_ : Pump.InterruptContext) =>
+      (throw (IO.userError "blocking boom") :
+        IO (Except Fuse.Errno Fuse.Reply)))
+  let throwCases ← withFreshPump sharedRoute { maxInFlight := 4, maxQueuedReplies := 4 }
+      throwHandler {} false
+    fun fuseS stopS probe _pump task => do
+      signalFuseReady fuseS stopS
+      let _ ← fuseS.awaitReadPending
+      pushReadIO fuseS (initRequestFrame u0)
+      let _ ← probe.tracker.awaitAtLeast 1
+      let _ ← fuseS.awaitReadPending
+      pushReadIO fuseS (getattrRequestFrame u1 10 1)
+      let _ ← probe.tracker.awaitAtLeast 2
+      let _ ← fuseS.awaitReadPending
+      pushEofIO fuseS
+      let result ← LeanIn.Task.Async.await task
+      let fs ← LeanIn.Task.Async.ofIO fuseS.snapshot
+      let ss ← LeanIn.Task.Async.ofIO stopS.snapshot
+      let frame := nth? fs.writes 1 |>.getD ByteArray.empty
+      LeanIn.Task.Async.ofIO (Pump.BlockingRunner.shutdown runner2)
+      pure
+        [ checkCond "throwing blocking callback maps to typed Fuse.Errno.io"
+            (match frameHeader? frame with
+              | some h => h.unique == u1 && h.error == Fuse.Errno.io.toInt32 &&
+                  h.len.toNat == Fuse.outHeaderSize && frame.size == Fuse.outHeaderSize
+              | none => false) (describeOutHeader frame)
+        , checkCond "pump returns ok after throwing blocking callback"
+            (pumpSucceeded result) (describePumpResult result)
+        , checkEq "fuse closed once" (1 : Nat) fs.closeCalls
+        , checkEq "stop closed once" (1 : Nat) ss.closeCalls ]
+  cases := cases ++ throwCases
+  pure { name, cases }
+
+-- PUMP13: Pump.runBlocking per-operation offload ----------------------------------------------
+
+private def pump13Group (sharedRoute : LeanIn.Task.Item → BaseIO Unit) :
+    LeanIn.Task.Async CheckGroup := do
+  let name := "PUMP13 Pump.runBlocking offloads one operation inside an async handler"
+  let mut cases : List CheckCase := []
+  let u0 : UInt64 := 0xD01
+  let u1 : UInt64 := 0xD02
+  let u2 : UInt64 := 0xD03
+  let u3 : UInt64 := 0xD04
+  let blockingPayload := bytesOf [0x91, 0x92, 0x93]
+  let inlinePayload := bytesOf [0xA1, 0xA2]
+  let runner ← LeanIn.Task.Async.ofIO (Pump.BlockingRunner.new 1)
+  let gate ← LeanIn.Task.Async.ofIO ReleaseGate.new
+  let entered ← LeanIn.Task.Async.ofIO newJoinUnit
+  let jobFinished ← LeanIn.Task.Async.ofIO (Std.Mutex.new (false : Bool))
+  let gotError ← LeanIn.Task.Async.ofIO (Std.Mutex.new (false : Bool))
+  let handler : Pump.Handler :=
+    { handle := fun req _ => do
+        if req.header.unique == u1 then
+          let outcome ← Pump.runBlocking runner.pool runner.hooks (do
+            LeanIn.Task.Join.resolveFirst entered sharedRoute ()
+            gate.wait
+            jobFinished.atomically do set true
+            pure blockingPayload)
+          match outcome with
+          | .ok bytes => pure (.ok (.data bytes))
+          | .error _ => pure (.error .io)
+        else if req.header.unique == u2 then
+          pure (.ok (.data inlinePayload))
+        else if req.header.unique == u3 then
+          let outcome ← Pump.runBlocking runner.pool runner.hooks
+            (do throw (IO.userError "runBlocking boom") : IO Unit)
+          match outcome with
+          | .ok () => pure (.ok .empty)
+          | .error _ =>
+              LeanIn.Task.Async.ofIO (gotError.atomically do set true)
+              pure (.error .io)
+        else
+          pure (.ok .empty) }
+  let cases13 ← withFreshPump sharedRoute { maxInFlight := 4, maxQueuedReplies := 8 }
+      handler {} false
+    fun fuseS stopS probe pump task => do
+      signalFuseReady fuseS stopS
+      let _ ← fuseS.awaitReadPending
+      pushReadIO fuseS (initRequestFrame u0)
+      let _ ← probe.tracker.awaitAtLeast 1
+      let _ ← fuseS.awaitReadPending
+      pushReadIO fuseS (getattrRequestFrame u1 10 1)
+      let _ ← awaitJoin entered
+      let _ ← fuseS.awaitReadPending
+      LeanIn.Task.Async.ofIO fuseS.clearReady
+      pushReadIO fuseS (getattrRequestFrame u2 20 2)
+      let _ ← probe.tracker.awaitAtLeast 2
+      let snapInline ← LeanIn.Task.Async.ofIO fuseS.snapshot
+      let frameInline := nth? snapInline.writes 1 |>.getD ByteArray.empty
+      let _ ← stopS.awaitWaitersAtLeast 1
+      let pInline ← LeanIn.Task.Async.ofIO pump.snapshot
+      LeanIn.Task.Async.ofIO gate.open
+      let _ ← probe.tracker.awaitAtLeast 3
+      let snapBlocking ← LeanIn.Task.Async.ofIO fuseS.snapshot
+      let frameBlocking := nth? snapBlocking.writes 2 |>.getD ByteArray.empty
+      LeanIn.Task.Async.ofIO fuseS.signalReadable
+      let _ ← fuseS.awaitReadPending
+      LeanIn.Task.Async.ofIO fuseS.clearReady
+      pushReadIO fuseS (getattrRequestFrame u3 30 3)
+      let _ ← probe.tracker.awaitAtLeast 4
+      let _ ← stopS.awaitWaitersAtLeast 1
+      LeanIn.Task.Async.ofIO stopS.signalReadable
+      let result ← LeanIn.Task.Async.await task
+      let fs ← LeanIn.Task.Async.ofIO fuseS.snapshot
+      let ss ← LeanIn.Task.Async.ofIO stopS.snapshot
+      let frameError := nth? fs.writes 3 |>.getD ByteArray.empty
+      let finished ← LeanIn.Task.Async.ofIO (jobFinished.atomically do pure (← get))
+      let errored ← LeanIn.Task.Async.ofIO (gotError.atomically do pure (← get))
+      LeanIn.Task.Async.ofIO (Pump.BlockingRunner.shutdown runner)
+      let uniques := uniquesOfFrames fs.writes
+      pure
+        [ checkCond "inline request settles and writes reply while blocking action gated"
+            (match frameHeader? frameInline with
+              | some h => h.unique == u2 && h.error == 0 &&
+                  h.len.toNat == frameInline.size &&
+                  framePayload frameInline == inlinePayload &&
+                  pInline.pendingUniques.contains u1 &&
+                  !pInline.pendingUniques.contains u2
+              | none => false)
+            s!"{describeOutHeader frameInline}, pending {repr pInline.pendingUniques}"
+        , checkCond "runBlocking ok value used in correlated reply after release"
+            (match frameHeader? frameBlocking with
+              | some h => h.unique == u1 && h.error == 0 &&
+                  h.len.toNat == frameBlocking.size &&
+                  framePayload frameBlocking == blockingPayload
+              | none => false) (describeOutHeader frameBlocking)
+        , checkCond "failed runBlocking action yields typed error mapped to Fuse.Errno.io"
+            (errored && match frameHeader? frameError with
+              | some h => h.unique == u3 && h.error == Fuse.Errno.io.toInt32 &&
+                  h.len.toNat == Fuse.outHeaderSize && frameError.size == Fuse.outHeaderSize
+              | none => false) (describeOutHeader frameError)
+        , checkEq "write order is INIT, inline u2, blocking u1, error u3"
+            [u0, u2, u1, u3] uniques
+        , checkEq "released blocking job finished before shutdown" true finished
+        , checkCond "pump returns ok" (pumpSucceeded result) (describePumpResult result)
+        , checkEq "fuse closed once" (1 : Nat) fs.closeCalls
+        , checkEq "stop closed once" (1 : Nat) ss.closeCalls ]
+  cases := cases ++ cases13
+  pure { name, cases }
+
+-- PUMP14: cooperative interruption via awaitSignal --------------------------------------------
+
+private def pump14Group (sharedRoute : LeanIn.Task.Item → BaseIO Unit) :
+    LeanIn.Task.Async CheckGroup := do
+  let name := "PUMP14 cooperative interrupt and stop wake awaitSignal"
+  let mut cases : List CheckCase := []
+
+  -- Pending target: INTERRUPT wakes handler parked on awaitSignal.
+  let u0 : UInt64 := 0xE01
+  let u1 : UInt64 := 0xE02
+  let ui : UInt64 := 0xE03
+  let entered ← LeanIn.Task.Async.ofIO newJoinUnit
+  let observed ← LeanIn.Task.Async.ofIO (Std.Mutex.new (false : Bool))
+  let targetHandler : Pump.Handler :=
+    { handle := fun req ctx => do
+        if req.header.unique == u1 then
+          LeanIn.Task.Async.ofIO (LeanIn.Task.Join.resolve entered sharedRoute ())
+          let _ ← ctx.awaitSignal
+          let inter ← LeanIn.Task.Async.ofIO ctx.interrupted
+          LeanIn.Task.Async.ofIO (observed.atomically do set inter)
+          pure (.ok .empty)
+        else
+          pure (.ok .empty) }
+  let pendingCases ← withFreshPump sharedRoute { maxInFlight := 4, maxQueuedReplies := 4 }
+      targetHandler {} false
+    fun fuseS stopS probe _pump task => do
+      signalFuseReady fuseS stopS
+      let _ ← fuseS.awaitReadPending
+      pushReadIO fuseS (initRequestFrame u0)
+      let _ ← probe.tracker.awaitAtLeast 1
+      let _ ← fuseS.awaitReadPending
+      pushReadIO fuseS (getattrRequestFrame u1 10 1)
+      let _ ← awaitJoin entered
+      let _ ← fuseS.awaitReadPending
+      pushReadIO fuseS (interruptRequestFrame ui u1)
+      let _ ← probe.tracker.awaitAtLeast 2
+      let interrupted ← LeanIn.Task.Async.ofIO (observed.atomically do pure (← get))
+      let _ ← fuseS.awaitReadPending
+      pushEofIO fuseS
+      let result ← LeanIn.Task.Async.await task
+      let fs ← LeanIn.Task.Async.ofIO fuseS.snapshot
+      let ss ← LeanIn.Task.Async.ofIO stopS.snapshot
+      let uniques := uniquesOfFrames fs.writes
+      pure
+        [ checkEq "awaitSignal wakeup observes interrupted = true" true interrupted
+        , checkEq "interrupt adds no Ui reply and target replies once"
+            [u0, u1] uniques
+        , checkCond "no fabricated reply for interrupt requester"
+            (!containsU ui uniques) s!"reply uniques {repr uniques}"
+        , checkEq "target reply appears exactly once" (1 : Nat) (countU u1 uniques)
+        , checkCond "pump returns ok" (pumpSucceeded result) (describePumpResult result)
+        , checkEq "fuse closed once" (1 : Nat) fs.closeCalls
+        , checkEq "stop closed once" (1 : Nat) ss.closeCalls ]
+  cases := cases ++ pendingCases
+
+  -- Absent target EAGAIN.
+  let callsAbsent ← LeanIn.Task.Async.ofIO (Std.Mutex.new (0 : Nat))
+  let absentHandler : Pump.Handler := Pump.Handler.ofIO (fun _ _ => do
+    callsAbsent.atomically do let n ← get; set (n + 1)
+    pure (.ok .empty))
+  let absentCases ← withFreshPump sharedRoute { maxInFlight := 4, maxQueuedReplies := 4 }
+      absentHandler {} false
+    fun fuseS stopS probe _pump task => do
+      signalFuseReady fuseS stopS
+      let _ ← fuseS.awaitReadPending
+      pushReadIO fuseS (initRequestFrame u0)
+      let _ ← probe.tracker.awaitAtLeast 1
+      let _ ← fuseS.awaitReadPending
+      pushReadIO fuseS (interruptRequestFrame ui 0x7FFF)
+      let _ ← probe.tracker.awaitAtLeast 2
+      let fsNow ← LeanIn.Task.Async.ofIO fuseS.snapshot
+      let reply := nth? fsNow.writes 1 |>.getD ByteArray.empty
+      let header? := frameHeader? reply
+      let _ ← fuseS.awaitReadPending
+      pushEofIO fuseS
+      let result ← LeanIn.Task.Async.await task
+      let fs ← LeanIn.Task.Async.ofIO fuseS.snapshot
+      let calls ← LeanIn.Task.Async.ofIO (callsAbsent.atomically do pure (← get))
+      pure
+        [ checkCond "absent-target interrupt yields 16-byte EAGAIN correlated to requester"
+            (match header? with
+              | some h => h.unique == ui && h.error == Fuse.Errno.again.toInt32 &&
+                  h.len.toNat == Fuse.outHeaderSize && reply.size == Fuse.outHeaderSize
+              | none => false) (describeOutHeader reply)
+        , checkEq "absent-target interrupt invokes no handler" (0 : Nat) calls
+        , checkEq "writes are INIT reply plus EAGAIN reply" (2 : Nat) fs.writes.length
+        , checkCond "pump returns ok" (pumpSucceeded result) (describePumpResult result) ]
+  cases := cases ++ absentCases
+
+  -- Settled target EAGAIN, no duplicate target reply.
+  let uSettled : UInt64 := 0xE11
+  let uiSettled : UInt64 := 0xE12
+  let settledCases ← withFreshPump sharedRoute { maxInFlight := 4, maxQueuedReplies := 4 }
+      defaultHandler {} false
+    fun fuseS stopS probe _pump task => do
+      signalFuseReady fuseS stopS
+      let _ ← fuseS.awaitReadPending
+      pushReadIO fuseS (initRequestFrame u0)
+      let _ ← probe.tracker.awaitAtLeast 1
+      let _ ← fuseS.awaitReadPending
+      pushReadIO fuseS (getattrRequestFrame uSettled 10 1)
+      let _ ← probe.tracker.awaitAtLeast 2
+      let _ ← fuseS.awaitReadPending
+      pushReadIO fuseS (interruptRequestFrame uiSettled uSettled)
+      let _ ← probe.tracker.awaitAtLeast 3
+      let fsNow ← LeanIn.Task.Async.ofIO fuseS.snapshot
+      let reply := nth? fsNow.writes 2 |>.getD ByteArray.empty
+      let header? := frameHeader? reply
+      let _ ← fuseS.awaitReadPending
+      pushEofIO fuseS
+      let result ← LeanIn.Task.Async.await task
+      let fs ← LeanIn.Task.Async.ofIO fuseS.snapshot
+      let uniques := uniquesOfFrames fs.writes
+      pure
+        [ checkCond "settled-target interrupt yields 16-byte EAGAIN correlated to requester"
+            (match header? with
+              | some h => h.unique == uiSettled && h.error == Fuse.Errno.again.toInt32 &&
+                  h.len.toNat == Fuse.outHeaderSize && reply.size == Fuse.outHeaderSize
+              | none => false) (describeOutHeader reply)
+        , checkEq "target has exactly one reply (no duplicate)"
+            (1 : Nat) (countU uSettled uniques)
+        , checkEq "reply uniques are INIT, target, EAGAIN requester"
+            [u0, uSettled, uiSettled] uniques
+        , checkCond "pump returns ok" (pumpSucceeded result) (describePumpResult result) ]
+  cases := cases ++ settledCases
+
+  -- Stop readiness wakes a parked handler with maxInFlight = 1.
+  let parkedEntered ← LeanIn.Task.Async.ofIO newJoinUnit
+  let parkedObserved ← LeanIn.Task.Async.ofIO (Std.Mutex.new (false : Bool))
+  let parkedHandler : Pump.Handler :=
+    { handle := fun req ctx => do
+        if req.header.unique == u1 then
+          LeanIn.Task.Async.ofIO (LeanIn.Task.Join.resolve parkedEntered sharedRoute ())
+          let _ ← ctx.awaitSignal
+          let inter ← LeanIn.Task.Async.ofIO ctx.interrupted
+          LeanIn.Task.Async.ofIO (parkedObserved.atomically do set inter)
+          pure (.ok .empty)
+        else
+          pure (.ok .empty) }
+  let stopCases ← withFreshPump sharedRoute { maxInFlight := 1, maxQueuedReplies := 4 }
+      parkedHandler {} false
+    fun fuseS stopS probe _pump task => do
+      signalFuseReady fuseS stopS
+      let _ ← fuseS.awaitReadPending
+      pushReadIO fuseS (initRequestFrame u0)
+      let _ ← probe.tracker.awaitAtLeast 1
+      let _ ← fuseS.awaitReadPending
+      pushReadIO fuseS (getattrRequestFrame u1 10 1)
+      let _ ← awaitJoin parkedEntered
+      let _ ← stopS.awaitWaitersAtLeast 1
+      LeanIn.Task.Async.ofIO stopS.signalReadable
+      let result ← LeanIn.Task.Async.await task
+      let fs ← LeanIn.Task.Async.ofIO fuseS.snapshot
+      let ss ← LeanIn.Task.Async.ofIO stopS.snapshot
+      let observedStop ← LeanIn.Task.Async.ofIO (parkedObserved.atomically do pure (← get))
+      let uniques := uniquesOfFrames fs.writes
+      pure
+        [ checkEq "stop readiness signals parked handler awaitSignal (interrupted=true)"
+            true observedStop
+        , checkCond "stop drain writes only the target's single reply (INIT + target)"
+            (uniques == [u0, u1]) s!"reply uniques {repr uniques}"
+        , checkCond "pump returns ok after cooperative handler wake"
+            (pumpSucceeded result) (describePumpResult result)
+        , checkEq "fuse closed once" (1 : Nat) fs.closeCalls
+        , checkEq "stop closed once" (1 : Nat) ss.closeCalls ]
+  cases := cases ++ stopCases
+
+  -- Direct pre-signaled context: awaitSignal returns immediately, signal idempotent.
+  let ctxCell ← LeanIn.Task.Async.ofIO (Std.Mutex.new (none : Option Pump.InterruptContext))
+  let captureHandler : Pump.Handler :=
+    { handle := fun _ ctx => do
+        LeanIn.Task.Async.ofIO do
+          ctxCell.atomically do
+            let current ← get
+            if current.isNone then set (some ctx)
+        pure (.ok .empty) }
+  let directCases ← withFreshPump sharedRoute { maxInFlight := 4, maxQueuedReplies := 4 }
+      captureHandler {} false
+    fun fuseS stopS probe _pump task => do
+      signalFuseReady fuseS stopS
+      let _ ← fuseS.awaitReadPending
+      pushReadIO fuseS (initRequestFrame u0)
+      let _ ← probe.tracker.awaitAtLeast 1
+      let _ ← fuseS.awaitReadPending
+      pushReadIO fuseS (getattrRequestFrame u1 10 1)
+      let _ ← probe.tracker.awaitAtLeast 2
+      let _ ← fuseS.awaitReadPending
+      pushEofIO fuseS
+      let result ← LeanIn.Task.Async.await task
+      let fs ← LeanIn.Task.Async.ofIO fuseS.snapshot
+      let ss ← LeanIn.Task.Async.ofIO stopS.snapshot
+      let ctx? ← LeanIn.Task.Async.ofIO (ctxCell.atomically do pure (← get))
+      match ctx? with
+      | none =>
+          pure [failCase "direct context captured" "no context recorded"]
+      | some ctx => do
+          let before ← LeanIn.Task.Async.ofIO ctx.interrupted
+          LeanIn.Task.Async.ofIO ctx.signal
+          LeanIn.Task.Async.ofIO ctx.signal
+          let _ ← ctx.awaitSignal
+          let after ← LeanIn.Task.Async.ofIO ctx.interrupted
+          pure
+            [ checkEq "fresh context interrupted false before signal" false before
+            , checkEq "pre-signaled awaitSignal returns immediately and interrupted true"
+                true after
+            , checkCond "pump returns ok alongside direct context" (pumpSucceeded result)
+                (describePumpResult result)
+            , checkEq "fuse closed once" (1 : Nat) fs.closeCalls
+            , checkEq "stop closed once" (1 : Nat) ss.closeCalls
+            ]
+  cases := cases ++ directCases
+  pure { name, cases }
+
+-- PUMP15: LeanIn pin, #311 marker, and raw Task.Cancel usage audit -----------------------------
+
+private def pump15ReadFile? (path : String) : IO (Option String) := do
+  try
+    pure (some (← IO.FS.readFile path))
+  catch _ => pure none
+
+private def pump15Group : IO CheckGroup := do
+  let name := "PUMP15 LeanIn v0.34.0 pin, #311 markers, and raw LeanIn.Task.Cancel audit"
+  let mut cases : List CheckCase := []
+  let rootPrefix ← do
+    let pkgManifest? ← pump15ReadFile? "packages/leanin-fuse-device/lake-manifest.json"
+    match pkgManifest? with
+    | some _ => pure "packages/leanin-fuse-device/"
+    | none => pure ""
+  let manifest? ← pump15ReadFile? s!"{rootPrefix}lake-manifest.json"
+  let lakefile? ← pump15ReadFile? s!"{rootPrefix}lakefile.lean"
+  let sourceNames : List String :=
+    ["Pump.lean", "Passthrough.lean", "Device.lean", "Source.lean", "Backing.lean", "Shim.lean"]
+  let mut sources : List (String × String) := []
+  let mut readFailures : List String := []
+  for src in sourceNames do
+    let maybeContent ← pump15ReadFile? s!"{rootPrefix}LeanInFuseDevice/{src}"
+    match maybeContent with
+    | some text => sources := sources ++ [(src, text)]
+    | none => readFailures := readFailures ++ [src]
+  let markers : List String := ["#311", "issues/311", "LeanIn.Task.Cancel"]
+  let markerHits (text : String) : List String :=
+    markers.filter (fun m => text.contains m)
+
+  cases := cases ++
+    [ checkEq "all named device source files readable" ([] : List String) readFailures ]
+
+  match manifest? with
+  | none => cases := cases ++ [failCase "lake-manifest.json readable" "missing"]
+  | some manifest =>
+      match Lean.Json.parse manifest with
+      | .error err =>
+          cases := cases ++ [failCase "lake-manifest.json parses as JSON" err]
+      | .ok json =>
+          let entry? : Option Lean.Json :=
+            match Lean.Json.getObjVal? json "packages" with
+            | Except.ok pkgs =>
+                match Lean.Json.getArr? pkgs with
+                | Except.ok arr =>
+                    arr.toList.find? fun pkg =>
+                      match Lean.Json.getObjVal? pkg "name" with
+                      | Except.ok n =>
+                          match Lean.Json.getStr? n with
+                          | Except.ok s => s == "leanin"
+                          | Except.error _ => false
+                      | Except.error _ => false
+                | Except.error _ => none
+            | Except.error _ => none
+          match entry? with
+          | none =>
+              cases := cases ++ [failCase "manifest has leanin package entry" "not found"]
+          | some pkg =>
+              let field (key : String) : Except String String :=
+                match Lean.Json.getObjVal? pkg key with
+                | Except.ok v => Lean.Json.getStr? v
+                | Except.error e => Except.error e
+              cases := cases ++
+                [ checkEq "manifest leanin inputRev equals v0.34.0"
+                    (Except.ok "v0.34.0" : Except String String) (field "inputRev")
+                , checkEq "manifest leanin rev equals pinned commit"
+                    (Except.ok "49e73fd50da0d53ab2f9dbf07b659b24ef84397d" :
+                      Except String String) (field "rev")
+                , checkEq "manifest leanin url equals scidonia/leanin"
+                    (Except.ok "https://github.com/scidonia/leanin" :
+                      Except String String) (field "url") ]
+
+  match lakefile? with
+  | none => cases := cases ++ [failCase "lakefile.lean readable" "missing"]
+  | some lakefile =>
+      let requireLines :=
+        (lakefile.splitOn "\n").filter (fun line => line.contains "require leanin")
+      let expected := "require leanin from git \"https://github.com/scidonia/leanin\" @ \"v0.34.0\""
+      cases := cases ++
+        [ checkCond "lakefile requires leanin from git at tag v0.34.0"
+            (requireLines.any fun line => line == expected)
+            s!"require lines {repr requireLines}" ]
+
+  let scanHits :=
+    sources.foldl (fun acc (src, text) =>
+      acc ++ (markerHits text).map (fun m => s!"{src}:{m}")) []
+  let control := "refs #311, https://github.com/scidonia/leanin/issues/311, LeanIn.Task.Cancel"
+  let controlHits := markerHits control
+  let pumpText := (sources.find? (fun (src, _) => src == "Pump.lean")).map (·.2) |>.getD ""
+  cases := cases ++
+    [ checkEq "device sources contain zero #311 markers and zero raw LeanIn.Task.Cancel usage"
+        ([] : List String) scanHits
+    , checkEq "same marker detector finds #311 and raw LeanIn.Task.Cancel markers in seeded affirmative control"
+        ["#311", "issues/311", "LeanIn.Task.Cancel"] controlHits
+    , checkCond "cooperative Pump boundary uses pinned Task.Join/Task.Async names"
+        (pumpText.contains "LeanIn.Task.Join" && pumpText.contains "Task.Async")
+        "Pump.lean lacks LeanIn.Task.Join or Task.Async" ]
+  pure { name, cases }
+
+-- PUMP16: Pump.Hooks.onStart async startup lifecycle ------------------------------------------
+
+private structure Pump16Contact where
+  fuseReads : Nat := 0
+  fuseWrites : Nat := 0
+  fuseCloses : Nat := 0
+  stopReads : Nat := 0
+  stopWrites : Nat := 0
+  stopCloses : Nat := 0
+  deriving Repr, BEq, Inhabited
+
+private def pump16Record (order : Std.Mutex (List String)) (name : String) : IO Unit :=
+  order.atomically do
+    let xs ← get
+    set (xs ++ [name])
+
+private def pump16CountingHandler (calls : Std.Mutex Nat) : Pump.Handler :=
+  { handle := fun _ _ => do
+      LeanIn.Task.Async.ofIO (calls.atomically do
+        let n ← get
+        set (n + 1))
+      pure (.ok .empty) }
+
+private def pump16WithSources {α : Type} (sharedRoute : LeanIn.Task.Item → BaseIO Unit)
+    (config : Pump.Config := {})
+    (handler : Pump.Handler := defaultHandler)
+    (hooksOf : ScriptedSource → ScriptedSource → Pump.Hooks)
+    (body : ScriptedSource → ScriptedSource → Probe → Pump →
+      LeanIn.Task.Task (Except Pump.Error Unit) → LeanIn.Task.Async α) :
+    LeanIn.Task.Async α := do
+  let fuseS ← LeanIn.Task.Async.ofIO (ScriptedSource.new)
+  let stopS ← LeanIn.Task.Async.ofIO (ScriptedSource.new)
+  let probe ← LeanIn.Task.Async.ofIO (Probe.new sharedRoute)
+  let fuse := probe.wrap fuseS.source
+  let stop := stopS.source
+  let (pump, task) ← startPump sharedRoute config fuse stop handler (hooksOf fuseS stopS)
+  body fuseS stopS probe pump task
+
+private def pump16Group (sharedRoute : LeanIn.Task.Item → BaseIO Unit) :
+    LeanIn.Task.Async CheckGroup := do
+  let name := "PUMP16 Pump.Hooks.onStart async startup lifecycle"
+  let mut cases : List CheckCase := []
+
+  -- Success case: onStart suspends on a release join; no source/handler contact while gated.
+  let u0 : UInt64 := 0xF01
+  let u1 : UInt64 := 0xF02
+  let order ← LeanIn.Task.Async.ofIO (Std.Mutex.new ([] : List String))
+  let entryContact ← LeanIn.Task.Async.ofIO (Std.Mutex.new (none : Option Pump16Contact))
+  let entered ← LeanIn.Task.Async.ofIO newJoinUnit
+  let release ← LeanIn.Task.Async.ofIO newJoinUnit
+  let handlerCalls ← LeanIn.Task.Async.ofIO (Std.Mutex.new (0 : Nat))
+  let hooksOf (fuseS stopS : ScriptedSource) : Pump.Hooks :=
+    { onFuseSource := fun _ => pump16Record order "onFuseSource"
+      onStart := do
+        LeanIn.Task.Async.ofIO (pump16Record order "onStart")
+        LeanIn.Task.Async.ofIO do
+          let fs ← fuseS.snapshot
+          let ss ← stopS.snapshot
+          let contact : Pump16Contact := {
+            fuseReads := fs.readCalls.length
+            fuseWrites := fs.writes.length
+            fuseCloses := fs.closeCalls
+            stopReads := ss.readCalls.length
+            stopWrites := ss.writes.length
+            stopCloses := ss.closeCalls }
+          entryContact.atomically do
+            set (some contact)
+        LeanIn.Task.Async.ofIO (LeanIn.Task.Join.resolve entered sharedRoute ())
+        let _ ← awaitJoin release
+        pure (.ok ())
+      onBeforeClose := do
+        pump16Record order "onBeforeClose"
+        pure (.ok ())
+      onShutdown := do
+        pump16Record order "onShutdown"
+        pure (.ok ()) }
+  let successCases ← pump16WithSources sharedRoute
+      { maxInFlight := 4, maxQueuedReplies := 8 } (pump16CountingHandler handlerCalls) hooksOf
+    fun fuseS stopS probe _pump task => do
+      let _ ← awaitJoin entered
+      let fsMid ← LeanIn.Task.Async.ofIO fuseS.snapshot
+      let ssMid ← LeanIn.Task.Async.ofIO stopS.snapshot
+      let entry? ← LeanIn.Task.Async.ofIO (entryContact.atomically do pure (← get))
+      let orderMid ← LeanIn.Task.Async.ofIO (order.atomically do pure (← get))
+      let callsMid ← LeanIn.Task.Async.ofIO (handlerCalls.atomically do pure (← get))
+      LeanIn.Task.Async.ofIO (LeanIn.Task.Join.resolve release sharedRoute ())
+      signalFuseReady fuseS stopS
+      let _ ← fuseS.awaitReadPending
+      pushReadIO fuseS (initRequestFrame u0)
+      let _ ← probe.tracker.awaitAtLeast 1
+      let _ ← fuseS.awaitReadPending
+      pushReadIO fuseS (getattrRequestFrame u1 10 1)
+      let _ ← probe.tracker.awaitAtLeast 2
+      let _ ← fuseS.awaitReadPending
+      pushEofIO fuseS
+      let result ← LeanIn.Task.Async.await task
+      let fs ← LeanIn.Task.Async.ofIO fuseS.snapshot
+      let ss ← LeanIn.Task.Async.ofIO stopS.snapshot
+      let orderFinal ← LeanIn.Task.Async.ofIO (order.atomically do pure (← get))
+      let callsFinal ← LeanIn.Task.Async.ofIO (handlerCalls.atomically do pure (← get))
+      let uniques := uniquesOfFrames fs.writes
+      let initFrame := nth? fs.writes 0 |>.getD ByteArray.empty
+      pure
+        [ checkEq "onFuseSource before onStart and onStart once while gated"
+            ["onFuseSource", "onStart"] orderMid
+        , checkEq "onStart entry sees zero source contact"
+            (some ({} : Pump16Contact)) entry?
+        , checkEq "while onStart gated: zero fuse reads" (0 : Nat) fsMid.readCalls.length
+        , checkEq "while onStart gated: zero writes" (0 : Nat) fsMid.writes.length
+        , checkEq "while onStart gated: zero fuse closes" (0 : Nat) fsMid.closeCalls
+        , checkEq "while onStart gated: zero stop reads" (0 : Nat) ssMid.readCalls.length
+        , checkEq "while onStart gated: zero stop writes" (0 : Nat) ssMid.writes.length
+        , checkEq "while onStart gated: zero stop closes" (0 : Nat) ssMid.closeCalls
+        , checkEq "while onStart gated: zero handler calls" (0 : Nat) callsMid
+        , checkEq "success hooks run once each in order"
+            ["onFuseSource", "onStart", "onBeforeClose", "onShutdown"] orderFinal
+        , checkEq "handler runs once after release" (1 : Nat) callsFinal
+        , checkCond "INIT reply written after release"
+            (match frameHeader? initFrame with
+              | some h => h.unique == u0 && h.error == 0
+              | none => false) (describeOutHeader initFrame)
+        , checkEq "success writes are INIT and request replies" [u0, u1] uniques
+        , checkCond "success pump returns ok" (pumpSucceeded result) (describePumpResult result)
+        , checkEq "success fuse closed once" (1 : Nat) fs.closeCalls
+        , checkEq "success stop closed once" (1 : Nat) ss.closeCalls ]
+  cases := cases ++ successCases
+
+  -- Startup failure: typed startupFailed, full cleanup, zero contact.
+  let orderF1 ← LeanIn.Task.Async.ofIO (Std.Mutex.new ([] : List String))
+  let callsF1 ← LeanIn.Task.Async.ofIO (Std.Mutex.new (0 : Nat))
+  let hooksF1 : Pump.Hooks :=
+    { onFuseSource := fun _ => pump16Record orderF1 "onFuseSource"
+      onStart := do
+        LeanIn.Task.Async.ofIO (pump16Record orderF1 "onStart")
+        pure (.error "fixture-setup")
+      onBeforeClose := do
+        pump16Record orderF1 "onBeforeClose"
+        pure (.ok ())
+      onShutdown := do
+        pump16Record orderF1 "onShutdown"
+        pure (.ok ()) }
+  let failureCases ← withFreshPump sharedRoute { maxInFlight := 4, maxQueuedReplies := 4 }
+      (pump16CountingHandler callsF1) hooksF1 false
+    fun fuseS stopS _probe pump task => do
+      let result ← LeanIn.Task.Async.await task
+      let fs ← LeanIn.Task.Async.ofIO fuseS.snapshot
+      let ss ← LeanIn.Task.Async.ofIO stopS.snapshot
+      let snap ← LeanIn.Task.Async.ofIO pump.snapshot
+      let order ← LeanIn.Task.Async.ofIO (orderF1.atomically do pure (← get))
+      let calls ← LeanIn.Task.Async.ofIO (callsF1.atomically do pure (← get))
+      pure
+        [ checkEq "startup failure result is typed startupFailed"
+            (Except.error (Pump.Error.startupFailed "fixture-setup") :
+              Except Pump.Error Unit) result
+        , checkEq "startup failure runs each hook once in order"
+            ["onFuseSource", "onStart", "onBeforeClose", "onShutdown"] order
+        , checkEq "startup failure closes fuse once" (1 : Nat) fs.closeCalls
+        , checkEq "startup failure closes stop once" (1 : Nat) ss.closeCalls
+        , checkEq "startup failure issues zero fuse reads" (0 : Nat) fs.readCalls.length
+        , checkEq "startup failure issues zero writes" (0 : Nat) fs.writes.length
+        , checkEq "startup failure calls no handler" (0 : Nat) calls
+        , checkEq "startup failure negotiatedProtocol is none"
+            (none : Option Pump.ProtocolVersion) snap.negotiatedProtocol ]
+  cases := cases ++ failureCases
+
+  -- Failure precedence: onShutdown error does not overwrite startupFailed.
+  let orderF2 ← LeanIn.Task.Async.ofIO (Std.Mutex.new ([] : List String))
+  let hooksF2 : Pump.Hooks :=
+    { onFuseSource := fun _ => pump16Record orderF2 "onFuseSource"
+      onStart := do
+        LeanIn.Task.Async.ofIO (pump16Record orderF2 "onStart")
+        pure (.error "fixture-setup")
+      onBeforeClose := do
+        pump16Record orderF2 "onBeforeClose"
+        pure (.ok ())
+      onShutdown := do
+        pump16Record orderF2 "onShutdown"
+        pure (.error "shutdown boom") }
+  let precedenceCases ← withFreshPump sharedRoute { maxInFlight := 4, maxQueuedReplies := 4 }
+      defaultHandler hooksF2 false
+    fun fuseS stopS _probe _pump task => do
+      let result ← LeanIn.Task.Async.await task
+      let fs ← LeanIn.Task.Async.ofIO fuseS.snapshot
+      let ss ← LeanIn.Task.Async.ofIO stopS.snapshot
+      let order ← LeanIn.Task.Async.ofIO (orderF2.atomically do pure (← get))
+      pure
+        [ checkEq "startupFailed is not overwritten by onShutdown error"
+            (Except.error (Pump.Error.startupFailed "fixture-setup") :
+              Except Pump.Error Unit) result
+        , checkEq "precedence runs each hook once in order"
+            ["onFuseSource", "onStart", "onBeforeClose", "onShutdown"] order
+        , checkEq "precedence closes fuse once" (1 : Nat) fs.closeCalls
+        , checkEq "precedence closes stop once" (1 : Nat) ss.closeCalls ]
+  cases := cases ++ precedenceCases
+
+  -- Invalid configuration: typed error before any hook or source contact.
+  let orderI ← LeanIn.Task.Async.ofIO (Std.Mutex.new ([] : List String))
+  let hooksI : Pump.Hooks :=
+    { onFuseSource := fun _ => pump16Record orderI "onFuseSource"
+      onStart := do
+        LeanIn.Task.Async.ofIO (pump16Record orderI "onStart")
+        pure (.ok ())
+      onBeforeClose := do
+        pump16Record orderI "onBeforeClose"
+        pure (.ok ())
+      onShutdown := do
+        pump16Record orderI "onShutdown"
+        pure (.ok ()) }
+  let invalidCases ← withFreshPump sharedRoute { maxInFlight := 0, maxQueuedReplies := 4 }
+      defaultHandler hooksI false
+    fun fuseS stopS _probe _pump task => do
+      let result ← LeanIn.Task.Async.await task
+      let fs ← LeanIn.Task.Async.ofIO fuseS.snapshot
+      let ss ← LeanIn.Task.Async.ofIO stopS.snapshot
+      let order ← LeanIn.Task.Async.ofIO (orderI.atomically do pure (← get))
+      pure
+        [ checkEq "invalid config result before hooks"
+            (Except.error (Pump.Error.invalidConfig 0 4) :
+              Except Pump.Error Unit) result
+        , checkEq "invalid config invokes no hook" ([] : List String) order
+        , checkEq "invalid config fuse wait calls zero" (0 : Nat) fs.waitCalls
+        , checkEq "invalid config fuse reads zero" (0 : Nat) fs.readCalls.length
+        , checkEq "invalid config fuse writes zero" (0 : Nat) fs.writes.length
+        , checkEq "invalid config fuse close zero" (0 : Nat) fs.closeCalls
+        , checkEq "invalid config stop wait calls zero" (0 : Nat) ss.waitCalls
+        , checkEq "invalid config stop reads zero" (0 : Nat) ss.readCalls.length
+        , checkEq "invalid config stop writes zero" (0 : Nat) ss.writes.length
+        , checkEq "invalid config stop close zero" (0 : Nat) ss.closeCalls ]
+  cases := cases ++ invalidCases
+
+  -- Default hooks: no explicit onStart starts normally and reaches the loop.
+  let defaultCases ← withFreshPump sharedRoute { maxInFlight := 4, maxQueuedReplies := 4 }
+      defaultHandler {} false
+    fun fuseS stopS probe _pump task => do
+      signalFuseReady fuseS stopS
+      let _ ← fuseS.awaitReadPending
+      pushReadIO fuseS (initRequestFrame u0)
+      let _ ← probe.tracker.awaitAtLeast 1
+      let _ ← fuseS.awaitReadPending
+      pushEofIO fuseS
+      let result ← LeanIn.Task.Async.await task
+      let fs ← LeanIn.Task.Async.ofIO fuseS.snapshot
+      let ss ← LeanIn.Task.Async.ofIO stopS.snapshot
+      let initFrame := nth? fs.writes 0 |>.getD ByteArray.empty
+      pure
+        [ checkCond "default hooks write INIT reply"
+            (match frameHeader? initFrame with
+              | some h => h.unique == u0 && h.error == 0
+              | none => false) (describeOutHeader initFrame)
+        , checkEq "default hooks write only INIT reply" [u0] (uniquesOfFrames fs.writes)
+        , checkCond "default hooks pump returns ok" (pumpSucceeded result)
+            (describePumpResult result)
+        , checkEq "default hooks fuse closed once" (1 : Nat) fs.closeCalls
+        , checkEq "default hooks stop closed once" (1 : Nat) ss.closeCalls ]
+  cases := cases ++ defaultCases
+
+  pure { name, cases }
+
+-- Shared helpers for PUMP17-PUMP22 -------------------------------------------------------------
+
+private abbrev RequestObservation := UInt64 × UInt64 × UInt32 × Fuse.RequestBody
+
+private abbrev WriteEntryObservation := UInt64 × Nat × Nat × List UInt64 × Nat
+
+private def observationsOf (u : UInt64) (entries : List RequestObservation) :
+    List RequestObservation :=
+  entries.filter (fun entry => entry.1 == u)
+
+private def findFrame? (u : UInt64) (frames : List ByteArray) : Option ByteArray :=
+  frames.find? (fun frame => frameUnique? frame == some u)
+
+private def framesSuccessOk (frames : List ByteArray) : Bool :=
+  frames.foldl (fun ok frame => ok && replySuccessOk frame) true
+
+private def checkOptBytes (label : String) (expected observed : Option ByteArray) : CheckCase :=
+  match expected, observed with
+  | some e, some o => checkBytes label e o
+  | none, none => okCase label
+  | some e, none => failCase label s!"expected {describeBytes e}, observed none"
+  | none, some o => failCase label s!"expected none, observed {describeBytes o}"
+
+private def decodeOpenOutOf (frame : ByteArray) : Option Fuse.OpenOut :=
+  match Fuse.decodeOpenOut frame Fuse.outHeaderSize with
+  | .ok out => some out
+  | .error _ => none
+
+private def decodeWriteOutOf (frame : ByteArray) : Option Fuse.WriteOut :=
+  match Fuse.decodeWriteOut frame Fuse.outHeaderSize with
+  | .ok out => some out
+  | .error _ => none
+
+private def decodeAttrOutOf (frame : ByteArray) : Option Fuse.AttrOut :=
+  match Fuse.decodeAttrOut frame Fuse.outHeaderSize with
+  | .ok out => some out
+  | .error _ => none
+
+private def decodeEntryOutOf (frame : ByteArray) : Option Fuse.EntryOut :=
+  match Fuse.decodeEntryOut frame Fuse.outHeaderSize with
+  | .ok out => some out
+  | .error _ => none
+
+private def decodeCreateOpenOutOf (frame : ByteArray) : Option Fuse.OpenOut :=
+  match Fuse.decodeOpenOut frame (Fuse.outHeaderSize + Fuse.entryOutSize) with
+  | .ok out => some out
+  | .error _ => none
+
+-- PUMP17: write-intent OPEN and WRITE frames through the pump --------------------------------
+
+private def pump17Group (sharedRoute : LeanIn.Task.Item → BaseIO Unit) :
+    LeanIn.Task.Async CheckGroup := do
+  let name := "PUMP17 write-intent OPEN and WRITE frames through the pump"
+  let u0 : UInt64 := 0x1701
+  let u1 : UInt64 := 0x1702
+  let u2 : UInt64 := 0x1703
+  let n1 : UInt64 := 0x11
+  let n2 : UInt64 := 0x12
+  let openIn : Fuse.OpenIn := { flags := Fuse.oRDWR ||| Fuse.oAPPEND, openFlags := 0 }
+  let data := bytesOf [0x41, 0x42, 0x43, 0x44, 0x45]
+  let writeInInput : Fuse.WriteIn :=
+    { fh := 0x51, offset := 4096, size := 0, writeFlags := 0, lockOwner := 0,
+      flags := 0, padding := 0 }
+  let writeInExpected : Fuse.WriteIn :=
+    { writeInInput with size := UInt32.ofNat data.size }
+  let replyOpen : Fuse.OpenOut :=
+    { fh := 0x51, openFlags := Fuse.fopenPassthrough ||| Fuse.fopenDirectIo, backingId := 7 }
+  let replyWrite : Fuse.WriteOut :=
+    { size := UInt32.ofNat data.size, padding := 0 }
+  let observations ← LeanIn.Task.Async.ofIO (Std.Mutex.new ([] : List RequestObservation))
+  let handler : Pump.Handler :=
+    { handle := fun request _ctx => do
+        LeanIn.Task.Async.ofIO (observations.atomically do
+          let xs ← get
+          set (xs ++ [(request.header.unique, request.header.nodeid,
+            request.header.opcode, request.body)]))
+        if request.header.unique == u1 then
+          pure (.ok (.open replyOpen))
+        else if request.header.unique == u2 then
+          pure (.ok (.write replyWrite))
+        else
+          pure (.error .inval) }
+  let cases ← withFreshPump sharedRoute { maxInFlight := 16, maxQueuedReplies := 16 } handler {} false
+    fun fuseS stopS probe _pump task => do
+      signalFuseReady fuseS stopS
+      let _ ← fuseS.awaitReadPending
+      pushReadIO fuseS (initRequestFrame u0)
+      let _ ← probe.tracker.awaitAtLeast 1
+      let _ ← fuseS.awaitReadPending
+      pushReadIO fuseS (Fuse.encodeRequest (mkRequest u1 n1 (.open openIn)))
+      let _ ← fuseS.awaitReadPending
+      pushReadIO fuseS (Fuse.encodeRequest (mkRequest u2 n2 (.write writeInInput data)))
+      let _ ← probe.tracker.awaitAtLeast 3
+      let _ ← fuseS.awaitReadPending
+      let _ ← LeanIn.Task.Async.ofIO stopS.signalReadable
+      pushEofIO fuseS
+      let result ← LeanIn.Task.Async.await task
+      let fs ← LeanIn.Task.Async.ofIO fuseS.snapshot
+      let ss ← LeanIn.Task.Async.ofIO stopS.snapshot
+      let snap ← LeanIn.Task.Async.ofIO _pump.snapshot
+      let recorded ← LeanIn.Task.Async.ofIO (observations.atomically do pure (← get))
+      let frames := fs.writes
+      let uniques := uniquesOfFrames frames
+      let u1Frame := findFrame? u1 frames |>.getD ByteArray.empty
+      let u2Frame := findFrame? u2 frames |>.getD ByteArray.empty
+      let allRequesting :=
+        uniques.foldl (fun ok u => ok && (u == u0 || u == u1 || u == u2)) true
+      pure
+        [ checkEq "recorded observations count is two" (2 : Nat) recorded.length
+        , checkEq "U1 observation binds decoded write-intent open"
+            [(u1, n1, Fuse.opcodeOpen, .open openIn)] (observationsOf u1 recorded)
+        , checkEq "U2 observation binds decoded write body"
+            [(u2, n2, Fuse.opcodeWrite, .write writeInExpected data)]
+            (observationsOf u2 recorded)
+        , checkEq "no extra unique is recorded" ([] : List RequestObservation)
+            (recorded.filter (fun e => e.1 != u1 && e.1 != u2))
+        , checkCond "pump returns ok" (pumpSucceeded result) (describePumpResult result)
+        , checkEq "exactly three complete reply frames are captured" (3 : Nat) frames.length
+        , checkEq "INIT reply U0 appears exactly once" (1 : Nat) (countU u0 uniques)
+        , checkEq "OPEN reply U1 appears exactly once" (1 : Nat) (countU u1 uniques)
+        , checkEq "WRITE reply U2 appears exactly once" (1 : Nat) (countU u2 uniques)
+        , checkCond "every reply frame unique is a requesting unique"
+            allRequesting (describeReplyFrames frames)
+        , checkCond "every reply frame is whole-framed" (framesFramingOk frames)
+            (describeReplyFrames frames)
+        , checkCond "every success reply carries error 0" (framesSuccessOk frames)
+            (describeReplyFrames frames)
+        , checkEq "U1 open payload decodes to typed reply open"
+            (some replyOpen) (decodeOpenOutOf u1Frame)
+        , checkEq "U1 open reply frame length is outHeaderSize + openOutSize"
+            (some (Fuse.outHeaderSize + Fuse.openOutSize)) (some u1Frame.size)
+        , checkOptBytes "U1 open reply frame equals Fuse.encodeReply byte-for-byte"
+            (some (Fuse.encodeReply u1 (.ok (.open replyOpen)))) (some u1Frame)
+        , checkEq "U2 write payload decodes to typed reply write"
+            (some replyWrite) (decodeWriteOutOf u2Frame)
+        , checkEq "U2 write reply frame length is outHeaderSize + writeOutSize"
+            (some (Fuse.outHeaderSize + Fuse.writeOutSize)) (some u2Frame.size)
+        , checkOptBytes "U2 write reply frame equals Fuse.encodeReply byte-for-byte"
+            (some (Fuse.encodeReply u2 (.ok (.write replyWrite)))) (some u2Frame)
+        , checkEq "final inFlight is 0" (0 : Nat) snap.inFlight
+        , checkEq "final pendingUniques is empty" ([] : List UInt64) snap.pendingUniques
+        , checkEq "final queuedReplies is 0" (0 : Nat) snap.queuedReplies
+        , checkEq "fuse closed once" (1 : Nat) fs.closeCalls
+        , checkEq "stop closed once" (1 : Nat) ss.closeCalls ]
+  pure { name, cases }
+
+-- PUMP18: SETATTR truncate, FLUSH, and FSYNC through the pump --------------------------------
+
+private def pump18Group (sharedRoute : LeanIn.Task.Item → BaseIO Unit) :
+    LeanIn.Task.Async CheckGroup := do
+  let name := "PUMP18 SETATTR truncate, FLUSH, and FSYNC through the pump"
+  let u0 : UInt64 := 0x1801
+  let u1 : UInt64 := 0x1802
+  let u2 : UInt64 := 0x1803
+  let u3 : UInt64 := 0x1804
+  let n1 : UInt64 := 0x21
+  let n2 : UInt64 := 0x22
+  let n3 : UInt64 := 0x23
+  let setattrIn : Fuse.SetattrIn :=
+    { valid := Fuse.fattrSize, padding := 0, fh := 0x61, size := 0x1234,
+      lockOwner := 0, atime := 0, mtime := 0, ctime := 0, atimensec := 0,
+      mtimensec := 0, ctimensec := 0, mode := 0, unused4 := 0, uid := 0, gid := 0,
+      unused5 := 0 }
+  let flushIn : Fuse.FlushIn :=
+    { fh := 0x61, unused := 0, padding := 0, lockOwner := 0x71 }
+  let fsyncIn : Fuse.FsyncIn := { fh := 0x61, fsyncFlags := 1, padding := 0 }
+  let attrTrunc : Fuse.Attr :=
+    { ino := 0x91, size := 0x1234, blocks := 0, atime := 0, mtime := 0, ctime := 0,
+      atimensec := 0, mtimensec := 0, ctimensec := 0, mode := 0x1a4, nlink := 1,
+      uid := 1000, gid := 1000, rdev := 0, blksize := 4096, flags := 0 }
+  let attrOut : Fuse.AttrOut :=
+    { attrValid := 7, attrValidNsec := 0, dummy := 0, attr := attrTrunc }
+  let observations ← LeanIn.Task.Async.ofIO (Std.Mutex.new ([] : List RequestObservation))
+  let handler : Pump.Handler :=
+    { handle := fun request _ctx => do
+        LeanIn.Task.Async.ofIO (observations.atomically do
+          let xs ← get
+          set (xs ++ [(request.header.unique, request.header.nodeid,
+            request.header.opcode, request.body)]))
+        if request.header.unique == u1 then
+          pure (.ok (.attr attrOut))
+        else if request.header.unique == u2 || request.header.unique == u3 then
+          pure (.ok .empty)
+        else
+          pure (.error .inval) }
+  let cases ← withFreshPump sharedRoute { maxInFlight := 16, maxQueuedReplies := 16 } handler {} false
+    fun fuseS stopS probe _pump task => do
+      signalFuseReady fuseS stopS
+      let _ ← fuseS.awaitReadPending
+      pushReadIO fuseS (initRequestFrame u0)
+      let _ ← probe.tracker.awaitAtLeast 1
+      let _ ← fuseS.awaitReadPending
+      pushReadIO fuseS (Fuse.encodeRequest (mkRequest u1 n1 (.setattr setattrIn)))
+      let _ ← fuseS.awaitReadPending
+      pushReadIO fuseS (Fuse.encodeRequest (mkRequest u2 n2 (.flush flushIn)))
+      let _ ← fuseS.awaitReadPending
+      pushReadIO fuseS (Fuse.encodeRequest (mkRequest u3 n3 (.fsync fsyncIn)))
+      let _ ← probe.tracker.awaitAtLeast 4
+      let _ ← fuseS.awaitReadPending
+      let _ ← LeanIn.Task.Async.ofIO stopS.signalReadable
+      pushEofIO fuseS
+      let result ← LeanIn.Task.Async.await task
+      let fs ← LeanIn.Task.Async.ofIO fuseS.snapshot
+      let ss ← LeanIn.Task.Async.ofIO stopS.snapshot
+      let snap ← LeanIn.Task.Async.ofIO _pump.snapshot
+      let recorded ← LeanIn.Task.Async.ofIO (observations.atomically do pure (← get))
+      let frames := fs.writes
+      let uniques := uniquesOfFrames frames
+      let u1Frame := findFrame? u1 frames |>.getD ByteArray.empty
+      let u2Frame := findFrame? u2 frames |>.getD ByteArray.empty
+      let u3Frame := findFrame? u3 frames |>.getD ByteArray.empty
+      let allRequesting :=
+        uniques.foldl (fun ok u =>
+          ok && (u == u0 || u == u1 || u == u2 || u == u3)) true
+      pure
+        [ checkEq "recorded observations count is three" (3 : Nat) recorded.length
+        , checkEq "U1 observation binds decoded setattr truncate"
+            [(u1, n1, Fuse.opcodeSetattr, .setattr setattrIn)] (observationsOf u1 recorded)
+        , checkEq "U2 observation binds decoded flush"
+            [(u2, n2, Fuse.opcodeFlush, .flush flushIn)] (observationsOf u2 recorded)
+        , checkEq "U3 observation binds decoded fsync"
+            [(u3, n3, Fuse.opcodeFsync, .fsync fsyncIn)] (observationsOf u3 recorded)
+        , checkCond "pump returns ok" (pumpSucceeded result) (describePumpResult result)
+        , checkEq "exactly four complete reply frames are captured" (4 : Nat) frames.length
+        , checkEq "INIT reply U0 appears exactly once" (1 : Nat) (countU u0 uniques)
+        , checkEq "SETATTR reply U1 appears exactly once" (1 : Nat) (countU u1 uniques)
+        , checkEq "FLUSH reply U2 appears exactly once" (1 : Nat) (countU u2 uniques)
+        , checkEq "FSYNC reply U3 appears exactly once" (1 : Nat) (countU u3 uniques)
+        , checkCond "every reply frame unique is a requesting unique"
+            allRequesting (describeReplyFrames frames)
+        , checkCond "every reply frame is whole-framed" (framesFramingOk frames)
+            (describeReplyFrames frames)
+        , checkCond "every success reply carries error 0" (framesSuccessOk frames)
+            (describeReplyFrames frames)
+        , checkEq "U1 attr payload decodes to typed attr reply"
+            (some attrOut) (decodeAttrOutOf u1Frame)
+        , checkEq "U1 attr reply frame length is outHeaderSize + attrOutSize"
+            (some (Fuse.outHeaderSize + Fuse.attrOutSize)) (some u1Frame.size)
+        , checkOptBytes "U1 attr reply frame equals Fuse.encodeReply byte-for-byte"
+            (some (Fuse.encodeReply u1 (.ok (.attr attrOut)))) (some u1Frame)
+        , checkEq "U2 empty reply frame length is outHeaderSize"
+            (some Fuse.outHeaderSize) (some u2Frame.size)
+        , checkOptBytes "U2 flush reply frame equals Fuse.encodeReply byte-for-byte"
+            (some (Fuse.encodeReply u2 (.ok .empty))) (some u2Frame)
+        , checkEq "U3 empty reply frame length is outHeaderSize"
+            (some Fuse.outHeaderSize) (some u3Frame.size)
+        , checkOptBytes "U3 fsync reply frame equals Fuse.encodeReply byte-for-byte"
+            (some (Fuse.encodeReply u3 (.ok .empty))) (some u3Frame)
+        , checkEq "final inFlight is 0" (0 : Nat) snap.inFlight
+        , checkEq "final pendingUniques is empty" ([] : List UInt64) snap.pendingUniques
+        , checkEq "final queuedReplies is 0" (0 : Nat) snap.queuedReplies
+        , checkEq "fuse closed once" (1 : Nat) fs.closeCalls
+        , checkEq "stop closed once" (1 : Nat) ss.closeCalls ]
+  pure { name, cases }
+
+-- PUMP19: namespace write operations through the pump ----------------------------------------
+
+private def pump19Group (sharedRoute : LeanIn.Task.Item → BaseIO Unit) :
+    LeanIn.Task.Async CheckGroup := do
+  let name := "PUMP19 namespace write operations through the pump"
+  let u0 : UInt64 := 0x1901
+  let u1 : UInt64 := 0x1902
+  let u2 : UInt64 := 0x1903
+  let u3 : UInt64 := 0x1904
+  let u4 : UInt64 := 0x1905
+  let u5 : UInt64 := 0x1906
+  let u6 : UInt64 := 0x1907
+  let n1 : UInt64 := 0x31
+  let n2 : UInt64 := 0x32
+  let n3 : UInt64 := 0x33
+  let n4 : UInt64 := 0x34
+  let n5 : UInt64 := 0x35
+  let n6 : UInt64 := 0x36
+  let newTxt := bytesOf [110, 101, 119, 46, 116, 120, 116]
+  let dirName := bytesOf [100, 105, 114]
+  let oldTxt := bytesOf [111, 108, 100, 46, 116, 120, 116]
+  let emptyDir := bytesOf [101, 109, 112, 116, 121, 100, 105, 114]
+  let nameA := bytesOf [97]
+  let nameB := bytesOf [98]
+  let nameC := bytesOf [99]
+  let nameD := bytesOf [100]
+  let createIn : Fuse.CreateIn :=
+    { flags := Fuse.oCREAT ||| Fuse.oRDWR, mode := 0x1a4, umask := 18, openFlags := 0 }
+  let mkdirIn : Fuse.MkdirIn := { mode := 0x1ed, umask := 18 }
+  let renameIn : Fuse.RenameIn := { newdir := 0x201 }
+  let rename2In : Fuse.Rename2In :=
+    { newdir := 0x202, flags := Fuse.renameNoreplace, padding := 0 }
+  let attr1 : Fuse.Attr :=
+    { ino := 0x201, size := 0, blocks := 0, atime := 0, mtime := 0, ctime := 0,
+      atimensec := 0, mtimensec := 0, ctimensec := 0, mode := 0x81a4, nlink := 1,
+      uid := 1000, gid := 1000, rdev := 0, blksize := 4096, flags := 0 }
+  let entryOut1 : Fuse.EntryOut :=
+    { nodeid := 0x201, generation := 0, entryValid := 1, attrValid := 2,
+      entryValidNsec := 0, attrValidNsec := 0, attr := attr1 }
+  let openOut1 : Fuse.OpenOut := { fh := 0x21, openFlags := 0, backingId := 0 }
+  let attr2 : Fuse.Attr :=
+    { ino := 0x202, size := 0, blocks := 0, atime := 0, mtime := 0, ctime := 0,
+      atimensec := 0, mtimensec := 0, ctimensec := 0, mode := 0x41ed, nlink := 1,
+      uid := 1000, gid := 1000, rdev := 0, blksize := 4096, flags := 0 }
+  let entryOut2 : Fuse.EntryOut :=
+    { nodeid := 0x202, generation := 0, entryValid := 3, attrValid := 4,
+      entryValidNsec := 0, attrValidNsec := 0, attr := attr2 }
+  let observations ← LeanIn.Task.Async.ofIO (Std.Mutex.new ([] : List RequestObservation))
+  let handler : Pump.Handler :=
+    { handle := fun request _ctx => do
+        LeanIn.Task.Async.ofIO (observations.atomically do
+          let xs ← get
+          set (xs ++ [(request.header.unique, request.header.nodeid,
+            request.header.opcode, request.body)]))
+        if request.header.unique == u1 then
+          pure (.ok (.create entryOut1 openOut1))
+        else if request.header.unique == u2 then
+          pure (.ok (.entry entryOut2))
+        else if request.header.unique == u3 || request.header.unique == u4 ||
+            request.header.unique == u5 || request.header.unique == u6 then
+          pure (.ok .empty)
+        else
+          pure (.error .inval) }
+  let cases ← withFreshPump sharedRoute { maxInFlight := 16, maxQueuedReplies := 16 } handler {} false
+    fun fuseS stopS probe _pump task => do
+      signalFuseReady fuseS stopS
+      let _ ← fuseS.awaitReadPending
+      pushReadIO fuseS (initRequestFrame u0)
+      let _ ← probe.tracker.awaitAtLeast 1
+      let _ ← fuseS.awaitReadPending
+      pushReadIO fuseS (Fuse.encodeRequest (mkRequest u1 n1 (.create createIn newTxt)))
+      let _ ← fuseS.awaitReadPending
+      pushReadIO fuseS (Fuse.encodeRequest (mkRequest u2 n2 (.mkdir mkdirIn dirName)))
+      let _ ← fuseS.awaitReadPending
+      pushReadIO fuseS (Fuse.encodeRequest (mkRequest u3 n3 (.unlink oldTxt)))
+      let _ ← fuseS.awaitReadPending
+      pushReadIO fuseS (Fuse.encodeRequest (mkRequest u4 n4 (.rmdir emptyDir)))
+      let _ ← fuseS.awaitReadPending
+      pushReadIO fuseS (Fuse.encodeRequest (mkRequest u5 n5 (.rename renameIn nameA nameB)))
+      let _ ← fuseS.awaitReadPending
+      pushReadIO fuseS (Fuse.encodeRequest (mkRequest u6 n6 (.rename2 rename2In nameC nameD)))
+      let _ ← probe.tracker.awaitAtLeast 7
+      let _ ← fuseS.awaitReadPending
+      let _ ← LeanIn.Task.Async.ofIO stopS.signalReadable
+      pushEofIO fuseS
+      let result ← LeanIn.Task.Async.await task
+      let fs ← LeanIn.Task.Async.ofIO fuseS.snapshot
+      let ss ← LeanIn.Task.Async.ofIO stopS.snapshot
+      let snap ← LeanIn.Task.Async.ofIO _pump.snapshot
+      let recorded ← LeanIn.Task.Async.ofIO (observations.atomically do pure (← get))
+      let frames := fs.writes
+      let uniques := uniquesOfFrames frames
+      let u1Frame := findFrame? u1 frames |>.getD ByteArray.empty
+      let u2Frame := findFrame? u2 frames |>.getD ByteArray.empty
+      let u3Frame := findFrame? u3 frames |>.getD ByteArray.empty
+      let u4Frame := findFrame? u4 frames |>.getD ByteArray.empty
+      let u5Frame := findFrame? u5 frames |>.getD ByteArray.empty
+      let u6Frame := findFrame? u6 frames |>.getD ByteArray.empty
+      let allRequesting :=
+        uniques.foldl (fun ok u =>
+          ok && (u == u0 || u == u1 || u == u2 || u == u3 || u == u4 || u == u5 || u == u6))
+          true
+      pure
+        [ checkEq "recorded observations count is six" (6 : Nat) recorded.length
+        , checkEq "U1 observation binds decoded create"
+            [(u1, n1, Fuse.opcodeCreate, .create createIn newTxt)]
+            (observationsOf u1 recorded)
+        , checkEq "U2 observation binds decoded mkdir"
+            [(u2, n2, Fuse.opcodeMkdir, .mkdir mkdirIn dirName)]
+            (observationsOf u2 recorded)
+        , checkEq "U3 observation binds decoded unlink"
+            [(u3, n3, Fuse.opcodeUnlink, .unlink oldTxt)] (observationsOf u3 recorded)
+        , checkEq "U4 observation binds decoded rmdir"
+            [(u4, n4, Fuse.opcodeRmdir, .rmdir emptyDir)] (observationsOf u4 recorded)
+        , checkEq "U5 observation binds decoded rename"
+            [(u5, n5, Fuse.opcodeRename, .rename renameIn nameA nameB)]
+            (observationsOf u5 recorded)
+        , checkEq "U6 observation binds decoded rename2"
+            [(u6, n6, Fuse.opcodeRename2, .rename2 rename2In nameC nameD)]
+            (observationsOf u6 recorded)
+        , checkCond "pump returns ok" (pumpSucceeded result) (describePumpResult result)
+        , checkEq "exactly seven complete reply frames are captured" (7 : Nat) frames.length
+        , checkEq "INIT reply U0 appears exactly once" (1 : Nat) (countU u0 uniques)
+        , checkEq "CREATE reply U1 appears exactly once" (1 : Nat) (countU u1 uniques)
+        , checkEq "MKDIR reply U2 appears exactly once" (1 : Nat) (countU u2 uniques)
+        , checkEq "UNLINK reply U3 appears exactly once" (1 : Nat) (countU u3 uniques)
+        , checkEq "RMDIR reply U4 appears exactly once" (1 : Nat) (countU u4 uniques)
+        , checkEq "RENAME reply U5 appears exactly once" (1 : Nat) (countU u5 uniques)
+        , checkEq "RENAME2 reply U6 appears exactly once" (1 : Nat) (countU u6 uniques)
+        , checkCond "every reply frame unique is a requesting unique"
+            allRequesting (describeReplyFrames frames)
+        , checkCond "every reply frame is whole-framed" (framesFramingOk frames)
+            (describeReplyFrames frames)
+        , checkCond "every success reply carries error 0" (framesSuccessOk frames)
+            (describeReplyFrames frames)
+        , checkEq "U1 create entry payload decodes to entryOut1"
+            (some entryOut1) (decodeEntryOutOf u1Frame)
+        , checkEq "U1 create open payload decodes to openOut1"
+            (some openOut1) (decodeCreateOpenOutOf u1Frame)
+        , checkEq "U1 create reply frame length is outHeaderSize + entryOutSize + openOutSize"
+            (some (Fuse.outHeaderSize + Fuse.entryOutSize + Fuse.openOutSize))
+            (some u1Frame.size)
+        , checkOptBytes "U1 create reply frame equals Fuse.encodeReply byte-for-byte"
+            (some (Fuse.encodeReply u1 (.ok (.create entryOut1 openOut1))))
+            (some u1Frame)
+        , checkEq "U2 mkdir entry payload decodes to entryOut2"
+            (some entryOut2) (decodeEntryOutOf u2Frame)
+        , checkEq "U2 mkdir reply frame length is outHeaderSize + entryOutSize"
+            (some (Fuse.outHeaderSize + Fuse.entryOutSize)) (some u2Frame.size)
+        , checkOptBytes "U2 mkdir reply frame equals Fuse.encodeReply byte-for-byte"
+            (some (Fuse.encodeReply u2 (.ok (.entry entryOut2)))) (some u2Frame)
+        , checkEq "U3 unlink reply frame length is outHeaderSize"
+            (some Fuse.outHeaderSize) (some u3Frame.size)
+        , checkOptBytes "U3 unlink reply frame equals Fuse.encodeReply byte-for-byte"
+            (some (Fuse.encodeReply u3 (.ok .empty))) (some u3Frame)
+        , checkEq "U4 rmdir reply frame length is outHeaderSize"
+            (some Fuse.outHeaderSize) (some u4Frame.size)
+        , checkOptBytes "U4 rmdir reply frame equals Fuse.encodeReply byte-for-byte"
+            (some (Fuse.encodeReply u4 (.ok .empty))) (some u4Frame)
+        , checkEq "U5 rename reply frame length is outHeaderSize"
+            (some Fuse.outHeaderSize) (some u5Frame.size)
+        , checkOptBytes "U5 rename reply frame equals Fuse.encodeReply byte-for-byte"
+            (some (Fuse.encodeReply u5 (.ok .empty))) (some u5Frame)
+        , checkEq "U6 rename2 reply frame length is outHeaderSize"
+            (some Fuse.outHeaderSize) (some u6Frame.size)
+        , checkOptBytes "U6 rename2 reply frame equals Fuse.encodeReply byte-for-byte"
+            (some (Fuse.encodeReply u6 (.ok .empty))) (some u6Frame)
+        , checkEq "final inFlight is 0" (0 : Nat) snap.inFlight
+        , checkEq "final pendingUniques is empty" ([] : List UInt64) snap.pendingUniques
+        , checkEq "final queuedReplies is 0" (0 : Nat) snap.queuedReplies
+        , checkEq "fuse closed once" (1 : Nat) fs.closeCalls
+        , checkEq "stop closed once" (1 : Nat) ss.closeCalls ]
+  pure { name, cases }
+
+-- PUMP20: bounded write admission with maxInFlight = 1 ---------------------------------------
+
+private def pump20Group (sharedRoute : LeanIn.Task.Item → BaseIO Unit) :
+    LeanIn.Task.Async CheckGroup := do
+  let name := "PUMP20 bounded write admission with maxInFlight = 1"
+  let u0 : UInt64 := 0x1A01
+  let u1 : UInt64 := 0x1A02
+  let u2 : UInt64 := 0x1A03
+  let n1 : UInt64 := 0x41
+  let n2 : UInt64 := 0x42
+  let data1 := bytesOf [0x11, 0x22]
+  let data2 := bytesOf [0x33, 0x44, 0x55]
+  let writeIn1 : Fuse.WriteIn :=
+    { fh := 0x71, offset := 0, size := 0, writeFlags := 0, lockOwner := 0, flags := 0,
+      padding := 0 }
+  let writeIn2 : Fuse.WriteIn :=
+    { fh := 0x72, offset := 4, size := 0, writeFlags := 0, lockOwner := 0, flags := 0,
+      padding := 0 }
+  let writeIn1Expected : Fuse.WriteIn := { writeIn1 with size := UInt32.ofNat data1.size }
+  let writeIn2Expected : Fuse.WriteIn := { writeIn2 with size := UInt32.ofNat data2.size }
+  let reply1 : Fuse.WriteOut := { size := UInt32.ofNat data1.size, padding := 0 }
+  let reply2 : Fuse.WriteOut := { size := UInt32.ofNat data2.size, padding := 0 }
+  let entered1 ← LeanIn.Task.Async.ofIO newJoinUnit
+  let release1 ← LeanIn.Task.Async.ofIO newJoinUnit
+  let entered2 ← LeanIn.Task.Async.ofIO newJoinUnit
+  let active ← LeanIn.Task.Async.ofIO (Std.Mutex.new (0 : Nat))
+  let maxActive ← LeanIn.Task.Async.ofIO (Std.Mutex.new (0 : Nat))
+  let entries ← LeanIn.Task.Async.ofIO (Std.Mutex.new ([] : List WriteEntryObservation))
+  let bodies ← LeanIn.Task.Async.ofIO (Std.Mutex.new ([] : List RequestObservation))
+  let sourcesCell ← LeanIn.Task.Async.ofIO
+    (Std.Mutex.new (none : Option (ScriptedSource × Pump)))
+  let handler : Pump.Handler :=
+    { handle := fun request _ctx => do
+        let u := request.header.unique
+        let activeNow ← LeanIn.Task.Async.ofIO (active.atomically do
+          let n ← get
+          set (n + 1)
+          pure (n + 1))
+        LeanIn.Task.Async.ofIO (maxActive.atomically do
+          let m ← get
+          if activeNow > m then set activeNow)
+        let snap? ← LeanIn.Task.Async.ofIO (sourcesCell.atomically do pure (← get))
+        let (reads, inFlight, pending) ← match snap? with
+          | some (fuseS, pump) => do
+              let fs ← LeanIn.Task.Async.ofIO fuseS.snapshot
+              let ps ← LeanIn.Task.Async.ofIO pump.snapshot
+              pure (fs.readCalls.length, ps.inFlight, ps.pendingUniques)
+          | none => pure ((0 : Nat), (0 : Nat), ([] : List UInt64))
+        LeanIn.Task.Async.ofIO (entries.atomically do
+          let xs ← get
+          set (xs ++ [(u, reads, inFlight, pending, activeNow)]))
+        LeanIn.Task.Async.ofIO (bodies.atomically do
+          let xs ← get
+          set (xs ++ [(request.header.unique, request.header.nodeid,
+            request.header.opcode, request.body)]))
+        if u == u1 then
+          LeanIn.Task.Async.ofIO (LeanIn.Task.Join.resolveFirst entered1 sharedRoute ())
+          let _ ← awaitJoin release1
+          LeanIn.Task.Async.ofIO (active.atomically do
+            let n ← get
+            set (n - 1))
+          pure (.ok (.write reply1))
+        else if u == u2 then
+          LeanIn.Task.Async.ofIO (LeanIn.Task.Join.resolveFirst entered2 sharedRoute ())
+          LeanIn.Task.Async.ofIO (active.atomically do
+            let n ← get
+            set (n - 1))
+          pure (.ok (.write reply2))
+        else
+          LeanIn.Task.Async.ofIO (active.atomically do
+            let n ← get
+            set (n - 1))
+          pure (.error .inval) }
+  let cases ← withFreshPump sharedRoute { maxInFlight := 1, maxQueuedReplies := 16 } handler {} false
+    fun fuseS stopS probe pump task => do
+      LeanIn.Task.Async.ofIO (sourcesCell.atomically do set (some (fuseS, pump)))
+      -- Resolve each entry gate on handler entry, or on the request's error reply when the
+      -- handler is not invoked, so the scenario always completes and reaches its checks.
+      let _ ← LeanIn.Task.Async.spawn (sharedSpawnRoute sharedRoute (do
+        let _ ← probe.tracker.awaitAtLeast 2
+        LeanIn.Task.Async.ofIO (LeanIn.Task.Join.resolveFirst entered1 sharedRoute ())))
+      let _ ← LeanIn.Task.Async.spawn (sharedSpawnRoute sharedRoute (do
+        let _ ← probe.tracker.awaitAtLeast 3
+        LeanIn.Task.Async.ofIO (LeanIn.Task.Join.resolveFirst entered2 sharedRoute ())))
+      signalFuseReady fuseS stopS
+      let _ ← fuseS.awaitReadPending
+      pushReadIO fuseS (initRequestFrame u0)
+      let _ ← probe.tracker.awaitAtLeast 1
+      let _ ← fuseS.awaitReadPending
+      pushReadIO fuseS (Fuse.encodeRequest (mkRequest u1 n1 (.write writeIn1 data1)))
+      let _ ← awaitJoin entered1
+      let fsMid ← LeanIn.Task.Async.ofIO fuseS.snapshot
+      let pMid ← LeanIn.Task.Async.ofIO pump.snapshot
+      let activeMid ← LeanIn.Task.Async.ofIO (active.atomically do pure (← get))
+      let maxMid ← LeanIn.Task.Async.ofIO (maxActive.atomically do pure (← get))
+      let entriesMid ← LeanIn.Task.Async.ofIO (entries.atomically do pure (← get))
+      let _ ← LeanIn.Task.Async.ofIO
+        (fuseS.pushRead (Fuse.encodeRequest (mkRequest u2 n2 (.write writeIn2 data2))))
+      let fsQueued ← LeanIn.Task.Async.ofIO fuseS.snapshot
+      let pQueued ← LeanIn.Task.Async.ofIO pump.snapshot
+      let entriesQueued ← LeanIn.Task.Async.ofIO (entries.atomically do pure (← get))
+      LeanIn.Task.Async.ofIO (LeanIn.Task.Join.resolveFirst release1 sharedRoute ())
+      let _ ← awaitJoin entered2
+      let entriesAfter ← LeanIn.Task.Async.ofIO (entries.atomically do pure (← get))
+      let _ ← probe.tracker.awaitAtLeast 3
+      fuseS.clearReady
+      let _ ← LeanIn.Task.Async.ofIO stopS.signalReadable
+      pushEofIO fuseS
+      let result ← LeanIn.Task.Async.await task
+      let fs ← LeanIn.Task.Async.ofIO fuseS.snapshot
+      let ss ← LeanIn.Task.Async.ofIO stopS.snapshot
+      let snap ← LeanIn.Task.Async.ofIO pump.snapshot
+      let recorded ← LeanIn.Task.Async.ofIO (entries.atomically do pure (← get))
+      let recordedBodies ← LeanIn.Task.Async.ofIO (bodies.atomically do pure (← get))
+      let maxFinal ← LeanIn.Task.Async.ofIO (maxActive.atomically do pure (← get))
+      let writesAfter ← probe.writesAfterCloseCount
+      let frames := fs.writes
+      let uniques := uniquesOfFrames frames
+      let u1Frame := findFrame? u1 frames |>.getD ByteArray.empty
+      let u2Frame := findFrame? u2 frames |>.getD ByteArray.empty
+      let allRequesting :=
+        uniques.foldl (fun ok u => ok && (u == u0 || u == u1 || u == u2)) true
+      let u2InMid := (entriesMid.filter (fun e => e.1 == u2)).length
+      pure
+        [ checkEq "U1 handler-entry observation binds reads=2, inFlight=1, pending=[U1], active=1"
+            [(u1, (2 : Nat), (1 : Nat), [u1], (1 : Nat))]
+            (recorded.filter (fun e => e.1 == u1))
+        , checkEq "U2 is absent from recorded entries before U1 settles"
+            (0 : Nat) u2InMid
+        , checkEq "at bound: active handlers is 1" (1 : Nat) activeMid
+        , checkEq "at bound: maximum active handlers is 1" (1 : Nat) maxMid
+        , checkEq "at bound: fuse read calls stayed at INIT + U1 (2)"
+            (2 : Nat) fsMid.readCalls.length
+        , checkEq "at bound: pump inFlight is 1" (1 : Nat) pMid.inFlight
+        , checkEq "at bound: pending uniques are [U1]" [u1] pMid.pendingUniques
+        , checkEq "before U1 settles: no read issued for queued U2 (still 2 reads)"
+            (2 : Nat) fsQueued.readCalls.length
+        , checkEq "before U1 settles: queued U2 outcome remains unread (1)"
+            (1 : Nat) fsQueued.queuedReadOutcomes
+        , checkEq "before U1 settles: U2 is not dispatched"
+            ([] : List WriteEntryObservation) (entriesQueued.filter (fun e => e.1 == u2))
+        , checkEq "before U1 settles: pump still holds only U1" [u1] pQueued.pendingUniques
+        , checkEq "U2 handler-entry observation binds reads=3, inFlight=1, pending=[U2], active=1"
+            [(u2, (3 : Nat), (1 : Nat), [u2], (1 : Nat))]
+            (entriesAfter.filter (fun e => e.1 == u2))
+        , checkEq "exactly one recorded observation per unique" (2 : Nat) recorded.length
+        , checkEq "U1 observation binds literal decoded WRITE body"
+            [(u1, n1, Fuse.opcodeWrite, .write writeIn1Expected data1)]
+            (observationsOf u1 recordedBodies)
+        , checkEq "U2 observation binds literal decoded WRITE body"
+            [(u2, n2, Fuse.opcodeWrite, .write writeIn2Expected data2)]
+            (observationsOf u2 recordedBodies)
+        , checkEq "max active handlers over the run is 1" (1 : Nat) maxFinal
+        , checkEq "exactly three complete reply frames are written" (3 : Nat) frames.length
+        , checkEq "INIT reply U0 appears exactly once" (1 : Nat) (countU u0 uniques)
+        , checkEq "WRITE reply U1 appears exactly once" (1 : Nat) (countU u1 uniques)
+        , checkEq "WRITE reply U2 appears exactly once" (1 : Nat) (countU u2 uniques)
+        , checkCond "every reply frame unique is a requesting unique"
+            allRequesting (describeReplyFrames frames)
+        , checkCond "every reply frame is whole-framed" (framesFramingOk frames)
+            (describeReplyFrames frames)
+        , checkCond "every success reply carries error 0" (framesSuccessOk frames)
+            (describeReplyFrames frames)
+        , checkEq "U1 write reply payload decodes to size 2"
+            (some reply1) (decodeWriteOutOf u1Frame)
+        , checkEq "U1 write reply frame length is outHeaderSize + writeOutSize"
+            (some (Fuse.outHeaderSize + Fuse.writeOutSize)) (some u1Frame.size)
+        , checkOptBytes "U1 write reply frame equals Fuse.encodeReply byte-for-byte"
+            (some (Fuse.encodeReply u1 (.ok (.write reply1)))) (some u1Frame)
+        , checkEq "U2 write reply payload decodes to size 3"
+            (some reply2) (decodeWriteOutOf u2Frame)
+        , checkEq "U2 write reply frame length is outHeaderSize + writeOutSize"
+            (some (Fuse.outHeaderSize + Fuse.writeOutSize)) (some u2Frame.size)
+        , checkOptBytes "U2 write reply frame equals Fuse.encodeReply byte-for-byte"
+            (some (Fuse.encodeReply u2 (.ok (.write reply2)))) (some u2Frame)
+        , checkCond "pump returns ok" (pumpSucceeded result) (describePumpResult result)
+        , checkEq "final inFlight is 0" (0 : Nat) snap.inFlight
+        , checkEq "final pendingUniques is empty" ([] : List UInt64) snap.pendingUniques
+        , checkEq "final queuedReplies is 0" (0 : Nat) snap.queuedReplies
+        , checkEq "fuse closed once" (1 : Nat) fs.closeCalls
+        , checkEq "stop closed once" (1 : Nat) ss.closeCalls
+        , checkEq "no write after close" (0 : Nat) writesAfter ]
+  pure { name, cases }
+
+-- PUMP21: matched INTERRUPT on a pending WRITE task ------------------------------------------
+
+private def pump21Group (sharedRoute : LeanIn.Task.Item → BaseIO Unit) :
+    LeanIn.Task.Async CheckGroup := do
+  let name := "PUMP21 matched INTERRUPT on a pending WRITE task"
+  let u0 : UInt64 := 0x1B01
+  let u1 : UInt64 := 0x1B02
+  let ui : UInt64 := 0x1B03
+  let n1 : UInt64 := 0x51
+  let data := bytesOf [0x5A, 0x5B, 0x5C, 0x5D]
+  let writeIn : Fuse.WriteIn :=
+    { fh := 0x81, offset := 8, size := 0, writeFlags := 0, lockOwner := 0, flags := 0,
+      padding := 0 }
+  let replyWrite : Fuse.WriteOut := { size := UInt32.ofNat data.size, padding := 0 }
+  let entered ← LeanIn.Task.Async.ofIO newJoinUnit
+  let release ← LeanIn.Task.Async.ofIO newJoinUnit
+  let calls ← LeanIn.Task.Async.ofIO (Std.Mutex.new (0 : Nat))
+  let observed ← LeanIn.Task.Async.ofIO (Std.Mutex.new (none : Option Bool))
+  let handler : Pump.Handler :=
+    { handle := fun request ctx => do
+        if request.header.unique == u1 then
+          LeanIn.Task.Async.ofIO (calls.atomically do
+            let n ← get
+            set (n + 1))
+          LeanIn.Task.Async.ofIO (LeanIn.Task.Join.resolveFirst entered sharedRoute ())
+          let _ ← awaitJoin release
+          let interrupted ← LeanIn.Task.Async.ofIO ctx.interrupted
+          LeanIn.Task.Async.ofIO (observed.atomically do set (some interrupted))
+          pure (.ok (.write replyWrite))
+        else
+          pure (.error .inval) }
+  let cases ← withFreshPump sharedRoute { maxInFlight := 4, maxQueuedReplies := 16 } handler {} false
+    fun fuseS stopS probe pump task => do
+      -- The entry gate resolves on handler entry, or on the request's error reply when the
+      -- handler is not invoked, so the scenario always completes and reaches its checks.
+      let _ ← LeanIn.Task.Async.spawn (sharedSpawnRoute sharedRoute (do
+        let _ ← probe.tracker.awaitAtLeast 2
+        LeanIn.Task.Async.ofIO (LeanIn.Task.Join.resolveFirst entered sharedRoute ())))
+      signalFuseReady fuseS stopS
+      let _ ← fuseS.awaitReadPending
+      pushReadIO fuseS (initRequestFrame u0)
+      let _ ← probe.tracker.awaitAtLeast 1
+      let _ ← fuseS.awaitReadPending
+      pushReadIO fuseS (Fuse.encodeRequest (mkRequest u1 n1 (.write writeIn data)))
+      let _ ← awaitJoin entered
+      let _ ← fuseS.awaitReadPending
+      pushReadIO fuseS (interruptRequestFrame ui u1)
+      let _ ← fuseS.awaitReadPending
+      let mid ← LeanIn.Task.Async.ofIO pump.snapshot
+      let fsInterrupt ← LeanIn.Task.Async.ofIO fuseS.snapshot
+      fuseS.clearReady
+      LeanIn.Task.Async.ofIO (LeanIn.Task.Join.resolveFirst release sharedRoute ())
+      let _ ← probe.tracker.awaitAtLeast 2
+      let _ ← LeanIn.Task.Async.ofIO stopS.signalReadable
+      pushEofIO fuseS
+      let result ← LeanIn.Task.Async.await task
+      let fs ← LeanIn.Task.Async.ofIO fuseS.snapshot
+      let ss ← LeanIn.Task.Async.ofIO stopS.snapshot
+      let snap ← LeanIn.Task.Async.ofIO pump.snapshot
+      let callCount ← LeanIn.Task.Async.ofIO (calls.atomically do pure (← get))
+      let interrupted ← LeanIn.Task.Async.ofIO (observed.atomically do pure (← get))
+      let frames := fs.writes
+      let uniques := uniquesOfFrames frames
+      let u1Frame := findFrame? u1 frames |>.getD ByteArray.empty
+      let initFrame := findFrame? u0 frames |>.getD ByteArray.empty
+      let uiFrames := uniques.filter (fun u => u == ui)
+      pure
+        [ checkEq "U1 handler invoked exactly once" (1 : Nat) callCount
+        , checkEq "U1 handler observes interrupted = true" (some true) interrupted
+        , checkCond "U1 remains pending at interrupt time" (mid.pendingUniques.contains u1)
+            s!"pending {repr mid.pendingUniques}"
+        , checkEq "at interrupt time writes contain only the INIT reply"
+            [u0] (uniquesOfFrames fsInterrupt.writes)
+        , checkEq "no reply frame binds the interrupt unique Ui"
+            (0 : Nat) uiFrames.length
+        , checkEq "exactly two reply frames are written (INIT and U1)"
+            (2 : Nat) frames.length
+        , checkEq "INIT reply U0 appears exactly once" (1 : Nat) (countU u0 uniques)
+        , checkEq "WRITE reply U1 appears exactly once" (1 : Nat) (countU u1 uniques)
+        , checkCond "both present reply frames carry error 0"
+            (replySuccessOk initFrame && replySuccessOk u1Frame)
+            s!"init {describeOutHeader initFrame}, u1 {describeOutHeader u1Frame}"
+        , checkEq "U1 write reply payload decodes to typed write reply"
+            (some replyWrite) (decodeWriteOutOf u1Frame)
+        , checkEq "U1 write reply frame length is outHeaderSize + writeOutSize"
+            (some (Fuse.outHeaderSize + Fuse.writeOutSize)) (some u1Frame.size)
+        , checkOptBytes "U1 write reply frame equals Fuse.encodeReply byte-for-byte"
+            (some (Fuse.encodeReply u1 (.ok (.write replyWrite)))) (some u1Frame)
+        , checkCond "every reply frame is whole-framed" (framesFramingOk frames)
+            (describeReplyFrames frames)
+        , checkCond "pump returns ok" (pumpSucceeded result) (describePumpResult result)
+        , checkEq "final inFlight is 0" (0 : Nat) snap.inFlight
+        , checkEq "final pendingUniques is empty" ([] : List UInt64) snap.pendingUniques
+        , checkEq "final queuedReplies is 0" (0 : Nat) snap.queuedReplies
+        , checkEq "fuse closed once" (1 : Nat) fs.closeCalls
+        , checkEq "stop closed once" (1 : Nat) ss.closeCalls ]
+  pure { name, cases }
+
+-- PUMP22: write replies over Source.write with no thread/foreign-thread mechanism ------------
+
+private def isIdentChar (c : Char) : Bool :=
+  ('a' ≤ c && c ≤ 'z') || ('A' ≤ c && c ≤ 'Z') || ('0' ≤ c && c ≤ '9') || c == '_'
+
+private def stripComments (text : String) : String :=
+  let rec go (fuel : Nat) (state : Nat) (acc : List Char) (cs : List Char) : List Char :=
+    match fuel with
+    | 0 => acc.reverse
+    | fuel' + 1 =>
+      match cs with
+      | [] => acc.reverse
+      | c :: rest =>
+        match state with
+        | 0 =>
+          match c, rest with
+          | '/', '*' :: rest' => go fuel' 2 acc rest'
+          | '/', '-' :: rest' => go fuel' 2 acc rest'
+          | '/', '/' :: rest' => go fuel' 1 acc rest'
+          | '-', '-' :: rest' => go fuel' 1 acc rest'
+          | _, _ => go fuel' 0 (c :: acc) rest
+        | 1 =>
+          if c == '\n' then go fuel' 0 ('\n' :: acc) rest
+          else go fuel' 1 acc rest
+        | _ =>
+          match c, rest with
+          | '*', '/' :: rest' => go fuel' 0 acc rest'
+          | '-', '/' :: rest' => go fuel' 0 acc rest'
+          | _, _ => go fuel' 2 (if c == '\n' then c :: acc else acc) rest
+  String.ofList (go (text.length + 1) 0 [] text.toList)
+
+private def hasCloneCall (line : String) : Bool :=
+  let rec go (prev : Option Char) : List Char → Bool
+    | [] => false
+    | 'c' :: 'l' :: 'o' :: 'n' :: 'e' :: '(' :: rest =>
+        match prev with
+        | some p => if isIdentChar p then go (some '(') rest else true
+        | none => true
+    | c :: rest => go (some c) rest
+  go none line.toList
+
+private def pump22ThreadPatterns : List String :=
+  ["Thread.create", "IO.asTask", "pthread_create", "std::thread", "foreign-thread", "clone("]
+
+private def pump22HasPattern (line : String) (pat : String) : Bool :=
+  if pat == "clone(" then hasCloneCall line else line.contains pat
+
+private def pump22ThreadHits (text : String) : List (String × Nat) :=
+  let lines := (stripComments text).splitOn "\n"
+  let rec go (lineNo : Nat) : List String → List (String × Nat)
+    | [] => []
+    | line :: rest =>
+      let hits := pump22ThreadPatterns.filterMap (fun p =>
+        if pump22HasPattern line p then some (p, lineNo) else none)
+      hits ++ go (lineNo + 1) rest
+  go 1 lines
+
+private def pump22Audit : IO (List CheckCase) := do
+  let rootPrefix ← do
+    match ← pump15ReadFile? "packages/leanin-fuse-device/lake-manifest.json" with
+    | some _ => pure "packages/leanin-fuse-device/"
+    | none => pure ""
+  let sourceNames : List String :=
+    ["Pump.lean", "Source.lean", "Device.lean", "Backing.lean", "Shim.lean"]
+  let mut files : List (String × String) := []
+  let mut missing : List String := []
+  for src in sourceNames do
+    let path := s!"{rootPrefix}LeanInFuseDevice/{src}"
+    match ← pump15ReadFile? path with
+    | some text => files := files ++ [(src, text)]
+    | none => missing := missing ++ [path]
+  let cPath := s!"{rootPrefix}c/fuse_device_shim.c"
+  match ← pump15ReadFile? cPath with
+  | some text => files := files ++ [("c/fuse_device_shim.c", text)]
+  | none => missing := missing ++ [cPath]
+  let mut cases : List CheckCase :=
+    [checkEq "all named device source files readable" ([] : List String) missing]
+  let mut forbiddenHits : List String := []
+  for (name, text) in files do
+    let hits := pump22ThreadHits text
+    if !hits.isEmpty then
+      IO.println s!"[PUMP22 detector] {name}: {hits.length} forbidden thread matches"
+      for (pat, lineNo) in hits do
+        IO.println s!"[PUMP22 detector] {name}:{lineNo}: {pat}"
+      for (pat, lineNo) in hits do
+        forbiddenHits := forbiddenHits ++ [s!"{name}:{lineNo}:{pat}"]
+    else
+      IO.println s!"[PUMP22 detector] {name}: 0 forbidden thread matches"
+  let control :=
+    "Thread.create IO.asTask pthread_create std::thread foreign-thread clone(fd)"
+  let controlHits := pump22ThreadHits control
+  for (pat, lineNo) in controlHits do
+    IO.println s!"[PUMP22 detector control] line {lineNo}: {pat}"
+  let controlPatterns := controlHits.map (·.1)
+  let sourceText := (files.find? (fun (name, _) => name == "Source.lean")).map (·.2) |>.getD ""
+  let pumpText := (files.find? (fun (name, _) => name == "Pump.lean")).map (·.2) |>.getD ""
+  let cText := (files.find? (fun (name, _) => name == "c/fuse_device_shim.c")).map (·.2) |>.getD ""
+  let hasAll (text : String) (needles : List String) : Bool :=
+    needles.foldl (fun ok needle => ok && text.contains needle) true
+  cases := cases ++
+    [ checkEq "thread detector finds zero forbidden patterns in every named source file"
+        ([] : List String) forbiddenHits
+    , checkEq "same detector on the seeded control finds all seeded patterns"
+        pump22ThreadPatterns controlPatterns
+    , checkCond "Source.lean contains the production IoSource bridge markers"
+        (hasAll sourceText
+          ["LeanIn.Runtime.Io.IoSource.adopt", "LeanIn.Runtime.Io.IoSource.register",
+           "sourceOfIoSource", "dupFd", "adoptFuseSource", "registerFuseSource"])
+        "Source.lean lacks one or more IoSource bridge markers"
+    , checkCond "Pump.lean uses LeanIn.Task.Async and LeanIn.Task.Join"
+        (pumpText.contains "LeanIn.Task.Async" && pumpText.contains "LeanIn.Task.Join")
+        "Pump.lean lacks LeanIn.Task.Async or LeanIn.Task.Join"
+    , checkCond "C shim has no thread-creation call and stop handler is only the nonblocking write"
+        (!cText.contains "pthread_create" &&
+          cText.contains "static void stop_signal_handler" &&
+          cText.contains "write(fd, &one, sizeof(one))")
+        "C shim thread or stop-handler shape mismatch" ]
+  pure cases
+
+private def pump22Group (sharedRoute : LeanIn.Task.Item → BaseIO Unit) :
+    LeanIn.Task.Async CheckGroup := do
+  let name := "PUMP22 write replies over Source.write with no thread mechanism"
+  let u0 : UInt64 := 0x1C01
+  let u1 : UInt64 := 0x1C02
+  let n1 : UInt64 := 0x61
+  let data := bytesOf [0x0A, 0x0B]
+  let writeIn : Fuse.WriteIn :=
+    { fh := 0x91, offset := 0, size := 0, writeFlags := 0, lockOwner := 0, flags := 0,
+      padding := 0 }
+  let replyWrite : Fuse.WriteOut := { size := UInt32.ofNat data.size, padding := 0 }
+  let calls ← LeanIn.Task.Async.ofIO (Std.Mutex.new (0 : Nat))
+  let handler : Pump.Handler :=
+    { handle := fun request _ctx => do
+        if request.header.unique == u1 then
+          LeanIn.Task.Async.ofIO (calls.atomically do
+            let n ← get
+            set (n + 1))
+          pure (.ok (.write replyWrite))
+        else
+          pure (.error .inval) }
+  let runtimeCases ← withFreshPump sharedRoute { maxInFlight := 4, maxQueuedReplies := 4 }
+      handler {} false
+    fun fuseS stopS probe pump task => do
+      signalFuseReady fuseS stopS
+      let _ ← fuseS.awaitReadPending
+      pushReadIO fuseS (initRequestFrame u0)
+      let _ ← probe.tracker.awaitAtLeast 1
+      let _ ← fuseS.awaitReadPending
+      pushReadIO fuseS (Fuse.encodeRequest (mkRequest u1 n1 (.write writeIn data)))
+      let _ ← probe.tracker.awaitAtLeast 2
+      let _ ← fuseS.awaitReadPending
+      let _ ← LeanIn.Task.Async.ofIO stopS.signalReadable
+      pushEofIO fuseS
+      let result ← LeanIn.Task.Async.await task
+      let fs ← LeanIn.Task.Async.ofIO fuseS.snapshot
+      let ss ← LeanIn.Task.Async.ofIO stopS.snapshot
+      let snap ← LeanIn.Task.Async.ofIO pump.snapshot
+      let callCount ← LeanIn.Task.Async.ofIO (calls.atomically do pure (← get))
+      let writesAfter ← probe.writesAfterCloseCount
+      let frames := fs.writes
+      let uniques := uniquesOfFrames frames
+      let u1Frame := findFrame? u1 frames |>.getD ByteArray.empty
+      let initFrame := findFrame? u0 frames |>.getD ByteArray.empty
+      pure
+        [ checkEq "handler is invoked exactly once for U1" (1 : Nat) callCount
+        , checkEq "exactly two reply frames are written" (2 : Nat) frames.length
+        , checkEq "each reply is one Source.write entry (INIT and U1)"
+            [u0, u1] uniques
+        , checkEq "INIT reply U0 appears exactly once" (1 : Nat) (countU u0 uniques)
+        , checkEq "WRITE reply U1 appears exactly once" (1 : Nat) (countU u1 uniques)
+        , checkCond "U1 reply carries error 0 and INIT reply carries error 0"
+            (replySuccessOk initFrame && replySuccessOk u1Frame)
+            s!"init {describeOutHeader initFrame}, u1 {describeOutHeader u1Frame}"
+        , checkEq "U1 write reply payload decodes to typed write reply"
+            (some replyWrite) (decodeWriteOutOf u1Frame)
+        , checkEq "U1 write reply frame length is outHeaderSize + writeOutSize"
+            (some (Fuse.outHeaderSize + Fuse.writeOutSize)) (some u1Frame.size)
+        , checkOptBytes "U1 write reply frame equals Fuse.encodeReply byte-for-byte"
+            (some (Fuse.encodeReply u1 (.ok (.write replyWrite)))) (some u1Frame)
+        , checkCond "pump returns ok" (pumpSucceeded result) (describePumpResult result)
+        , checkEq "final inFlight is 0" (0 : Nat) snap.inFlight
+        , checkEq "fuse closed once" (1 : Nat) fs.closeCalls
+        , checkEq "stop closed once" (1 : Nat) ss.closeCalls
+        , checkEq "no write after close" (0 : Nat) writesAfter ]
+  let auditCases ← LeanIn.Task.Async.ofIO pump22Audit
+  pure { name, cases := runtimeCases ++ auditCases }
+
 -- Main ----------------------------------------------------------------------------------------
 
 private def allPumpGroups (sharedRoute : LeanIn.Task.Item → BaseIO Unit) :
@@ -1961,7 +4003,21 @@ private def allPumpGroups (sharedRoute : LeanIn.Task.Item → BaseIO Unit) :
   let g8 ← pump8Group sharedRoute
   let g10 ← pump10Group sharedRoute
   let g11 ← pump11Group sharedRoute
-  pure [g1, g2, g3, g4, g5, g6, g7, g8, g10, g11]
+  let g12 ← pump12Group sharedRoute
+  let g13 ← pump13Group sharedRoute
+  let g14 ← pump14Group sharedRoute
+  let g15 ← LeanIn.Task.Async.ofIO pump15Group
+  let g16 ← pump16Group sharedRoute
+  let g17 ← pump17Group sharedRoute
+  let g18 ← pump18Group sharedRoute
+  let g19 ← pump19Group sharedRoute
+  let g20 ← pump20Group sharedRoute
+  let g21 ← pump21Group sharedRoute
+  let g22 ← pump22Group sharedRoute
+  let g23 ← pump23Group sharedRoute
+  let g24 ← pump24Group sharedRoute
+  pure [g1, g2, g3, g4, g5, g6, g7, g8, g10, g11, g12, g13, g14, g15, g16,
+    g17, g18, g19, g20, g21, g22, g23, g24]
 
 def main : IO UInt32 := do
   let e ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 3

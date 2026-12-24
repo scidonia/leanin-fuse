@@ -410,6 +410,7 @@ private def openGranted (p : Projector) (scope : UserScope) (cred : Credential)
       { scope, fh, nodeId, path, storagePath, version := content.version }
     recordOpen p record
     pure (.ok record)
+  | .writable _ _ => pure (.error .rofs)
 
 /-- Perform a generation-checked cache fill of `path` at `version` with `bytes`. A fill accepted
 at the observed snapshot generation writes the content-cache file under the scope/path/version
@@ -453,6 +454,7 @@ def Projector.openFile (p : Projector) (scope : UserScope) (cred : Credential)
     pure result.outcome
   match authorized with
   | .denied errno => pure (.error errno)
+  | .writable _ _ => pure (.error .rofs)
   | .passthrough _ | .virtual _ =>
     let (generation, resolution, storagePath, observedVersion?) ← observe p scope path
     match resolution with

@@ -1022,6 +1022,675 @@ def notificationGroup : CheckGroup :=
       , checkEq "notification emission leaves request pending unchanged"
           controlStep.state.pending notifiedStep.state.pending
       ] }
+-- WS helpers ------------------------------------------------------------------------------------
+
+def wsBodyKnown : RequestBody → Bool
+  | .unknown _ => false
+  | _ => true
+
+def wsRequest (unique nodeid : UInt64) (body : RequestBody) : Request :=
+  { header :=
+      { len := 0, opcode := 0, unique, nodeid, uid := 1000, gid := 1001, pid := 1002,
+        totalExtlen := 0, padding := 0 }
+    body }
+
+def wsFrame (unique nodeid : UInt64) (body : RequestBody) : ByteArray :=
+  encodeRequest (wsRequest unique nodeid body)
+
+def wsRawFrame (opcode : UInt32) (unique nodeid : UInt64) (body : ByteArray) : ByteArray :=
+  let header := encodeInHeader
+    { len := UInt32.ofNat (inHeaderSize + body.size), opcode, unique, nodeid,
+      uid := 1000, gid := 1001, pid := 1002, totalExtlen := 0, padding := 0 }
+  header.append body
+
+def wsDecoded (bytes : ByteArray) : Request :=
+  match decodeRequest bytes with
+  | .ok request => request
+  | .error _ => wsRequest 0 0 (RequestBody.unknown 0)
+
+def wsWriteIn : WriteIn :=
+  { fh := 0x0102030405060708, offset := 0x1112131415161718, size := 0x21222324,
+    writeFlags := 0x31323334, lockOwner := 0x4142434445464748, flags := 0x51525354,
+    padding := 0x61626364 }
+
+def wsWriteOut : WriteOut := { size := 0x11223344, padding := 0x55667788 }
+
+def wsSetattrIn : SetattrIn :=
+  { valid := 0x11223344, padding := 0x55667788, fh := 0x0102030405060708,
+    size := 0x1112131415161718, lockOwner := 0x2122232425262728,
+    atime := 0x3132333435363738, mtime := 0x4142434445464748,
+    ctime := 0x5152535455565758, atimensec := 0x61626364,
+    mtimensec := 0x71727374, ctimensec := 0x81828384, mode := 0x91929394,
+    unused4 := 0xa1a2a3a4, uid := 0xb1b2b3b4, gid := 0xc1c2c3c4,
+    unused5 := 0xd1d2d3d4 }
+
+def wsCreateIn : CreateIn :=
+  { flags := 0x11223344, mode := 0x55667788, umask := 0x99aabbcc,
+    openFlags := 0xddeeff00 }
+
+def wsMkdirIn : MkdirIn := { mode := 0x11223344, umask := 0x55667788 }
+
+def wsRenameIn : RenameIn := { newdir := 0x0102030405060708 }
+
+def wsRename2In : Rename2In :=
+  { newdir := 0x0102030405060708, flags := 0x11223344, padding := 0x55667788 }
+
+def wsFlushIn : FlushIn :=
+  { fh := 0x0102030405060708, unused := 0x11223344, padding := 0x55667788,
+    lockOwner := 0x2122232425262728 }
+
+def wsFsyncIn : FsyncIn :=
+  { fh := 0x0102030405060708, fsyncFlags := 0x11223344, padding := 0x55667788 }
+
+def wsWriteData : ByteArray := bytesOf [0x10, 0x20, 0x30, 0x40, 0x55]
+
+def wsWriteInWithData : WriteIn :=
+  { wsWriteIn with size := UInt32.ofNat wsWriteData.size }
+
+def wsInitSecond : InitIn :=
+  { major := 7, minor := 40, maxReadahead := 1234, flags := 1, flags2 := 2 }
+
+-- WS1 -------------------------------------------------------------------------------------------
+
+def ws1DispatchCases (st : State) (pending : List UInt64)
+    (steps : List (String × UInt64 × UInt64 × RequestBody × RequestBody))
+    (acc : List CheckCase) : List CheckCase :=
+  match steps with
+  | [] => acc
+  | (label, unique, nodeid, body, expectedBody) :: rest =>
+    let frame := wsFrame unique nodeid body
+    let decoded := wsDecoded frame
+    let result := Session.onMessage st frame
+    let newPending := pending ++ [unique]
+    let dispatched : Request :=
+      match result.actions with
+      | [Action.dispatch request] => request
+      | _ => wsRequest 0 0 (RequestBody.unknown 0)
+    let cAction := checkEq s!"{label} dispatch action"
+      ([Action.dispatch decoded] : List Action) result.actions
+    let cHeader : CheckCase :=
+      match decodeInHeader frame with
+      | .ok frameHeader =>
+        checkEq s!"{label} dispatched header equals frame header" frameHeader dispatched.header
+      | .error err => failCase s!"{label} dispatched header equals frame header" s!"decode error {repr err}"
+    let cDecoded := checkEq s!"{label} dispatched request equals decoded request"
+      decoded dispatched
+    let cKnown := checkBool s!"{label} dispatched body not unknown" (wsBodyKnown dispatched.body)
+    let cTyped := checkEq s!"{label} typed body sample" expectedBody dispatched.body
+    let cPending := checkEq s!"{label} pending after step" newPending
+      (Session.pendingUniques result.state)
+    let cPhase := checkEq s!"{label} phase initialized" Phase.initialized
+      (Session.phase result.state)
+    ws1DispatchCases result.state newPending rest
+      (acc ++ [cAction, cHeader, cDecoded, cKnown, cTyped, cPending, cPhase])
+
+def ws1Group : CheckGroup :=
+  let steps : List (String × UInt64 × UInt64 × RequestBody × RequestBody) :=
+    [ ("SETATTR", 3101, 401, RequestBody.setattr wsSetattrIn, RequestBody.setattr wsSetattrIn)
+    , ("WRITE", 3102, 402, RequestBody.write wsWriteInWithData wsWriteData,
+        RequestBody.write wsWriteInWithData wsWriteData)
+    , ("CREATE", 3103, 403, RequestBody.create wsCreateIn "hello".toUTF8,
+        RequestBody.create wsCreateIn "hello".toUTF8)
+    , ("MKDIR", 3104, 404, RequestBody.mkdir wsMkdirIn "dir".toUTF8,
+        RequestBody.mkdir wsMkdirIn "dir".toUTF8)
+    , ("UNLINK", 3105, 405, RequestBody.unlink "a".toUTF8,
+        RequestBody.unlink "a".toUTF8)
+    , ("RMDIR", 3106, 406, RequestBody.rmdir "a".toUTF8,
+        RequestBody.rmdir "a".toUTF8)
+    , ("RENAME", 3107, 407, RequestBody.rename wsRenameIn "old".toUTF8 "new".toUTF8,
+        RequestBody.rename wsRenameIn "old".toUTF8 "new".toUTF8)
+    , ("RENAME2", 3108, 408, RequestBody.rename2 wsRename2In "old".toUTF8 "new".toUTF8,
+        RequestBody.rename2 wsRename2In "old".toUTF8 "new".toUTF8)
+    , ("FLUSH", 3109, 409, RequestBody.flush wsFlushIn, RequestBody.flush wsFlushIn)
+    , ("FSYNC", 3110, 410, RequestBody.fsync wsFsyncIn, RequestBody.fsync wsFsyncIn)
+    ]
+  let cases := ws1DispatchCases (initializedState {}) [] steps []
+  { name := "WS1", cases }
+
+-- WS2 -------------------------------------------------------------------------------------------
+
+def ws2NewOpDuplicateCases (st : State) (pending : List UInt64)
+    (ops : List (String × UInt64 × UInt64 × RequestBody)) (acc : List CheckCase) :
+    List CheckCase :=
+  match ops with
+  | [] => acc
+  | (label, unique, nodeid, body) :: rest =>
+    let frame := wsFrame unique nodeid body
+    let result := Session.onMessage st frame
+    let cAction := checkEq s!"{label} duplicate reply EINVAL"
+      ([Action.reply unique (errReply .inval)] : List Action) result.actions
+    let cNoDispatch := checkBool s!"{label} duplicate no dispatch" (!hasDispatch result.actions)
+    let cPending := checkEq s!"{label} duplicate pending unchanged" pending
+      (Session.pendingUniques result.state)
+    let cPhase := checkEq s!"{label} duplicate phase initialized" Phase.initialized
+      (Session.phase result.state)
+    ws2NewOpDuplicateCases st pending rest (acc ++ [cAction, cNoDispatch, cPending, cPhase])
+
+def ws2Group : CheckGroup :=
+  let st0 := initializedState {}
+  let getattrFrame := wsFrame 3201 520 (RequestBody.getattr sampleGetattrIn)
+  let setup := Session.onMessage st0 getattrFrame
+  let decodedGetattr := wsDecoded getattrFrame
+  let setupCases : List CheckCase :=
+    [ checkEq "GETATTR setup dispatch" ([Action.dispatch decodedGetattr] : List Action)
+        setup.actions
+    , checkEq "GETATTR setup pending" [3201] (Session.pendingUniques setup.state)
+    , checkEq "GETATTR setup phase" Phase.initialized (Session.phase setup.state)
+    ]
+  let dupGetattr := Session.onMessage setup.state
+    (wsFrame 3201 521 (RequestBody.getattr sampleGetattrIn))
+  let dupGetattrCases : List CheckCase :=
+    [ checkEq "duplicate GETATTR reply EINVAL"
+        ([Action.reply 3201 (errReply .inval)] : List Action) dupGetattr.actions
+    , checkBool "duplicate GETATTR no dispatch" (!hasDispatch dupGetattr.actions)
+    , checkEq "duplicate GETATTR pending unchanged" [3201]
+        (Session.pendingUniques dupGetattr.state)
+    , checkEq "duplicate GETATTR phase initialized" Phase.initialized
+        (Session.phase dupGetattr.state)
+    ]
+  let duplicateOps : List (String × UInt64 × UInt64 × RequestBody) :=
+    [ ("SETATTR", 3201, 531, RequestBody.setattr wsSetattrIn)
+    , ("WRITE", 3201, 532, RequestBody.write wsWriteInWithData wsWriteData)
+    , ("CREATE", 3201, 533, RequestBody.create wsCreateIn "hello".toUTF8)
+    , ("MKDIR", 3201, 534, RequestBody.mkdir wsMkdirIn "dir".toUTF8)
+    , ("UNLINK", 3201, 535, RequestBody.unlink "a".toUTF8)
+    , ("RMDIR", 3201, 536, RequestBody.rmdir "a".toUTF8)
+    , ("RENAME", 3201, 537, RequestBody.rename wsRenameIn "old".toUTF8 "new".toUTF8)
+    , ("RENAME2", 3201, 538, RequestBody.rename2 wsRename2In "old".toUTF8 "new".toUTF8)
+    , ("FLUSH", 3201, 539, RequestBody.flush wsFlushIn)
+    , ("FSYNC", 3201, 540, RequestBody.fsync wsFsyncIn)
+    ]
+  let writeFrame := wsFrame 3202 541 (RequestBody.write wsWriteInWithData wsWriteData)
+  let writeDispatch := Session.onMessage st0 writeFrame
+  let decodedWrite := wsDecoded writeFrame
+  let writeSetupCases : List CheckCase :=
+    [ checkEq "WRITE new pending dispatch" ([Action.dispatch decodedWrite] : List Action)
+        writeDispatch.actions
+    , checkEq "WRITE new pending list" [3202] (Session.pendingUniques writeDispatch.state)
+    , checkEq "WRITE new pending phase" Phase.initialized (Session.phase writeDispatch.state)
+    ]
+  let setattrDup := Session.onMessage writeDispatch.state
+    (wsFrame 3202 542 (RequestBody.setattr wsSetattrIn))
+  let setattrDupCases : List CheckCase :=
+    [ checkEq "SETATTR duplicate over WRITE pending reply EINVAL"
+        ([Action.reply 3202 (errReply .inval)] : List Action) setattrDup.actions
+    , checkBool "SETATTR duplicate over WRITE no dispatch" (!hasDispatch setattrDup.actions)
+    , checkEq "SETATTR duplicate over WRITE pending unchanged" [3202]
+        (Session.pendingUniques setattrDup.state)
+    , checkEq "SETATTR duplicate over WRITE phase initialized" Phase.initialized
+        (Session.phase setattrDup.state)
+    ]
+  let cases := setupCases ++ dupGetattrCases ++
+    ws2NewOpDuplicateCases setup.state [3201] duplicateOps [] ++
+    writeSetupCases ++ setattrDupCases
+  { name := "WS2", cases }
+
+-- WS3 -------------------------------------------------------------------------------------------
+
+def ws3MalformedCases (label : String) (frame : ByteArray) (unique : UInt64) (st : State) :
+    List CheckCase :=
+  let result := Session.onMessage st frame
+  [ checkEq s!"{label} session reply EINVAL"
+      ([Action.reply unique (errReply .inval)] : List Action) result.actions
+  , checkBool s!"{label} session no dispatch" (!hasDispatch result.actions)
+  , checkEq s!"{label} session pending unchanged" (Session.pendingUniques st)
+      (Session.pendingUniques result.state)
+  , checkEq s!"{label} session phase initialized" Phase.initialized
+      (Session.phase result.state)
+  ]
+
+def ws3Group : CheckGroup :=
+  let st0 := initializedState {}
+  let bodyA := ByteArray.mk (Array.replicate 39 (0 : UInt8))
+  let frameA := wsRawFrame opcodeWrite 3301 601 bodyA
+  let bodyB := (encodeWriteIn wsWriteInWithData).append (bytesOf [0x10, 0x20])
+  let frameB := wsRawFrame opcodeWrite 3302 602 bodyB
+  let bodyC := (encodeWriteIn { wsWriteIn with size := 2 }).append
+    (bytesOf [0x10, 0x20, 0x30, 0x40, 0x55])
+  let frameC := wsRawFrame opcodeWrite 3303 603 bodyC
+  let writeCases : List CheckCase :=
+    [ checkEq "WRITE short body frame size" 79 frameA.size
+    , checkTruncatedAt "WRITE short body truncated" 80 79 (decodeRequest frameA)
+    ] ++ ws3MalformedCases "WRITE short body" frameA 3301 st0 ++
+    [ checkEq "WRITE short data body size" 42 bodyB.size
+    , checkEq "WRITE short data frame size" 82 frameB.size
+    , checkMalformed "WRITE short data malformed" (decodeRequest frameB)
+    ] ++ ws3MalformedCases "WRITE short data" frameB 3302 st0 ++
+    [ checkEq "WRITE long data body size" 45 bodyC.size
+    , checkEq "WRITE long data frame size" 85 frameC.size
+    , checkMalformed "WRITE long data malformed" (decodeRequest frameC)
+    ] ++ ws3MalformedCases "WRITE long data" frameC 3303 st0
+  let getattrShort := wsRawFrame opcodeGetattr 3311 611
+    (ByteArray.mk (Array.replicate 15 (0 : UInt8)))
+  let getattrLong := wsRawFrame opcodeGetattr 3312 612
+    (ByteArray.mk (Array.replicate 17 (0 : UInt8)))
+  let lookupNoNul := wsRawFrame opcodeLookup 3313 613 (bytesOf [97, 98, 99])
+  let controlCases : List CheckCase :=
+    [ checkEq "GETATTR malformed short frame size" 55 getattrShort.size
+    , checkTruncatedAt "GETATTR short body truncated" 56 55 (decodeRequest getattrShort)
+    ] ++ ws3MalformedCases "GETATTR short body" getattrShort 3311 st0 ++
+    [ checkEq "GETATTR malformed long frame size" 57 getattrLong.size
+    , checkMalformed "GETATTR overlong body malformed" (decodeRequest getattrLong)
+    ] ++ ws3MalformedCases "GETATTR long body" getattrLong 3312 st0 ++
+    [ checkMalformed "LOOKUP missing NUL malformed" (decodeRequest lookupNoNul)
+    ] ++ ws3MalformedCases "LOOKUP missing NUL" lookupNoNul 3313 st0
+  { name := "WS3", cases := writeCases ++ controlCases }
+
+-- WS4 -------------------------------------------------------------------------------------------
+
+def ws4Dispatch (st : State) (pending : List UInt64)
+    (ops : List (String × UInt64 × UInt64 × RequestBody × RequestBody))
+    (acc : List CheckCase) : State × List UInt64 × List CheckCase :=
+  match ops with
+  | [] => (st, pending, acc)
+  | (label, unique, nodeid, body, expectedBody) :: rest =>
+    let frame := wsFrame unique nodeid body
+    let decoded := wsDecoded frame
+    let result := Session.onMessage st frame
+    let newPending := pending ++ [unique]
+    let dispatched : Request :=
+      match result.actions with
+      | [Action.dispatch request] => request
+      | _ => wsRequest 0 0 (RequestBody.unknown 0)
+    let cAction := checkEq s!"{label} dispatch"
+      ([Action.dispatch decoded] : List Action) result.actions
+    let cBody := checkEq s!"{label} typed body" expectedBody dispatched.body
+    let cPending := checkEq s!"{label} pending" newPending
+      (Session.pendingUniques result.state)
+    let cPhase := checkEq s!"{label} phase" Phase.initialized
+      (Session.phase result.state)
+    ws4Dispatch result.state newPending rest (acc ++ [cAction, cBody, cPending, cPhase])
+
+def ws4SettleEmpty (st : State) (pending : List UInt64) (uniques : List UInt64)
+    (acc : List CheckCase) : State × List CheckCase :=
+  match uniques with
+  | [] => (st, acc)
+  | u :: rest =>
+    let result := Session.onReply st u (okReply Reply.empty)
+    let expectedPending := pending.filter (fun x => x != u)
+    let cAction := checkEq s!"onReply {u} empty action"
+      ([Action.reply u (okReply Reply.empty)] : List Action) result.actions
+    let cPending := checkEq s!"onReply {u} empty pending" expectedPending
+      (Session.pendingUniques result.state)
+    let cPhase := checkEq s!"onReply {u} empty phase" Phase.initialized
+      (Session.phase result.state)
+    ws4SettleEmpty result.state expectedPending rest (acc ++ [cAction, cPending, cPhase])
+
+def ws4Group : CheckGroup :=
+  let st0 := initializedState {}
+  let ops : List (String × UInt64 × UInt64 × RequestBody × RequestBody) :=
+    [ ("SETATTR", 3401, 601, RequestBody.setattr wsSetattrIn, RequestBody.setattr wsSetattrIn)
+    , ("MKDIR", 3402, 602, RequestBody.mkdir wsMkdirIn "dir".toUTF8,
+        RequestBody.mkdir wsMkdirIn "dir".toUTF8)
+    , ("UNLINK", 3403, 603, RequestBody.unlink "a".toUTF8,
+        RequestBody.unlink "a".toUTF8)
+    , ("RMDIR", 3404, 604, RequestBody.rmdir "a".toUTF8,
+        RequestBody.rmdir "a".toUTF8)
+    , ("RENAME", 3405, 605, RequestBody.rename wsRenameIn "old".toUTF8 "new".toUTF8,
+        RequestBody.rename wsRenameIn "old".toUTF8 "new".toUTF8)
+    , ("RENAME2", 3406, 606, RequestBody.rename2 wsRename2In "old".toUTF8 "new".toUTF8,
+        RequestBody.rename2 wsRename2In "old".toUTF8 "new".toUTF8)
+    , ("FLUSH", 3407, 607, RequestBody.flush wsFlushIn, RequestBody.flush wsFlushIn)
+    , ("FSYNC", 3408, 608, RequestBody.fsync wsFsyncIn, RequestBody.fsync wsFsyncIn)
+    ]
+  let (stDispatch, pendingDispatch, dispatchCases) := ws4Dispatch st0 [] ops []
+  let expectedDispatchPending : List UInt64 :=
+    [3401, 3402, 3403, 3404, 3405, 3406, 3407, 3408]
+  let dispatchPendingCase := checkEq "dispatch pending order" expectedDispatchPending
+    pendingDispatch
+  let r3402 := Session.onReply stDispatch 3402 (okReply (Reply.entry sampleEntryOut))
+  let st3402 := r3402.state
+  let cases3402 : List CheckCase :=
+    [ checkEq "onReply 3402 entry action"
+        ([Action.reply 3402 (okReply (Reply.entry sampleEntryOut))] : List Action)
+        r3402.actions
+    , checkEq "onReply 3402 pending removes only 3402"
+        [3401, 3403, 3404, 3405, 3406, 3407, 3408] (Session.pendingUniques st3402)
+    , checkEq "onReply 3402 phase initialized" Phase.initialized (Session.phase st3402)
+    ]
+  let r3401 := Session.onReply st3402 3401 (okReply (Reply.attr sampleAttrOut))
+  let st3401 := r3401.state
+  let cases3401 : List CheckCase :=
+    [ checkEq "onReply 3401 attr action"
+        ([Action.reply 3401 (okReply (Reply.attr sampleAttrOut))] : List Action)
+        r3401.actions
+    , checkEq "onReply 3401 pending removes only 3401"
+        [3403, 3404, 3405, 3406, 3407, 3408] (Session.pendingUniques st3401)
+    , checkEq "onReply 3401 phase initialized" Phase.initialized (Session.phase st3401)
+    ]
+  let dup3402 := Session.onReply st3401 3402 (okReply Reply.empty)
+  let unknown3499 := Session.onReply dup3402.state 3499 (errReply .noent)
+  let strayCases : List CheckCase :=
+    [ checkEq "settled onReply 3402 emits nothing" ([] : List Action) dup3402.actions
+    , checkEq "settled onReply 3402 pending unchanged"
+        (Session.pendingUniques st3401) (Session.pendingUniques dup3402.state)
+    , checkEq "settled onReply 3402 phase unchanged"
+        (Session.phase st3401) (Session.phase dup3402.state)
+    , checkEq "unknown onReply 3499 emits nothing" ([] : List Action) unknown3499.actions
+    , checkEq "unknown onReply 3499 pending unchanged"
+        (Session.pendingUniques dup3402.state) (Session.pendingUniques unknown3499.state)
+    , checkEq "unknown onReply 3499 phase unchanged"
+        (Session.phase dup3402.state) (Session.phase unknown3499.state)
+    ]
+  let (stSettled, settleCases) := ws4SettleEmpty st3401
+    [3403, 3404, 3405, 3406, 3407, 3408] [3403, 3404, 3405, 3406, 3407, 3408] []
+  let flushFrame := wsFrame 3409 619 (RequestBody.flush wsFlushIn)
+  let decodedFlush := wsDecoded flushFrame
+  let flushDispatch := Session.onMessage stSettled flushFrame
+  let r3409 := Session.onReply flushDispatch.state 3409 (errReply .rofs)
+  let flushCases : List CheckCase :=
+    [ checkEq "FLUSH 3409 dispatch" ([Action.dispatch decodedFlush] : List Action)
+        flushDispatch.actions
+    , checkEq "FLUSH 3409 pending" [3409] (Session.pendingUniques flushDispatch.state)
+    , checkEq "FLUSH 3409 phase" Phase.initialized (Session.phase flushDispatch.state)
+    , checkEq "onReply 3409 error action"
+        ([Action.reply 3409 (errReply .rofs)] : List Action) r3409.actions
+    , checkEq "onReply 3409 pending empty" ([] : List UInt64)
+        (Session.pendingUniques r3409.state)
+    , checkEq "onReply 3409 phase initialized" Phase.initialized
+        (Session.phase r3409.state)
+    ]
+  let attrReplyBytes := encodeReply 3401 (okReply (Reply.attr sampleAttrOut))
+  let entryReplyBytes := encodeReply 3402 (okReply (Reply.entry sampleEntryOut))
+  let emptyReplyBytes := encodeReply 3403 (okReply Reply.empty)
+  let errorReplyBytes := encodeReply 3409 (errReply .rofs)
+  let attrHeaderCase : CheckCase :=
+    match decodeOutHeader attrReplyBytes 0 with
+    | .ok header =>
+      checkEq "attr reply out header"
+        { len := UInt32.ofNat (outHeaderSize + attrOutSize), error := 0, unique := 3401 } header
+    | .error err => failCase "attr reply out header" s!"decode error {repr err}"
+  let entryHeaderCase : CheckCase :=
+    match decodeOutHeader entryReplyBytes 0 with
+    | .ok header =>
+      checkEq "entry reply out header"
+        { len := UInt32.ofNat (outHeaderSize + entryOutSize), error := 0, unique := 3402 } header
+    | .error err => failCase "entry reply out header" s!"decode error {repr err}"
+  let emptyHeaderCase : CheckCase :=
+    match decodeOutHeader emptyReplyBytes 0 with
+    | .ok header =>
+      checkEq "empty reply out header"
+        { len := UInt32.ofNat outHeaderSize, error := 0, unique := 3403 } header
+    | .error err => failCase "empty reply out header" s!"decode error {repr err}"
+  let errorHeaderCase : CheckCase :=
+    match decodeOutHeader errorReplyBytes 0 with
+    | .ok header =>
+      checkEq "error reply out header"
+        { len := UInt32.ofNat outHeaderSize, error := -30, unique := 3409 } header
+    | .error err => failCase "error reply out header" s!"decode error {repr err}"
+  let framingCases : List CheckCase :=
+    [ checkEq "attr reply length" (outHeaderSize + attrOutSize) attrReplyBytes.size
+    , attrHeaderCase
+    , checkEq "attr reply payload"
+        (encodeAttrOut sampleAttrOut).toList
+        (attrReplyBytes.extract outHeaderSize attrReplyBytes.size).toList
+    , checkEq "entry reply length" (outHeaderSize + entryOutSize) entryReplyBytes.size
+    , entryHeaderCase
+    , checkEq "entry reply payload"
+        (encodeEntryOut sampleEntryOut).toList
+        (entryReplyBytes.extract outHeaderSize entryReplyBytes.size).toList
+    , checkEq "empty reply length" outHeaderSize emptyReplyBytes.size
+    , emptyHeaderCase
+    , checkEq "empty reply payload empty" ([] : List UInt8)
+        (emptyReplyBytes.extract outHeaderSize emptyReplyBytes.size).toList
+    , checkEq "error reply length" outHeaderSize errorReplyBytes.size
+    , errorHeaderCase
+    , checkEq "error reply payload empty" ([] : List UInt8)
+        (errorReplyBytes.extract outHeaderSize errorReplyBytes.size).toList
+    ]
+  let cases := dispatchCases ++ [dispatchPendingCase] ++ cases3402 ++ cases3401 ++
+    strayCases ++ settleCases ++ flushCases ++ framingCases
+  { name := "WS4", cases }
+
+-- WS5 -------------------------------------------------------------------------------------------
+
+def ws5Group : CheckGroup :=
+  let st0 := initializedState {}
+  let writeFrame := wsFrame 3501 701 (RequestBody.write wsWriteInWithData wsWriteData)
+  let decodedWrite := wsDecoded writeFrame
+  let writeStep := Session.onMessage st0 writeFrame
+  let createFrame := wsFrame 3502 702 (RequestBody.create wsCreateIn "hello".toUTF8)
+  let decodedCreate := wsDecoded createFrame
+  let createStep := Session.onMessage writeStep.state createFrame
+  let r3501 := Session.onReply createStep.state 3501 (okReply (Reply.write wsWriteOut))
+  let dup3501 := Session.onReply r3501.state 3501 (okReply Reply.empty)
+  let r3502 := Session.onReply dup3501.state 3502
+    (okReply (Reply.create sampleEntryOut sampleOpenOut))
+  let unknown3599 := Session.onReply r3502.state 3599 (okReply Reply.empty)
+  let sessionCases : List CheckCase :=
+    [ checkEq "WRITE dispatch" ([Action.dispatch decodedWrite] : List Action)
+        writeStep.actions
+    , checkEq "WRITE pending" [3501] (Session.pendingUniques writeStep.state)
+    , checkEq "WRITE phase initialized" Phase.initialized (Session.phase writeStep.state)
+    , checkEq "CREATE dispatch" ([Action.dispatch decodedCreate] : List Action)
+        createStep.actions
+    , checkEq "CREATE pending" [3501, 3502] (Session.pendingUniques createStep.state)
+    , checkEq "CREATE phase initialized" Phase.initialized (Session.phase createStep.state)
+    , checkEq "onReply 3501 write action"
+        ([Action.reply 3501 (okReply (Reply.write wsWriteOut))] : List Action)
+        r3501.actions
+    , checkEq "onReply 3501 pending removes only 3501" [3502]
+        (Session.pendingUniques r3501.state)
+    , checkEq "onReply 3501 phase initialized" Phase.initialized
+        (Session.phase r3501.state)
+    , checkEq "duplicate onReply 3501 emits nothing" ([] : List Action) dup3501.actions
+    , checkEq "duplicate onReply 3501 pending unchanged" [3502]
+        (Session.pendingUniques dup3501.state)
+    , checkEq "duplicate onReply 3501 phase initialized" Phase.initialized
+        (Session.phase dup3501.state)
+    , checkEq "onReply 3502 create action"
+        ([Action.reply 3502 (okReply (Reply.create sampleEntryOut sampleOpenOut))] : List Action)
+        r3502.actions
+    , checkEq "onReply 3502 pending empty" ([] : List UInt64)
+        (Session.pendingUniques r3502.state)
+    , checkEq "onReply 3502 phase initialized" Phase.initialized
+        (Session.phase r3502.state)
+    , checkEq "unknown onReply 3599 emits nothing" ([] : List Action) unknown3599.actions
+    , checkEq "unknown onReply 3599 pending empty" ([] : List UInt64)
+        (Session.pendingUniques unknown3599.state)
+    , checkEq "unknown onReply 3599 phase initialized" Phase.initialized
+        (Session.phase unknown3599.state)
+    ]
+  let writeReplyBytes := encodeReply 3501 (okReply (Reply.write wsWriteOut))
+  let createReplyBytes := encodeReply 3502
+    (okReply (Reply.create sampleEntryOut sampleOpenOut))
+  let writeHeaderCase : CheckCase :=
+    match decodeOutHeader writeReplyBytes 0 with
+    | .ok header =>
+      checkEq "WRITE reply out header"
+        { len := UInt32.ofNat (outHeaderSize + writeOutSize), error := 0, unique := 3501 }
+        header
+    | .error err => failCase "WRITE reply out header" s!"decode error {repr err}"
+  let writePayload := writeReplyBytes.extract outHeaderSize writeReplyBytes.size
+  let writeDecodeCase : CheckCase :=
+    match decodeWriteOut writePayload 0 with
+    | .ok got => checkEq "WRITE payload decodes sample" wsWriteOut got
+    | .error err => failCase "WRITE payload decodes sample" s!"decode error {repr err}"
+  let createHeaderCase : CheckCase :=
+    match decodeOutHeader createReplyBytes 0 with
+    | .ok header =>
+      checkEq "CREATE reply out header"
+        { len := UInt32.ofNat (outHeaderSize + entryOutSize + openOutSize), error := 0,
+          unique := 3502 } header
+    | .error err => failCase "CREATE reply out header" s!"decode error {repr err}"
+  let createPayload := createReplyBytes.extract outHeaderSize createReplyBytes.size
+  let createEntryCase : CheckCase :=
+    match decodeEntryOut createPayload 0 with
+    | .ok got => checkEq "CREATE payload entry decodes sample" sampleEntryOut got
+    | .error err => failCase "CREATE payload entry decodes sample" s!"decode error {repr err}"
+  let createOpenCase : CheckCase :=
+    match decodeOpenOut createPayload entryOutSize with
+    | .ok got => checkEq "CREATE payload open decodes sample" sampleOpenOut got
+    | .error err => failCase "CREATE payload open decodes sample" s!"decode error {repr err}"
+  let framingCases : List CheckCase :=
+    [ checkEq "WRITE reply length" (outHeaderSize + writeOutSize) writeReplyBytes.size
+    , writeHeaderCase
+    , checkEq "WRITE reply payload length" writeOutSize writePayload.size
+    , checkEq "WRITE reply payload encodeWriteOut"
+        (encodeWriteOut wsWriteOut).toList writePayload.toList
+    , writeDecodeCase
+    , checkEq "CREATE reply length"
+        (outHeaderSize + entryOutSize + openOutSize) createReplyBytes.size
+    , createHeaderCase
+    , checkEq "CREATE reply payload length" (entryOutSize + openOutSize)
+        createPayload.size
+    , checkEq "CREATE reply payload entry plus open"
+        ((encodeEntryOut sampleEntryOut).append (encodeOpenOut sampleOpenOut)).toList
+        createPayload.toList
+    , createEntryCase
+    , createOpenCase
+    ]
+  { name := "WS5", cases := sessionCases ++ framingCases }
+
+-- WS6 -------------------------------------------------------------------------------------------
+
+def ws6Group : CheckGroup :=
+  let writeFrame3601 := wsFrame 3601 801
+    (RequestBody.write wsWriteInWithData wsWriteData)
+  let decodedWrite := wsDecoded writeFrame3601
+  let preInitResult := Session.onMessage (Session.init {})
+    (wsFrame 3600 800 (RequestBody.write wsWriteInWithData wsWriteData))
+  let preInitCases : List CheckCase :=
+    [ checkEq "pre-INIT WRITE reply EIO"
+        ([Action.reply 3600 (errReply .io)] : List Action) preInitResult.actions
+    , checkBool "pre-INIT WRITE no dispatch" (!hasDispatch preInitResult.actions)
+    , checkEq "pre-INIT WRITE phase uninitialized" Phase.uninitialized
+        (Session.phase preInitResult.state)
+    , checkEq "pre-INIT WRITE pending empty" ([] : List UInt64)
+        (Session.pendingUniques preInitResult.state)
+    ]
+  let writeStep := Session.onMessage (initializedState {}) writeFrame3601
+  let dispatchCases : List CheckCase :=
+    [ checkEq "WRITE 3601 dispatch" ([Action.dispatch decodedWrite] : List Action)
+        writeStep.actions
+    , checkEq "WRITE 3601 pending" [3601] (Session.pendingUniques writeStep.state)
+    , checkEq "WRITE 3601 phase initialized" Phase.initialized
+        (Session.phase writeStep.state)
+    ]
+  let interruptStep := Session.onMessage writeStep.state
+    (wsFrame 3602 802 (RequestBody.interrupt { unique := 3601 }))
+  let interruptCases : List CheckCase :=
+    [ checkEq "INTERRUPT pending target action" ([Action.interrupt 3601] : List Action)
+        interruptStep.actions
+    , checkEq "INTERRUPT pending unchanged" [3601]
+        (Session.pendingUniques interruptStep.state)
+    , checkEq "INTERRUPT phase initialized" Phase.initialized
+        (Session.phase interruptStep.state)
+    ]
+  let forgetStep := Session.onMessage interruptStep.state
+    (wsFrame 3603 3604 (RequestBody.forget { nlookup := 7 }))
+  let forgetCases : List CheckCase :=
+    [ checkEq "FORGET action" ([Action.forget 3604 7] : List Action) forgetStep.actions
+    , checkEq "FORGET pending unchanged" [3601] (Session.pendingUniques forgetStep.state)
+    , checkEq "FORGET phase initialized" Phase.initialized (Session.phase forgetStep.state)
+    ]
+  let secondInitStep := Session.onMessage forgetStep.state
+    (wsFrame 3605 803 (RequestBody.init wsInitSecond))
+  let secondInitCases : List CheckCase :=
+    [ checkEq "second INIT reply EIO"
+        ([Action.reply 3605 (errReply .io)] : List Action) secondInitStep.actions
+    , checkBool "second INIT no dispatch" (!hasDispatch secondInitStep.actions)
+    , checkEq "second INIT pending unchanged" [3601]
+        (Session.pendingUniques secondInitStep.state)
+    , checkEq "second INIT phase initialized" Phase.initialized
+        (Session.phase secondInitStep.state)
+    , checkEq "second INIT config unchanged" forgetStep.state.config
+        secondInitStep.state.config
+    ]
+  let destroyStep := Session.onMessage secondInitStep.state
+    (wsFrame 3606 804 RequestBody.destroy)
+  let destroyCases : List CheckCase :=
+    [ checkEq "DESTROY actions"
+        ([Action.reply 3606 (okReply Reply.empty), Action.close] : List Action)
+        destroyStep.actions
+    , checkEq "DESTROY pending empty" ([] : List UInt64)
+        (Session.pendingUniques destroyStep.state)
+    , checkEq "DESTROY phase destroyed" Phase.destroyed
+        (Session.phase destroyStep.state)
+    ]
+  let postWrite := Session.onMessage destroyStep.state
+    (wsFrame 3607 805 (RequestBody.write wsWriteInWithData wsWriteData))
+  let postReply := Session.onReply destroyStep.state 3601 (okReply Reply.empty)
+  let postCases : List CheckCase :=
+    [ checkEq "post-DESTROY WRITE actions empty" ([] : List Action) postWrite.actions
+    , checkEq "post-DESTROY WRITE pending empty" ([] : List UInt64)
+        (Session.pendingUniques postWrite.state)
+    , checkEq "post-DESTROY WRITE phase destroyed" Phase.destroyed
+        (Session.phase postWrite.state)
+    , checkEq "post-DESTROY onReply actions empty" ([] : List Action) postReply.actions
+    , checkEq "post-DESTROY onReply pending empty" ([] : List UInt64)
+        (Session.pendingUniques postReply.state)
+    , checkEq "post-DESTROY onReply phase destroyed" Phase.destroyed
+        (Session.phase postReply.state)
+    ]
+  { name := "WS6"
+    cases := preInitCases ++ dispatchCases ++ interruptCases ++ forgetCases ++
+      secondInitCases ++ destroyCases ++ postCases }
+
+-- WS7 -------------------------------------------------------------------------------------------
+
+def ws7GuardCases (st : State)
+    (ops : List (String × UInt32 × UInt64 × UInt64)) (acc : List CheckCase) : List CheckCase :=
+  match ops with
+  | [] => acc
+  | (label, opcode, unique, nodeid) :: rest =>
+    let frame := wsRawFrame opcode unique nodeid (bytesOf [0x78, 0x00])
+    let decodeCase : CheckCase :=
+      match decodeRequest frame with
+      | .ok request =>
+        checkEq s!"{label} decode unknown body" (RequestBody.unknown opcode) request.body
+      | .error err => failCase s!"{label} decode unknown body" s!"decode error {repr err}"
+    let result := Session.onMessage st frame
+    let cAction := checkEq s!"{label} session reply ENOSYS"
+      ([Action.reply unique (errReply .nosys)] : List Action) result.actions
+    let cNoDispatch := checkBool s!"{label} session no dispatch" (!hasDispatch result.actions)
+    let cPending := checkEq s!"{label} pending unchanged" (Session.pendingUniques st)
+      (Session.pendingUniques result.state)
+    let cPhase := checkEq s!"{label} phase initialized" Phase.initialized
+      (Session.phase result.state)
+    ws7GuardCases st rest (acc ++ [decodeCase, cAction, cNoDispatch, cPending, cPhase])
+
+def ws7Group : CheckGroup :=
+  let st0 := initializedState {}
+  let guards : List (String × UInt32 × UInt64 × UInt64) :=
+    [ ("READLINK", 5, 3701, 901)
+    , ("SYMLINK", 6, 3702, 902)
+    , ("MKNOD", 8, 3703, 903)
+    , ("LINK", 13, 3704, 904)
+    , ("FALLOCATE", 43, 3705, 905)
+    , ("COPY_FILE_RANGE", 47, 3706, 906)
+    , ("SETXATTR", 21, 3707, 907)
+    , ("GETXATTR", 22, 3708, 908)
+    , ("LISTXATTR", 23, 3709, 909)
+    , ("REMOVEXATTR", 24, 3710, 910)
+    ]
+  let guardCases := ws7GuardCases st0 guards []
+  let writeFrame := wsFrame 3711 911
+    (RequestBody.write wsWriteInWithData wsWriteData)
+  let decodedWrite := wsDecoded writeFrame
+  let pairedDecodeCase : CheckCase :=
+    match decodeRequest writeFrame with
+    | .ok request =>
+      checkEq "paired WRITE typed body"
+        (RequestBody.write wsWriteInWithData wsWriteData) request.body
+    | .error err => failCase "paired WRITE typed body" s!"decode error {repr err}"
+  let pairedKnownCase : CheckCase :=
+    match decodeRequest writeFrame with
+    | .ok request =>
+      checkBool "paired WRITE body not unknown" (wsBodyKnown request.body)
+    | .error _ => failCase "paired WRITE body not unknown" "decode error"
+  let writeStep := Session.onMessage st0 writeFrame
+  let pairedCases : List CheckCase :=
+    [ pairedDecodeCase
+    , pairedKnownCase
+    , checkEq "paired WRITE dispatch" ([Action.dispatch decodedWrite] : List Action)
+        writeStep.actions
+    , checkBool "paired WRITE no reply" (!hasReply writeStep.actions)
+    , checkEq "paired WRITE pending" [3711] (Session.pendingUniques writeStep.state)
+    , checkEq "paired WRITE phase initialized" Phase.initialized
+        (Session.phase writeStep.state)
+    ]
+  { name := "WS7", cases := guardCases ++ pairedCases }
 
 def main : IO Unit := do
   let groups :=
@@ -1029,6 +1698,7 @@ def main : IO Unit := do
     , fs8Group, fs9Group, fs10Group, fs11Group, fs12Group, fs13Group, fs14Group
     , fs15Group, fs16Group, fs17Group, fs18Group, fs19Group
     , fs20Group, fs21Group, fs22Group, notificationGroup
+    , ws1Group, ws2Group, ws3Group, ws4Group, ws5Group, ws6Group, ws7Group
     ]
   let ok ← runGroups groups
   if !ok then IO.Process.exit 1

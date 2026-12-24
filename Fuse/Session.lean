@@ -168,7 +168,9 @@ private def onInitializedMessage (state : State) (bytes : ByteArray) (header : I
       | .init _ =>
         step state [.reply request.header.unique (.error .io)]
       | .lookup _ | .getattr _ | .open _ | .access _ | .read _ | .release _
-      | .opendir _ | .readdir _ | .releasedir _ | .statfs =>
+      | .opendir _ | .readdir _ | .releasedir _ | .statfs
+      | .setattr _ | .write _ _ | .create _ _ | .mkdir _ _ | .unlink _ | .rmdir _
+      | .rename _ _ _ | .rename2 _ _ _ | .flush _ | .fsync _ =>
         if containsUnique state.pending request.header.unique then
           step state [.reply request.header.unique (.error .inval)]
         else

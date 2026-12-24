@@ -925,6 +925,11 @@ def openRequest (unique nodeid : UInt64) (uid gid : UInt32) : Request :=
   { header := memHeader unique nodeid uid gid,
     body := .open { flags := 0, openFlags := 0 } }
 
+def openFlagsRequest (unique nodeid : UInt64) (flags : UInt32)
+    (uid gid : UInt32) : Request :=
+  { header := memHeader unique nodeid uid gid,
+    body := .open { flags := flags, openFlags := 0 } }
+
 def readRequest (unique fh offset : UInt64) (size : UInt32) (uid gid : UInt32) : Request :=
   { header := memHeader unique 0 uid gid,
     body := RequestBody.read { fh := fh, offset := offset, size := size, readFlags := 0, lockOwner := 0, flags := 0, padding := 0 } }
@@ -2537,10 +2542,5419 @@ def mem11Group : CheckGroup :=
        ]
   { name := "MEM11", cases := cases }
 
+-- MEM12 -----------------------------------------------------------------------------------------
+
+def mem12Group : CheckGroup :=
+  let scopeA : UserScope := { uid := 1000, gid := 2000 }
+  let dataDirAttr := dirAttr 1 1
+  let blobAttr := backingAttr 21 9000 10
+  let noteContent : VirtualContent := { version := 3, data := bytesOf [10, 20, 30, 40, 50] }
+  let noteAttr := backingAttr 23 5 12
+  let state : Fuse.Mem.State :=
+    let s0 := Fuse.Mem.empty
+    let s1 := Fuse.Mem.putBaseEntry s0
+      { path := ["data"], kind := .directory, attr := dataDirAttr }
+    let s2 := Fuse.Mem.putBaseEntry s1
+      { path := ["data", "blob.bin"], kind := .backing 42, attr := blobAttr }
+    Fuse.Mem.putBaseEntry s2
+      { path := ["data", "note.txt"], kind := .virtual noteContent, attr := noteAttr }
+  let initRun := driveInit (initRequest 1)
+  let req2 := lookupRequest 2 1 scopeA.uid scopeA.gid "data"
+  let run2 := driveRequest initRun.session state req2
+  let dataNode := entryNodeIdOf run2.result
+  let req3 := lookupRequest 3 dataNode scopeA.uid scopeA.gid "blob.bin"
+  let run3 := driveRequest run2.session run2.mem req3
+  let blobNode := entryNodeIdOf run3.result
+  let req4 := lookupRequest 4 dataNode scopeA.uid scopeA.gid "note.txt"
+  let run4 := driveRequest run3.session run3.mem req4
+  let noteNode := entryNodeIdOf run4.result
+  let req10 := openFlagsRequest 10 blobNode 0x1 scopeA.uid scopeA.gid
+  let run10 := driveRequest run4.session run4.mem req10
+  let req11 := openFlagsRequest 11 blobNode 0x2 scopeA.uid scopeA.gid
+  let run11 := driveRequest run10.session run10.mem req11
+  let req12 := openFlagsRequest 12 blobNode 0x3 scopeA.uid scopeA.gid
+  let run12 := driveRequest run11.session run11.mem req12
+  let req13 := openFlagsRequest 13 blobNode 0x200 scopeA.uid scopeA.gid
+  let run13 := driveRequest run12.session run12.mem req13
+  let req14 := openFlagsRequest 14 blobNode 0x400 scopeA.uid scopeA.gid
+  let run14 := driveRequest run13.session run13.mem req14
+  let req15 := openFlagsRequest 15 blobNode 0x201 scopeA.uid scopeA.gid
+  let run15 := driveRequest run14.session run14.mem req15
+  let req16 := openFlagsRequest 16 blobNode 0x402 scopeA.uid scopeA.gid
+  let run16 := driveRequest run15.session run15.mem req16
+  let req17 := openFlagsRequest 17 blobNode 0x603 scopeA.uid scopeA.gid
+  let run17 := driveRequest run16.session run16.mem req17
+  let req18 := openFlagsRequest 18 noteNode 0x1 scopeA.uid scopeA.gid
+  let run18 := driveRequest run17.session run17.mem req18
+  let req19 := openFlagsRequest 19 blobNode 0x0 scopeA.uid scopeA.gid
+  let run19 := driveRequest run18.session run18.mem req19
+  let req20 := openFlagsRequest 20 blobNode 0x800 scopeA.uid scopeA.gid
+  let run20 := driveRequest run19.session run19.mem req20
+  let req21 := openFlagsRequest 21 blobNode 0x80000 scopeA.uid scopeA.gid
+  let run21 := driveRequest run20.session run20.mem req21
+  let req22 := openFlagsRequest 22 blobNode 0x80800 scopeA.uid scopeA.gid
+  let run22 := driveRequest run21.session run21.mem req22
+  let req23 := openFlagsRequest 23 noteNode 0x80000 scopeA.uid scopeA.gid
+  let run23 := driveRequest run22.session run22.mem req23
+  let writeChecks (label : String) (unique : UInt64) (run prev : KernelRun) :
+      List CheckCase :=
+    errorReplyChecks label .rofs run.result
+    ++ outHeaderChecks label unique Fuse.outHeaderSize run.result
+    ++ [ checkEq s!"{label} handles unchanged" prev.mem.handles run.mem.handles
+       , checkEq s!"{label} nextFh unchanged" prev.mem.handles.nextFh run.mem.handles.nextFh
+       , checkEq s!"{label} nodes unchanged" prev.mem.nodes run.mem.nodes
+       , checkEq s!"{label} nextNodeId unchanged" prev.mem.nextNodeId run.mem.nextNodeId
+       , checkEq s!"{label} dirHandles unchanged" prev.mem.dirHandles run.mem.dirHandles
+       , checkEq s!"{label} nextDirFh unchanged" prev.mem.nextDirFh run.mem.nextDirFh
+       , checkEq s!"{label} provider unchanged" prev.mem.provider run.mem.provider
+       ]
+  let blobReadChecks (label : String) (unique : UInt64) (expectedFh : UInt64)
+      (run prev : KernelRun) : List CheckCase :=
+    okOpenChecks label run.result (fun openOut =>
+      [ checkEq s!"{label} fh binds expected handle" expectedFh openOut.fh
+      , checkEq s!"{label} fh binds prior nextFh" prev.mem.handles.nextFh openOut.fh
+      , checkEq s!"{label} openFlags zero" (0 : UInt32) openOut.openFlags
+      , checkEq s!"{label} backingId binds entry backing id" (42 : Int32) openOut.backingId
+      ])
+    ++ outHeaderChecks label unique (Fuse.outHeaderSize + Fuse.openOutSize) run.result
+    ++ [ checkEq s!"{label} stored handle binds node and payload"
+           (some { fh := expectedFh, nodeId := blobNode, payload := .passthrough 42 })
+           (run.mem.handles.findHandle? expectedFh)
+       , checkEq s!"{label} nextFh incremented" (expectedFh + 1) run.mem.handles.nextFh
+       , checkEq s!"{label} handle count grows by one"
+           (prev.mem.handles.handles.length + 1) run.mem.handles.handles.length
+       ]
+  let virtualReadChecks (label : String) (unique : UInt64) (expectedFh : UInt64)
+      (run prev : KernelRun) : List CheckCase :=
+    okOpenChecks label run.result (fun openOut =>
+      [ checkEq s!"{label} fh binds expected handle" expectedFh openOut.fh
+      , checkEq s!"{label} fh binds prior nextFh" prev.mem.handles.nextFh openOut.fh
+      , checkEq s!"{label} openFlags zero" (0 : UInt32) openOut.openFlags
+      , checkEq s!"{label} backingId zero" (0 : Int32) openOut.backingId
+      ])
+    ++ outHeaderChecks label unique (Fuse.outHeaderSize + Fuse.openOutSize) run.result
+    ++ [ checkEq s!"{label} stored handle binds node and virtual snapshot"
+           (some { fh := expectedFh, nodeId := noteNode, payload := .virtual noteContent })
+           (run.mem.handles.findHandle? expectedFh)
+       , checkEq s!"{label} nextFh incremented" (expectedFh + 1) run.mem.handles.nextFh
+       , checkEq s!"{label} handle count grows by one"
+           (prev.mem.handles.handles.length + 1) run.mem.handles.handles.length
+       ]
+  let cases : List CheckCase :=
+    [ checkEq "rofs errno encodes -30" (-30 : Int32) Errno.rofs.toInt32
+    , checkEq "lookup data nodeid binds 2" (2 : UInt64) dataNode
+    , checkEq "lookup blob nodeid binds 3" (3 : UInt64) blobNode
+    , checkEq "lookup note nodeid binds 4" (4 : UInt64) noteNode
+    ]
+    ++ initRun.checks ++ run2.checks ++ run3.checks ++ run4.checks
+    ++ run10.checks ++ writeChecks "write open blob O_WRONLY (0x1)" 10 run10 run4
+    ++ run11.checks ++ writeChecks "write open blob O_RDWR (0x2)" 11 run11 run10
+    ++ run12.checks ++ writeChecks "write open blob access 0x3" 12 run12 run11
+    ++ run13.checks ++ writeChecks "write open blob O_TRUNC (0x200)" 13 run13 run12
+    ++ run14.checks ++ writeChecks "write open blob O_APPEND (0x400)" 14 run14 run13
+    ++ run15.checks ++ writeChecks "write open blob O_WRONLY|O_TRUNC (0x201)" 15 run15 run14
+    ++ run16.checks ++ writeChecks "write open blob O_APPEND|O_RDWR (0x402)" 16 run16 run15
+    ++ run17.checks ++ writeChecks "write open blob O_TRUNC|O_APPEND|O_WRONLY (0x603)" 17 run17 run16
+    ++ run18.checks ++ writeChecks "write open note O_WRONLY (0x1)" 18 run18 run17
+    ++ run19.checks ++ blobReadChecks "read open blob O_RDONLY (0x0)" 19 1 run19 run18
+    ++ run20.checks ++ blobReadChecks "read open blob O_NONBLOCK (0x800)" 20 2 run20 run19
+    ++ run21.checks ++ blobReadChecks "read open blob O_CLOEXEC (0x80000)" 21 3 run21 run20
+    ++ run22.checks
+      ++ blobReadChecks "read open blob O_CLOEXEC|O_NONBLOCK (0x80800)" 22 4 run22 run21
+    ++ run23.checks
+      ++ virtualReadChecks "read open note O_CLOEXEC (0x80000)" 23 5 run23 run22
+  { name := "MEM12", cases := cases }
+
+-- MEM13 -----------------------------------------------------------------------------------------
+
+def mem13Group : CheckGroup :=
+  let scopeA : UserScope := { uid := 1000, gid := 2000 }
+  let scopeB : UserScope := { uid := 1001, gid := 2001 }
+  let dataDirAttr := dirAttr 1 1
+  let blobAttr := backingAttr 2 100 10
+  let otherDirAttr := dirAttr 4 1
+  let otherXAttr := backingAttr 5 10 12
+  let metaA : Metadata := { version := 1, entries := [("a", "1")] }
+  let metaB : Metadata := { version := 2, entries := [("b", "2")] }
+  let blobPath : Path := ["data", "blob"]
+  let metaPath : Path := ["data", metadataFileName]
+  let otherXPath : Path := ["other", "x"]
+  let r1 : RemapRule := { source := ["alias"], target := ["data"] }
+  let r2 : RemapRule := { source := ["alias"], target := ["other"] }
+  let r3 : RemapRule := { source := ["logs"], target := ["other"] }
+  let absentRule : RemapRule := { source := ["absent"], target := ["nowhere"] }
+  let base : State :=
+    let s0 := putBaseEntry {}
+      { path := ["data"], kind := .directory, attr := dataDirAttr }
+    let s1 := putBaseEntry s0
+      { path := blobPath, kind := .backing 3, attr := blobAttr }
+    let s2 := putBaseEntry s1
+      { path := ["other"], kind := .directory, attr := otherDirAttr }
+    let s3 := putBaseEntry s2
+      { path := otherXPath, kind := .backing 9, attr := otherXAttr }
+    let s4 := putMetadata s3 scopeA ["data"] metaA
+    let s5 := putMetadata s4 scopeB ["data"] metaB
+    let s6 := putPolicy s5 blobPath (.deny .acces)
+    let s7 := putPolicy s6 metaPath (.deny .perm)
+    let s8 := putPolicy s7 otherXPath .allow
+    let s9 := addRemap s8 r1
+    let s10 := addRemap s9 r2
+    let s11 := addRemap s10 r3
+    addRemap s11 r1
+  let cacheBOther : CacheEntry := { scope := scopeB, path := otherXPath, version := 0 }
+  let cacheAOther : CacheEntry := { scope := scopeA, path := otherXPath, version := 0 }
+  let cacheBMeta : CacheEntry :=
+    { scope := scopeB, path := metaPath, version := metaB.version }
+  let cacheAMeta : CacheEntry :=
+    { scope := scopeA, path := metaPath, version := metaA.version }
+  let cacheBBlob : CacheEntry := { scope := scopeB, path := blobPath, version := 9 }
+  let cacheABlob : CacheEntry := { scope := scopeA, path := blobPath, version := 9 }
+  let cached : State :=
+    let c1 := markCached base scopeA blobPath 9
+    let c2 := markCached c1 scopeB blobPath 9
+    let c3 := markCached c2 scopeA metaPath metaA.version
+    let c4 := markCached c3 scopeB metaPath metaB.version
+    let c5 := markCached c4 scopeA otherXPath 0
+    markCached c5 scopeB otherXPath 0
+  let policyRemoved := removePolicy cached blobPath
+  let policyRemoved2 := removePolicy policyRemoved blobPath
+  let metaRemoved := removeMetadata cached scopeA ["data"]
+  let metaRemoved2 := removeMetadata metaRemoved scopeA ["data"]
+  let ruleRemoved := removeRemap cached r1
+  let ruleRemoved2 := removeRemap ruleRemoved r1
+  let absentRemoved := removeRemap cached absentRule
+  let absentRemoved2 := removeRemap absentRemoved absentRule
+  let cases : List CheckCase :=
+    -- removePolicy blobPath
+    missFetchChecks "removePolicy scopeA blob" blobPath 3 blobAttr.size
+      (resolve policyRemoved scopeA blobPath)
+    ++ foundTargetChecks "removePolicy scopeA blob" (resolve policyRemoved scopeA blobPath)
+      (fun target =>
+        [ checkEq "removePolicy scopeA blob openPolicy restores default mode"
+            OpenPolicy.mode target.openPolicy
+        , checkEq "removePolicy scopeA blob kind binds backing id" (NodeKind.backing 3)
+            target.kind
+        , checkEq "removePolicy scopeA blob attr binds entry" blobAttr target.attr
+        ])
+    ++ missFetchChecks "removePolicy scopeB blob" blobPath 3 blobAttr.size
+      (resolve policyRemoved scopeB blobPath)
+    ++ foundTargetChecks "removePolicy scopeB blob" (resolve policyRemoved scopeB blobPath)
+      (fun target =>
+        [ checkEq "removePolicy scopeB blob openPolicy restores default mode"
+            OpenPolicy.mode target.openPolicy
+        , checkEq "removePolicy scopeB blob kind binds backing id" (NodeKind.backing 3)
+            target.kind
+        ])
+    ++ virtualTargetChecks "removePolicy scopeA metadata" metaA.version
+        (Metadata.renderJson metaA) (resolve policyRemoved scopeA metaPath)
+        (fun content target =>
+          [ checkEq "removePolicy scopeA metadata openPolicy keeps override"
+              (OpenPolicy.deny .perm) target.openPolicy
+          , checkEq "removePolicy scopeA metadata content version" metaA.version
+              content.version
+          ])
+    ++ missNoneChecks "removePolicy scopeA metadata cached"
+        (resolve policyRemoved scopeA metaPath)
+    ++ virtualTargetChecks "removePolicy scopeB metadata" metaB.version
+        (Metadata.renderJson metaB) (resolve policyRemoved scopeB metaPath)
+        (fun content target =>
+          [ checkEq "removePolicy scopeB metadata openPolicy keeps override"
+              (OpenPolicy.deny .perm) target.openPolicy
+          , checkEq "removePolicy scopeB metadata content version" metaB.version
+              content.version
+          ])
+    ++ missNoneChecks "removePolicy scopeB metadata cached"
+        (resolve policyRemoved scopeB metaPath)
+    ++ missNoneChecks "removePolicy scopeA other x cached"
+        (resolve policyRemoved scopeA otherXPath)
+    ++ foundTargetChecks "removePolicy scopeA other x" (resolve policyRemoved scopeA otherXPath)
+        (fun target =>
+          [ checkEq "removePolicy scopeA other x openPolicy keeps allow" OpenPolicy.allow
+              target.openPolicy
+          , checkEq "removePolicy scopeA other x kind" (NodeKind.backing 9) target.kind
+          , checkEq "removePolicy scopeA other x attr" otherXAttr target.attr
+          ])
+    ++ missNoneChecks "removePolicy scopeB other x cached"
+        (resolve policyRemoved scopeB otherXPath)
+    ++ foundTargetChecks "removePolicy scopeB other x" (resolve policyRemoved scopeB otherXPath)
+        (fun target =>
+          [ checkEq "removePolicy scopeB other x openPolicy keeps allow" OpenPolicy.allow
+              target.openPolicy
+          ])
+    ++ [ checkEq "removePolicy drops all cache entries at blob path"
+           ([] : List CacheEntry)
+           (policyRemoved.cache.filter (fun cached => cached.path == blobPath))
+       , checkEq "removePolicy keeps four unrelated cache entries"
+           [cacheBOther, cacheAOther, cacheBMeta, cacheAMeta] policyRemoved.cache
+       , checkEq "removePolicy repeated equals first" policyRemoved policyRemoved2
+       ]
+    -- removeMetadata scopeA ["data"]
+    ++ pendingGenerateChecks "removeMetadata scopeA metadata" scopeA ["data"]
+        (resolve metaRemoved scopeA metaPath)
+    ++ [ checkEq "removeMetadata scopeA record absent" ([] : List MetadataRecord)
+           (metaRemoved.metadata.filter (fun record =>
+             record.scope == scopeA && record.path == ["data"]))
+       , checkEq "removeMetadata keeps scopeB metadata record"
+           [{ scope := scopeB, path := ["data"], metadata := metaB }] metaRemoved.metadata
+       , checkEq "removeMetadata drops only scopeA metadata cache entry"
+           [cacheBOther, cacheAOther, cacheBMeta, cacheBBlob, cacheABlob] metaRemoved.cache
+       , checkEq "removeMetadata repeated equals first" metaRemoved metaRemoved2
+       ]
+    ++ virtualTargetChecks "removeMetadata scopeB metadata" metaB.version
+        (Metadata.renderJson metaB) (resolve metaRemoved scopeB metaPath)
+        (fun content target =>
+          [ checkEq "removeMetadata scopeB metadata openPolicy keeps override"
+              (OpenPolicy.deny .perm) target.openPolicy
+          , checkEq "removeMetadata scopeB metadata content version" metaB.version
+              content.version
+          , checkBytesEq "removeMetadata scopeB metadata content binds rendered metaB"
+              (Metadata.renderJson metaB) content.data
+          ])
+    ++ missNoneChecks "removeMetadata scopeB metadata cached"
+        (resolve metaRemoved scopeB metaPath)
+    ++ missNoneChecks "removeMetadata keeps scopeA blob cached"
+        (resolve metaRemoved scopeA blobPath)
+    ++ missNoneChecks "removeMetadata keeps scopeA other x cached"
+        (resolve metaRemoved scopeA otherXPath)
+    -- removeRemap r1
+    ++ missNoneChecks "removeRemap affirmative control alias blob via r1"
+        (resolve cached scopeA ["alias", "blob"])
+    ++ foundTargetChecks "removeRemap affirmative control alias blob via r1"
+        (resolve cached scopeA ["alias", "blob"])
+        (fun target =>
+          [ checkEq "affirmative control alias blob kind" (NodeKind.backing 3) target.kind
+          , checkEq "affirmative control alias blob attr" blobAttr target.attr
+          , checkEq "affirmative control alias blob openPolicy" (OpenPolicy.deny .acces)
+              target.openPolicy
+          ])
+    ++ [ checkEq "removeRemap drops structurally equal r1 and keeps order"
+           [r2, r3] ruleRemoved.remaps
+       , checkEq "removeRemap clears entire cache" ([] : List CacheEntry) ruleRemoved.cache
+       ]
+    ++ missFetchChecks "removeRemap alias x resolves via r2" otherXPath 9 otherXAttr.size
+        (resolve ruleRemoved scopeA ["alias", "x"])
+    ++ foundTargetChecks "removeRemap alias x resolves via r2"
+        (resolve ruleRemoved scopeA ["alias", "x"])
+        (fun target =>
+          [ checkEq "removeRemap alias x kind binds other x" (NodeKind.backing 9)
+              target.kind
+          , checkEq "removeRemap alias x attr binds other x" otherXAttr target.attr
+          , checkEq "removeRemap alias x openPolicy binds allow" OpenPolicy.allow
+              target.openPolicy
+          ])
+    ++ [ checkEq "removeRemap removed r1 alias blob notFound" Resolution.notFound
+           (resolve ruleRemoved scopeA ["alias", "blob"])
+       ]
+    ++ missFetchChecks "removeRemap clears blob cache" blobPath 3 blobAttr.size
+        (resolve ruleRemoved scopeA blobPath)
+    ++ [ checkEq "absent remap removal keeps remaps" cached.remaps absentRemoved.remaps
+       , checkEq "absent remap removal clears cache" ([] : List CacheEntry)
+           absentRemoved.cache
+       , checkEq "removeRemap repeated equals first" ruleRemoved ruleRemoved2
+       , checkEq "removeRemap absent repeated equals first" absentRemoved absentRemoved2
+       ]
+  { name := "MEM13", cases := cases }
+
+-- WM1 ------------------------------------------------------------------------------------------
+
+def writeRequest (unique fh offset : UInt64) (size : UInt32) (data : ByteArray)
+    (uid gid : UInt32) : Request :=
+  { header := memHeader unique 0 uid gid,
+    body := RequestBody.write
+      { fh := fh, offset := offset, size := size, writeFlags := 0, lockOwner := 0,
+        flags := 0, padding := 0 } data }
+
+def wm1Group : CheckGroup :=
+  let uid : UInt32 := 1000
+  let gid : UInt32 := 2000
+  let emptyBytes : ByteArray := ByteArray.mk #[]
+  let wfileContent : VirtualContent := { version := 1, data := bytesOf [10, 20, 30, 40, 50] }
+  let wfileAttr : NodeAttr :=
+    { ino := 11, size := 5, mode := 0x1b6, nlink := 1, uid := 1000, gid := 2000,
+      mtime := 10, mtimeNsec := 0 }
+  let state : Fuse.Mem.State :=
+    let s0 := Fuse.Mem.empty
+    let s1 := Fuse.Mem.putBaseEntry s0
+      { path := ["data"], kind := .directory, attr := dirAttr 10 1 }
+    let s2 := Fuse.Mem.putBaseEntry s1
+      { path := ["data", "wfile"], kind := .virtual wfileContent, writable := true,
+        openPolicy := .mode, attr := wfileAttr }
+    let s3 := Fuse.Mem.putBaseEntry s2
+      { path := ["data", "mode-denied"],
+        kind := .virtual { version := 1, data := bytesOf [7] }, writable := true,
+        openPolicy := .mode,
+        attr :=
+          { ino := 12, size := 1, mode := 0x124, nlink := 1, uid := 1000, gid := 2000,
+            mtime := 11, mtimeNsec := 0 } }
+    let s4 := Fuse.Mem.putBaseEntry s3
+      { path := ["data", "policy-denied"],
+        kind := .virtual { version := 1, data := emptyBytes }, writable := true,
+        openPolicy := .deny .perm,
+        attr :=
+          { ino := 13, size := 0, mode := 0x1b6, nlink := 1, uid := 1000, gid := 2000,
+            mtime := 12, mtimeNsec := 0 } }
+    let s5 := Fuse.Mem.putBaseEntry s4
+      { path := ["data", "allow-open"],
+        kind := .virtual { version := 5, data := emptyBytes }, writable := true,
+        openPolicy := .allow,
+        attr :=
+          { ino := 14, size := 0, mode := 0, nlink := 1, uid := 1000, gid := 2000,
+            mtime := 13, mtimeNsec := 0 } }
+    let s6 := Fuse.Mem.putBaseEntry s5
+      { path := ["data", "rofile"],
+        kind := .virtual { version := 1, data := bytesOf [1, 2, 3] },
+        openPolicy := .mode,
+        attr :=
+          { ino := 15, size := 3, mode := 0x124, nlink := 1, uid := 1000, gid := 2000,
+            mtime := 14, mtimeNsec := 0 } }
+    Fuse.Mem.putBaseEntry s6
+      { path := ["data", "backing.bin"], kind := .backing 42, openPolicy := .mode,
+        attr :=
+          { ino := 16, size := 9000, mode := 0x1b6, nlink := 1, uid := 1000, gid := 2000,
+            mtime := 15, mtimeNsec := 0 } }
+  let initRun := driveInit (initRequest 1)
+  let req2 := lookupRequest 2 1 uid gid "data"
+  let run2 := driveRequest initRun.session state req2
+  let dataNode := entryNodeIdOf run2.result
+  let req3 := lookupRequest 3 dataNode uid gid "wfile"
+  let run3 := driveRequest run2.session run2.mem req3
+  let wfileNode := entryNodeIdOf run3.result
+  let req4 := lookupRequest 4 dataNode uid gid "mode-denied"
+  let run4 := driveRequest run3.session run3.mem req4
+  let modeDeniedNode := entryNodeIdOf run4.result
+  let req5 := lookupRequest 5 dataNode uid gid "policy-denied"
+  let run5 := driveRequest run4.session run4.mem req5
+  let policyDeniedNode := entryNodeIdOf run5.result
+  let req6 := lookupRequest 6 dataNode uid gid "allow-open"
+  let run6 := driveRequest run5.session run5.mem req6
+  let allowNode := entryNodeIdOf run6.result
+  let req7 := lookupRequest 7 dataNode uid gid "rofile"
+  let run7 := driveRequest run6.session run6.mem req7
+  let rofileNode := entryNodeIdOf run7.result
+  let req8 := lookupRequest 8 dataNode uid gid "backing.bin"
+  let run8 := driveRequest run7.session run7.mem req8
+  let backingNode := entryNodeIdOf run8.result
+  let req10 := openFlagsRequest 10 wfileNode 0x0 uid gid
+  let run10 := driveRequest run8.session run8.mem req10
+  let fh1 := openFhOf run10.result
+  let req11 := openFlagsRequest 11 wfileNode 0x1 uid gid
+  let run11 := driveRequest run10.session run10.mem req11
+  let req12 := openFlagsRequest 12 wfileNode 0x201 uid gid
+  let run12 := driveRequest run11.session run11.mem req12
+  let fh3 := openFhOf run12.result
+  let req13 := readRequest 13 fh1 0 16 uid gid
+  let run13 := driveRequest run12.session run12.mem req13
+  let req14 := readRequest 14 fh3 0 16 uid gid
+  let run14 := driveRequest run13.session run13.mem req14
+  let req15 := openFlagsRequest 15 wfileNode 0x0 uid gid
+  let run15 := driveRequest run14.session run14.mem req15
+  let fh4 := openFhOf run15.result
+  let req16 := readRequest 16 fh4 0 16 uid gid
+  let run16 := driveRequest run15.session run15.mem req16
+  let req17 := openFlagsRequest 17 wfileNode 0x401 uid gid
+  let run17 := driveRequest run16.session run16.mem req17
+  let req18 := openFlagsRequest 18 modeDeniedNode 0x1 uid gid
+  let run18 := driveRequest run17.session run17.mem req18
+  let req19 := openFlagsRequest 19 policyDeniedNode 0x1 uid gid
+  let run19 := driveRequest run18.session run18.mem req19
+  let req20 := openFlagsRequest 20 allowNode 0x1 uid gid
+  let run20 := driveRequest run19.session run19.mem req20
+  let req21 := openFlagsRequest 21 rofileNode 0x1 uid gid
+  let run21 := driveRequest run20.session run20.mem req21
+  let req22 := openFlagsRequest 22 backingNode 0x1 uid gid
+  let run22 := driveRequest run21.session run21.mem req22
+  let handleOf (m : Fuse.Mem.State) (fh : UInt64) : Option Handle :=
+    m.handles.findHandle? fh
+  let entryOf (m : Fuse.Mem.State) : Option Provider.Entry :=
+    Fuse.Provider.findEntry? m.provider ["data", "wfile"]
+  let openChecks (label : String) (unique expectedFh : UInt64) (nodeId : NodeId)
+      (payload : HandlePayload) (run prev : KernelRun) : List CheckCase :=
+    okOpenChecks label run.result (fun openOut =>
+      [ checkEq s!"{label} fh binds expected handle" expectedFh openOut.fh
+      , checkEq s!"{label} fh binds prior nextFh" prev.mem.handles.nextFh openOut.fh
+      , checkEq s!"{label} openFlags zero" (0 : UInt32) openOut.openFlags
+      , checkEq s!"{label} backingId zero" (0 : Int32) openOut.backingId
+      ])
+    ++ outHeaderChecks label unique (Fuse.outHeaderSize + Fuse.openOutSize) run.result
+    ++ [ checkEq s!"{label} stored handle binds fh, nodeId, payload"
+           (some { fh := expectedFh, nodeId := nodeId, payload := payload })
+           (handleOf run.mem expectedFh)
+       , checkEq s!"{label} nextFh incremented" (expectedFh + 1) run.mem.handles.nextFh
+       , checkEq s!"{label} handle count grows by one"
+           (prev.mem.handles.handles.length + 1) run.mem.handles.handles.length
+       ]
+  let errorStateChecks (label : String) (unique : UInt64) (errno : Errno)
+      (run prev : KernelRun) : List CheckCase :=
+    errorReplyChecks label errno run.result
+    ++ outHeaderChecks label unique Fuse.outHeaderSize run.result
+    ++ [ checkEq s!"{label} state unchanged" prev.mem run.mem
+       , checkEq s!"{label} handles unchanged" prev.mem.handles run.mem.handles
+       , checkEq s!"{label} nextFh unchanged" prev.mem.handles.nextFh
+           run.mem.handles.nextFh
+       , checkEq s!"{label} nodes unchanged" prev.mem.nodes run.mem.nodes
+       , checkEq s!"{label} nextNodeId unchanged" prev.mem.nextNodeId run.mem.nextNodeId
+       , checkEq s!"{label} provider unchanged" prev.mem.provider run.mem.provider
+       , checkEq s!"{label} clock unchanged" prev.mem.clock run.mem.clock
+       , checkEq s!"{label} dirHandles unchanged" prev.mem.dirHandles run.mem.dirHandles
+       , checkEq s!"{label} nextDirFh unchanged" prev.mem.nextDirFh run.mem.nextDirFh
+       ]
+  let dataChecks (label : String) (unique : UInt64) (expected : ByteArray)
+      (run : KernelRun) : List CheckCase :=
+    okDataChecks label run.result (fun bytes =>
+      [ checkBytesEq s!"{label} bytes bind expected" expected bytes ])
+    ++ outHeaderChecks label unique (Fuse.outHeaderSize + expected.size) run.result
+  let initialEntry : Provider.Entry :=
+    { path := ["data", "wfile"], kind := .virtual wfileContent, writable := true,
+      openPolicy := .mode, attr := wfileAttr }
+  let truncatedEntry : Provider.Entry :=
+    { path := ["data", "wfile"], kind := .virtual { version := 2, data := emptyBytes },
+      writable := true, openPolicy := .mode,
+      attr :=
+        { ino := 11, size := 0, mode := 0x1b6, nlink := 1, uid := 1000, gid := 2000,
+          mtime := 1, mtimeNsec := 0, atime := 0, atimeNsec := 0, ctime := 1,
+          ctimeNsec := 0 } }
+  let allowEntry : Provider.Entry :=
+    { path := ["data", "allow-open"], kind := .virtual { version := 5, data := emptyBytes },
+      writable := true, openPolicy := .allow,
+      attr :=
+        { ino := 14, size := 0, mode := 0, nlink := 1, uid := 1000, gid := 2000,
+          mtime := 13, mtimeNsec := 0 } }
+  let snapshotHandle : Handle :=
+    { fh := 1, nodeId := wfileNode, payload := .virtual wfileContent }
+  let cases : List CheckCase :=
+    [ checkEq "lookup data nodeid binds 2" (2 : UInt64) dataNode
+    , checkEq "lookup wfile nodeid binds 3" (3 : UInt64) wfileNode
+    , checkEq "lookup mode-denied nodeid binds 4" (4 : UInt64) modeDeniedNode
+    , checkEq "lookup policy-denied nodeid binds 5" (5 : UInt64) policyDeniedNode
+    , checkEq "lookup allow-open nodeid binds 6" (6 : UInt64) allowNode
+    , checkEq "lookup rofile nodeid binds 7" (7 : UInt64) rofileNode
+    , checkEq "lookup backing nodeid binds 8" (8 : UInt64) backingNode
+    , checkEq "setup nextNodeId binds 9" (9 : NodeId) run8.mem.nextNodeId
+    ]
+    ++ initRun.checks ++ run2.checks ++ run3.checks ++ run4.checks ++ run5.checks
+    ++ run6.checks ++ run7.checks ++ run8.checks
+    ++ run10.checks
+    ++ openChecks "read open wfile 0x0" 10 1 wfileNode (.virtual wfileContent) run10 run8
+    ++ [ checkEq "read open wfile clock stays 0" (0 : UInt64) run10.mem.clock
+       , checkEq "read open wfile provider entry unchanged" (some initialEntry)
+           (entryOf run10.mem)
+       ]
+    ++ run11.checks
+    ++ openChecks "write open wfile 0x1" 11 2 wfileNode (.writableVirtual false) run11 run10
+    ++ [ checkEq "write open wfile clock stays 0" (0 : UInt64) run11.mem.clock
+       , checkEq "write open wfile provider entry unchanged" (some initialEntry)
+           (entryOf run11.mem)
+       ]
+    ++ run12.checks
+    ++ openChecks "write open wfile O_TRUNC 0x201" 12 3 wfileNode (.writableVirtual false)
+        run12 run11
+    ++ [ checkEq "truncate open clock binds 1" (1 : UInt64) run12.mem.clock
+       , checkEq "truncate open provider entry binds truncated entry" (some truncatedEntry)
+           (entryOf run12.mem)
+       ]
+    ++ run13.checks
+    ++ dataChecks "read fh 1 pinned snapshot" 13 (bytesOf [10, 20, 30, 40, 50]) run13
+    ++ [ checkEq "read fh 1 keeps pre-truncate snapshot handle" (some snapshotHandle)
+           (handleOf run13.mem 1)
+       , checkEq "read fh 1 keeps provider entry truncated" (some truncatedEntry)
+           (entryOf run13.mem)
+       ]
+    ++ run14.checks
+    ++ dataChecks "read fh 3 live truncated content" 14 emptyBytes run14
+    ++ run15.checks
+    ++ openChecks "read open wfile after truncate 0x0" 15 4 wfileNode
+        (.virtual { version := 2, data := emptyBytes }) run15 run14
+    ++ [ checkEq "read open after truncate clock stays 1" (1 : UInt64) run15.mem.clock
+       , checkEq "read open after truncate provider entry unchanged" (some truncatedEntry)
+           (entryOf run15.mem)
+       ]
+    ++ run16.checks
+    ++ dataChecks "read fh 4 version-2 snapshot" 16 emptyBytes run16
+    ++ run17.checks
+    ++ openChecks "write open wfile O_APPEND 0x401" 17 5 wfileNode (.writableVirtual true)
+        run17 run16
+    ++ [ checkEq "append open clock stays 1" (1 : UInt64) run17.mem.clock
+       , checkEq "append open provider entry unchanged" (some truncatedEntry)
+           (entryOf run17.mem)
+       ]
+    ++ run18.checks
+    ++ errorStateChecks "write open mode-denied 0x1" 18 .acces run18 run17
+    ++ run19.checks
+    ++ errorStateChecks "write open policy-denied 0x1" 19 .perm run19 run18
+    ++ run20.checks
+    ++ openChecks "write open allow-open 0x1" 20 6 allowNode (.writableVirtual false)
+        run20 run19
+    ++ [ checkEq "allow open clock stays 1" (1 : UInt64) run20.mem.clock
+       , checkEq "allow open provider entry unchanged" (some allowEntry)
+           (Fuse.Provider.findEntry? run20.mem.provider ["data", "allow-open"])
+       ]
+    ++ run21.checks
+    ++ errorStateChecks "write open non-writable virtual 0x1" 21 .rofs run21 run20
+    ++ run22.checks
+    ++ errorStateChecks "write open backing 0x1" 22 .rofs run22 run21
+  { name := "WM1", cases := cases }
+
+-- WM2 ------------------------------------------------------------------------------------------
+
+def wm2Group : CheckGroup :=
+  let uid : UInt32 := 1000
+  let gid : UInt32 := 2000
+  let emptyBytes : ByteArray := ByteArray.mk #[]
+  let wfileContent : VirtualContent := { version := 1, data := bytesOf [10, 20, 30, 40, 50] }
+  let wfileAttr : NodeAttr :=
+    { ino := 11, size := 5, mode := 0x1b6, nlink := 1, uid := 1000, gid := 2000,
+      mtime := 10, mtimeNsec := 0 }
+  let state : Fuse.Mem.State :=
+    let s0 := Fuse.Mem.empty
+    let s1 := Fuse.Mem.putBaseEntry s0
+      { path := ["data"], kind := .directory, attr := dirAttr 10 1 }
+    Fuse.Mem.putBaseEntry s1
+      { path := ["data", "wfile"], kind := .virtual wfileContent, writable := true,
+        openPolicy := .mode, attr := wfileAttr }
+  let initRun := driveInit (initRequest 1)
+  let req2 := lookupRequest 2 1 uid gid "data"
+  let run2 := driveRequest initRun.session state req2
+  let dataNode := entryNodeIdOf run2.result
+  let req3 := lookupRequest 3 dataNode uid gid "wfile"
+  let run3 := driveRequest run2.session run2.mem req3
+  let wfileNode := entryNodeIdOf run3.result
+  let req4 := openFlagsRequest 4 wfileNode 0x2 uid gid
+  let run4 := driveRequest run3.session run3.mem req4
+  let fh1 := openFhOf run4.result
+  let req5 := openFlagsRequest 5 wfileNode 0x401 uid gid
+  let run5 := driveRequest run4.session run4.mem req5
+  let fh2 := openFhOf run5.result
+  let req6 := writeRequest 6 fh1 1 2 (bytesOf [99, 100]) uid gid
+  let run6 := driveRequest run5.session run5.mem req6
+  let req7 := readRequest 7 fh1 0 16 uid gid
+  let run7 := driveRequest run6.session run6.mem req7
+  let req8 := writeRequest 8 fh1 0 0 emptyBytes uid gid
+  let run8 := driveRequest run7.session run7.mem req8
+  let mismatchRequest : Request :=
+    { header := memHeader 9 0 uid gid,
+      body := RequestBody.write
+        { fh := fh1, offset := 0, size := 3, writeFlags := 0, lockOwner := 0,
+          flags := 0, padding := 0 } (bytesOf [1, 2]) }
+  let mismatchResult := Fuse.Mem.handleRequest run8.mem mismatchRequest
+  let req10 := writeRequest 10 fh1 7 2 (bytesOf [55, 66]) uid gid
+  let run10 := driveRequest run8.session run8.mem req10
+  let req11 := writeRequest 11 fh2 2 2 (bytesOf [77, 88]) uid gid
+  let run11 := driveRequest run10.session run10.mem req11
+  let req12 := writeRequest 12 fh2 0 0 emptyBytes uid gid
+  let run12 := driveRequest run11.session run11.mem req12
+  let req13 := readRequest 13 fh2 0 16 uid gid
+  let run13 := driveRequest run12.session run12.mem req13
+  let req14 := writeRequest 14 fh1 18446744073709551615 1 (bytesOf [1]) uid gid
+  let run14 := driveRequest run13.session run13.mem req14
+  let req15 := getattrRequest 15 wfileNode uid gid
+  let run15 := driveRequest run14.session run14.mem req15
+  let entryOf (m : Fuse.Mem.State) : Option Provider.Entry :=
+    Fuse.Provider.findEntry? m.provider ["data", "wfile"]
+  let okWriteChecks (label : String) (unique : UInt64) (expectedSize : UInt32)
+      (run : KernelRun) : List CheckCase :=
+    match run.result with
+    | .ok (.write out) =>
+      [ checkEq s!"{label} write reply size binds length" expectedSize out.size
+      , checkEq s!"{label} write reply padding zero" (0 : UInt32) out.padding
+      ] ++ outHeaderChecks label unique (Fuse.outHeaderSize + Fuse.writeOutSize) run.result
+    | other =>
+      [ failCase s!"{label} write reply"
+          s!"expected ok write reply, observed {repr other}" ]
+  let errorStateChecks (label : String) (unique : UInt64) (errno : Errno)
+      (run prev : KernelRun) : List CheckCase :=
+    errorReplyChecks label errno run.result
+    ++ outHeaderChecks label unique Fuse.outHeaderSize run.result
+    ++ [ checkEq s!"{label} state unchanged" prev.mem run.mem
+       , checkEq s!"{label} handles unchanged" prev.mem.handles run.mem.handles
+       , checkEq s!"{label} clock unchanged" prev.mem.clock run.mem.clock
+       ]
+  let dataChecks (label : String) (unique : UInt64) (expected : ByteArray)
+      (run : KernelRun) : List CheckCase :=
+    okDataChecks label run.result (fun bytes =>
+      [ checkBytesEq s!"{label} bytes bind expected" expected bytes ])
+    ++ outHeaderChecks label unique (Fuse.outHeaderSize + expected.size) run.result
+  let entryChecks (label : String) (expected : Provider.Entry)
+      (m : Fuse.Mem.State) : List CheckCase :=
+    match entryOf m with
+    | some entry =>
+      checkEq s!"{label} provider entry binds expected" expected entry
+      :: (match entry.kind with
+          | .virtual content =>
+            [ checkEq s!"{label} content size binds attr size" content.size entry.attr.size
+            , checkEq s!"{label} content size binds data length"
+                (UInt64.ofNat content.data.size) content.size
+            ]
+          | _ => [ failCase s!"{label} entry kind" "expected virtual entry" ])
+    | none =>
+      [ failCase s!"{label} provider entry"
+          s!"expected some {repr expected}, observed none" ]
+  let entryV1 : Provider.Entry :=
+    { path := ["data", "wfile"], kind := .virtual wfileContent, writable := true,
+      openPolicy := .mode, attr := wfileAttr }
+  let entryV2 : Provider.Entry :=
+    { path := ["data", "wfile"],
+      kind := .virtual { version := 2, data := bytesOf [10, 99, 100, 40, 50] },
+      writable := true, openPolicy := .mode,
+      attr :=
+        { ino := 11, size := 5, mode := 0x1b6, nlink := 1, uid := 1000, gid := 2000,
+          mtime := 1, mtimeNsec := 0, atime := 0, atimeNsec := 0, ctime := 1,
+          ctimeNsec := 0 } }
+  let entryV3 : Provider.Entry :=
+    { path := ["data", "wfile"],
+      kind := .virtual { version := 3, data := bytesOf [10, 99, 100, 40, 50, 0, 0, 55, 66] },
+      writable := true, openPolicy := .mode,
+      attr :=
+        { ino := 11, size := 9, mode := 0x1b6, nlink := 1, uid := 1000, gid := 2000,
+          mtime := 2, mtimeNsec := 0, atime := 0, atimeNsec := 0, ctime := 2,
+          ctimeNsec := 0 } }
+  let entryV4 : Provider.Entry :=
+    { path := ["data", "wfile"],
+      kind := .virtual
+        { version := 4, data := bytesOf [10, 99, 100, 40, 50, 0, 0, 55, 66, 77, 88] },
+      writable := true, openPolicy := .mode,
+      attr :=
+        { ino := 11, size := 11, mode := 0x1b6, nlink := 1, uid := 1000, gid := 2000,
+          mtime := 3, mtimeNsec := 0, atime := 0, atimeNsec := 0, ctime := 3,
+          ctimeNsec := 0 } }
+  let cases : List CheckCase :=
+    [ checkEq "lookup data nodeid binds 2" (2 : UInt64) dataNode
+    , checkEq "lookup wfile nodeid binds 3" (3 : UInt64) wfileNode
+    , checkEq "setup first write handle fh binds 1" (1 : UInt64) fh1
+    , checkEq "setup append handle fh binds 2" (2 : UInt64) fh2
+    , checkEq "setup nextFh binds 3" (3 : UInt64) run5.mem.handles.nextFh
+    , checkEq "setup clock binds 0" (0 : UInt64) run5.mem.clock
+    , checkEq "setup provider entry binds version 1" (some entryV1) (entryOf run5.mem)
+    ]
+    ++ initRun.checks ++ run2.checks ++ run3.checks ++ run4.checks ++ run5.checks
+    ++ run6.checks
+    ++ okWriteChecks "write overwrite fh 1 offset 1" 6 2 run6
+    ++ entryChecks "write overwrite fh 1 offset 1" entryV2 run6.mem
+    ++ [ checkEq "write overwrite clock binds 1" (1 : UInt64) run6.mem.clock
+       , checkEq "write overwrite handles unchanged" run5.mem.handles run6.mem.handles
+       ]
+    ++ run7.checks
+    ++ dataChecks "read after overwrite" 7 (bytesOf [10, 99, 100, 40, 50]) run7
+    ++ run8.checks
+    ++ okWriteChecks "zero-length write fh 1" 8 0 run8
+    ++ [ checkEq "zero-length write state unchanged" run7.mem run8.mem
+       , checkEq "zero-length write version stays 2" (some entryV2) (entryOf run8.mem)
+       ]
+    ++ (match mismatchResult.2 with
+        | .error errno =>
+          [ checkEq "write declared size mismatch typed result" Errno.inval errno ]
+        | .ok reply =>
+          [ failCase "write declared size mismatch typed result"
+              s!"expected error inval, observed ok {repr reply}" ])
+    ++ [ checkEq "write declared size mismatch state unchanged" run8.mem mismatchResult.1
+       , checkEq "write declared size mismatch handles unchanged" run8.mem.handles
+           mismatchResult.1.handles
+       , checkEq "write declared size mismatch nodes unchanged" run8.mem.nodes
+           mismatchResult.1.nodes
+       , checkEq "write declared size mismatch nextNodeId unchanged" run8.mem.nextNodeId
+           mismatchResult.1.nextNodeId
+       , checkEq "write declared size mismatch provider unchanged" run8.mem.provider
+           mismatchResult.1.provider
+       , checkEq "write declared size mismatch clock unchanged" run8.mem.clock
+           mismatchResult.1.clock
+       , checkEq "write declared size mismatch dirHandles unchanged" run8.mem.dirHandles
+           mismatchResult.1.dirHandles
+       , checkEq "write declared size mismatch nextDirFh unchanged" run8.mem.nextDirFh
+           mismatchResult.1.nextDirFh
+       ]
+    ++ run10.checks
+    ++ okWriteChecks "write gap extension fh 1 offset 7" 10 2 run10
+    ++ entryChecks "write gap extension fh 1 offset 7" entryV3 run10.mem
+    ++ [ checkEq "write gap extension clock binds 2" (2 : UInt64) run10.mem.clock
+       , checkEq "write gap extension handles unchanged" run5.mem.handles
+           run10.mem.handles
+       ]
+    ++ run11.checks
+    ++ okWriteChecks "write append fh 2 ignores offset 2" 11 2 run11
+    ++ entryChecks "write append fh 2 ignores offset 2" entryV4 run11.mem
+    ++ [ checkEq "write append clock binds 3" (3 : UInt64) run11.mem.clock
+       , checkEq "write append handles unchanged" run5.mem.handles run11.mem.handles
+       ]
+    ++ run12.checks
+    ++ okWriteChecks "zero-length append fh 2" 12 0 run12
+    ++ [ checkEq "zero-length append state unchanged" run11.mem run12.mem
+       , checkEq "zero-length append version stays 4" (some entryV4) (entryOf run12.mem)
+       ]
+    ++ run13.checks
+    ++ dataChecks "read through append handle" 13
+        (bytesOf [10, 99, 100, 40, 50, 0, 0, 55, 66, 77, 88]) run13
+    ++ run14.checks
+    ++ errorStateChecks "write offset overflow" 14 .fbig run14 run13
+    ++ run15.checks
+    ++ okAttrChecks "getattr wfile after writes" run15.result (fun out =>
+      [ checkEq "getattr wfile attrValid zero" (0 : UInt64) out.attrValid
+      , checkEq "getattr wfile attrValidNsec zero" (0 : UInt32) out.attrValidNsec
+      , checkEq "getattr wfile dummy zero" (0 : UInt32) out.dummy
+      , checkEq "getattr wfile attr ino binds node id" wfileNode out.attr.ino
+      , checkEq "getattr wfile attr size binds 11" (11 : UInt64) out.attr.size
+      , checkEq "getattr wfile attr mode binds 0x81b6" (0x81b6 : UInt32) out.attr.mode
+      , checkEq "getattr wfile attr nlink binds 1" (1 : UInt32) out.attr.nlink
+      , checkEq "getattr wfile attr uid binds 1000" (1000 : UInt32) out.attr.uid
+      , checkEq "getattr wfile attr gid binds 2000" (2000 : UInt32) out.attr.gid
+      , checkEq "getattr wfile attr atime binds 0" (0 : UInt64) out.attr.atime
+      , checkEq "getattr wfile attr mtime binds 3" (3 : UInt64) out.attr.mtime
+      , checkEq "getattr wfile attr ctime binds 3" (3 : UInt64) out.attr.ctime
+      , checkEq "getattr wfile attr atimensec binds 0" (0 : UInt32) out.attr.atimensec
+      , checkEq "getattr wfile attr mtimensec binds 0" (0 : UInt32) out.attr.mtimensec
+      , checkEq "getattr wfile attr ctimensec binds 0" (0 : UInt32) out.attr.ctimensec
+      , checkEq "getattr wfile attr blocks binds 0" (0 : UInt64) out.attr.blocks
+      , checkEq "getattr wfile attr blksize binds 4096" (4096 : UInt32) out.attr.blksize
+      ])
+    ++ outHeaderChecks "getattr wfile after writes" 15
+        (Fuse.outHeaderSize + Fuse.attrOutSize) run15.result
+  { name := "WM2", cases := cases }
+
+-- WM3a -----------------------------------------------------------------------------------------
+
+def wm3aGroup : CheckGroup :=
+  let uid : UInt32 := 1000
+  let gid : UInt32 := 2000
+  let roContent : VirtualContent := { version := 1, data := bytesOf [1, 2, 3] }
+  let roAttr : NodeAttr :=
+    { ino := 11, size := 3, mode := 0x124, nlink := 1, uid := 1000, gid := 2000,
+      mtime := 10, mtimeNsec := 0 }
+  let state : Fuse.Mem.State :=
+    let s0 := Fuse.Mem.empty
+    let s1 := Fuse.Mem.putBaseEntry s0
+      { path := ["data"], kind := .directory, attr := dirAttr 10 1 }
+    let s2 := Fuse.Mem.putBaseEntry s1
+      { path := ["data", "ro.txt"], kind := .virtual roContent, openPolicy := .mode,
+        attr := roAttr }
+    Fuse.Mem.putBaseEntry s2
+      { path := ["data", "blob.bin"], kind := .backing 42, openPolicy := .mode,
+        attr :=
+          { ino := 12, size := 9000, mode := 0x124, nlink := 1, uid := 1000, gid := 2000,
+            mtime := 11, mtimeNsec := 0 } }
+  let initRun := driveInit (initRequest 1)
+  let req2 := lookupRequest 2 1 uid gid "data"
+  let run2 := driveRequest initRun.session state req2
+  let dataNode := entryNodeIdOf run2.result
+  let req3 := lookupRequest 3 dataNode uid gid "ro.txt"
+  let run3 := driveRequest run2.session run2.mem req3
+  let roNode := entryNodeIdOf run3.result
+  let req4 := lookupRequest 4 dataNode uid gid "blob.bin"
+  let run4 := driveRequest run3.session run3.mem req4
+  let blobNode := entryNodeIdOf run4.result
+  let req5 := openFlagsRequest 5 roNode 0x0 uid gid
+  let run5 := driveRequest run4.session run4.mem req5
+  let fh1 := openFhOf run5.result
+  let req6 := openFlagsRequest 6 blobNode 0x0 uid gid
+  let run6 := driveRequest run5.session run5.mem req6
+  let fh2 := openFhOf run6.result
+  let req7 := readRequest 7 fh1 0 16 uid gid
+  let run7 := driveRequest run6.session run6.mem req7
+  let req8 := writeRequest 8 fh1 0 1 (bytesOf [9]) uid gid
+  let run8 := driveRequest run7.session run7.mem req8
+  let req9 := writeRequest 9 99 0 1 (bytesOf [9]) uid gid
+  let run9 := driveRequest run8.session run8.mem req9
+  let req10 := writeRequest 10 fh2 0 1 (bytesOf [9]) uid gid
+  let run10 := driveRequest run9.session run9.mem req10
+  let req11 := accessRequest 11 dataNode uid gid 2
+  let run11 := driveRequest run10.session run10.mem req11
+  let req12 := accessRequest 12 dataNode uid gid 4
+  let run12 := driveRequest run11.session run11.mem req12
+  let req13 := accessRequest 13 dataNode uid gid 6
+  let run13 := driveRequest run12.session run12.mem req13
+  let req14 := accessRequest 14 roNode uid gid 2
+  let run14 := driveRequest run13.session run13.mem req14
+  let req15 := accessRequest 15 roNode uid gid 4
+  let run15 := driveRequest run14.session run14.mem req15
+  let req16 := accessRequest 16 blobNode uid gid 2
+  let run16 := driveRequest run15.session run15.mem req16
+  let req17 := accessRequest 17 roNode uid gid 1
+  let run17 := driveRequest run16.session run16.mem req17
+  let req18 := readRequest 18 fh1 0 16 uid gid
+  let run18 := driveRequest run17.session run17.mem req18
+  let req19 := accessRequest 19 dataNode uid gid 1
+  let run19 := driveRequest run18.session run18.mem req19
+  let req20 := accessRequest 20 dataNode 9999 9999 4
+  let run20 := driveRequest run19.session run19.mem req20
+  let handleOf (m : Fuse.Mem.State) (fh : UInt64) : Option Handle :=
+    m.handles.findHandle? fh
+  let openChecks (label : String) (unique expectedFh : UInt64) (nodeId : NodeId)
+      (payload : HandlePayload) (expectedBackingId : Int32)
+      (run prev : KernelRun) : List CheckCase :=
+    okOpenChecks label run.result (fun openOut =>
+      [ checkEq s!"{label} fh binds expected handle" expectedFh openOut.fh
+      , checkEq s!"{label} fh binds prior nextFh" prev.mem.handles.nextFh openOut.fh
+      , checkEq s!"{label} openFlags zero" (0 : UInt32) openOut.openFlags
+      , checkEq s!"{label} backingId binds expected" expectedBackingId openOut.backingId
+      ])
+    ++ outHeaderChecks label unique (Fuse.outHeaderSize + Fuse.openOutSize) run.result
+    ++ [ checkEq s!"{label} stored handle binds fh, nodeId, payload"
+           (some { fh := expectedFh, nodeId := nodeId, payload := payload })
+           (handleOf run.mem expectedFh)
+       , checkEq s!"{label} nextFh incremented" (expectedFh + 1) run.mem.handles.nextFh
+       , checkEq s!"{label} handle count grows by one"
+           (prev.mem.handles.handles.length + 1) run.mem.handles.handles.length
+       ]
+  let stateChecks (label : String) (expected : Fuse.Mem.State)
+      (run : KernelRun) : List CheckCase :=
+    [ checkEq s!"{label} state unchanged" expected run.mem
+    , checkEq s!"{label} handles unchanged" expected.handles run.mem.handles
+    , checkEq s!"{label} nodes unchanged" expected.nodes run.mem.nodes
+    , checkEq s!"{label} nextNodeId unchanged" expected.nextNodeId run.mem.nextNodeId
+    , checkEq s!"{label} provider unchanged" expected.provider run.mem.provider
+    , checkEq s!"{label} dirHandles unchanged" expected.dirHandles run.mem.dirHandles
+    , checkEq s!"{label} nextDirFh unchanged" expected.nextDirFh run.mem.nextDirFh
+    ]
+  let errorStateChecks (label : String) (unique : UInt64) (errno : Errno)
+      (expected : Fuse.Mem.State) (run : KernelRun) : List CheckCase :=
+    errorReplyChecks label errno run.result
+    ++ outHeaderChecks label unique Fuse.outHeaderSize run.result
+    ++ stateChecks label expected run
+  let okEmptyStateChecks (label : String) (unique : UInt64)
+      (expected : Fuse.Mem.State) (run : KernelRun) : List CheckCase :=
+    okEmptyChecks label run.result
+    ++ outHeaderChecks label unique Fuse.outHeaderSize run.result
+    ++ stateChecks label expected run
+  let dataStateChecks (label : String) (unique : UInt64) (expectedBytes : ByteArray)
+      (expected : Fuse.Mem.State) (run : KernelRun) : List CheckCase :=
+    okDataChecks label run.result (fun bytes =>
+      [ checkBytesEq s!"{label} bytes bind expected" expectedBytes bytes ])
+    ++ outHeaderChecks label unique (Fuse.outHeaderSize + expectedBytes.size) run.result
+    ++ stateChecks label expected run
+  let roResolution : Provider.Resolution :=
+    .found { kind := .virtual roContent, attr := roAttr, openPolicy := .mode } .none
+  let setupState := run6.mem
+  let expectedFinalState : Fuse.Mem.State :=
+    { run4.mem with handles := run20.mem.handles }
+  let cases : List CheckCase :=
+    [ checkEq "lookup data nodeid binds 2" (2 : UInt64) dataNode
+    , checkEq "lookup ro.txt nodeid binds 3" (3 : UInt64) roNode
+    , checkEq "lookup blob.bin nodeid binds 4" (4 : UInt64) blobNode
+    , checkEq "setup nextNodeId binds 5" (5 : NodeId) run4.mem.nextNodeId
+    , checkEq "setup nextFh binds 1" (1 : UInt64) run4.mem.handles.nextFh
+    ]
+    ++ initRun.checks ++ run2.checks ++ run3.checks ++ run4.checks
+    ++ run5.checks
+    ++ openChecks "read open ro.txt 0x0" 5 1 roNode (.virtual roContent) 0 run5 run4
+    ++ run6.checks
+    ++ openChecks "read open blob.bin 0x0" 6 2 blobNode (.passthrough 42) 42 run6 run5
+    ++ [ checkEq "read open handles nextFh binds 3" (3 : UInt64) run6.mem.handles.nextFh
+       , checkEq "read open ro.txt resolution unchanged" roResolution
+           (Fuse.Provider.resolve run6.mem.provider { uid := uid, gid := gid }
+             ["data", "ro.txt"])
+       ]
+    ++ run7.checks
+    ++ dataStateChecks "read fh 1 ro.txt" 7 (bytesOf [1, 2, 3]) setupState run7
+    ++ run8.checks
+    ++ errorStateChecks "write read-only snapshot fh 1" 8 .badf setupState run8
+    ++ [ checkEq "write read-only snapshot keeps ro.txt resolution" roResolution
+           (Fuse.Provider.resolve run8.mem.provider { uid := uid, gid := gid }
+             ["data", "ro.txt"])
+       , checkEq "write read-only snapshot keeps ro.txt node binding" (some roNode)
+           (Fuse.Mem.nodeId? run8.mem ["data", "ro.txt"])
+       ]
+    ++ run9.checks
+    ++ errorStateChecks "write unknown handle fh 99" 9 .badf setupState run9
+    ++ run10.checks
+    ++ errorStateChecks "write passthrough handle fh 2" 10 .nosys setupState run10
+    ++ run11.checks
+    ++ errorStateChecks "access non-writable directory write" 11 .rofs setupState run11
+    ++ run12.checks
+    ++ okEmptyStateChecks "access directory read" 12 setupState run12
+    ++ run13.checks
+    ++ errorStateChecks "access directory read+write" 13 .rofs setupState run13
+    ++ run14.checks
+    ++ errorStateChecks "access non-writable virtual write" 14 .rofs setupState run14
+    ++ run15.checks
+    ++ okEmptyStateChecks "access non-writable virtual read" 15 setupState run15
+    ++ run16.checks
+    ++ errorStateChecks "access backing write" 16 .rofs setupState run16
+    ++ run17.checks
+    ++ errorStateChecks "access virtual execute without exec bit" 17 .acces setupState run17
+    ++ run18.checks
+    ++ dataStateChecks "read fh 1 after refusals" 18 (bytesOf [1, 2, 3]) setupState run18
+    ++ run19.checks
+    ++ okEmptyStateChecks "access directory execute" 19 setupState run19
+    ++ run20.checks
+    ++ okEmptyStateChecks "access directory other read" 20 setupState run20
+    ++ [ checkEq "final non-handle state binds setup state" expectedFinalState run20.mem
+       , checkEq "final handle count binds 2" (2 : Nat)
+           run20.mem.handles.handles.length
+       , checkEq "final nextFh binds 3" (3 : UInt64) run20.mem.handles.nextFh
+       , checkEq "final handle fh 1 binds node and snapshot"
+           (some { fh := 1, nodeId := roNode, payload := .virtual roContent })
+           (handleOf run20.mem 1)
+       , checkEq "final handle fh 2 binds node and passthrough payload"
+           (some { fh := 2, nodeId := blobNode, payload := .passthrough 42 })
+           (handleOf run20.mem 2)
+       , checkEq "final nodes equal setup nodes" run4.mem.nodes run20.mem.nodes
+       , checkEq "final nextNodeId binds setup" run4.mem.nextNodeId run20.mem.nextNodeId
+       , checkEq "final provider equals setup provider" run4.mem.provider
+           run20.mem.provider
+       ]
+  { name := "WM3a", cases := cases }
+
+-- WM3b -----------------------------------------------------------------------------------------
+
+def wm3bGroup : CheckGroup :=
+  let uid : UInt32 := 1000
+  let gid : UInt32 := 2000
+  let groupUid : UInt32 := 1500
+  let otherGid : UInt32 := 3000
+  let emptyBytes : ByteArray := ByteArray.mk #[]
+  let ownerContent1 : VirtualContent := { version := 1, data := bytesOf [1, 2, 3, 4] }
+  let groupContent1 : VirtualContent := { version := 1, data := bytesOf [5, 6] }
+  let otherContent1 : VirtualContent := { version := 1, data := bytesOf [7] }
+  let denyContent1 : VirtualContent := { version := 1, data := bytesOf [8] }
+  let allowContent1 : VirtualContent := { version := 1, data := bytesOf [9] }
+  let roContent : VirtualContent := { version := 1, data := bytesOf [10] }
+  let policyDenyContent : VirtualContent := { version := 1, data := bytesOf [11] }
+  let ownerAttr : NodeAttr :=
+    { ino := 20, size := 4, mode := 0x180, nlink := 1, uid := 1000, gid := 2000,
+      mtime := 20, mtimeNsec := 0 }
+  let groupAttr : NodeAttr :=
+    { ino := 21, size := 2, mode := 0x30, nlink := 1, uid := 1000, gid := 2000,
+      mtime := 21, mtimeNsec := 0 }
+  let otherAttr : NodeAttr :=
+    { ino := 22, size := 1, mode := 0x2, nlink := 1, uid := 1000, gid := 2000,
+      mtime := 22, mtimeNsec := 0 }
+  let denyAttr : NodeAttr :=
+    { ino := 23, size := 1, mode := 0x1b6, nlink := 1, uid := 1000, gid := 2000,
+      mtime := 23, mtimeNsec := 0 }
+  let allowAttr : NodeAttr :=
+    { ino := 24, size := 1, mode := 0, nlink := 1, uid := 1000, gid := 2000,
+      mtime := 24, mtimeNsec := 0 }
+  let roAttr : NodeAttr :=
+    { ino := 25, size := 1, mode := 0x1b6, nlink := 1, uid := 1000, gid := 2000,
+      mtime := 25, mtimeNsec := 0 }
+  let backingAttr' : NodeAttr :=
+    { ino := 26, size := 9000, mode := 0x1b6, nlink := 1, uid := 1000, gid := 2000,
+      mtime := 26, mtimeNsec := 0 }
+  let policyDenyAttr : NodeAttr :=
+    { ino := 27, size := 1, mode := 0x1b6, nlink := 1, uid := 1000, gid := 2000,
+      mtime := 27, mtimeNsec := 0 }
+  let mutAttr : NodeAttr :=
+    { ino := 30, size := 0, mode := 0x1c0, nlink := 2, uid := 1000, gid := 2000,
+      mtime := 30, mtimeNsec := 0 }
+  let mutGroupAttr : NodeAttr :=
+    { ino := 31, size := 0, mode := 0x38, nlink := 2, uid := 1000, gid := 2000,
+      mtime := 31, mtimeNsec := 0 }
+  let mutNoexecAttr : NodeAttr :=
+    { ino := 32, size := 0, mode := 0x180, nlink := 2, uid := 1000, gid := 2000,
+      mtime := 32, mtimeNsec := 0 }
+  let mutAllowAttr : NodeAttr :=
+    { ino := 33, size := 0, mode := 0, nlink := 2, uid := 1000, gid := 2000,
+      mtime := 33, mtimeNsec := 0 }
+  let mutDenyAttr : NodeAttr :=
+    { ino := 34, size := 0, mode := 0x1c0, nlink := 2, uid := 1000, gid := 2000,
+      mtime := 34, mtimeNsec := 0 }
+  let roDirAttr : NodeAttr :=
+    { ino := 35, size := 0, mode := 0x1c0, nlink := 2, uid := 0, gid := 0,
+      mtime := 35, mtimeNsec := 0 }
+  let state : Fuse.Mem.State :=
+    let s0 := Fuse.Mem.empty
+    let s1 := Fuse.Mem.putBaseEntry s0
+      { path := ["data"], kind := .directory, attr := dirAttr 10 1 }
+    let s2 := Fuse.Mem.putBaseEntry s1
+      { path := ["data", "owner-w"], kind := .virtual ownerContent1, writable := true,
+        openPolicy := .mode, attr := ownerAttr }
+    let s3 := Fuse.Mem.putBaseEntry s2
+      { path := ["data", "group-w"], kind := .virtual groupContent1, writable := true,
+        openPolicy := .mode, attr := groupAttr }
+    let s4 := Fuse.Mem.putBaseEntry s3
+      { path := ["data", "other-w"], kind := .virtual otherContent1, writable := true,
+        openPolicy := .mode, attr := otherAttr }
+    let s5 := Fuse.Mem.putBaseEntry s4
+      { path := ["data", "deny-perm"], kind := .virtual denyContent1, writable := true,
+        openPolicy := .allow, attr := denyAttr }
+    let s6 := Fuse.Mem.putBaseEntry s5
+      { path := ["data", "allow-zero"], kind := .virtual allowContent1, writable := true,
+        openPolicy := .allow, attr := allowAttr }
+    let s7 := Fuse.Mem.putBaseEntry s6
+      { path := ["data", "ro-file"], kind := .virtual roContent, openPolicy := .allow,
+        attr := roAttr }
+    let s8 := Fuse.Mem.putBaseEntry s7
+      { path := ["data", "backing.bin"], kind := .backing 42, openPolicy := .allow,
+        attr := backingAttr' }
+    let s9 := Fuse.Mem.putBaseEntry s8
+      { path := ["data", "policy-deny"], kind := .virtual policyDenyContent,
+        writable := true, openPolicy := .deny .perm, attr := policyDenyAttr }
+    let s10 := Fuse.Mem.putBaseEntry s9
+      { path := ["mut"], kind := .directory, writable := true, openPolicy := .mode,
+        attr := mutAttr }
+    let s11 := Fuse.Mem.putBaseEntry s10
+      { path := ["mut-group"], kind := .directory, writable := true, openPolicy := .mode,
+        attr := mutGroupAttr }
+    let s12 := Fuse.Mem.putBaseEntry s11
+      { path := ["mut-noexec"], kind := .directory, writable := true, openPolicy := .mode,
+        attr := mutNoexecAttr }
+    let s13 := Fuse.Mem.putBaseEntry s12
+      { path := ["mut-allow"], kind := .directory, writable := true, openPolicy := .allow,
+        attr := mutAllowAttr }
+    let s14 := Fuse.Mem.putBaseEntry s13
+      { path := ["mut-deny"], kind := .directory, writable := true,
+        openPolicy := .deny .perm, attr := mutDenyAttr }
+    Fuse.Mem.putBaseEntry s14
+      { path := ["ro-dir"], kind := .directory, openPolicy := .allow, attr := roDirAttr }
+  let initRun := driveInit (initRequest 1)
+  let req2 := lookupRequest 2 1 uid gid "data"
+  let run2 := driveRequest initRun.session state req2
+  let dataNode := entryNodeIdOf run2.result
+  let req3 := lookupRequest 3 dataNode uid gid "owner-w"
+  let run3 := driveRequest run2.session run2.mem req3
+  let ownerNode := entryNodeIdOf run3.result
+  let req4 := lookupRequest 4 dataNode uid gid "group-w"
+  let run4 := driveRequest run3.session run3.mem req4
+  let groupNode := entryNodeIdOf run4.result
+  let req5 := lookupRequest 5 dataNode uid gid "other-w"
+  let run5 := driveRequest run4.session run4.mem req5
+  let otherNode := entryNodeIdOf run5.result
+  let req6 := lookupRequest 6 dataNode uid gid "deny-perm"
+  let run6 := driveRequest run5.session run5.mem req6
+  let denyNode := entryNodeIdOf run6.result
+  let req7 := lookupRequest 7 dataNode uid gid "allow-zero"
+  let run7 := driveRequest run6.session run6.mem req7
+  let allowNode := entryNodeIdOf run7.result
+  let req8 := lookupRequest 8 dataNode uid gid "ro-file"
+  let run8 := driveRequest run7.session run7.mem req8
+  let roNode := entryNodeIdOf run8.result
+  let req9 := lookupRequest 9 dataNode uid gid "backing.bin"
+  let run9 := driveRequest run8.session run8.mem req9
+  let backingNode := entryNodeIdOf run9.result
+  let req10 := lookupRequest 10 dataNode uid gid "policy-deny"
+  let run10 := driveRequest run9.session run9.mem req10
+  let policyDenyNode := entryNodeIdOf run10.result
+  let req11 := lookupRequest 11 1 uid gid "mut"
+  let run11 := driveRequest run10.session run10.mem req11
+  let mutNode := entryNodeIdOf run11.result
+  let req12 := lookupRequest 12 1 uid gid "mut-group"
+  let run12 := driveRequest run11.session run11.mem req12
+  let mutGroupNode := entryNodeIdOf run12.result
+  let req13 := lookupRequest 13 1 uid gid "mut-noexec"
+  let run13 := driveRequest run12.session run12.mem req13
+  let mutNoexecNode := entryNodeIdOf run13.result
+  let req14 := lookupRequest 14 1 uid gid "mut-allow"
+  let run14 := driveRequest run13.session run13.mem req14
+  let mutAllowNode := entryNodeIdOf run14.result
+  let req15 := lookupRequest 15 1 uid gid "mut-deny"
+  let run15 := driveRequest run14.session run14.mem req15
+  let mutDenyNode := entryNodeIdOf run15.result
+  let req16 := lookupRequest 16 1 uid gid "ro-dir"
+  let run16 := driveRequest run15.session run15.mem req16
+  let roDirNode := entryNodeIdOf run16.result
+  -- Phase A
+  let req100 := openFlagsRequest 100 ownerNode 0x1 uid gid
+  let run100 := driveRequest run16.session run16.mem req100
+  let fh1 := openFhOf run100.result
+  let req101 := openFlagsRequest 101 groupNode 0x1 groupUid gid
+  let run101 := driveRequest run100.session run100.mem req101
+  let fh2 := openFhOf run101.result
+  let req102 := openFlagsRequest 102 otherNode 0x1 groupUid otherGid
+  let run102 := driveRequest run101.session run101.mem req102
+  let fh3 := openFhOf run102.result
+  let req103 := openFlagsRequest 103 denyNode 0x1 uid gid
+  let run103 := driveRequest run102.session run102.mem req103
+  let fh4 := openFhOf run103.result
+  let req104 := openFlagsRequest 104 allowNode 0x1 uid gid
+  let run104 := driveRequest run103.session run103.mem req104
+  let fh5 := openFhOf run104.result
+  let req105 := openFlagsRequest 105 roNode 0x1 uid gid
+  let run105 := driveRequest run104.session run104.mem req105
+  let req106 := openFlagsRequest 106 backingNode 0x1 uid gid
+  let run106 := driveRequest run105.session run105.mem req106
+  let req107 := openFlagsRequest 107 policyDenyNode 0x1 uid gid
+  let run107 := driveRequest run106.session run106.mem req107
+  let req108 := openFlagsRequest 108 ownerNode 0x1 groupUid gid
+  let run108 := driveRequest run107.session run107.mem req108
+  let req109 := openFlagsRequest 109 groupNode 0x1 uid gid
+  let run109 := driveRequest run108.session run108.mem req109
+  let req110 := openFlagsRequest 110 groupNode 0x1 groupUid otherGid
+  let run110 := driveRequest run109.session run109.mem req110
+  let req111 := openFlagsRequest 111 otherNode 0x1 groupUid gid
+  let run111 := driveRequest run110.session run110.mem req111
+  -- Phase B
+  let req112 := openFlagsRequest 112 groupNode 0x0 uid gid
+  let run112 := driveRequest run111.session run111.mem req112
+  let req113 := openFlagsRequest 113 groupNode 0x0 groupUid gid
+  let run113 := driveRequest run112.session run112.mem req113
+  let fh6 := openFhOf run113.result
+  let req114 := readRequest 114 fh6 0 16 uid gid
+  let run114 := driveRequest run113.session run113.mem req114
+  let req115 := openFlagsRequest 115 ownerNode 0x0 uid gid
+  let run115 := driveRequest run114.session run114.mem req115
+  let fh7 := openFhOf run115.result
+  let req116 := readRequest 116 fh7 0 16 uid gid
+  let run116 := driveRequest run115.session run115.mem req116
+  let req117 := openFlagsRequest 117 allowNode 0x0 uid gid
+  let run117 := driveRequest run116.session run116.mem req117
+  let fh8 := openFhOf run117.result
+  let req118 := readRequest 118 fh8 0 16 uid gid
+  let run118 := driveRequest run117.session run117.mem req118
+  -- Phase C
+  let req119 := accessRequest 119 mutNode uid gid 2
+  let run119 := driveRequest run118.session run118.mem req119
+  let req120 := accessRequest 120 mutNode groupUid gid 2
+  let run120 := driveRequest run119.session run119.mem req120
+  let req121 := accessRequest 121 mutNode groupUid otherGid 2
+  let run121 := driveRequest run120.session run120.mem req121
+  let req122 := accessRequest 122 mutNode uid gid 6
+  let run122 := driveRequest run121.session run121.mem req122
+  let req123 := accessRequest 123 mutNode uid gid 7
+  let run123 := driveRequest run122.session run122.mem req123
+  let req124 := accessRequest 124 mutNoexecNode uid gid 2
+  let run124 := driveRequest run123.session run123.mem req124
+  let req125 := accessRequest 125 mutGroupNode uid gid 2
+  let run125 := driveRequest run124.session run124.mem req125
+  let req126 := accessRequest 126 mutGroupNode groupUid gid 2
+  let run126 := driveRequest run125.session run125.mem req126
+  let req127 := accessRequest 127 mutGroupNode groupUid otherGid 2
+  let run127 := driveRequest run126.session run126.mem req127
+  let req128 := accessRequest 128 mutAllowNode groupUid otherGid 2
+  let run128 := driveRequest run127.session run127.mem req128
+  let req129 := accessRequest 129 mutDenyNode uid gid 2
+  let run129 := driveRequest run128.session run128.mem req129
+  let req130 := accessRequest 130 roDirNode 0 0 2
+  let run130 := driveRequest run129.session run129.mem req130
+  let req131 := accessRequest 131 ownerNode uid gid 2
+  let run131 := driveRequest run130.session run130.mem req131
+  let req132 := accessRequest 132 ownerNode groupUid gid 2
+  let run132 := driveRequest run131.session run131.mem req132
+  let req133 := accessRequest 133 groupNode uid gid 2
+  let run133 := driveRequest run132.session run132.mem req133
+  let req134 := accessRequest 134 groupNode groupUid gid 2
+  let run134 := driveRequest run133.session run133.mem req134
+  let req135 := accessRequest 135 groupNode groupUid otherGid 2
+  let run135 := driveRequest run134.session run134.mem req135
+  let req136 := accessRequest 136 otherNode groupUid otherGid 2
+  let run136 := driveRequest run135.session run135.mem req136
+  let req137 := accessRequest 137 otherNode groupUid gid 2
+  let run137 := driveRequest run136.session run136.mem req137
+  let req138 := accessRequest 138 roNode uid gid 2
+  let run138 := driveRequest run137.session run137.mem req138
+  let req139 := accessRequest 139 backingNode uid gid 2
+  let run139 := driveRequest run138.session run138.mem req139
+  let req140 := accessRequest 140 policyDenyNode uid gid 2
+  let run140 := driveRequest run139.session run139.mem req140
+  let req141 := accessRequest 141 mutNode uid gid 4
+  let run141 := driveRequest run140.session run140.mem req141
+  let req142 := accessRequest 142 ownerNode groupUid gid 4
+  let run142 := driveRequest run141.session run141.mem req142
+  let req143 := accessRequest 143 ownerNode uid gid 1
+  let run143 := driveRequest run142.session run142.mem req143
+  let req144 := accessRequest 144 ownerNode uid gid 6
+  let run144 := driveRequest run143.session run143.mem req144
+  let req145 := accessRequest 145 ownerNode uid gid 3
+  let run145 := driveRequest run144.session run144.mem req145
+  let req146 := accessRequest 146 roDirNode 0 0 4
+  let run146 := driveRequest run145.session run145.mem req146
+  -- Phase D
+  let stateA := Fuse.Mem.putPolicy run146.mem ["data", "deny-perm"] (.deny .perm)
+  let req147 := writeRequest 147 fh4 0 1 (bytesOf [1]) uid gid
+  let run147 := driveRequest run146.session stateA req147
+  let req148 := writeRequest 148 fh4 0 0 emptyBytes uid gid
+  let run148 := driveRequest run147.session run147.mem req148
+  let stateB := Fuse.Mem.putPolicy stateA ["data", "allow-zero"] .mode
+  let req149 := writeRequest 149 fh5 0 1 (bytesOf [33]) uid gid
+  let run149 := driveRequest run148.session stateB req149
+  let stateC := Fuse.Mem.putPolicy stateB ["data", "allow-zero"] .allow
+  let req150 := writeRequest 150 fh5 0 1 (bytesOf [33]) uid gid
+  let run150 := driveRequest run149.session stateC req150
+  let req151 := writeRequest 151 fh1 0 1 (bytesOf [77]) uid gid
+  let run151 := driveRequest run150.session run150.mem req151
+  let req152 := writeRequest 152 fh1 0 1 (bytesOf [88]) groupUid gid
+  let run152 := driveRequest run151.session run151.mem req152
+  let req153 := writeRequest 153 fh1 0 1 (bytesOf [88]) groupUid otherGid
+  let run153 := driveRequest run152.session run152.mem req153
+  let req154 := writeRequest 154 fh2 2 1 (bytesOf [66]) groupUid gid
+  let run154 := driveRequest run153.session run153.mem req154
+  let req155 := writeRequest 155 fh2 0 1 (bytesOf [99]) uid gid
+  let run155 := driveRequest run154.session run154.mem req155
+  let req156 := writeRequest 156 fh2 0 1 (bytesOf [99]) groupUid otherGid
+  let run156 := driveRequest run155.session run155.mem req156
+  let req157 := writeRequest 157 fh3 1 1 (bytesOf [55]) groupUid otherGid
+  let run157 := driveRequest run156.session run156.mem req157
+  let req158 := writeRequest 158 fh3 0 1 (bytesOf [44]) groupUid gid
+  let run158 := driveRequest run157.session run157.mem req158
+  let req159 := readRequest 159 fh7 0 16 uid gid
+  let run159 := driveRequest run158.session run158.mem req159
+  let req160 := readRequest 160 fh1 0 16 uid gid
+  let run160 := driveRequest run159.session run159.mem req160
+  -- Phase E
+  let ownerWNonWritable : Provider.Entry :=
+    { path := ["data", "owner-w"],
+      kind := .virtual { version := 2, data := bytesOf [77, 2, 3, 4] },
+      writable := false, openPolicy := .mode,
+      attr :=
+        { ino := 20, size := 4, mode := 0x180, nlink := 1, uid := 1000, gid := 2000,
+          mtime := 2, mtimeNsec := 0, atime := 0, atimeNsec := 0, ctime := 2,
+          ctimeNsec := 0 } }
+  let stateD := Fuse.Mem.putBaseEntry run160.mem ownerWNonWritable
+  let req161 := writeRequest 161 fh1 0 1 (bytesOf [66]) uid gid
+  let run161 := driveRequest run160.session stateD req161
+  let req162 := accessRequest 162 ownerNode uid gid 2
+  let run162 := driveRequest run161.session run161.mem req162
+  let groupWBacking : Provider.Entry :=
+    { path := ["data", "group-w"], kind := .backing 77, writable := false,
+      openPolicy := .mode,
+      attr :=
+        { ino := 21, size := 3, mode := 0x30, nlink := 1, uid := 1000, gid := 2000,
+          mtime := 3, mtimeNsec := 0, atime := 0, atimeNsec := 0, ctime := 3,
+          ctimeNsec := 0 } }
+  let stateE := Fuse.Mem.putBaseEntry stateD groupWBacking
+  let req163 := writeRequest 163 fh2 0 1 (bytesOf [66]) groupUid gid
+  let run163 := driveRequest run162.session stateE req163
+  let handleOf (m : Fuse.Mem.State) (fh : UInt64) : Option Handle :=
+    m.handles.findHandle? fh
+  let entryOf (path : Path) (m : Fuse.Mem.State) : Option Provider.Entry :=
+    Fuse.Provider.findEntry? m.provider path
+  let openChecks (label : String) (unique expectedFh : UInt64) (nodeId : NodeId)
+      (payload : HandlePayload) (run prev : KernelRun) : List CheckCase :=
+    okOpenChecks label run.result (fun openOut =>
+      [ checkEq s!"{label} fh binds expected handle" expectedFh openOut.fh
+      , checkEq s!"{label} fh binds prior nextFh" prev.mem.handles.nextFh openOut.fh
+      , checkEq s!"{label} openFlags zero" (0 : UInt32) openOut.openFlags
+      , checkEq s!"{label} backingId zero" (0 : Int32) openOut.backingId
+      ])
+    ++ outHeaderChecks label unique (Fuse.outHeaderSize + Fuse.openOutSize) run.result
+    ++ [ checkEq s!"{label} stored handle binds fh, nodeId, payload"
+           (some { fh := expectedFh, nodeId := nodeId, payload := payload })
+           (handleOf run.mem expectedFh)
+       , checkEq s!"{label} nextFh incremented" (expectedFh + 1) run.mem.handles.nextFh
+       , checkEq s!"{label} handle count grows by one"
+           (prev.mem.handles.handles.length + 1) run.mem.handles.handles.length
+       , checkEq s!"{label} clock unchanged" prev.mem.clock run.mem.clock
+       , checkEq s!"{label} provider unchanged" prev.mem.provider run.mem.provider
+       ]
+  let stateChecks (label : String) (expected : Fuse.Mem.State)
+      (run : KernelRun) : List CheckCase :=
+    [ checkEq s!"{label} state unchanged" expected run.mem
+    , checkEq s!"{label} handles unchanged" expected.handles run.mem.handles
+    , checkEq s!"{label} nodes unchanged" expected.nodes run.mem.nodes
+    , checkEq s!"{label} nextNodeId unchanged" expected.nextNodeId run.mem.nextNodeId
+    , checkEq s!"{label} provider unchanged" expected.provider run.mem.provider
+    , checkEq s!"{label} clock unchanged" expected.clock run.mem.clock
+    , checkEq s!"{label} dirHandles unchanged" expected.dirHandles run.mem.dirHandles
+    , checkEq s!"{label} nextDirFh unchanged" expected.nextDirFh run.mem.nextDirFh
+    ]
+  let errorStateChecks (label : String) (unique : UInt64) (errno : Errno)
+      (expected : Fuse.Mem.State) (run : KernelRun) : List CheckCase :=
+    errorReplyChecks label errno run.result
+    ++ outHeaderChecks label unique Fuse.outHeaderSize run.result
+    ++ stateChecks label expected run
+  let okEmptyStateChecks (label : String) (unique : UInt64)
+      (expected : Fuse.Mem.State) (run : KernelRun) : List CheckCase :=
+    okEmptyChecks label run.result
+    ++ outHeaderChecks label unique Fuse.outHeaderSize run.result
+    ++ stateChecks label expected run
+  let dataStateChecks (label : String) (unique : UInt64) (expectedBytes : ByteArray)
+      (expected : Fuse.Mem.State) (run : KernelRun) : List CheckCase :=
+    okDataChecks label run.result (fun bytes =>
+      [ checkBytesEq s!"{label} bytes bind expected" expectedBytes bytes ])
+    ++ outHeaderChecks label unique (Fuse.outHeaderSize + expectedBytes.size) run.result
+    ++ stateChecks label expected run
+  let okWriteChecks (label : String) (unique : UInt64) (expectedSize : UInt32)
+      (run : KernelRun) : List CheckCase :=
+    match run.result with
+    | .ok (.write out) =>
+      [ checkEq s!"{label} write reply size binds length" expectedSize out.size
+      , checkEq s!"{label} write reply padding zero" (0 : UInt32) out.padding
+      ] ++ outHeaderChecks label unique (Fuse.outHeaderSize + Fuse.writeOutSize) run.result
+    | other =>
+      [ failCase s!"{label} write reply"
+          s!"expected ok write reply, observed {repr other}" ]
+  let entryChecks (label : String) (expected : Provider.Entry)
+      (m : Fuse.Mem.State) : List CheckCase :=
+    match entryOf expected.path m with
+    | some entry =>
+      checkEq s!"{label} provider entry binds expected" expected entry
+      :: (match entry.kind with
+          | .virtual content =>
+            [ checkEq s!"{label} content size binds attr size" content.size entry.attr.size
+            , checkEq s!"{label} content size binds data length"
+                (UInt64.ofNat content.data.size) content.size
+            ]
+          | _ => [ failCase s!"{label} entry kind" "expected virtual entry" ])
+    | none =>
+      [ failCase s!"{label} provider entry"
+          s!"expected some {repr expected}, observed none" ]
+  let entryAllowZeroV2 : Provider.Entry :=
+    { path := ["data", "allow-zero"],
+      kind := .virtual { version := 2, data := bytesOf [33] }, writable := true,
+      openPolicy := .allow,
+      attr :=
+        { ino := 24, size := 1, mode := 0, nlink := 1, uid := 1000, gid := 2000,
+          mtime := 1, mtimeNsec := 0, atime := 0, atimeNsec := 0, ctime := 1,
+          ctimeNsec := 0 } }
+  let entryOwnerWV2 : Provider.Entry :=
+    { path := ["data", "owner-w"],
+      kind := .virtual { version := 2, data := bytesOf [77, 2, 3, 4] }, writable := true,
+      openPolicy := .mode,
+      attr :=
+        { ino := 20, size := 4, mode := 0x180, nlink := 1, uid := 1000, gid := 2000,
+          mtime := 2, mtimeNsec := 0, atime := 0, atimeNsec := 0, ctime := 2,
+          ctimeNsec := 0 } }
+  let entryGroupWV2 : Provider.Entry :=
+    { path := ["data", "group-w"],
+      kind := .virtual { version := 2, data := bytesOf [5, 6, 66] }, writable := true,
+      openPolicy := .mode,
+      attr :=
+        { ino := 21, size := 3, mode := 0x30, nlink := 1, uid := 1000, gid := 2000,
+          mtime := 3, mtimeNsec := 0, atime := 0, atimeNsec := 0, ctime := 3,
+          ctimeNsec := 0 } }
+  let entryOtherWV2 : Provider.Entry :=
+    { path := ["data", "other-w"],
+      kind := .virtual { version := 2, data := bytesOf [7, 55] }, writable := true,
+      openPolicy := .mode,
+      attr :=
+        { ino := 22, size := 2, mode := 0x2, nlink := 1, uid := 1000, gid := 2000,
+          mtime := 4, mtimeNsec := 0, atime := 0, atimeNsec := 0, ctime := 4,
+          ctimeNsec := 0 } }
+  let phaseCState := run118.mem
+  let cases : List CheckCase :=
+    [ checkEq "lookup data nodeid binds 2" (2 : UInt64) dataNode
+    , checkEq "lookup owner-w nodeid binds 3" (3 : UInt64) ownerNode
+    , checkEq "lookup group-w nodeid binds 4" (4 : UInt64) groupNode
+    , checkEq "lookup other-w nodeid binds 5" (5 : UInt64) otherNode
+    , checkEq "lookup deny-perm nodeid binds 6" (6 : UInt64) denyNode
+    , checkEq "lookup allow-zero nodeid binds 7" (7 : UInt64) allowNode
+    , checkEq "lookup ro-file nodeid binds 8" (8 : UInt64) roNode
+    , checkEq "lookup backing.bin nodeid binds 9" (9 : UInt64) backingNode
+    , checkEq "lookup policy-deny nodeid binds 10" (10 : UInt64) policyDenyNode
+    , checkEq "lookup mut nodeid binds 11" (11 : UInt64) mutNode
+    , checkEq "lookup mut-group nodeid binds 12" (12 : UInt64) mutGroupNode
+    , checkEq "lookup mut-noexec nodeid binds 13" (13 : UInt64) mutNoexecNode
+    , checkEq "lookup mut-allow nodeid binds 14" (14 : UInt64) mutAllowNode
+    , checkEq "lookup mut-deny nodeid binds 15" (15 : UInt64) mutDenyNode
+    , checkEq "lookup ro-dir nodeid binds 16" (16 : UInt64) roDirNode
+    , checkEq "setup nextNodeId binds 17" (17 : NodeId) run16.mem.nextNodeId
+    , checkEq "setup nextFh binds 1" (1 : UInt64) run16.mem.handles.nextFh
+    , checkEq "setup clock binds 0" (0 : UInt64) run16.mem.clock
+    ]
+    ++ initRun.checks
+    ++ run2.checks ++ run3.checks ++ run4.checks ++ run5.checks ++ run6.checks
+    ++ run7.checks ++ run8.checks ++ run9.checks ++ run10.checks ++ run11.checks
+    ++ run12.checks ++ run13.checks ++ run14.checks ++ run15.checks ++ run16.checks
+    -- Phase A
+    ++ run100.checks
+    ++ openChecks "write open owner-w owner" 100 1 ownerNode (.writableVirtual false)
+        run100 run16
+    ++ run101.checks
+    ++ openChecks "write open group-w group" 101 2 groupNode (.writableVirtual false)
+        run101 run100
+    ++ run102.checks
+    ++ openChecks "write open other-w other" 102 3 otherNode (.writableVirtual false)
+        run102 run101
+    ++ run103.checks
+    ++ openChecks "write open deny-perm allow" 103 4 denyNode (.writableVirtual false)
+        run103 run102
+    ++ run104.checks
+    ++ openChecks "write open allow-zero allow" 104 5 allowNode (.writableVirtual false)
+        run104 run103
+    ++ run105.checks
+    ++ errorStateChecks "write open ro-file refuses rofs" 105 .rofs run104.mem run105
+    ++ run106.checks
+    ++ errorStateChecks "write open backing refuses rofs" 106 .rofs run105.mem run106
+    ++ run107.checks
+    ++ errorStateChecks "write open policy-deny refuses perm" 107 .perm run106.mem run107
+    ++ run108.checks
+    ++ errorStateChecks "write open owner-w group refuses acces" 108 .acces run107.mem run108
+    ++ run109.checks
+    ++ errorStateChecks "write open group-w owner refuses acces" 109 .acces run108.mem run109
+    ++ run110.checks
+    ++ errorStateChecks "write open group-w other refuses acces" 110 .acces run109.mem run110
+    ++ run111.checks
+    ++ errorStateChecks "write open other-w group refuses acces" 111 .acces run110.mem run111
+    -- Phase B
+    ++ run112.checks
+    ++ errorStateChecks "read open group-w owner refuses acces" 112 .acces run111.mem run112
+    ++ run113.checks
+    ++ openChecks "read open group-w group" 113 6 groupNode (.virtual groupContent1)
+        run113 run112
+    ++ run114.checks
+    ++ dataStateChecks "read fh 6 group-w" 114 (bytesOf [5, 6]) run113.mem run114
+    ++ run115.checks
+    ++ openChecks "read open owner-w owner" 115 7 ownerNode (.virtual ownerContent1)
+        run115 run114
+    ++ run116.checks
+    ++ dataStateChecks "read fh 7 owner-w" 116 (bytesOf [1, 2, 3, 4]) run115.mem run116
+    ++ run117.checks
+    ++ openChecks "read open allow-zero owner" 117 8 allowNode (.virtual allowContent1)
+        run117 run116
+    ++ run118.checks
+    ++ dataStateChecks "read fh 8 allow-zero" 118 (bytesOf [9]) run117.mem run118
+    -- Phase C
+    ++ run119.checks
+    ++ okEmptyStateChecks "access mut mask2 owner" 119 phaseCState run119
+    ++ run120.checks
+    ++ errorStateChecks "access mut mask2 group" 120 .acces phaseCState run120
+    ++ run121.checks
+    ++ errorStateChecks "access mut mask2 other" 121 .acces phaseCState run121
+    ++ run122.checks
+    ++ okEmptyStateChecks "access mut mask6 owner" 122 phaseCState run122
+    ++ run123.checks
+    ++ okEmptyStateChecks "access mut mask7 owner" 123 phaseCState run123
+    ++ run124.checks
+    ++ errorStateChecks "access mut-noexec mask2 owner" 124 .acces phaseCState run124
+    ++ run125.checks
+    ++ errorStateChecks "access mut-group mask2 owner precedence" 125 .acces phaseCState
+        run125
+    ++ run126.checks
+    ++ okEmptyStateChecks "access mut-group mask2 group" 126 phaseCState run126
+    ++ run127.checks
+    ++ errorStateChecks "access mut-group mask2 other" 127 .acces phaseCState run127
+    ++ run128.checks
+    ++ okEmptyStateChecks "access mut-allow mask2 other" 128 phaseCState run128
+    ++ run129.checks
+    ++ errorStateChecks "access mut-deny mask2 owner" 129 .perm phaseCState run129
+    ++ run130.checks
+    ++ errorStateChecks "access ro-dir mask2 root" 130 .rofs phaseCState run130
+    ++ run131.checks
+    ++ okEmptyStateChecks "access owner-w mask2 owner" 131 phaseCState run131
+    ++ run132.checks
+    ++ errorStateChecks "access owner-w mask2 group" 132 .acces phaseCState run132
+    ++ run133.checks
+    ++ errorStateChecks "access group-w mask2 owner" 133 .acces phaseCState run133
+    ++ run134.checks
+    ++ okEmptyStateChecks "access group-w mask2 group" 134 phaseCState run134
+    ++ run135.checks
+    ++ errorStateChecks "access group-w mask2 other" 135 .acces phaseCState run135
+    ++ run136.checks
+    ++ okEmptyStateChecks "access other-w mask2 other" 136 phaseCState run136
+    ++ run137.checks
+    ++ errorStateChecks "access other-w mask2 group" 137 .acces phaseCState run137
+    ++ run138.checks
+    ++ errorStateChecks "access ro-file mask2 owner" 138 .rofs phaseCState run138
+    ++ run139.checks
+    ++ errorStateChecks "access backing mask2 owner" 139 .rofs phaseCState run139
+    ++ run140.checks
+    ++ errorStateChecks "access policy-deny mask2 owner" 140 .perm phaseCState run140
+    ++ run141.checks
+    ++ okEmptyStateChecks "access mut mask4 owner" 141 phaseCState run141
+    ++ run142.checks
+    ++ errorStateChecks "access owner-w mask4 group" 142 .acces phaseCState run142
+    ++ run143.checks
+    ++ errorStateChecks "access owner-w mask1 owner" 143 .acces phaseCState run143
+    ++ run144.checks
+    ++ okEmptyStateChecks "access owner-w mask6 owner" 144 phaseCState run144
+    ++ run145.checks
+    ++ errorStateChecks "access owner-w mask3 owner" 145 .acces phaseCState run145
+    ++ run146.checks
+    ++ okEmptyStateChecks "access ro-dir mask4 root" 146 phaseCState run146
+    -- Phase D
+    ++ run147.checks
+    ++ errorStateChecks "write deny-perm after policy deny perm" 147 .perm stateA run147
+    ++ run148.checks
+    ++ errorStateChecks "zero-length write deny-perm after policy deny perm" 148 .perm
+        stateA run148
+    ++ run149.checks
+    ++ errorStateChecks "write allow-zero under mode 0" 149 .acces stateB run149
+    ++ run150.checks
+    ++ okWriteChecks "write allow-zero under allow" 150 1 run150
+    ++ entryChecks "write allow-zero under allow" entryAllowZeroV2 run150.mem
+    ++ [ checkEq "write allow-zero clock binds 1" (1 : UInt64) run150.mem.clock
+       , checkEq "write allow-zero handles unchanged" run149.mem.handles
+           run150.mem.handles
+       ]
+    ++ run151.checks
+    ++ okWriteChecks "write owner-w owner" 151 1 run151
+    ++ entryChecks "write owner-w owner" entryOwnerWV2 run151.mem
+    ++ [ checkEq "write owner-w clock binds 2" (2 : UInt64) run151.mem.clock
+       , checkEq "write owner-w handles unchanged" run150.mem.handles
+           run151.mem.handles
+       ]
+    ++ run152.checks
+    ++ errorStateChecks "write owner-w group refuses acces" 152 .acces run151.mem run152
+    ++ run153.checks
+    ++ errorStateChecks "write owner-w other refuses acces" 153 .acces run151.mem run153
+    ++ run154.checks
+    ++ okWriteChecks "write group-w group" 154 1 run154
+    ++ entryChecks "write group-w group" entryGroupWV2 run154.mem
+    ++ [ checkEq "write group-w clock binds 3" (3 : UInt64) run154.mem.clock
+       , checkEq "write group-w handles unchanged" run153.mem.handles
+           run154.mem.handles
+       ]
+    ++ run155.checks
+    ++ errorStateChecks "write group-w owner refuses acces" 155 .acces run154.mem run155
+    ++ run156.checks
+    ++ errorStateChecks "write group-w other refuses acces" 156 .acces run154.mem run156
+    ++ run157.checks
+    ++ okWriteChecks "write other-w other" 157 1 run157
+    ++ entryChecks "write other-w other" entryOtherWV2 run157.mem
+    ++ [ checkEq "write other-w clock binds 4" (4 : UInt64) run157.mem.clock
+       , checkEq "write other-w handles unchanged" run156.mem.handles
+           run157.mem.handles
+       ]
+    ++ run158.checks
+    ++ errorStateChecks "write other-w group refuses acces" 158 .acces run157.mem run158
+    ++ run159.checks
+    ++ dataStateChecks "read fh 7 pre-write snapshot" 159 (bytesOf [1, 2, 3, 4])
+        run158.mem run159
+    ++ [ checkEq "read fh 7 snapshot payload preserved"
+           (some { fh := 7, nodeId := ownerNode, payload := .virtual ownerContent1 })
+           (handleOf run159.mem 7)
+       ]
+    ++ run160.checks
+    ++ dataStateChecks "read fh 1 live owner-w content" 160 (bytesOf [77, 2, 3, 4])
+        run159.mem run160
+    ++ [ checkEq "phase D clock binds 4" (4 : UInt64) run160.mem.clock
+       , checkEq "phase D handle count binds 8" (8 : Nat)
+           run160.mem.handles.handles.length
+       , checkEq "phase D nextFh binds 9" (9 : UInt64) run160.mem.handles.nextFh
+       ]
+    -- Phase E
+    ++ run161.checks
+    ++ errorStateChecks "write owner-w turned non-writable refuses rofs" 161 .rofs
+        stateD run161
+    ++ run162.checks
+    ++ errorStateChecks "access owner-w turned non-writable refuses rofs" 162 .rofs
+        stateD run162
+    ++ run163.checks
+    ++ errorStateChecks "write group-w changed to backing refuses rofs" 163 .rofs
+        stateE run163
+  { name := "WM3b", cases := cases }
+
+-- WM4a -----------------------------------------------------------------------------------------
+
+def setattrRequest (unique nodeid : UInt64) (uid gid : UInt32) (sa : SetattrIn) : Request :=
+  { header := memHeader unique nodeid uid gid, body := .setattr sa }
+
+def wm4aGroup : CheckGroup :=
+  let uid : UInt32 := 1000
+  let gid : UInt32 := 2000
+  let nonOwnerUid : UInt32 := 1500
+  let otherGid : UInt32 := 3000
+  let rootUid : UInt32 := 0
+  let rootGid : UInt32 := 0
+  let sa0 : SetattrIn :=
+    { valid := 0, padding := 0, fh := 0, size := 0, lockOwner := 0, atime := 0, mtime := 0,
+      ctime := 0, atimensec := 0, mtimensec := 0, ctimensec := 0, mode := 0, unused4 := 0,
+      uid := 0, gid := 0, unused5 := 0 }
+  let dataAttr : NodeAttr :=
+    { ino := 10, size := 0, mode := 0x1ed, nlink := 2, uid := 0, gid := 0,
+      mtime := 1, mtimeNsec := 0 }
+  let timesAttr : NodeAttr :=
+    { ino := 11, size := 0, mode := 0x1ed, nlink := 2, uid := 1000, gid := 2000,
+      mtime := 50, mtimeNsec := 0 }
+  let allowDirAttr : NodeAttr :=
+    { ino := 12, size := 0, mode := 0, nlink := 2, uid := 0, gid := 0,
+      mtime := 60, mtimeNsec := 0 }
+  let denyDirAttr : NodeAttr :=
+    { ino := 13, size := 0, mode := 0x1ed, nlink := 2, uid := 1000, gid := 2000,
+      mtime := 70, mtimeNsec := 0 }
+  let rootDirAttr : NodeAttr :=
+    { ino := 14, size := 0, mode := 0x1ed, nlink := 2, uid := 1000, gid := 2000,
+      mtime := 80, mtimeNsec := 0 }
+  let roContent : VirtualContent := { version := 1, data := bytesOf [1, 2, 3] }
+  let roAttr : NodeAttr :=
+    { ino := 20, size := 3, mode := 0x124, nlink := 1, uid := 1000, gid := 2000,
+      mtime := 10, mtimeNsec := 0 }
+  let otherAttr : NodeAttr :=
+    { ino := 21, size := 4, mode := 0x1b6, nlink := 1, uid := 1000, gid := 2000,
+      mtime := 11, mtimeNsec := 0 }
+  let backingFileAttr : NodeAttr :=
+    { ino := 22, size := 9000, mode := 0x1b6, nlink := 1, uid := 1000, gid := 2000,
+      mtime := 12, mtimeNsec := 0 }
+  let state : Fuse.Mem.State :=
+    let s0 := Fuse.Mem.empty
+    let s1 := Fuse.Mem.putBaseEntry s0
+      { path := ["data"], kind := .directory, openPolicy := .mode, attr := dataAttr }
+    let s2 := Fuse.Mem.putBaseEntry s1
+      { path := ["data", "times"], kind := .directory, openPolicy := .mode,
+        attr := timesAttr }
+    let s3 := Fuse.Mem.putBaseEntry s2
+      { path := ["data", "allow-dir"], kind := .directory, openPolicy := .allow,
+        attr := allowDirAttr }
+    let s4 := Fuse.Mem.putBaseEntry s3
+      { path := ["data", "deny-dir"], kind := .directory, openPolicy := .deny .perm,
+        attr := denyDirAttr }
+    let s5 := Fuse.Mem.putBaseEntry s4
+      { path := ["data", "root-dir"], kind := .directory, openPolicy := .mode,
+        attr := rootDirAttr }
+    let s6 := Fuse.Mem.putBaseEntry s5
+      { path := ["data", "ro.txt"], kind := .virtual roContent, openPolicy := .mode,
+        attr := roAttr }
+    let s7 := Fuse.Mem.putBaseEntry s6
+      { path := ["data", "other.txt"],
+        kind := .virtual { version := 1, data := bytesOf [4, 5, 6, 7] },
+        openPolicy := .mode, attr := otherAttr }
+    Fuse.Mem.putBaseEntry s7
+      { path := ["data", "backing.bin"], kind := .backing 42, openPolicy := .allow,
+        attr := backingFileAttr }
+  let initRun := driveInit (initRequest 1)
+  let req2 := lookupRequest 2 1 uid gid "data"
+  let run2 := driveRequest initRun.session state req2
+  let dataNode := entryNodeIdOf run2.result
+  let req3 := lookupRequest 3 dataNode uid gid "times"
+  let run3 := driveRequest run2.session run2.mem req3
+  let timesNode := entryNodeIdOf run3.result
+  let req4 := lookupRequest 4 dataNode uid gid "allow-dir"
+  let run4 := driveRequest run3.session run3.mem req4
+  let allowDirNode := entryNodeIdOf run4.result
+  let req5 := lookupRequest 5 dataNode uid gid "deny-dir"
+  let run5 := driveRequest run4.session run4.mem req5
+  let denyDirNode := entryNodeIdOf run5.result
+  let req6 := lookupRequest 6 dataNode uid gid "root-dir"
+  let run6 := driveRequest run5.session run5.mem req6
+  let rootDirNode := entryNodeIdOf run6.result
+  let req7 := lookupRequest 7 dataNode uid gid "ro.txt"
+  let run7 := driveRequest run6.session run6.mem req7
+  let roNode := entryNodeIdOf run7.result
+  let req8 := lookupRequest 8 dataNode uid gid "other.txt"
+  let run8 := driveRequest run7.session run7.mem req8
+  let otherNode := entryNodeIdOf run8.result
+  let req9 := lookupRequest 9 dataNode uid gid "backing.bin"
+  let run9 := driveRequest run8.session run8.mem req9
+  let backingNode := entryNodeIdOf run9.result
+  let req10 := openFlagsRequest 10 roNode 0x0 uid gid
+  let run10 := driveRequest run9.session run9.mem req10
+  let fh1 := openFhOf run10.result
+  let req11 := opendirRequest 11 dataNode uid gid
+  let run11 := driveRequest run10.session run10.mem req11
+  let dirFh1 := openFhOf run11.result
+  let req12 := opendirRequest 12 timesNode uid gid
+  let run12 := driveRequest run11.session run11.mem req12
+  let dirFh2 := openFhOf run12.result
+  let req13 := setattrRequest 13 dataNode uid gid
+    { sa0 with valid := fattrSize, size := 5 }
+  let run13 := driveRequest run12.session run12.mem req13
+  let req14 := setattrRequest 14 backingNode uid gid
+    { sa0 with valid := fattrSize, size := 100 }
+  let run14 := driveRequest run13.session run13.mem req14
+  let req15 := setattrRequest 15 roNode uid gid
+    { sa0 with valid := fattrSize, size := 1 }
+  let run15 := driveRequest run14.session run14.mem req15
+  let req16 := setattrRequest 16 timesNode uid gid
+    { sa0 with valid := fattrMode }
+  let run16 := driveRequest run15.session run15.mem req16
+  let req17 := setattrRequest 17 timesNode uid gid
+    { sa0 with valid := fattrUid }
+  let run17 := driveRequest run16.session run16.mem req17
+  let req18 := setattrRequest 18 timesNode uid gid
+    { sa0 with valid := fattrGid }
+  let run18 := driveRequest run17.session run17.mem req18
+  let req19 := setattrRequest 19 timesNode uid gid
+    { sa0 with valid := fattrLockowner }
+  let run19 := driveRequest run18.session run18.mem req19
+  let req20 := setattrRequest 20 timesNode uid gid
+    { sa0 with valid := fattrKillSuidgid }
+  let run20 := driveRequest run19.session run19.mem req20
+  let req21 := setattrRequest 21 timesNode uid gid
+    { sa0 with valid := 0x1000 }
+  let run21 := driveRequest run20.session run20.mem req21
+  let req22 := setattrRequest 22 timesNode uid gid
+    { sa0 with valid := fattrSize ||| fattrMode, size := 5 }
+  let run22 := driveRequest run21.session run21.mem req22
+  let req23 := setattrRequest 23 timesNode uid gid
+    { sa0 with valid := fattrAtime ||| fattrAtimeNow, atime := 5 }
+  let run23 := driveRequest run22.session run22.mem req23
+  let req24 := setattrRequest 24 timesNode uid gid
+    { sa0 with valid := fattrMtime ||| fattrMtimeNow, mtime := 6 }
+  let run24 := driveRequest run23.session run23.mem req24
+  let req25 := setattrRequest 25 otherNode uid gid
+    { sa0 with valid := fattrFh ||| fattrAtime, fh := fh1, atime := 5 }
+  let run25 := driveRequest run24.session run24.mem req25
+  let req26 := setattrRequest 26 timesNode uid gid
+    { sa0 with valid := fattrFh ||| fattrAtime, fh := dirFh2, atime := 5 }
+  let run26 := driveRequest run25.session run25.mem req26
+  let req27 := setattrRequest 27 timesNode uid gid
+    { sa0 with valid := fattrFh ||| fattrAtime, fh := 99, atime := 5 }
+  let run27 := driveRequest run26.session run26.mem req27
+  let req28 := setattrRequest 28 roNode uid gid
+    { sa0 with valid := fattrFh ||| fattrAtime, fh := fh1, atime := 111, atimensec := 9 }
+  let run28 := driveRequest run27.session run27.mem req28
+  let req29 := setattrRequest 29 timesNode uid gid
+    { sa0 with valid := fattrFh, fh := 0 }
+  let run29 := driveRequest run28.session run28.mem req29
+  let req30 := setattrRequest 30 timesNode uid gid
+    { sa0 with valid := 0 }
+  let run30 := driveRequest run29.session run29.mem req30
+  let req31 := releaseRequest 31 fh1 uid gid
+  let run31 := driveRequest run30.session run30.mem req31
+  let req32 := setattrRequest 32 timesNode uid gid
+    { sa0 with valid := fattrFh ||| fattrAtime, fh := fh1, atime := 5 }
+  let run32 := driveRequest run31.session run31.mem req32
+  let req33 := setattrRequest 33 timesNode uid gid
+    { sa0 with valid := fattrAtime ||| fattrMtime, atime := 100, atimensec := 5, mtime := 200, mtimensec := 7 }
+  let run33 := driveRequest run32.session run32.mem req33
+  let req34 := getattrRequest 34 timesNode uid gid
+  let run34 := driveRequest run33.session run33.mem req34
+  let req35 := setattrRequest 35 timesNode uid gid
+    { sa0 with valid := fattrAtimeNow ||| fattrMtimeNow }
+  let run35 := driveRequest run34.session run34.mem req35
+  let req36 := getattrRequest 36 timesNode uid gid
+  let run36 := driveRequest run35.session run35.mem req36
+  let req37 := setattrRequest 37 timesNode uid gid
+    { sa0 with valid := fattrCtime, ctime := 300, ctimensec := 9 }
+  let run37 := driveRequest run36.session run36.mem req37
+  let req38 := getattrRequest 38 timesNode uid gid
+  let run38 := driveRequest run37.session run37.mem req38
+  let req39 := setattrRequest 39 timesNode nonOwnerUid gid
+    { sa0 with valid := fattrAtimeNow }
+  let run39 := driveRequest run38.session run38.mem req39
+  let req40 := setattrRequest 40 timesNode nonOwnerUid gid
+    { sa0 with valid := fattrMtime, mtime := 999 }
+  let run40 := driveRequest run39.session run39.mem req40
+  let req41 := setattrRequest 41 denyDirNode uid gid
+    { sa0 with valid := fattrAtime, atime := 50 }
+  let run41 := driveRequest run40.session run40.mem req41
+  let req42 := setattrRequest 42 denyDirNode rootUid rootGid
+    { sa0 with valid := fattrAtimeNow }
+  let run42 := driveRequest run41.session run41.mem req42
+  let req43 := setattrRequest 43 rootDirNode rootUid rootGid
+    { sa0 with valid := fattrAtime, atime := 400 }
+  let run43 := driveRequest run42.session run42.mem req43
+  let req44 := setattrRequest 44 allowDirNode nonOwnerUid otherGid
+    { sa0 with valid := fattrMtimeNow }
+  let run44 := driveRequest run43.session run43.mem req44
+  let req45 := getattrRequest 45 allowDirNode uid gid
+  let run45 := driveRequest run44.session run44.mem req45
+  let req46 := setattrRequest 46 timesNode uid gid
+    { sa0 with valid := fattrAtime ||| fattrMtime, atime := 3, atimensec := 0, mtime := 3, mtimensec := 0 }
+  let run46 := driveRequest run45.session run45.mem req46
+  let req47 := setattrRequest 47 timesNode uid gid
+    { sa0 with valid := fattrAtimeNow }
+  let run47 := driveRequest run46.session run46.mem req47
+  let req48 := getattrRequest 48 timesNode uid gid
+  let run48 := driveRequest run47.session run47.mem req48
+  let handleOf (m : Fuse.Mem.State) (fh : UInt64) : Option Handle :=
+    m.handles.findHandle? fh
+  let mkAttr (ino size atime mtime ctime : UInt64)
+      (atimensec mtimensec ctimensec : UInt32) (mode nlink uid gid : UInt32) : Fuse.Attr :=
+    { ino := ino, size := size, blocks := 0, atime := atime, mtime := mtime,
+      ctime := ctime, atimensec := atimensec, mtimensec := mtimensec,
+      ctimensec := ctimensec, mode := mode, nlink := nlink, uid := uid, gid := gid,
+      rdev := 0, blksize := 4096, flags := 0 }
+  let timesInitialAttr := mkAttr 3 0 0 50 0 0 0 0 0x41ed 2 1000 2000
+  let timesStep21Attr := mkAttr 3 0 100 200 0 5 7 0 0x41ed 2 1000 2000
+  let timesStep23Attr := mkAttr 3 0 3 3 0 0 0 0 0x41ed 2 1000 2000
+  let timesStep25Attr := mkAttr 3 0 3 3 300 0 0 9 0x41ed 2 1000 2000
+  let timesStep34Attr := mkAttr 3 0 3 3 300 0 0 9 0x41ed 2 1000 2000
+  let timesStep35Attr := mkAttr 3 0 7 3 300 0 0 9 0x41ed 2 1000 2000
+  let roStep16Attr := mkAttr 7 3 111 10 0 9 0 0 0x8124 1 1000 2000
+  let rootStep31Attr := mkAttr 6 0 400 80 0 0 0 0 0x41ed 2 1000 2000
+  let allowStep32Attr := mkAttr 4 0 0 6 0 0 0 0 0x4000 2 0 0
+  let lookupChecks (label : String) (unique expectedNode : UInt64)
+      (run : KernelRun) : List CheckCase :=
+    okEntryChecks label run.result (fun entry =>
+      [ checkEq s!"{label} nodeid binds expected" expectedNode entry.nodeid ])
+    ++ outHeaderChecks label unique (Fuse.outHeaderSize + Fuse.entryOutSize) run.result
+  let okAttrReplyChecks (label : String) (unique : UInt64) (run : KernelRun)
+      (expectedAttr : Fuse.Attr) : List CheckCase :=
+    okAttrChecks label run.result (fun out =>
+      [ checkEq s!"{label} attrValid zero" (0 : UInt64) out.attrValid
+      , checkEq s!"{label} attrValidNsec zero" (0 : UInt32) out.attrValidNsec
+      , checkEq s!"{label} dummy zero" (0 : UInt32) out.dummy
+      , checkEq s!"{label} attr binds expected" expectedAttr out.attr
+      ])
+    ++ outHeaderChecks label unique (Fuse.outHeaderSize + Fuse.attrOutSize) run.result
+  let errorChecks (label : String) (unique : UInt64) (errno : Errno)
+      (expected : Fuse.Mem.State) (run : KernelRun) : List CheckCase :=
+    errorReplyChecks label errno run.result
+    ++ outHeaderChecks label unique Fuse.outHeaderSize run.result
+    ++ [ checkEq s!"{label} state unchanged" expected run.mem ]
+  let stateS0 := run12.mem
+  let runChecks := initRun.checks
+    ++ run2.checks ++ run3.checks ++ run4.checks ++ run5.checks ++ run6.checks
+    ++ run7.checks ++ run8.checks ++ run9.checks ++ run10.checks ++ run11.checks
+    ++ run12.checks ++ run13.checks ++ run14.checks ++ run15.checks ++ run16.checks
+    ++ run17.checks ++ run18.checks ++ run19.checks ++ run20.checks ++ run21.checks
+    ++ run22.checks ++ run23.checks ++ run24.checks ++ run25.checks ++ run26.checks
+    ++ run27.checks ++ run28.checks ++ run29.checks ++ run30.checks ++ run31.checks
+    ++ run32.checks ++ run33.checks ++ run34.checks ++ run35.checks ++ run36.checks
+    ++ run37.checks ++ run38.checks ++ run39.checks ++ run40.checks ++ run41.checks
+    ++ run42.checks ++ run43.checks ++ run44.checks ++ run45.checks ++ run46.checks
+    ++ run47.checks ++ run48.checks
+  let cases : List CheckCase := runChecks ++
+    lookupChecks "lookup data" 2 2 run2
+    ++ lookupChecks "lookup times" 3 3 run3
+    ++ lookupChecks "lookup allow-dir" 4 4 run4
+    ++ lookupChecks "lookup deny-dir" 5 5 run5
+    ++ lookupChecks "lookup root-dir" 6 6 run6
+    ++ lookupChecks "lookup ro.txt" 7 7 run7
+    ++ lookupChecks "lookup other.txt" 8 8 run8
+    ++ lookupChecks "lookup backing.bin" 9 9 run9
+    ++ [ checkEq "lookup binds dataNode 2" (2 : UInt64) dataNode
+       , checkEq "lookup binds timesNode 3" (3 : UInt64) timesNode
+       , checkEq "lookup binds allowDirNode 4" (4 : UInt64) allowDirNode
+       , checkEq "lookup binds denyDirNode 5" (5 : UInt64) denyDirNode
+       , checkEq "lookup binds rootDirNode 6" (6 : UInt64) rootDirNode
+       , checkEq "lookup binds roNode 7" (7 : UInt64) roNode
+       , checkEq "lookup binds otherNode 8" (8 : UInt64) otherNode
+       , checkEq "lookup binds backingNode 9" (9 : UInt64) backingNode
+       ]
+    ++ okOpenChecks "open ro.txt read" run10.result (fun openOut =>
+      [ checkEq "open ro.txt fh binds 1" (1 : UInt64) openOut.fh
+      , checkEq "open ro.txt openFlags zero" (0 : UInt32) openOut.openFlags
+      , checkEq "open ro.txt backingId zero" (0 : Int32) openOut.backingId ])
+    ++ outHeaderChecks "open ro.txt read" 10 (Fuse.outHeaderSize + Fuse.openOutSize) run10.result
+    ++ [ checkEq "open ro.txt fh variable binds reply" (1 : UInt64) fh1
+       , checkEq "open ro.txt stored handle pins snapshot"
+           (some { fh := 1, nodeId := roNode, payload := .virtual roContent })
+           (handleOf run10.mem 1)
+       , checkEq "open ro.txt nextFh binds 2" (2 : UInt64) run10.mem.handles.nextFh ]
+    ++ okOpenChecks "opendir data" run11.result (fun openOut =>
+      [ checkEq "opendir data fh binds 1" (1 : UInt64) openOut.fh
+      , checkEq "opendir data openFlags zero" (0 : UInt32) openOut.openFlags
+      , checkEq "opendir data backingId zero" (0 : Int32) openOut.backingId ])
+    ++ outHeaderChecks "opendir data" 11 (Fuse.outHeaderSize + Fuse.openOutSize) run11.result
+    ++ [ checkEq "opendir data fh variable binds reply" (1 : UInt64) dirFh1
+       , checkEq "opendir data nextDirFh binds 2" (2 : UInt64) run11.mem.nextDirFh ]
+    ++ okOpenChecks "opendir times" run12.result (fun openOut =>
+      [ checkEq "opendir times fh binds 2" (2 : UInt64) openOut.fh
+      , checkEq "opendir times openFlags zero" (0 : UInt32) openOut.openFlags
+      , checkEq "opendir times backingId zero" (0 : Int32) openOut.backingId ])
+    ++ outHeaderChecks "opendir times" 12 (Fuse.outHeaderSize + Fuse.openOutSize) run12.result
+    ++ [ checkEq "opendir times fh variable binds reply" (2 : UInt64) dirFh2
+       , checkEq "opendir times nextDirFh binds 3" (3 : UInt64) run12.mem.nextDirFh ]
+    ++ errorChecks "step 1 directory truncate refuses isdir" 13 .isdir stateS0 run13
+    ++ errorChecks "step 2 backing truncate refuses rofs" 14 .rofs stateS0 run14
+    ++ errorChecks "step 3 non-writable virtual truncate refuses rofs" 15 .rofs stateS0 run15
+    ++ errorChecks "step 4 fattrMode unsupported notsupp" 16 .notsupp stateS0 run16
+    ++ errorChecks "step 5 fattrUid unsupported notsupp" 17 .notsupp stateS0 run17
+    ++ errorChecks "step 6 fattrGid unsupported notsupp" 18 .notsupp stateS0 run18
+    ++ errorChecks "step 7 fattrLockowner unsupported notsupp" 19 .notsupp stateS0 run19
+    ++ errorChecks "step 8 fattrKillSuidgid unsupported notsupp" 20 .notsupp stateS0 run20
+    ++ errorChecks "step 9 unknown valid bit notsupp" 21 .notsupp stateS0 run21
+    ++ errorChecks "step 10 size plus fattrMode notsupp precedes isdir" 22 .notsupp stateS0 run22
+    ++ errorChecks "step 11 atime and atimeNow conflict inval" 23 .inval stateS0 run23
+    ++ errorChecks "step 12 mtime and mtimeNow conflict inval" 24 .inval stateS0 run24
+    ++ errorChecks "step 13 fattrFh mismatched node inval" 25 .inval stateS0 run25
+    ++ errorChecks "step 14 fattrFh directory handle badf" 26 .badf stateS0 run26
+    ++ errorChecks "step 15 fattrFh unknown handle badf" 27 .badf stateS0 run27
+    ++ okAttrReplyChecks "step 16 matching fattrFh atime update" 28 run28 roStep16Attr
+    ++ okAttrReplyChecks "step 17 fattrFh zero skips check" 29 run29 timesInitialAttr
+    ++ [ checkEq "step 17 state unchanged" run28.mem run29.mem ]
+    ++ okAttrReplyChecks "step 18 valid zero no-op" 30 run30 timesInitialAttr
+    ++ [ checkEq "step 18 state unchanged" run29.mem run30.mem ]
+    ++ okEmptyChecks "step 19 release fh 1" run31.result
+    ++ outHeaderChecks "step 19 release fh 1" 31 Fuse.outHeaderSize run31.result
+    ++ [ checkEq "step 19 release removes handle 1" (none : Option Handle)
+           (handleOf run31.mem 1) ]
+    ++ errorChecks "step 20 closed fattrFh badf" 32 .badf run31.mem run32
+    ++ okAttrReplyChecks "step 21 explicit atime mtime" 33 run33 timesStep21Attr
+    ++ okAttrReplyChecks "step 22 getattr reflects explicit timestamps" 34 run34 timesStep21Attr
+    ++ [ checkEq "step 22 state unchanged" run33.mem run34.mem ]
+    ++ okAttrReplyChecks "step 23 atimeNow mtimeNow shared clock" 35 run35 timesStep23Attr
+    ++ okAttrReplyChecks "step 24 getattr reflects now timestamps" 36 run36 timesStep23Attr
+    ++ [ checkEq "step 24 state unchanged" run35.mem run36.mem ]
+    ++ okAttrReplyChecks "step 25 explicit ctime with nsec" 37 run37 timesStep25Attr
+    ++ okAttrReplyChecks "step 26 getattr reflects ctime" 38 run38 timesStep25Attr
+    ++ [ checkEq "step 26 state unchanged" run37.mem run38.mem ]
+    ++ errorChecks "step 27 non-owner atimeNow refuses perm" 39 .perm run38.mem run39
+    ++ errorChecks "step 28 non-owner mtime refuses perm" 40 .perm run39.mem run40
+    ++ errorChecks "step 29 deny perm precedes owner" 41 .perm run40.mem run41
+    ++ errorChecks "step 30 deny perm precedes root" 42 .perm run41.mem run42
+    ++ okAttrReplyChecks "step 31 root atime on mode directory" 43 run43 rootStep31Attr
+    ++ okAttrReplyChecks "step 32 allow non-owner mtimeNow mode zero" 44 run44 allowStep32Attr
+    ++ okAttrReplyChecks "step 33 getattr reflects allow mtimeNow" 45 run45 allowStep32Attr
+    ++ [ checkEq "step 33 state unchanged" run44.mem run45.mem ]
+    ++ okAttrReplyChecks "step 34 identical explicit timestamps no-op" 46 run46 timesStep34Attr
+    ++ [ checkEq "step 34 state unchanged and clock not advanced" run45.mem run46.mem ]
+    ++ okAttrReplyChecks "step 35 atimeNow advances clock after no-op" 47 run47 timesStep35Attr
+    ++ okAttrReplyChecks "step 36 getattr reflects final atime" 48 run48 timesStep35Attr
+    ++ [ checkEq "step 36 state unchanged" run47.mem run48.mem ]
+  { name := "WM4a", cases := cases }
+
+-- WM4b -----------------------------------------------------------------------------------------
+
+def wm4bGroup : CheckGroup :=
+  let uid : UInt32 := 1000
+  let gid : UInt32 := 2000
+  let nonOwnerUid : UInt32 := 1500
+  let otherGid : UInt32 := 3000
+  let emptyBytes : ByteArray := ByteArray.mk #[]
+  let sa0 : SetattrIn :=
+    { valid := 0, padding := 0, fh := 0, size := 0, lockOwner := 0, atime := 0, mtime := 0,
+      ctime := 0, atimensec := 0, mtimensec := 0, ctimensec := 0, mode := 0, unused4 := 0,
+      uid := 0, gid := 0, unused5 := 0 }
+  let wfileAttr : NodeAttr :=
+    { ino := 11, size := 5, mode := 0x1b6, nlink := 1, uid := 1000, gid := 2000,
+      mtime := 10, mtimeNsec := 0 }
+  let groupAttr : NodeAttr :=
+    { ino := 12, size := 4, mode := 0x30, nlink := 1, uid := 1000, gid := 2000,
+      mtime := 20, mtimeNsec := 0 }
+  let denyAttr : NodeAttr :=
+    { ino := 13, size := 4, mode := 0x1b6, nlink := 1, uid := 1000, gid := 2000,
+      mtime := 30, mtimeNsec := 0 }
+  let allowAttr : NodeAttr :=
+    { ino := 14, size := 2, mode := 0, nlink := 1, uid := 1000, gid := 2000,
+      mtime := 40, mtimeNsec := 0 }
+  let state : Fuse.Mem.State :=
+    let s0 := Fuse.Mem.empty
+    let s1 := Fuse.Mem.putBaseEntry s0
+      { path := ["data"], kind := .directory, attr := dirAttr 10 1 }
+    let s2 := Fuse.Mem.putBaseEntry s1
+      { path := ["data", "wfile"],
+        kind := .virtual { version := 1, data := bytesOf [10, 20, 30, 40, 50] },
+        writable := true, openPolicy := .mode, attr := wfileAttr }
+    let s3 := Fuse.Mem.putBaseEntry s2
+      { path := ["data", "group-w"],
+        kind := .virtual { version := 1, data := bytesOf [1, 2, 3, 4] },
+        writable := true, openPolicy := .mode, attr := groupAttr }
+    let s4 := Fuse.Mem.putBaseEntry s3
+      { path := ["data", "deny-w"],
+        kind := .virtual { version := 1, data := bytesOf [5, 6, 7, 8] },
+        writable := true, openPolicy := .deny .perm, attr := denyAttr }
+    Fuse.Mem.putBaseEntry s4
+      { path := ["data", "allow-w"], kind := .virtual { version := 1, data := bytesOf [9, 9] },
+        writable := true, openPolicy := .allow, attr := allowAttr }
+  let initRun := driveInit (initRequest 1)
+  let req2 := lookupRequest 2 1 uid gid "data"
+  let run2 := driveRequest initRun.session state req2
+  let dataNode := entryNodeIdOf run2.result
+  let req3 := lookupRequest 3 dataNode uid gid "wfile"
+  let run3 := driveRequest run2.session run2.mem req3
+  let wfileNode := entryNodeIdOf run3.result
+  let req4 := lookupRequest 4 dataNode uid gid "group-w"
+  let run4 := driveRequest run3.session run3.mem req4
+  let groupNode := entryNodeIdOf run4.result
+  let req5 := lookupRequest 5 dataNode uid gid "deny-w"
+  let run5 := driveRequest run4.session run4.mem req5
+  let denyNode := entryNodeIdOf run5.result
+  let req6 := lookupRequest 6 dataNode uid gid "allow-w"
+  let run6 := driveRequest run5.session run5.mem req6
+  let allowNode := entryNodeIdOf run6.result
+  let req7 := openFlagsRequest 7 wfileNode 0x1 uid gid
+  let run7 := driveRequest run6.session run6.mem req7
+  let fh1 := openFhOf run7.result
+  let req8 := setattrRequest 8 wfileNode uid gid
+    { sa0 with valid := fattrSize, size := 3 }
+  let run8 := driveRequest run7.session run7.mem req8
+  let req9 := getattrRequest 9 wfileNode uid gid
+  let run9 := driveRequest run8.session run8.mem req9
+  let req10 := readRequest 10 fh1 0 16 uid gid
+  let run10 := driveRequest run9.session run9.mem req10
+  let req11 := setattrRequest 11 wfileNode uid gid
+    { sa0 with valid := fattrSize, size := 5 }
+  let run11 := driveRequest run10.session run10.mem req11
+  let req12 := readRequest 12 fh1 0 16 uid gid
+  let run12 := driveRequest run11.session run11.mem req12
+  let req13 := getattrRequest 13 wfileNode uid gid
+  let run13 := driveRequest run12.session run12.mem req13
+  let req14 := setattrRequest 14 wfileNode uid gid
+    { sa0 with valid := fattrSize, size := 5 }
+  let run14 := driveRequest run13.session run13.mem req14
+  let req15 := setattrRequest 15 wfileNode nonOwnerUid otherGid
+    { sa0 with valid := fattrSize ||| fattrMtime, size := 5, mtime := 999 }
+  let run15 := driveRequest run14.session run14.mem req15
+  let req16 := setattrRequest 16 wfileNode uid gid
+    { sa0 with valid := fattrSize ||| fattrMtime, size := 5, mtime := 777, mtimensec := 8 }
+  let run16 := driveRequest run15.session run15.mem req16
+  let req17 := getattrRequest 17 wfileNode uid gid
+  let run17 := driveRequest run16.session run16.mem req17
+  let req18 := setattrRequest 18 wfileNode nonOwnerUid otherGid
+    { sa0 with valid := fattrSize ||| fattrAtime ||| fattrMtime, size := 2, atime := 500, atimensec := 5, mtime := 600, mtimensec := 6 }
+  let run18 := driveRequest run17.session run17.mem req18
+  let req19 := readRequest 19 fh1 0 16 uid gid
+  let run19 := driveRequest run18.session run18.mem req19
+  let req20 := getattrRequest 20 wfileNode uid gid
+  let run20 := driveRequest run19.session run19.mem req20
+  let req21 := setattrRequest 21 wfileNode uid gid
+    { sa0 with valid := fattrAtimeNow ||| fattrMtimeNow }
+  let run21 := driveRequest run20.session run20.mem req21
+  let req22 := getattrRequest 22 wfileNode uid gid
+  let run22 := driveRequest run21.session run21.mem req22
+  let req23 := setattrRequest 23 wfileNode nonOwnerUid gid
+    { sa0 with valid := fattrAtimeNow }
+  let run23 := driveRequest run22.session run22.mem req23
+  let req24 := setattrRequest 24 denyNode uid gid
+    { sa0 with valid := fattrAtime, atime := 700 }
+  let run24 := driveRequest run23.session run23.mem req24
+  let req25 := setattrRequest 25 wfileNode uid gid
+    { sa0 with valid := fattrCtime, ctime := 700, ctimensec := 3 }
+  let run25 := driveRequest run24.session run24.mem req25
+  let req26 := getattrRequest 26 wfileNode uid gid
+  let run26 := driveRequest run25.session run25.mem req26
+  let req27 := setattrRequest 27 wfileNode uid gid
+    { sa0 with valid := fattrSize, size := 0 }
+  let run27 := driveRequest run26.session run26.mem req27
+  let req28 := readRequest 28 fh1 0 16 uid gid
+  let run28 := driveRequest run27.session run27.mem req28
+  let req29 := setattrRequest 29 wfileNode uid gid
+    { sa0 with valid := fattrSize, size := 3 }
+  let run29 := driveRequest run28.session run28.mem req29
+  let req30 := readRequest 30 fh1 0 16 uid gid
+  let run30 := driveRequest run29.session run29.mem req30
+  let req31 := getattrRequest 31 wfileNode uid gid
+  let run31 := driveRequest run30.session run30.mem req31
+  let req32 := setattrRequest 32 groupNode uid gid
+    { sa0 with valid := fattrSize, size := 1 }
+  let run32 := driveRequest run31.session run31.mem req32
+  let req33 := setattrRequest 33 denyNode uid gid
+    { sa0 with valid := fattrSize, size := 1 }
+  let run33 := driveRequest run32.session run32.mem req33
+  let req34 := setattrRequest 34 allowNode nonOwnerUid otherGid
+    { sa0 with valid := fattrSize, size := 1 }
+  let run34 := driveRequest run33.session run33.mem req34
+  let req35 := getattrRequest 35 allowNode uid gid
+  let run35 := driveRequest run34.session run34.mem req35
+  let req36 := setattrRequest 36 groupNode nonOwnerUid gid
+    { sa0 with valid := fattrSize, size := 2 }
+  let run36 := driveRequest run35.session run35.mem req36
+  let req37 := setattrRequest 37 denyNode uid gid
+    { sa0 with valid := fattrSize, size := 4 }
+  let run37 := driveRequest run36.session run36.mem req37
+  let req38 := getattrRequest 38 wfileNode uid gid
+  let run38 := driveRequest run37.session run37.mem req38
+  let handleOf (m : Fuse.Mem.State) (fh : UInt64) : Option Handle :=
+    m.handles.findHandle? fh
+  let entryOf (path : Path) (m : Fuse.Mem.State) : Option Provider.Entry :=
+    Fuse.Provider.findEntry? m.provider path
+  let mkAttr (ino size atime mtime ctime : UInt64)
+      (atimensec mtimensec ctimensec : UInt32) (mode nlink uid gid : UInt32) : Fuse.Attr :=
+    { ino := ino, size := size, blocks := 0, atime := atime, mtime := mtime,
+      ctime := ctime, atimensec := atimensec, mtimensec := mtimensec,
+      ctimensec := ctimensec, mode := mode, nlink := nlink, uid := uid, gid := gid,
+      rdev := 0, blksize := 4096, flags := 0 }
+  let stateChecks (label : String) (expected : Fuse.Mem.State)
+      (run : KernelRun) : List CheckCase :=
+    [ checkEq s!"{label} state unchanged" expected run.mem
+    , checkEq s!"{label} handles unchanged" expected.handles run.mem.handles
+    , checkEq s!"{label} nodes unchanged" expected.nodes run.mem.nodes
+    , checkEq s!"{label} nextNodeId unchanged" expected.nextNodeId run.mem.nextNodeId
+    , checkEq s!"{label} provider unchanged" expected.provider run.mem.provider
+    , checkEq s!"{label} clock unchanged" expected.clock run.mem.clock
+    , checkEq s!"{label} dirHandles unchanged" expected.dirHandles run.mem.dirHandles
+    , checkEq s!"{label} nextDirFh unchanged" expected.nextDirFh run.mem.nextDirFh
+    ]
+  let errorStateChecks (label : String) (unique : UInt64) (errno : Errno)
+      (expected : Fuse.Mem.State) (run : KernelRun) : List CheckCase :=
+    errorReplyChecks label errno run.result
+    ++ outHeaderChecks label unique Fuse.outHeaderSize run.result
+    ++ stateChecks label expected run
+  let dataStateChecks (label : String) (unique : UInt64) (expectedBytes : ByteArray)
+      (expected : Fuse.Mem.State) (run : KernelRun) : List CheckCase :=
+    okDataChecks label run.result (fun bytes =>
+      [ checkBytesEq s!"{label} bytes bind expected" expectedBytes bytes ])
+    ++ outHeaderChecks label unique (Fuse.outHeaderSize + expectedBytes.size) run.result
+    ++ stateChecks label expected run
+  let okAttrReplyChecks (label : String) (unique : UInt64) (run : KernelRun)
+      (expectedAttr : Fuse.Attr) : List CheckCase :=
+    okAttrChecks label run.result (fun out =>
+      [ checkEq s!"{label} attrValid zero" (0 : UInt64) out.attrValid
+      , checkEq s!"{label} attrValidNsec zero" (0 : UInt32) out.attrValidNsec
+      , checkEq s!"{label} dummy zero" (0 : UInt32) out.dummy
+      , checkEq s!"{label} attr binds expected" expectedAttr out.attr
+      ])
+    ++ outHeaderChecks label unique (Fuse.outHeaderSize + Fuse.attrOutSize) run.result
+  let entryChecks (label : String) (expected : Provider.Entry)
+      (m : Fuse.Mem.State) : List CheckCase :=
+    match entryOf expected.path m with
+    | some entry =>
+      [ checkEq s!"{label} provider entry binds expected" expected entry
+      , checkEq s!"{label} entry kind binds expected kind" expected.kind entry.kind
+      , checkEq s!"{label} entry attr binds expected attr" expected.attr entry.attr ]
+      ++ (match entry.kind with
+          | .virtual content =>
+            [ checkEq s!"{label} content size binds attr size" content.size entry.attr.size
+            , checkEq s!"{label} content size binds data length"
+                (UInt64.ofNat content.data.size) content.size ]
+          | _ => [ failCase s!"{label} entry kind" "expected virtual entry" ])
+    | none =>
+      [ failCase s!"{label} provider entry" s!"expected some {repr expected}, observed none" ]
+  let lookupChecks (label : String) (unique expectedNode : UInt64)
+      (run : KernelRun) : List CheckCase :=
+    okEntryChecks label run.result (fun entry =>
+      [ checkEq s!"{label} nodeid binds expected" expectedNode entry.nodeid ])
+    ++ outHeaderChecks label unique (Fuse.outHeaderSize + Fuse.entryOutSize) run.result
+  let attrStep8 := mkAttr 3 3 0 1 1 0 0 0 0x81b6 1 1000 2000
+  let attrStep11 := mkAttr 3 5 0 2 2 0 0 0 0x81b6 1 1000 2000
+  let attrStep16 := mkAttr 3 5 0 777 2 0 8 0 0x81b6 1 1000 2000
+  let attrStep18 := mkAttr 3 2 500 600 4 5 6 0 0x81b6 1 1000 2000
+  let attrStep21 := mkAttr 3 2 5 5 4 0 0 0 0x81b6 1 1000 2000
+  let attrStep25 := mkAttr 3 2 5 5 700 0 0 3 0x81b6 1 1000 2000
+  let attrStep27 := mkAttr 3 0 5 7 7 0 0 0 0x81b6 1 1000 2000
+  let attrStep29 := mkAttr 3 3 5 8 8 0 0 0 0x81b6 1 1000 2000
+  let attrStep34 := mkAttr 6 1 0 9 9 0 0 0 0x8000 1 1000 2000
+  let attrStep36 := mkAttr 4 2 0 10 10 0 0 0 0x8030 1 1000 2000
+  let entryWfileV2 : Provider.Entry :=
+    { path := ["data", "wfile"],
+      kind := .virtual { version := 2, data := bytesOf [10, 20, 30] }, writable := true,
+      openPolicy := .mode,
+      attr :=
+        { ino := 11, size := 3, mode := 0x1b6, nlink := 1, uid := 1000, gid := 2000,
+          mtime := 1, mtimeNsec := 0, atime := 0, atimeNsec := 0, ctime := 1,
+          ctimeNsec := 0 } }
+  let entryWfileV3 : Provider.Entry :=
+    { path := ["data", "wfile"],
+      kind := .virtual { version := 3, data := bytesOf [10, 20, 30, 0, 0] }, writable := true,
+      openPolicy := .mode,
+      attr :=
+        { ino := 11, size := 5, mode := 0x1b6, nlink := 1, uid := 1000, gid := 2000,
+          mtime := 2, mtimeNsec := 0, atime := 0, atimeNsec := 0, ctime := 2,
+          ctimeNsec := 0 } }
+  let entryWfileV3Mtime : Provider.Entry :=
+    { path := ["data", "wfile"],
+      kind := .virtual { version := 3, data := bytesOf [10, 20, 30, 0, 0] }, writable := true,
+      openPolicy := .mode,
+      attr :=
+        { ino := 11, size := 5, mode := 0x1b6, nlink := 1, uid := 1000, gid := 2000,
+          mtime := 777, mtimeNsec := 8, atime := 0, atimeNsec := 0, ctime := 2,
+          ctimeNsec := 0 } }
+  let entryWfileV4Step11 : Provider.Entry :=
+    { path := ["data", "wfile"],
+      kind := .virtual { version := 4, data := bytesOf [10, 20] }, writable := true,
+      openPolicy := .mode,
+      attr :=
+        { ino := 11, size := 2, mode := 0x1b6, nlink := 1, uid := 1000, gid := 2000,
+          mtime := 600, mtimeNsec := 6, atime := 500, atimeNsec := 5, ctime := 4,
+          ctimeNsec := 0 } }
+  let entryWfileV4Step14 : Provider.Entry :=
+    { path := ["data", "wfile"],
+      kind := .virtual { version := 4, data := bytesOf [10, 20] }, writable := true,
+      openPolicy := .mode,
+      attr :=
+        { ino := 11, size := 2, mode := 0x1b6, nlink := 1, uid := 1000, gid := 2000,
+          mtime := 5, mtimeNsec := 0, atime := 5, atimeNsec := 0, ctime := 4,
+          ctimeNsec := 0 } }
+  let entryWfileV4Step18 : Provider.Entry :=
+    { path := ["data", "wfile"],
+      kind := .virtual { version := 4, data := bytesOf [10, 20] }, writable := true,
+      openPolicy := .mode,
+      attr :=
+        { ino := 11, size := 2, mode := 0x1b6, nlink := 1, uid := 1000, gid := 2000,
+          mtime := 5, mtimeNsec := 0, atime := 5, atimeNsec := 0, ctime := 700,
+          ctimeNsec := 3 } }
+  let entryWfileV5 : Provider.Entry :=
+    { path := ["data", "wfile"],
+      kind := .virtual { version := 5, data := emptyBytes }, writable := true,
+      openPolicy := .mode,
+      attr :=
+        { ino := 11, size := 0, mode := 0x1b6, nlink := 1, uid := 1000, gid := 2000,
+          mtime := 7, mtimeNsec := 0, atime := 5, atimeNsec := 0, ctime := 7,
+          ctimeNsec := 0 } }
+  let entryWfileV6 : Provider.Entry :=
+    { path := ["data", "wfile"],
+      kind := .virtual { version := 6, data := bytesOf [0, 0, 0] }, writable := true,
+      openPolicy := .mode,
+      attr :=
+        { ino := 11, size := 3, mode := 0x1b6, nlink := 1, uid := 1000, gid := 2000,
+          mtime := 8, mtimeNsec := 0, atime := 5, atimeNsec := 0, ctime := 8,
+          ctimeNsec := 0 } }
+  let entryAllowV2 : Provider.Entry :=
+    { path := ["data", "allow-w"],
+      kind := .virtual { version := 2, data := bytesOf [9] }, writable := true,
+      openPolicy := .allow,
+      attr :=
+        { ino := 14, size := 1, mode := 0, nlink := 1, uid := 1000, gid := 2000,
+          mtime := 9, mtimeNsec := 0, atime := 0, atimeNsec := 0, ctime := 9,
+          ctimeNsec := 0 } }
+  let entryGroupV2 : Provider.Entry :=
+    { path := ["data", "group-w"],
+      kind := .virtual { version := 2, data := bytesOf [1, 2] }, writable := true,
+      openPolicy := .mode,
+      attr :=
+        { ino := 12, size := 2, mode := 0x30, nlink := 1, uid := 1000, gid := 2000,
+          mtime := 10, mtimeNsec := 0, atime := 0, atimeNsec := 0, ctime := 10,
+          ctimeNsec := 0 } }
+  let runChecks := initRun.checks
+    ++ run2.checks ++ run3.checks ++ run4.checks ++ run5.checks ++ run6.checks
+    ++ run7.checks ++ run8.checks ++ run9.checks ++ run10.checks ++ run11.checks
+    ++ run12.checks ++ run13.checks ++ run14.checks ++ run15.checks ++ run16.checks
+    ++ run17.checks ++ run18.checks ++ run19.checks ++ run20.checks ++ run21.checks
+    ++ run22.checks ++ run23.checks ++ run24.checks ++ run25.checks ++ run26.checks
+    ++ run27.checks ++ run28.checks ++ run29.checks ++ run30.checks ++ run31.checks
+    ++ run32.checks ++ run33.checks ++ run34.checks ++ run35.checks ++ run36.checks
+    ++ run37.checks ++ run38.checks
+  let cases : List CheckCase := runChecks ++
+    lookupChecks "lookup data" 2 2 run2
+    ++ lookupChecks "lookup wfile" 3 3 run3
+    ++ lookupChecks "lookup group-w" 4 4 run4
+    ++ lookupChecks "lookup deny-w" 5 5 run5
+    ++ lookupChecks "lookup allow-w" 6 6 run6
+    ++ [ checkEq "lookup binds dataNode 2" (2 : UInt64) dataNode
+       , checkEq "lookup binds wfileNode 3" (3 : UInt64) wfileNode
+       , checkEq "lookup binds groupNode 4" (4 : UInt64) groupNode
+       , checkEq "lookup binds denyNode 5" (5 : UInt64) denyNode
+       , checkEq "lookup binds allowNode 6" (6 : UInt64) allowNode
+       , checkEq "after lookups nextNodeId binds 7" (7 : UInt64) run6.mem.nextNodeId
+       , checkEq "after lookups nextFh binds 1" (1 : UInt64) run6.mem.handles.nextFh
+       , checkEq "after lookups clock binds 0" (0 : UInt64) run6.mem.clock ]
+    ++ okOpenChecks "setup write open wfile" run7.result (fun openOut =>
+      [ checkEq "setup open fh binds 1" (1 : UInt64) openOut.fh
+      , checkEq "setup open openFlags zero" (0 : UInt32) openOut.openFlags
+      , checkEq "setup open backingId zero" (0 : Int32) openOut.backingId ])
+    ++ outHeaderChecks "setup write open wfile" 7 (Fuse.outHeaderSize + Fuse.openOutSize)
+        run7.result
+    ++ [ checkEq "setup open fh variable binds reply" (1 : UInt64) fh1
+       , checkEq "setup open stored handle writableVirtual false"
+           (some { fh := 1, nodeId := wfileNode, payload := .writableVirtual false })
+           (handleOf run7.mem 1)
+       , checkEq "setup open nextFh binds 2" (2 : UInt64) run7.mem.handles.nextFh
+       , checkEq "setup open provider unchanged" run6.mem.provider run7.mem.provider
+       , checkEq "setup open clock binds 0" (0 : UInt64) run7.mem.clock ]
+    ++ okAttrReplyChecks "step 1 truncate to 3" 8 run8 attrStep8
+    ++ entryChecks "step 1 wfile entry" entryWfileV2 run8.mem
+    ++ [ checkEq "step 1 clock binds 1" (1 : UInt64) run8.mem.clock
+       , checkEq "step 1 handles unchanged" run7.mem.handles run8.mem.handles ]
+    ++ okAttrReplyChecks "step 2 getattr after truncate" 9 run9 attrStep8
+    ++ stateChecks "step 2 getattr unchanged" run8.mem run9
+    ++ dataStateChecks "step 3 read live truncated content" 10 (bytesOf [10, 20, 30])
+        run9.mem run10
+    ++ okAttrReplyChecks "step 4 zero-extend to 5" 11 run11 attrStep11
+    ++ entryChecks "step 4 wfile entry" entryWfileV3 run11.mem
+    ++ [ checkEq "step 4 clock binds 2" (2 : UInt64) run11.mem.clock
+       , checkEq "step 4 handles unchanged" run10.mem.handles run11.mem.handles ]
+    ++ dataStateChecks "step 5 read zero-extended content" 12
+        (bytesOf [10, 20, 30, 0, 0]) run11.mem run12
+    ++ okAttrReplyChecks "step 6 getattr after extend" 13 run13 attrStep11
+    ++ stateChecks "step 6 getattr unchanged" run12.mem run13
+    ++ okAttrReplyChecks "step 7 equal-size no-op" 14 run14 attrStep11
+    ++ stateChecks "step 7 equal-size state unchanged" run13.mem run14
+    ++ errorStateChecks "step 8 equal-size non-owner timestamp refuses perm" 15 .perm
+        run14.mem run15
+    ++ okAttrReplyChecks "step 9 equal-size owner mtime update" 16 run16 attrStep16
+    ++ entryChecks "step 9 wfile entry stays version 3" entryWfileV3Mtime run16.mem
+    ++ [ checkEq "step 9 clock binds 3" (3 : UInt64) run16.mem.clock
+       , checkEq "step 9 handles unchanged" run15.mem.handles run16.mem.handles ]
+    ++ okAttrReplyChecks "step 10 getattr reflects mtime" 17 run17 attrStep16
+    ++ stateChecks "step 10 getattr unchanged" run16.mem run17
+    ++ okAttrReplyChecks "step 11 combined size change non-owner timestamps" 18 run18
+        attrStep18
+    ++ entryChecks "step 11 wfile entry version 4" entryWfileV4Step11 run18.mem
+    ++ [ checkEq "step 11 clock binds 4" (4 : UInt64) run18.mem.clock
+       , checkEq "step 11 handles unchanged" run17.mem.handles run18.mem.handles ]
+    ++ dataStateChecks "step 12 read truncated to 2" 19 (bytesOf [10, 20]) run18.mem run19
+    ++ okAttrReplyChecks "step 13 getattr reflects combined update" 20 run20 attrStep18
+    ++ stateChecks "step 13 getattr unchanged" run19.mem run20
+    ++ okAttrReplyChecks "step 14 atimeNow mtimeNow" 21 run21 attrStep21
+    ++ entryChecks "step 14 wfile entry version 4 unchanged" entryWfileV4Step14 run21.mem
+    ++ [ checkEq "step 14 clock binds 5" (5 : UInt64) run21.mem.clock
+       , checkEq "step 14 handles unchanged" run20.mem.handles run21.mem.handles ]
+    ++ okAttrReplyChecks "step 15 getattr reflects now timestamps" 22 run22 attrStep21
+    ++ stateChecks "step 15 getattr unchanged" run21.mem run22
+    ++ errorStateChecks "step 16 non-owner timestamp-only refuses perm" 23 .perm
+        run22.mem run23
+    ++ errorStateChecks "step 17 deny perm timestamp-only refuses perm" 24 .perm
+        run23.mem run24
+    ++ okAttrReplyChecks "step 18 explicit ctime" 25 run25 attrStep25
+    ++ entryChecks "step 18 wfile entry version 4 ctime" entryWfileV4Step18 run25.mem
+    ++ [ checkEq "step 18 clock binds 6" (6 : UInt64) run25.mem.clock
+       , checkEq "step 18 handles unchanged" run24.mem.handles run25.mem.handles ]
+    ++ okAttrReplyChecks "step 19 getattr reflects ctime" 26 run26 attrStep25
+    ++ stateChecks "step 19 getattr unchanged" run25.mem run26
+    ++ okAttrReplyChecks "step 20 truncate to zero" 27 run27 attrStep27
+    ++ entryChecks "step 20 wfile entry version 5 empty" entryWfileV5 run27.mem
+    ++ [ checkEq "step 20 clock binds 7" (7 : UInt64) run27.mem.clock
+       , checkEq "step 20 handles unchanged" run26.mem.handles run27.mem.handles ]
+    ++ dataStateChecks "step 21 read empty content" 28 emptyBytes run27.mem run28
+    ++ okAttrReplyChecks "step 22 zero-extend to 3" 29 run29 attrStep29
+    ++ entryChecks "step 22 wfile entry version 6 zeros" entryWfileV6 run29.mem
+    ++ [ checkEq "step 22 clock binds 8" (8 : UInt64) run29.mem.clock
+       , checkEq "step 22 handles unchanged" run28.mem.handles run29.mem.handles ]
+    ++ dataStateChecks "step 23 read zero-filled content" 30 (bytesOf [0, 0, 0])
+        run29.mem run30
+    ++ okAttrReplyChecks "step 24 getattr after zero-extend" 31 run31 attrStep29
+    ++ stateChecks "step 24 getattr unchanged" run30.mem run31
+    ++ errorStateChecks "step 25 owner write bit absent acces" 32 .acces run31.mem run32
+    ++ errorStateChecks "step 26 deny perm truncate refuses perm" 33 .perm run32.mem run33
+    ++ okAttrReplyChecks "step 27 allow non-owner truncate" 34 run34 attrStep34
+    ++ entryChecks "step 27 allow-w entry version 2" entryAllowV2 run34.mem
+    ++ [ checkEq "step 27 clock binds 9" (9 : UInt64) run34.mem.clock
+       , checkEq "step 27 handles unchanged" run33.mem.handles run34.mem.handles ]
+    ++ okAttrReplyChecks "step 28 getattr allow-w" 35 run35 attrStep34
+    ++ stateChecks "step 28 getattr unchanged" run34.mem run35
+    ++ okAttrReplyChecks "step 29 group write bit grants truncate" 36 run36 attrStep36
+    ++ entryChecks "step 29 group-w entry version 2" entryGroupV2 run36.mem
+    ++ [ checkEq "step 29 clock binds 10" (10 : UInt64) run36.mem.clock
+       , checkEq "step 29 handles unchanged" run35.mem.handles run36.mem.handles ]
+    ++ errorStateChecks "step 30 equal-size deny-w still validates policy" 37 .perm
+        run36.mem run37
+    ++ okAttrReplyChecks "step 31 getattr wfile unchanged" 38 run38 attrStep29
+    ++ stateChecks "step 31 getattr unchanged" run37.mem run38
+  { name := "WM4b", cases := cases }
+
+-- WM5–WM6 request helpers ------------------------------------------------------------------------
+
+def createRequest (unique nodeid : UInt64) (uid gid flags mode umask : UInt32)
+    (name : ByteArray) : Request :=
+  { header := memHeader unique nodeid uid gid,
+    body := .create { flags := flags, mode := mode, umask := umask, openFlags := 0 } name }
+
+def mkdirRequest (unique nodeid : UInt64) (uid gid mode umask : UInt32)
+    (name : ByteArray) : Request :=
+  { header := memHeader unique nodeid uid gid,
+    body := .mkdir { mode := mode, umask := umask } name }
+
+def unlinkRequest (unique nodeid : UInt64) (uid gid : UInt32) (name : ByteArray) : Request :=
+  { header := memHeader unique nodeid uid gid, body := .unlink name }
+
+def rmdirRequest (unique nodeid : UInt64) (uid gid : UInt32) (name : ByteArray) : Request :=
+  { header := memHeader unique nodeid uid gid, body := .rmdir name }
+
+def renameRequest (unique nodeid newdir : UInt64) (uid gid : UInt32)
+    (oldname newname : ByteArray) : Request :=
+  { header := memHeader unique nodeid uid gid,
+    body := .rename { newdir := newdir } oldname newname }
+
+def rename2Request (unique nodeid newdir : UInt64) (uid gid flags : UInt32)
+    (oldname newname : ByteArray) : Request :=
+  { header := memHeader unique nodeid uid gid,
+    body := .rename2 { newdir := newdir, flags := flags, padding := 0 } oldname newname }
+
+-- WM5a ------------------------------------------------------------------------------------------
+
+def wm5aGroup : CheckGroup :=
+  let uid : UInt32 := 1000
+  let gid : UInt32 := 2000
+  let createRequest (unique nodeid : UInt64) (uid gid flags mode umask : UInt32)
+      (name : ByteArray) : Request :=
+    { header := memHeader unique nodeid uid gid,
+      body := .create { flags := flags, mode := mode, umask := umask, openFlags := 0 } name }
+  let mkdirRequest (unique nodeid : UInt64) (uid gid mode umask : UInt32)
+      (name : ByteArray) : Request :=
+    { header := memHeader unique nodeid uid gid,
+      body := .mkdir { mode := mode, umask := umask } name }
+  let unlinkRequest (unique nodeid : UInt64) (uid gid : UInt32)
+      (name : ByteArray) : Request :=
+    { header := memHeader unique nodeid uid gid, body := .unlink name }
+  let rmdirRequest (unique nodeid : UInt64) (uid gid : UInt32)
+      (name : ByteArray) : Request :=
+    { header := memHeader unique nodeid uid gid, body := .rmdir name }
+  let dataAttr : NodeAttr :=
+    { ino := 10, size := 0, mode := 0x1ed, nlink := 2, uid := 1000, gid := 2000,
+      mtime := 1, mtimeNsec := 0 }
+  let allowAttr : NodeAttr :=
+    { ino := 11, size := 0, mode := 0, nlink := 2, uid := 1000, gid := 2000,
+      mtime := 2, mtimeNsec := 0 }
+  let denyAttr : NodeAttr :=
+    { ino := 12, size := 0, mode := 0x1ed, nlink := 2, uid := 1000, gid := 2000,
+      mtime := 3, mtimeNsec := 0 }
+  let fileAttr : NodeAttr :=
+    { ino := 13, size := 3, mode := 0x1b6, nlink := 1, uid := 1000, gid := 2000,
+      mtime := 4, mtimeNsec := 0 }
+  let state : Fuse.Mem.State :=
+    let s0 := Fuse.Mem.empty
+    let s1 := Fuse.Mem.putBaseEntry s0
+      { path := ["data"], kind := .directory, openPolicy := .mode, attr := dataAttr }
+    let s2 := Fuse.Mem.putBaseEntry s1
+      { path := ["data", "allow-dir"], kind := .directory, openPolicy := .allow,
+        attr := allowAttr }
+    let s3 := Fuse.Mem.putBaseEntry s2
+      { path := ["data", "deny-dir"], kind := .directory, openPolicy := .deny .perm,
+        attr := denyAttr }
+    Fuse.Mem.putBaseEntry s3
+      { path := ["data", "file.txt"],
+        kind := .virtual { version := 1, data := bytesOf [1, 2, 3] },
+        openPolicy := .mode, attr := fileAttr }
+  let initRun := driveInit (initRequest 1)
+  let req2 := lookupRequest 2 1 uid gid "data"
+  let run2 := driveRequest initRun.session state req2
+  let dataNode := entryNodeIdOf run2.result
+  let req3 := lookupRequest 3 dataNode uid gid "allow-dir"
+  let run3 := driveRequest run2.session run2.mem req3
+  let allowNode := entryNodeIdOf run3.result
+  let req4 := lookupRequest 4 dataNode uid gid "deny-dir"
+  let run4 := driveRequest run3.session run3.mem req4
+  let denyNode := entryNodeIdOf run4.result
+  let req5 := lookupRequest 5 dataNode uid gid "file.txt"
+  let run5 := driveRequest run4.session run4.mem req5
+  let fileNode := entryNodeIdOf run5.result
+  let s5 := run5.mem
+  let req1 := createRequest 10 999 uid gid 0x41 0x1b6 0 "x".toUTF8
+  let step1 := driveRequest run5.session s5 req1
+  let req2s := mkdirRequest 11 999 uid gid 0x1ed 0 "d".toUTF8
+  let step2 := driveRequest step1.session step1.mem req2s
+  let req3s := unlinkRequest 12 999 uid gid "x".toUTF8
+  let step3 := driveRequest step2.session step2.mem req3s
+  let req4s := rmdirRequest 13 999 uid gid "d".toUTF8
+  let step4 := driveRequest step3.session step3.mem req4s
+  let req5s := createRequest 14 5 uid gid 0x41 0x1b6 0 "x".toUTF8
+  let step5 := driveRequest step4.session step4.mem req5s
+  let req6s := mkdirRequest 15 5 uid gid 0x1ed 0 "d".toUTF8
+  let step6 := driveRequest step5.session step5.mem req6s
+  let req7s := unlinkRequest 16 5 uid gid "file.txt".toUTF8
+  let step7 := driveRequest step6.session step6.mem req7s
+  let req8s := rmdirRequest 17 5 uid gid "d".toUTF8
+  let step8 := driveRequest step7.session step7.mem req8s
+  let req9s := createRequest 18 2 uid gid 0x41 0x81b6 0x12 "new.txt".toUTF8
+  let step9 := driveRequest step8.session step8.mem req9s
+  let req10s := mkdirRequest 19 2 uid gid 0x1ff 0x12 "sub".toUTF8
+  let step10 := driveRequest step9.session step9.mem req10s
+  let req11s := unlinkRequest 20 2 uid gid "file.txt".toUTF8
+  let step11 := driveRequest step10.session step10.mem req11s
+  let req12s := rmdirRequest 21 2 uid gid "allow-dir".toUTF8
+  let step12 := driveRequest step11.session step11.mem req12s
+  let req13s := createRequest 22 3 uid gid 0x41 0x1b6 0 "x".toUTF8
+  let step13 := driveRequest step12.session step12.mem req13s
+  let req14s := mkdirRequest 23 3 uid gid 0x1ed 0 "d".toUTF8
+  let step14 := driveRequest step13.session step13.mem req14s
+  let req15s := createRequest 24 4 uid gid 0x41 0x1b6 0 "x".toUTF8
+  let step15 := driveRequest step14.session step14.mem req15s
+  let req16s := unlinkRequest 25 4 uid gid "x".toUTF8
+  let step16 := driveRequest step15.session step15.mem req16s
+  let req17s := createRequest 26 2 uid gid 0x41 0x1b6 0 "a/b".toUTF8
+  let step17 := driveRequest step16.session step16.mem req17s
+  let req18s := mkdirRequest 27 2 uid gid 0x1ed 0 "a/b".toUTF8
+  let step18 := driveRequest step17.session step17.mem req18s
+  let req19s := createRequest 28 2 uid gid 0x41 0x1b6 0 ".".toUTF8
+  let step19 := driveRequest step18.session step18.mem req19s
+  let req20s := createRequest 29 2 uid gid 0x41 0x1b6 0 ".metadata.json".toUTF8
+  let step20 := driveRequest step19.session step19.mem req20s
+  let req21s := mkdirRequest 30 2 uid gid 0x1ed 0 ".metadata.json".toUTF8
+  let step21 := driveRequest step20.session step20.mem req21s
+  let req22s := unlinkRequest 31 2 uid gid ".metadata.json".toUTF8
+  let step22 := driveRequest step21.session step21.mem req22s
+  let req23s := rmdirRequest 32 2 uid gid ".metadata.json".toUTF8
+  let step23 := driveRequest step22.session step22.mem req23s
+  let req24s := createRequest 33 1 uid gid 0x41 0x1b6 0 "x".toUTF8
+  let step24 := driveRequest step23.session step23.mem req24s
+  let req25s := mkdirRequest 34 1 uid gid 0x1ed 0 "d".toUTF8
+  let step25 := driveRequest step24.session step24.mem req25s
+  let req26s := unlinkRequest 35 1 uid gid "data".toUTF8
+  let step26 := driveRequest step25.session step25.mem req26s
+  let req27s := rmdirRequest 36 1 uid gid "data".toUTF8
+  let step27 := driveRequest step26.session step26.mem req27s
+  let stateChecks (label : String) (expected : Fuse.Mem.State)
+      (run : KernelRun) : List CheckCase :=
+    [ checkEq s!"{label} state equals setup" expected run.mem
+    , checkEq s!"{label} handles unchanged" expected.handles run.mem.handles
+    , checkEq s!"{label} nodes unchanged" expected.nodes run.mem.nodes
+    , checkEq s!"{label} nextNodeId unchanged" expected.nextNodeId run.mem.nextNodeId
+    , checkEq s!"{label} provider unchanged" expected.provider run.mem.provider
+    , checkEq s!"{label} dirHandles unchanged" expected.dirHandles run.mem.dirHandles
+    , checkEq s!"{label} nextDirFh unchanged" expected.nextDirFh run.mem.nextDirFh ]
+  let errorStateChecks (label : String) (unique : UInt64) (errno : Errno)
+      (expected : Fuse.Mem.State) (run : KernelRun) : List CheckCase :=
+    errorReplyChecks label errno run.result
+    ++ outHeaderChecks label unique Fuse.outHeaderSize run.result
+    ++ stateChecks label expected run
+  let lookupChecks (label : String) (unique expectedNode : UInt64)
+      (run : KernelRun) : List CheckCase :=
+    okEntryChecks label run.result (fun entry =>
+      [ checkEq s!"{label} nodeid binds expected" expectedNode entry.nodeid ])
+    ++ outHeaderChecks label unique (Fuse.outHeaderSize + Fuse.entryOutSize) run.result
+  let listEqCase (label : String) (expected : List Provider.DirEntry)
+      (result : Except Errno (List Provider.DirEntry)) : CheckCase :=
+    match result with
+    | .ok entries => checkEq label expected entries
+    | .error errno =>
+      failCase label s!"expected ok {repr expected}, observed error {repr errno}"
+  let runChecks := initRun.checks
+    ++ run2.checks ++ run3.checks ++ run4.checks ++ run5.checks
+    ++ step1.checks ++ step2.checks ++ step3.checks ++ step4.checks ++ step5.checks
+    ++ step6.checks ++ step7.checks ++ step8.checks ++ step9.checks ++ step10.checks
+    ++ step11.checks ++ step12.checks ++ step13.checks ++ step14.checks ++ step15.checks
+    ++ step16.checks ++ step17.checks ++ step18.checks ++ step19.checks ++ step20.checks
+    ++ step21.checks ++ step22.checks ++ step23.checks ++ step24.checks ++ step25.checks
+    ++ step26.checks ++ step27.checks
+  let scope : Provider.UserScope := { uid := 1000, gid := 2000 }
+  let resolution : Provider.Resolution :=
+    .found { kind := .directory, attr := dataAttr, openPolicy := .mode } .none
+  let listing : List Provider.DirEntry :=
+    [ { name := ".metadata.json", kind := .virtual }
+    , { name := "allow-dir", kind := .directory }
+    , { name := "deny-dir", kind := .directory }
+    , { name := "file.txt", kind := .virtual }
+    ]
+  let cases : List CheckCase := runChecks
+    ++ lookupChecks "lookup data" 2 2 run2
+    ++ lookupChecks "lookup allow-dir" 3 3 run3
+    ++ lookupChecks "lookup deny-dir" 4 4 run4
+    ++ lookupChecks "lookup file.txt" 5 5 run5
+    ++ [ checkEq "lookup binds dataNode 2" (2 : UInt64) dataNode
+       , checkEq "lookup binds allowNode 3" (3 : UInt64) allowNode
+       , checkEq "lookup binds denyNode 4" (4 : UInt64) denyNode
+       , checkEq "lookup binds fileNode 5" (5 : UInt64) fileNode
+       , checkEq "setup nextNodeId binds 6" (6 : NodeId) s5.nextNodeId
+       , checkEq "setup nextFh binds 1" (1 : UInt64) s5.handles.nextFh
+       , checkEq "setup nextDirFh binds 1" (1 : UInt64) s5.nextDirFh ]
+    ++ errorStateChecks "step 1 create missing parent noent" 10 .noent s5 step1
+    ++ errorStateChecks "step 2 mkdir missing parent noent" 11 .noent s5 step2
+    ++ errorStateChecks "step 3 unlink missing parent noent" 12 .noent s5 step3
+    ++ errorStateChecks "step 4 rmdir missing parent noent" 13 .noent s5 step4
+    ++ errorStateChecks "step 5 create non-directory parent notdir" 14 .notdir s5 step5
+    ++ errorStateChecks "step 6 mkdir non-directory parent notdir" 15 .notdir s5 step6
+    ++ errorStateChecks "step 7 unlink non-directory parent notdir" 16 .notdir s5 step7
+    ++ errorStateChecks "step 8 rmdir non-directory parent notdir" 17 .notdir s5 step8
+    ++ errorStateChecks "step 9 create non-writable parent rofs" 18 .rofs s5 step9
+    ++ errorStateChecks "step 10 mkdir non-writable parent rofs" 19 .rofs s5 step10
+    ++ errorStateChecks "step 11 unlink non-writable parent rofs" 20 .rofs s5 step11
+    ++ errorStateChecks "step 12 rmdir non-writable parent rofs" 21 .rofs s5 step12
+    ++ errorStateChecks "step 13 create allow non-writable rofs" 22 .rofs s5 step13
+    ++ errorStateChecks "step 14 mkdir allow non-writable rofs" 23 .rofs s5 step14
+    ++ errorStateChecks "step 15 create deny non-writable rofs" 24 .rofs s5 step15
+    ++ errorStateChecks "step 16 unlink deny non-writable rofs" 25 .rofs s5 step16
+    ++ errorStateChecks "step 17 create slash name rofs" 26 .rofs s5 step17
+    ++ errorStateChecks "step 18 mkdir slash name rofs" 27 .rofs s5 step18
+    ++ errorStateChecks "step 19 create dot name rofs" 28 .rofs s5 step19
+    ++ errorStateChecks "step 20 create reserved name rofs" 29 .rofs s5 step20
+    ++ errorStateChecks "step 21 mkdir reserved name rofs" 30 .rofs s5 step21
+    ++ errorStateChecks "step 22 unlink reserved name rofs" 31 .rofs s5 step22
+    ++ errorStateChecks "step 23 rmdir reserved name rofs" 32 .rofs s5 step23
+    ++ errorStateChecks "step 24 create root parent rofs" 33 .rofs s5 step24
+    ++ errorStateChecks "step 25 mkdir root parent rofs" 34 .rofs s5 step25
+    ++ errorStateChecks "step 26 unlink root parent rofs" 35 .rofs s5 step26
+    ++ errorStateChecks "step 27 rmdir root parent rofs" 36 .rofs s5 step27
+    ++ [ checkEq "setup resolve data binds directory target" resolution
+           (Fuse.Provider.resolve s5.provider scope ["data"])
+       , listEqCase "setup list data sorted unchanged listing" listing
+           (Fuse.Provider.list s5.provider ["data"])
+       , checkEq "setup nodeId binds file.txt node 5" (some (5 : NodeId))
+           (Fuse.Mem.nodeId? s5 ["data", "file.txt"]) ]
+  { name := "WM5a", cases := cases }
+
+-- WM6a ------------------------------------------------------------------------------------------
+
+def wm6aGroup : CheckGroup :=
+  let uid : UInt32 := 1000
+  let gid : UInt32 := 2000
+  let renameRequest (unique nodeid newdir : UInt64) (uid gid : UInt32)
+      (oldname newname : ByteArray) : Request :=
+    { header := memHeader unique nodeid uid gid,
+      body := .rename { newdir := newdir } oldname newname }
+  let rename2Request (unique nodeid newdir : UInt64) (uid gid flags : UInt32)
+      (oldname newname : ByteArray) : Request :=
+    { header := memHeader unique nodeid uid gid,
+      body := .rename2 { newdir := newdir, flags := flags, padding := 0 } oldname newname }
+  let dataAttr : NodeAttr :=
+    { ino := 10, size := 0, mode := 0x1ed, nlink := 2, uid := 1000, gid := 2000,
+      mtime := 1, mtimeNsec := 0 }
+  let allowAttr : NodeAttr :=
+    { ino := 11, size := 0, mode := 0, nlink := 2, uid := 1000, gid := 2000,
+      mtime := 2, mtimeNsec := 0 }
+  let fileAttr : NodeAttr :=
+    { ino := 12, size := 1, mode := 0x1b6, nlink := 1, uid := 1000, gid := 2000,
+      mtime := 3, mtimeNsec := 0 }
+  let otherAttr : NodeAttr :=
+    { ino := 13, size := 1, mode := 0x1b6, nlink := 1, uid := 1000, gid := 2000,
+      mtime := 4, mtimeNsec := 0 }
+  let state : Fuse.Mem.State :=
+    let s0 := Fuse.Mem.empty
+    let s1 := Fuse.Mem.putBaseEntry s0
+      { path := ["data"], kind := .directory, openPolicy := .mode, attr := dataAttr }
+    let s2 := Fuse.Mem.putBaseEntry s1
+      { path := ["data", "allow"], kind := .directory, openPolicy := .allow,
+        attr := allowAttr }
+    let s3 := Fuse.Mem.putBaseEntry s2
+      { path := ["data", "file.txt"],
+        kind := .virtual { version := 1, data := bytesOf [1] },
+        openPolicy := .mode, attr := fileAttr }
+    Fuse.Mem.putBaseEntry s3
+      { path := ["data", "other.txt"],
+        kind := .virtual { version := 1, data := bytesOf [2] },
+        openPolicy := .mode, attr := otherAttr }
+  let initRun := driveInit (initRequest 1)
+  let req2 := lookupRequest 2 1 uid gid "data"
+  let run2 := driveRequest initRun.session state req2
+  let dataNode := entryNodeIdOf run2.result
+  let req3 := lookupRequest 3 dataNode uid gid "allow"
+  let run3 := driveRequest run2.session run2.mem req3
+  let allowNode := entryNodeIdOf run3.result
+  let req4 := lookupRequest 4 dataNode uid gid "file.txt"
+  let run4 := driveRequest run3.session run3.mem req4
+  let fileNode := entryNodeIdOf run4.result
+  let req5 := lookupRequest 5 dataNode uid gid "other.txt"
+  let run5 := driveRequest run4.session run4.mem req5
+  let otherNode := entryNodeIdOf run5.result
+  let s5 := run5.mem
+  let req10 := renameRequest 10 999 2 uid gid "file.txt".toUTF8 "moved.txt".toUTF8
+  let step1 := driveRequest run5.session s5 req10
+  let req11 := renameRequest 11 2 999 uid gid "file.txt".toUTF8 "moved.txt".toUTF8
+  let step2 := driveRequest step1.session step1.mem req11
+  let req12 := rename2Request 12 999 2 uid gid 0 "file.txt".toUTF8 "moved.txt".toUTF8
+  let step3 := driveRequest step2.session step2.mem req12
+  let req13 := rename2Request 13 2 999 uid gid 1 "file.txt".toUTF8 "moved.txt".toUTF8
+  let step4 := driveRequest step3.session step3.mem req13
+  let req14 := renameRequest 14 4 2 uid gid "x".toUTF8 "y".toUTF8
+  let step5 := driveRequest step4.session step4.mem req14
+  let req15 := renameRequest 15 2 4 uid gid "file.txt".toUTF8 "y".toUTF8
+  let step6 := driveRequest step5.session step5.mem req15
+  let req16 := rename2Request 16 4 2 uid gid 0 "x".toUTF8 "y".toUTF8
+  let step7 := driveRequest step6.session step6.mem req16
+  let req17 := rename2Request 17 2 4 uid gid 0 "file.txt".toUTF8 "y".toUTF8
+  let step8 := driveRequest step7.session step7.mem req17
+  let req18 := renameRequest 18 2 2 uid gid "file.txt".toUTF8 "moved.txt".toUTF8
+  let step9 := driveRequest step8.session step8.mem req18
+  let req19 := renameRequest 19 2 3 uid gid "file.txt".toUTF8 "moved.txt".toUTF8
+  let step10 := driveRequest step9.session step9.mem req19
+  let req20 := rename2Request 20 2 2 uid gid 1 "file.txt".toUTF8 "moved.txt".toUTF8
+  let step11 := driveRequest step10.session step10.mem req20
+  let req21 := rename2Request 21 2 2 uid gid 2 "file.txt".toUTF8 "moved.txt".toUTF8
+  let step12 := driveRequest step11.session step11.mem req21
+  let req22 := renameRequest 22 3 2 uid gid "file.txt".toUTF8 "moved.txt".toUTF8
+  let step13 := driveRequest step12.session step12.mem req22
+  let req23 := renameRequest 23 2 2 uid gid ".metadata.json".toUTF8 "moved.txt".toUTF8
+  let step14 := driveRequest step13.session step13.mem req23
+  let req24 := renameRequest 24 2 2 uid gid "file.txt".toUTF8 ".metadata.json".toUTF8
+  let step15 := driveRequest step14.session step14.mem req24
+  let req25 := renameRequest 25 2 2 uid gid "missing.txt".toUTF8 "moved.txt".toUTF8
+  let step16 := driveRequest step15.session step15.mem req25
+  let req26 := renameRequest 26 2 2 uid gid "a/b".toUTF8 "moved.txt".toUTF8
+  let step17 := driveRequest step16.session step16.mem req26
+  let req27 := renameRequest 27 2 2 uid gid "file.txt".toUTF8 "a/b".toUTF8
+  let step18 := driveRequest step17.session step17.mem req27
+  let req28 := rename2Request 28 2 3 uid gid 0 "file.txt".toUTF8 "moved.txt".toUTF8
+  let step19 := driveRequest step18.session step18.mem req28
+  let req29 := rename2Request 29 3 2 uid gid 0 "file.txt".toUTF8 "moved.txt".toUTF8
+  let step20 := driveRequest step19.session step19.mem req29
+  let stateChecks (label : String) (expected : Fuse.Mem.State)
+      (run : KernelRun) : List CheckCase :=
+    [ checkEq s!"{label} state equals setup" expected run.mem
+    , checkEq s!"{label} handles unchanged" expected.handles run.mem.handles
+    , checkEq s!"{label} nodes unchanged" expected.nodes run.mem.nodes
+    , checkEq s!"{label} nextNodeId unchanged" expected.nextNodeId run.mem.nextNodeId
+    , checkEq s!"{label} provider unchanged" expected.provider run.mem.provider
+    , checkEq s!"{label} dirHandles unchanged" expected.dirHandles run.mem.dirHandles
+    , checkEq s!"{label} nextDirFh unchanged" expected.nextDirFh run.mem.nextDirFh ]
+  let errorStateChecks (label : String) (unique : UInt64) (errno : Errno)
+      (expected : Fuse.Mem.State) (run : KernelRun) : List CheckCase :=
+    errorReplyChecks label errno run.result
+    ++ outHeaderChecks label unique Fuse.outHeaderSize run.result
+    ++ stateChecks label expected run
+  let lookupChecks (label : String) (unique expectedNode : UInt64)
+      (run : KernelRun) : List CheckCase :=
+    okEntryChecks label run.result (fun entry =>
+      [ checkEq s!"{label} nodeid binds expected" expectedNode entry.nodeid ])
+    ++ outHeaderChecks label unique (Fuse.outHeaderSize + Fuse.entryOutSize) run.result
+  let listEqCase (label : String) (expected : List Provider.DirEntry)
+      (result : Except Errno (List Provider.DirEntry)) : CheckCase :=
+    match result with
+    | .ok entries => checkEq label expected entries
+    | .error errno =>
+      failCase label s!"expected ok {repr expected}, observed error {repr errno}"
+  let runChecks := initRun.checks
+    ++ run2.checks ++ run3.checks ++ run4.checks ++ run5.checks
+    ++ step1.checks ++ step2.checks ++ step3.checks ++ step4.checks ++ step5.checks
+    ++ step6.checks ++ step7.checks ++ step8.checks ++ step9.checks ++ step10.checks
+    ++ step11.checks ++ step12.checks ++ step13.checks ++ step14.checks ++ step15.checks
+    ++ step16.checks ++ step17.checks ++ step18.checks ++ step19.checks ++ step20.checks
+  let scope : Provider.UserScope := { uid := 1000, gid := 2000 }
+  let resolution : Provider.Resolution :=
+    .found
+      { kind := .virtual { version := 1, data := bytesOf [1] },
+        attr := fileAttr, openPolicy := .mode }
+      .none
+  let listing : List Provider.DirEntry :=
+    [ { name := ".metadata.json", kind := .virtual }
+    , { name := "allow", kind := .directory }
+    , { name := "file.txt", kind := .virtual }
+    , { name := "other.txt", kind := .virtual }
+    ]
+  let cases : List CheckCase := runChecks
+    ++ lookupChecks "lookup data" 2 2 run2
+    ++ lookupChecks "lookup allow" 3 3 run3
+    ++ lookupChecks "lookup file.txt" 4 4 run4
+    ++ lookupChecks "lookup other.txt" 5 5 run5
+    ++ [ checkEq "lookup binds dataNode 2" (2 : UInt64) dataNode
+       , checkEq "lookup binds allowNode 3" (3 : UInt64) allowNode
+       , checkEq "lookup binds fileNode 4" (4 : UInt64) fileNode
+       , checkEq "lookup binds otherNode 5" (5 : UInt64) otherNode
+       , checkEq "setup nextNodeId binds 6" (6 : NodeId) s5.nextNodeId
+       , checkEq "setup nextFh binds 1" (1 : UInt64) s5.handles.nextFh ]
+    ++ errorStateChecks "step 1 rename missing old parent noent" 10 .noent s5 step1
+    ++ errorStateChecks "step 2 rename missing new parent noent" 11 .noent s5 step2
+    ++ errorStateChecks "step 3 rename2 missing old parent noent" 12 .noent s5 step3
+    ++ errorStateChecks "step 4 rename2 missing new parent noent" 13 .noent s5 step4
+    ++ errorStateChecks "step 5 rename non-directory old parent notdir" 14 .notdir s5 step5
+    ++ errorStateChecks "step 6 rename non-directory new parent notdir" 15 .notdir s5 step6
+    ++ errorStateChecks "step 7 rename2 non-directory old parent notdir" 16 .notdir s5 step7
+    ++ errorStateChecks "step 8 rename2 non-directory new parent notdir" 17 .notdir s5 step8
+    ++ errorStateChecks "step 9 rename non-writable parent rofs" 18 .rofs s5 step9
+    ++ errorStateChecks "step 10 rename allow non-writable parent rofs" 19 .rofs s5 step10
+    ++ errorStateChecks "step 11 rename2 flags 1 non-writable rofs" 20 .rofs s5 step11
+    ++ errorStateChecks "step 12 rename2 flags 2 non-writable rofs" 21 .rofs s5 step12
+    ++ errorStateChecks "step 13 rename allow old parent rofs" 22 .rofs s5 step13
+    ++ errorStateChecks "step 14 rename reserved old name rofs" 23 .rofs s5 step14
+    ++ errorStateChecks "step 15 rename reserved new name rofs" 24 .rofs s5 step15
+    ++ errorStateChecks "step 16 rename missing source on ro parent rofs" 25 .rofs s5 step16
+    ++ errorStateChecks "step 17 rename invalid old name rofs" 26 .rofs s5 step17
+    ++ errorStateChecks "step 18 rename invalid new name rofs" 27 .rofs s5 step18
+    ++ errorStateChecks "step 19 rename2 non-writable old parent rofs" 28 .rofs s5 step19
+    ++ errorStateChecks "step 20 rename2 allow old parent rofs" 29 .rofs s5 step20
+    ++ [ checkEq "setup resolve file.txt binds virtual target" resolution
+           (Fuse.Provider.resolve s5.provider scope ["data", "file.txt"])
+       , listEqCase "setup list data sorted unchanged listing" listing
+           (Fuse.Provider.list s5.provider ["data"])
+       , checkEq "setup nodeId binds file.txt node 4" (some (4 : NodeId))
+           (Fuse.Mem.nodeId? s5 ["data", "file.txt"]) ]
+  { name := "WM6a", cases := cases }
+
+-- WM5b ------------------------------------------------------------------------------------------
+
+def wm5bGroup : CheckGroup :=
+  let uid : UInt32 := 1000
+  let gid : UInt32 := 2000
+  let emptyBytes : ByteArray := ByteArray.mk #[]
+  let owner : Provider.UserScope := { uid := 1000, gid := 2000 }
+  let other : Provider.UserScope := { uid := 1500, gid := 3000 }
+  let dirAttrW (ino mtime : UInt64) : NodeAttr :=
+    { ino := ino, size := 0, mode := 0x1ed, nlink := 2, uid := 1000, gid := 2000,
+      mtime := mtime, mtimeNsec := 0 }
+  let fileAttrW (ino size mtime : UInt64) : NodeAttr :=
+    { ino := ino, size := size, mode := 0x1b6, nlink := 1, uid := 1000, gid := 2000,
+      mtime := mtime, mtimeNsec := 0 }
+  let createdDirAttr (ino clock : UInt64) : NodeAttr :=
+    { ino := ino, size := 0, mode := 0x1ed, nlink := 2, uid := 1000, gid := 2000,
+      mtime := clock, mtimeNsec := 0, atime := clock, atimeNsec := 0, ctime := clock,
+      ctimeNsec := 0 }
+  let createdFileAttr (ino : UInt64) (mode : UInt32) (clock : UInt64) : NodeAttr :=
+    { ino := ino, size := 0, mode := mode, nlink := 1, uid := 1000, gid := 2000,
+      mtime := clock, mtimeNsec := 0, atime := clock, atimeNsec := 0, ctime := clock,
+      ctimeNsec := 0 }
+  let state : Fuse.Mem.State :=
+    let s0 := Fuse.Mem.empty
+    let s1 := Fuse.Mem.putBaseEntry s0
+      { path := [], kind := .directory, writable := true, openPolicy := .mode,
+        attr := dirAttrW 1 0 }
+    let s2 := Fuse.Mem.putBaseEntry s1
+      { path := ["data"], kind := .directory, writable := true, openPolicy := .mode,
+        attr := dirAttrW 10 1 }
+    let s3 := Fuse.Mem.putBaseEntry s2
+      { path := ["data", "sub"], kind := .directory, writable := true,
+        openPolicy := .mode, attr := dirAttrW 11 2 }
+    let s4 := Fuse.Mem.putBaseEntry s3
+      { path := ["data", "meta-dir"], kind := .directory, writable := true,
+        openPolicy := .mode, attr := dirAttrW 12 3 }
+    let s5 := Fuse.Mem.putBaseEntry s4
+      { path := ["data", "filled"], kind := .directory, writable := true,
+        openPolicy := .mode, attr := dirAttrW 13 4 }
+    let s6 := Fuse.Mem.putBaseEntry s5
+      { path := ["data", "filled", "child.txt"],
+        kind := .virtual { version := 1, data := bytesOf [1, 2, 3] }, writable := true,
+        openPolicy := .mode, attr := fileAttrW 14 3 5 }
+    let s7 := Fuse.Mem.putBaseEntry s6
+      { path := ["data", "other"], kind := .directory, writable := true,
+        openPolicy := .mode, attr := dirAttrW 15 6 }
+    let s8 := Fuse.Mem.putBaseEntry s7
+      { path := ["data", "other", "deep.txt"],
+        kind := .virtual { version := 1, data := bytesOf [9] }, writable := true,
+        openPolicy := .mode, attr := fileAttrW 16 1 7 }
+    let s9 := Fuse.Mem.putBaseEntry s8
+      { path := ["data", "deny-dir"], kind := .directory, writable := true,
+        openPolicy := .deny .perm, attr := dirAttrW 17 8 }
+    let s10 := Fuse.Mem.putBaseEntry s9
+      { path := ["data", "noexec-dir"], kind := .directory, writable := true,
+        openPolicy := .mode, attr := { dirAttrW 18 9 with mode := 0x180 } }
+    let s11 := Fuse.Mem.putRemap s10 { source := ["root-alias"], target := [] }
+    let s12 := Fuse.Mem.putMetadata s11 owner ["data", "sub"]
+      { version := 1, entries := [("a", "b")] }
+    let s13 := Fuse.Mem.putMetadata s12 owner ["data", "meta-dir"]
+      { version := 2, entries := [("c", "d")] }
+    let s14 := Fuse.Mem.putMetadata s13 owner ["data", "meta-dir", "nested"]
+      { version := 3, entries := [("e", "f")] }
+    let s15 := Fuse.Mem.putMetadata s14 owner ["data", "other"]
+      { version := 4, entries := [("g", "h")] }
+    let s16 := Fuse.Mem.markCached s15 owner ["data", "new.txt"] 0
+    let s17 := Fuse.Mem.markCached s16 other ["data", "new.txt"] 0
+    let s18 := Fuse.Mem.markCached s17 owner ["data", "keep"] 0
+    let s19 := Fuse.Mem.markCached s18 owner ["data", "sub"] 0
+    let s20 := Fuse.Mem.markCached s19 other ["data", "sub"] 0
+    let s21 := Fuse.Mem.markCached s20 owner ["data", "sub", "deep"] 0
+    let s22 := Fuse.Mem.markCached s21 owner ["data", "sub", "nested", "deep"] 0
+    let s23 := Fuse.Mem.markCached s22 owner ["data", "meta-dir"] 0
+    let s24 := Fuse.Mem.markCached s23 owner ["data", "meta-dir", "nested"] 0
+    let s25 := Fuse.Mem.markCached s24 owner ["data", "sub-keep"] 0
+    Fuse.Mem.markCached s25 owner ["data", "meta-keep"] 0
+  let initRun := driveInit (initRequest 1)
+  let lk2 := lookupRequest 2 1 uid gid "data"
+  let run2 := driveRequest initRun.session state lk2
+  let node2 := entryNodeIdOf run2.result
+  let lk3 := lookupRequest 3 2 uid gid "sub"
+  let run3 := driveRequest run2.session run2.mem lk3
+  let node3 := entryNodeIdOf run3.result
+  let lk4 := lookupRequest 4 2 uid gid "meta-dir"
+  let run4 := driveRequest run3.session run3.mem lk4
+  let node4 := entryNodeIdOf run4.result
+  let lk5 := lookupRequest 5 2 uid gid "filled"
+  let run5 := driveRequest run4.session run4.mem lk5
+  let node5 := entryNodeIdOf run5.result
+  let lk6 := lookupRequest 6 5 uid gid "child.txt"
+  let run6 := driveRequest run5.session run5.mem lk6
+  let node6 := entryNodeIdOf run6.result
+  let lk7 := lookupRequest 7 2 uid gid "other"
+  let run7 := driveRequest run6.session run6.mem lk7
+  let node7 := entryNodeIdOf run7.result
+  let lk8 := lookupRequest 8 7 uid gid "deep.txt"
+  let run8 := driveRequest run7.session run7.mem lk8
+  let node8 := entryNodeIdOf run8.result
+  let lk9 := lookupRequest 9 2 uid gid "deny-dir"
+  let run9 := driveRequest run8.session run8.mem lk9
+  let node9 := entryNodeIdOf run9.result
+  let lk10 := lookupRequest 10 2 uid gid "noexec-dir"
+  let run10 := driveRequest run9.session run9.mem lk10
+  let node10 := entryNodeIdOf run10.result
+  let name256a : ByteArray := ByteArray.mk (Array.replicate 256 (UInt8.ofNat 0x61))
+  let name256b : ByteArray := ByteArray.mk (Array.replicate 256 (UInt8.ofNat 0x62))
+  let req1 := createRequest 20 2 uid gid 0x1 0x81b6 0x12 "new.txt".toUTF8
+  let step1 := driveRequest run10.session run10.mem req1
+  let req2 := createRequest 21 2 uid gid 0x40 0x1b6 0 "short.txt".toUTF8
+  let step2 := driveRequest step1.session step1.mem req2
+  let req3 := createRequest 22 2 uid gid 0x401 0x1b6 0 "app.txt".toUTF8
+  let step3 := driveRequest step2.session step2.mem req3
+  let req4 := createRequest 23 2 uid gid 0x41 0x1b6 0 "new.txt".toUTF8
+  let step4 := driveRequest step3.session step3.mem req4
+  let req5 := createRequest 24 2 uid gid 0x41 0x1b6 0 ".metadata.json".toUTF8
+  let step5 := driveRequest step4.session step4.mem req5
+  let req6 := mkdirRequest 25 2 uid gid 0x1ed 0 ".metadata.json".toUTF8
+  let step6 := driveRequest step5.session step5.mem req6
+  let req7 := createRequest 26 2 uid gid 0x41 0x1b6 0 "a/b".toUTF8
+  let step7 := driveRequest step6.session step6.mem req7
+  let req8 := createRequest 27 2 uid gid 0x41 0x1b6 0 ".".toUTF8
+  let step8 := driveRequest step7.session step7.mem req8
+  let req9 := createRequest 28 2 uid gid 0x41 0x1b6 0 "..".toUTF8
+  let step9 := driveRequest step8.session step8.mem req9
+  let req10 := createRequest 29 2 uid gid 0x41 0x1b6 0 (bytesOf [0xff])
+  let step10 := driveRequest step9.session step9.mem req10
+  let req11 := mkdirRequest 30 2 uid gid 0x1ed 0 "a/b".toUTF8
+  let step11 := driveRequest step10.session step10.mem req11
+  let req12 := createRequest 31 2 uid gid 0x41 0x1b6 0 name256a
+  let step12 := driveRequest step11.session step11.mem req12
+  let req13 := mkdirRequest 32 2 uid gid 0x1ed 0 name256b
+  let step13 := driveRequest step12.session step12.mem req13
+  let req14 := createRequest 33 9 uid gid 0x41 0x1b6 0 "x".toUTF8
+  let step14 := driveRequest step13.session step13.mem req14
+  let req15 := mkdirRequest 34 10 uid gid 0x1ed 0 "d".toUTF8
+  let step15 := driveRequest step14.session step14.mem req15
+  let req16 := unlinkRequest 35 9 uid gid "x".toUTF8
+  let step16 := driveRequest step15.session step15.mem req16
+  let req17 := rmdirRequest 36 10 uid gid "d".toUTF8
+  let step17 := driveRequest step16.session step16.mem req17
+  let req18 := createRequest 37 10 uid gid 0x41 0x1b6 0 "x".toUTF8
+  let step18 := driveRequest step17.session step17.mem req18
+  let req19 := mkdirRequest 38 2 uid gid 0x1ff 0x12 "empty".toUTF8
+  let step19 := driveRequest step18.session step18.mem req19
+  let req20 := mkdirRequest 39 2 uid gid 0x1ed 0 "empty".toUTF8
+  let step20 := driveRequest step19.session step19.mem req20
+  let req21 := mkdirRequest 40 3 uid gid 0x1ed 0 "nested".toUTF8
+  let step21 := driveRequest step20.session step20.mem req21
+  let req22 := rmdirRequest 41 2 uid gid "sub".toUTF8
+  let step22 := driveRequest step21.session step21.mem req22
+  let req23 := rmdirRequest 42 3 uid gid "nested".toUTF8
+  let step23 := driveRequest step22.session step22.mem req23
+  let req24 := rmdirRequest 43 2 uid gid "sub".toUTF8
+  let step24 := driveRequest step23.session step23.mem req24
+  let req25 := rmdirRequest 44 2 uid gid "meta-dir".toUTF8
+  let step25 := driveRequest step24.session step24.mem req25
+  let before26 :=
+    let s := Fuse.Mem.markCached step25.mem owner ["data", "new.txt"] 0
+    let s := Fuse.Mem.markCached s other ["data", "new.txt"] 0
+    Fuse.Mem.markCached s owner ["data", "keep"] 0
+  let fh1 := openFhOf step1.result
+  let req26 := unlinkRequest 45 2 uid gid "new.txt".toUTF8
+  let step26 := driveRequest step25.session before26 req26
+  let req27 := writeRequest 46 fh1 0 1 (bytesOf [9]) uid gid
+  let step27 := driveRequest step26.session step26.mem req27
+  let req28 := readRequest 47 fh1 0 16 uid gid
+  let step28 := driveRequest step27.session step27.mem req28
+  let req29 := unlinkRequest 48 2 uid gid "new.txt".toUTF8
+  let step29 := driveRequest step28.session step28.mem req29
+  let req30 := unlinkRequest 49 2 uid gid "filled".toUTF8
+  let step30 := driveRequest step29.session step29.mem req30
+  let req31 := unlinkRequest 50 2 uid gid ".metadata.json".toUTF8
+  let step31 := driveRequest step30.session step30.mem req31
+  let req32 := unlinkRequest 51 2 uid gid "missing".toUTF8
+  let step32 := driveRequest step31.session step31.mem req32
+  let req33 := rmdirRequest 52 2 uid gid "app.txt".toUTF8
+  let step33 := driveRequest step32.session step32.mem req33
+  let req34 := rmdirRequest 53 2 uid gid "missing".toUTF8
+  let step34 := driveRequest step33.session step33.mem req34
+  let req35 := rmdirRequest 54 2 uid gid ".metadata.json".toUTF8
+  let step35 := driveRequest step34.session step34.mem req35
+  let req36 := rmdirRequest 55 2 uid gid "sub".toUTF8
+  let step36 := driveRequest step35.session step35.mem req36
+  let req37 := rmdirRequest 56 1 uid gid "root-alias".toUTF8
+  let step37 := driveRequest step36.session step36.mem req37
+  let handleOf (m : Fuse.Mem.State) (fh : UInt64) : Option Handle :=
+    m.handles.findHandle? fh
+  let entryOf (path : Path) (m : Fuse.Mem.State) : Option Provider.Entry :=
+    Fuse.Provider.findEntry? m.provider path
+  let cacheHas (m : Fuse.Mem.State) (scope : Provider.UserScope) (path : Path) : Bool :=
+    m.provider.cache.any (fun cached => cached.scope == scope && cached.path == path)
+  let metaOf (m : Fuse.Mem.State) (scope : Provider.UserScope)
+      (dir : Path) : Option Provider.Metadata :=
+    (m.provider.metadata.find?
+      (fun record => record.scope == scope && record.path == dir)).map
+      (fun record => record.metadata)
+  let listOf (m : Fuse.Mem.State) (dir : Path) :
+      Except Errno (List Provider.DirEntry) :=
+    Fuse.Provider.list m.provider dir
+  let mkAttr (ino size atime mtime ctime : UInt64)
+      (atimensec mtimensec ctimensec : UInt32) (mode nlink uid gid : UInt32) : Fuse.Attr :=
+    { ino := ino, size := size, blocks := 0, atime := atime, mtime := mtime,
+      ctime := ctime, atimensec := atimensec, mtimensec := mtimensec,
+      ctimensec := ctimensec, mode := mode, nlink := nlink, uid := uid, gid := gid,
+      rdev := 0, blksize := 4096, flags := 0 }
+  let mkEntryOut (nodeid : UInt64) (attr : Fuse.Attr) : EntryOut :=
+    { nodeid := nodeid, generation := 0, entryValid := 0, attrValid := 0,
+      entryValidNsec := 0, attrValidNsec := 0, attr := attr }
+  let stateChecks (label : String) (expected : Fuse.Mem.State)
+      (run : KernelRun) : List CheckCase :=
+    [ checkEq s!"{label} state unchanged" expected run.mem
+    , checkEq s!"{label} handles unchanged" expected.handles run.mem.handles
+    , checkEq s!"{label} nodes unchanged" expected.nodes run.mem.nodes
+    , checkEq s!"{label} nextNodeId unchanged" expected.nextNodeId run.mem.nextNodeId
+    , checkEq s!"{label} provider unchanged" expected.provider run.mem.provider
+    , checkEq s!"{label} clock unchanged" expected.clock run.mem.clock
+    , checkEq s!"{label} dirHandles unchanged" expected.dirHandles run.mem.dirHandles
+    , checkEq s!"{label} nextDirFh unchanged" expected.nextDirFh run.mem.nextDirFh ]
+  let errorStateChecks (label : String) (unique : UInt64) (errno : Errno)
+      (expected : Fuse.Mem.State) (run : KernelRun) : List CheckCase :=
+    errorReplyChecks label errno run.result
+    ++ outHeaderChecks label unique Fuse.outHeaderSize run.result
+    ++ stateChecks label expected run
+  let okEmptyChecksW (label : String) (unique : UInt64)
+      (run : KernelRun) : List CheckCase :=
+    okEmptyChecks label run.result
+    ++ outHeaderChecks label unique Fuse.outHeaderSize run.result
+  let okEntryStateChecks (label : String) (unique : UInt64)
+      (expected : EntryOut) (run : KernelRun) : List CheckCase :=
+    okEntryChecks label run.result (fun entry =>
+      [ checkEq s!"{label} entryOut binds expected" expected entry ])
+    ++ outHeaderChecks label unique (Fuse.outHeaderSize + Fuse.entryOutSize) run.result
+  let okCreateChecks (label : String) (unique : UInt64) (expectedEntry : EntryOut)
+      (expectedOpen : OpenOut) (run : KernelRun) : List CheckCase :=
+    match run.result with
+    | .ok (.create entry openOut) =>
+      [ checkEq s!"{label} entryOut binds expected" expectedEntry entry
+      , checkEq s!"{label} openOut binds expected" expectedOpen openOut ]
+      ++ outHeaderChecks label unique
+          (Fuse.outHeaderSize + Fuse.entryOutSize + Fuse.openOutSize) run.result
+    | other =>
+      [ failCase s!"{label} create reply"
+          s!"expected ok create reply, observed {repr other}" ]
+  let entryChecks (label : String) (expected : Provider.Entry)
+      (m : Fuse.Mem.State) : List CheckCase :=
+    match entryOf expected.path m with
+    | some entry =>
+      [ checkEq s!"{label} entry binds expected" expected entry ]
+    | none =>
+      [ failCase s!"{label} entry" s!"expected some {repr expected}, observed none" ]
+  let lookupChecks (label : String) (unique expectedNode : UInt64)
+      (run : KernelRun) : List CheckCase :=
+    okEntryChecks label run.result (fun entry =>
+      [ checkEq s!"{label} nodeid binds expected" expectedNode entry.nodeid ])
+    ++ outHeaderChecks label unique (Fuse.outHeaderSize + Fuse.entryOutSize) run.result
+  let listEqCase (label : String) (expected : List Provider.DirEntry)
+      (result : Except Errno (List Provider.DirEntry)) : CheckCase :=
+    match result with
+    | .ok entries => checkEq label expected entries
+    | .error errno =>
+      failCase label s!"expected ok {repr expected}, observed error {repr errno}"
+  let entryNewTxt : Provider.Entry :=
+    { path := ["data", "new.txt"],
+      kind := .virtual { version := 1, data := emptyBytes }, writable := true,
+      openPolicy := .mode, attr := createdFileAttr 11 0x1a4 1 }
+  let entryShortTxt : Provider.Entry :=
+    { path := ["data", "short.txt"],
+      kind := .virtual { version := 1, data := emptyBytes }, writable := true,
+      openPolicy := .mode, attr := createdFileAttr 12 0x1b6 2 }
+  let entryAppTxt : Provider.Entry :=
+    { path := ["data", "app.txt"],
+      kind := .virtual { version := 1, data := emptyBytes }, writable := true,
+      openPolicy := .mode, attr := createdFileAttr 13 0x1b6 3 }
+  let entryEmpty : Provider.Entry :=
+    { path := ["data", "empty"], kind := .directory, writable := true,
+      openPolicy := .mode, attr := createdDirAttr 14 4 }
+  let entryNested : Provider.Entry :=
+    { path := ["data", "sub", "nested"], kind := .directory, writable := true,
+      openPolicy := .mode, attr := createdDirAttr 15 5 }
+  let entryOut1 := mkEntryOut 11 (mkAttr 11 0 1 1 1 0 0 0 0x81a4 1 1000 2000)
+  let entryOut2 := mkEntryOut 12 (mkAttr 12 0 2 2 2 0 0 0 0x81b6 1 1000 2000)
+  let entryOut3 := mkEntryOut 13 (mkAttr 13 0 3 3 3 0 0 0 0x81b6 1 1000 2000)
+  let entryOut19 := mkEntryOut 14 (mkAttr 14 0 4 4 4 0 0 0 0x41ed 2 1000 2000)
+  let entryOut21 := mkEntryOut 15 (mkAttr 15 0 5 5 5 0 0 0 0x41ed 2 1000 2000)
+  let openOut1 : OpenOut := { fh := 1, openFlags := 0, backingId := 0 }
+  let openOut2 : OpenOut := { fh := 2, openFlags := 0, backingId := 0 }
+  let openOut3 : OpenOut := { fh := 3, openFlags := 0, backingId := 0 }
+  let list1 : List Provider.DirEntry :=
+    [ { name := ".metadata.json", kind := .virtual }
+    , { name := "deny-dir", kind := .directory }
+    , { name := "filled", kind := .directory }
+    , { name := "meta-dir", kind := .directory }
+    , { name := "new.txt", kind := .virtual }
+    , { name := "noexec-dir", kind := .directory }
+    , { name := "other", kind := .directory }
+    , { name := "sub", kind := .directory }
+    ]
+  let list19 : List Provider.DirEntry :=
+    [ { name := ".metadata.json", kind := .virtual }
+    , { name := "app.txt", kind := .virtual }
+    , { name := "deny-dir", kind := .directory }
+    , { name := "empty", kind := .directory }
+    , { name := "filled", kind := .directory }
+    , { name := "meta-dir", kind := .directory }
+    , { name := "new.txt", kind := .virtual }
+    , { name := "noexec-dir", kind := .directory }
+    , { name := "other", kind := .directory }
+    , { name := "short.txt", kind := .virtual }
+    , { name := "sub", kind := .directory }
+    ]
+  let list24 : List Provider.DirEntry :=
+    [ { name := ".metadata.json", kind := .virtual }
+    , { name := "app.txt", kind := .virtual }
+    , { name := "deny-dir", kind := .directory }
+    , { name := "empty", kind := .directory }
+    , { name := "filled", kind := .directory }
+    , { name := "meta-dir", kind := .directory }
+    , { name := "new.txt", kind := .virtual }
+    , { name := "noexec-dir", kind := .directory }
+    , { name := "other", kind := .directory }
+    , { name := "short.txt", kind := .virtual }
+    ]
+  let list25 : List Provider.DirEntry :=
+    [ { name := ".metadata.json", kind := .virtual }
+    , { name := "app.txt", kind := .virtual }
+    , { name := "deny-dir", kind := .directory }
+    , { name := "empty", kind := .directory }
+    , { name := "filled", kind := .directory }
+    , { name := "new.txt", kind := .virtual }
+    , { name := "noexec-dir", kind := .directory }
+    , { name := "other", kind := .directory }
+    , { name := "short.txt", kind := .virtual }
+    ]
+  let list26 : List Provider.DirEntry :=
+    [ { name := ".metadata.json", kind := .virtual }
+    , { name := "app.txt", kind := .virtual }
+    , { name := "deny-dir", kind := .directory }
+    , { name := "empty", kind := .directory }
+    , { name := "filled", kind := .directory }
+    , { name := "noexec-dir", kind := .directory }
+    , { name := "other", kind := .directory }
+    , { name := "short.txt", kind := .virtual }
+    ]
+  let runChecks := initRun.checks
+    ++ run2.checks ++ run3.checks ++ run4.checks ++ run5.checks ++ run6.checks
+    ++ run7.checks ++ run8.checks ++ run9.checks ++ run10.checks
+    ++ step1.checks ++ step2.checks ++ step3.checks ++ step4.checks ++ step5.checks
+    ++ step6.checks ++ step7.checks ++ step8.checks ++ step9.checks ++ step10.checks
+    ++ step11.checks ++ step12.checks ++ step13.checks ++ step14.checks ++ step15.checks
+    ++ step16.checks ++ step17.checks ++ step18.checks ++ step19.checks ++ step20.checks
+    ++ step21.checks ++ step22.checks ++ step23.checks ++ step24.checks ++ step25.checks
+    ++ step26.checks ++ step27.checks ++ step28.checks ++ step29.checks ++ step30.checks
+    ++ step31.checks ++ step32.checks ++ step33.checks ++ step34.checks ++ step35.checks
+    ++ step36.checks ++ step37.checks
+  let resolvedNew : Provider.Resolution :=
+    .found
+      { kind := .virtual { version := 1, data := emptyBytes },
+        attr := entryNewTxt.attr, openPolicy := .mode, writable := true }
+      .none
+  let cases : List CheckCase := runChecks
+    ++ lookupChecks "lookup data" 2 2 run2
+    ++ lookupChecks "lookup sub" 3 3 run3
+    ++ lookupChecks "lookup meta-dir" 4 4 run4
+    ++ lookupChecks "lookup filled" 5 5 run5
+    ++ lookupChecks "lookup child.txt" 6 6 run6
+    ++ lookupChecks "lookup other" 7 7 run7
+    ++ lookupChecks "lookup deep.txt" 8 8 run8
+    ++ lookupChecks "lookup deny-dir" 9 9 run9
+    ++ lookupChecks "lookup noexec-dir" 10 10 run10
+    ++ [ checkEq "lookup binds node2" (2 : UInt64) node2
+       , checkEq "lookup binds node3" (3 : UInt64) node3
+       , checkEq "lookup binds node4" (4 : UInt64) node4
+       , checkEq "lookup binds node5" (5 : UInt64) node5
+       , checkEq "lookup binds node6" (6 : UInt64) node6
+       , checkEq "lookup binds node7" (7 : UInt64) node7
+       , checkEq "lookup binds node8" (8 : UInt64) node8
+       , checkEq "lookup binds node9" (9 : UInt64) node9
+       , checkEq "lookup binds node10" (10 : UInt64) node10
+       , checkEq "setup nextNodeId binds 11" (11 : NodeId) run10.mem.nextNodeId
+       , checkEq "setup nextFh binds 1" (1 : UInt64) run10.mem.handles.nextFh
+       , checkEq "setup clock binds 0" (0 : UInt64) run10.mem.clock ]
+    ++ okCreateChecks "step 1 create new.txt" 20 entryOut1 openOut1 step1
+    ++ entryChecks "step 1 new.txt entry" entryNewTxt step1.mem
+    ++ [ checkEq "step 1 nodeId binds new.txt 11" (some (11 : NodeId))
+           (Fuse.Mem.nodeId? step1.mem ["data", "new.txt"])
+       , checkEq "step 1 nodePath binds 11" (some ["data", "new.txt"])
+           (Fuse.Mem.nodePath? step1.mem 11)
+       , checkEq "step 1 handle binds writable handle"
+           (some { fh := 1, nodeId := 11, payload := .writableVirtual false })
+           (handleOf step1.mem 1)
+       , checkEq "step 1 nextFh binds 2" (2 : UInt64) step1.mem.handles.nextFh
+       , checkEq "step 1 nextNodeId binds 12" (12 : NodeId) step1.mem.nextNodeId
+       , checkEq "step 1 clock binds 1" (1 : UInt64) step1.mem.clock
+       , checkEq "step 1 resolve binds writable virtual target" resolvedNew
+           (Fuse.Provider.resolve step1.mem.provider owner ["data", "new.txt"])
+       , listEqCase "step 1 list data binds sorted listing" list1
+           (listOf step1.mem ["data"])
+       , checkBool "step 1 cache lacks owner new.txt"
+           (!cacheHas step1.mem owner ["data", "new.txt"])
+       , checkBool "step 1 cache lacks other new.txt"
+           (!cacheHas step1.mem other ["data", "new.txt"])
+       , checkBool "step 1 cache retains owner keep"
+           (cacheHas step1.mem owner ["data", "keep"]) ]
+    ++ okCreateChecks "step 2 create short.txt" 21 entryOut2 openOut2 step2
+    ++ entryChecks "step 2 short.txt entry" entryShortTxt step2.mem
+    ++ [ checkEq "step 2 handle binds snapshot handle"
+           (some { fh := 2, nodeId := 12,
+                   payload := .virtual { version := 1, data := emptyBytes } })
+           (handleOf step2.mem 2)
+       , checkEq "step 2 nextFh binds 3" (3 : UInt64) step2.mem.handles.nextFh
+       , checkEq "step 2 nextNodeId binds 13" (13 : NodeId) step2.mem.nextNodeId
+       , checkEq "step 2 clock binds 2" (2 : UInt64) step2.mem.clock ]
+    ++ okCreateChecks "step 3 create app.txt" 22 entryOut3 openOut3 step3
+    ++ entryChecks "step 3 app.txt entry" entryAppTxt step3.mem
+    ++ [ checkEq "step 3 handle binds append handle"
+           (some { fh := 3, nodeId := 13, payload := .writableVirtual true })
+           (handleOf step3.mem 3)
+       , checkEq "step 3 nextFh binds 4" (4 : UInt64) step3.mem.handles.nextFh
+       , checkEq "step 3 nextNodeId binds 14" (14 : NodeId) step3.mem.nextNodeId
+       , checkEq "step 3 clock binds 3" (3 : UInt64) step3.mem.clock ]
+    ++ errorStateChecks "step 4 create existing new.txt exist" 23 .exist
+        step3.mem step4
+    ++ errorStateChecks "step 5 create reserved metadata exist" 24 .exist
+        step4.mem step5
+    ++ errorStateChecks "step 6 mkdir reserved metadata exist" 25 .exist
+        step5.mem step6
+    ++ errorStateChecks "step 7 create slash name inval" 26 .inval step6.mem step7
+    ++ errorStateChecks "step 8 create dot name inval" 27 .inval step7.mem step8
+    ++ errorStateChecks "step 9 create dotdot name inval" 28 .inval step8.mem step9
+    ++ errorStateChecks "step 10 create non-utf8 name inval" 29 .inval step9.mem step10
+    ++ errorStateChecks "step 11 mkdir slash name inval" 30 .inval step10.mem step11
+    ++ errorStateChecks "step 12 create long name nametoolong" 31 .nametoolong
+        step11.mem step12
+    ++ errorStateChecks "step 13 mkdir long name nametoolong" 32 .nametoolong
+        step12.mem step13
+    ++ errorStateChecks "step 14 create deny-dir perm" 33 .perm step13.mem step14
+    ++ errorStateChecks "step 15 mkdir noexec-dir acces" 34 .acces step14.mem step15
+    ++ errorStateChecks "step 16 unlink deny-dir perm" 35 .perm step15.mem step16
+    ++ errorStateChecks "step 17 rmdir noexec-dir acces" 36 .acces step16.mem step17
+    ++ errorStateChecks "step 18 create noexec-dir acces" 37 .acces step17.mem step18
+    ++ okEntryStateChecks "step 19 mkdir empty" 38 entryOut19 step19
+    ++ entryChecks "step 19 empty entry" entryEmpty step19.mem
+    ++ [ checkEq "step 19 nodeId binds empty 14" (some (14 : NodeId))
+           (Fuse.Mem.nodeId? step19.mem ["data", "empty"])
+       , checkEq "step 19 nodePath binds 14" (some ["data", "empty"])
+           (Fuse.Mem.nodePath? step19.mem 14)
+       , checkEq "step 19 nextNodeId binds 15" (15 : NodeId) step19.mem.nextNodeId
+       , checkEq "step 19 nextFh unchanged 4" (4 : UInt64) step19.mem.handles.nextFh
+       , checkEq "step 19 clock binds 4" (4 : UInt64) step19.mem.clock
+       , listEqCase "step 19 list data includes created empty" list19
+           (listOf step19.mem ["data"]) ]
+    ++ errorStateChecks "step 20 mkdir existing empty exist" 39 .exist
+        step19.mem step20
+    ++ okEntryStateChecks "step 21 mkdir nested" 40 entryOut21 step21
+    ++ entryChecks "step 21 nested entry" entryNested step21.mem
+    ++ [ checkEq "step 21 nextNodeId binds 16" (16 : NodeId) step21.mem.nextNodeId
+       , checkEq "step 21 nextFh unchanged 4" (4 : UInt64) step21.mem.handles.nextFh
+       , checkEq "step 21 clock binds 5" (5 : UInt64) step21.mem.clock
+       , listEqCase "step 21 list sub includes nested"
+           [ { name := ".metadata.json", kind := .virtual }
+           , { name := "nested", kind := .directory } ]
+           (listOf step21.mem ["data", "sub"]) ]
+    ++ errorStateChecks "step 22 rmdir nonempty sub notempty" 41 .notempty
+        step21.mem step22
+    ++ okEmptyChecksW "step 23 rmdir nested" 42 step23
+    ++ [ checkEq "step 23 nested entry absent" (none : Option Provider.Entry)
+           (entryOf ["data", "sub", "nested"] step23.mem)
+       , checkEq "step 23 nested resolve notFound" (.notFound : Resolution)
+           (Fuse.Provider.resolve step23.mem.provider owner ["data", "sub", "nested"])
+       , listEqCase "step 23 list sub only metadata"
+           [ { name := ".metadata.json", kind := .virtual } ]
+           (listOf step23.mem ["data", "sub"])
+       , checkEq "step 23 nodeId nested retained 15" (some (15 : NodeId))
+           (Fuse.Mem.nodeId? step23.mem ["data", "sub", "nested"])
+       , checkEq "step 23 nodePath nested retained"
+           (some ["data", "sub", "nested"]) (Fuse.Mem.nodePath? step23.mem 15)
+       , checkEq "step 23 metadata sub retained"
+           (some { version := 1, entries := [("a", "b")] })
+           (metaOf step23.mem owner ["data", "sub"])
+       , checkBool "step 23 cache lacks nested deep"
+           (!cacheHas step23.mem owner ["data", "sub", "nested", "deep"])
+       , checkBool "step 23 cache retains owner sub"
+           (cacheHas step23.mem owner ["data", "sub"])
+       , checkBool "step 23 cache retains other sub"
+           (cacheHas step23.mem other ["data", "sub"])
+       , checkBool "step 23 cache retains owner sub deep"
+           (cacheHas step23.mem owner ["data", "sub", "deep"])
+       , checkEq "step 23 clock binds 5" (5 : UInt64) step23.mem.clock
+       , checkEq "step 23 nextNodeId binds 16" (16 : NodeId) step23.mem.nextNodeId
+       , checkEq "step 23 handles unchanged" step22.mem.handles step23.mem.handles
+       , checkEq "step 23 nextFh unchanged" (4 : UInt64) step23.mem.handles.nextFh ]
+    ++ okEmptyChecksW "step 24 rmdir sub with metadata only" 43 step24
+    ++ [ checkEq "step 24 sub entry absent" (none : Option Provider.Entry)
+           (entryOf ["data", "sub"] step24.mem)
+       , checkEq "step 24 sub resolve notFound" (.notFound : Resolution)
+           (Fuse.Provider.resolve step24.mem.provider owner ["data", "sub"])
+       , checkEq "step 24 metadata sub absent" (none : Option Provider.Metadata)
+           (metaOf step24.mem owner ["data", "sub"])
+       , checkEq "step 24 metadata other retained"
+           (some { version := 4, entries := [("g", "h")] })
+           (metaOf step24.mem owner ["data", "other"])
+       , checkBool "step 24 cache lacks owner sub"
+           (!cacheHas step24.mem owner ["data", "sub"])
+       , checkBool "step 24 cache lacks other sub"
+           (!cacheHas step24.mem other ["data", "sub"])
+       , checkBool "step 24 cache lacks owner sub deep"
+           (!cacheHas step24.mem owner ["data", "sub", "deep"])
+       , checkBool "step 24 cache retains sub-keep"
+           (cacheHas step24.mem owner ["data", "sub-keep"])
+       , checkEq "step 24 nodeId sub retained 3" (some (3 : NodeId))
+           (Fuse.Mem.nodeId? step24.mem ["data", "sub"])
+       , checkEq "step 24 nodeId nested retained 15" (some (15 : NodeId))
+           (Fuse.Mem.nodeId? step24.mem ["data", "sub", "nested"])
+       , checkEq "step 24 nodePath sub retained 3" (some ["data", "sub"])
+           (Fuse.Mem.nodePath? step24.mem 3)
+       , listEqCase "step 24 list data excludes sub" list24
+           (listOf step24.mem ["data"])
+       , checkEq "step 24 clock binds 5" (5 : UInt64) step24.mem.clock
+       , checkEq "step 24 nextNodeId binds 16" (16 : NodeId) step24.mem.nextNodeId
+       , checkEq "step 24 nextFh binds 4" (4 : UInt64) step24.mem.handles.nextFh ]
+    ++ okEmptyChecksW "step 25 rmdir meta-dir" 44 step25
+    ++ [ checkEq "step 25 meta-dir entry absent" (none : Option Provider.Entry)
+           (entryOf ["data", "meta-dir"] step25.mem)
+       , checkEq "step 25 meta-dir resolve notFound" (.notFound : Resolution)
+           (Fuse.Provider.resolve step25.mem.provider owner ["data", "meta-dir"])
+       , checkEq "step 25 metadata meta-dir absent" (none : Option Provider.Metadata)
+           (metaOf step25.mem owner ["data", "meta-dir"])
+       , checkEq "step 25 metadata meta-dir nested absent"
+           (none : Option Provider.Metadata)
+           (metaOf step25.mem owner ["data", "meta-dir", "nested"])
+       , checkEq "step 25 metadata other retained"
+           (some { version := 4, entries := [("g", "h")] })
+           (metaOf step25.mem owner ["data", "other"])
+       , checkBool "step 25 cache lacks meta-dir"
+           (!cacheHas step25.mem owner ["data", "meta-dir"])
+       , checkBool "step 25 cache lacks meta-dir nested"
+           (!cacheHas step25.mem owner ["data", "meta-dir", "nested"])
+       , checkBool "step 25 cache retains meta-keep"
+           (cacheHas step25.mem owner ["data", "meta-keep"])
+       , checkEq "step 25 nodeId meta-dir retained 4" (some (4 : NodeId))
+           (Fuse.Mem.nodeId? step25.mem ["data", "meta-dir"])
+       , listEqCase "step 25 list data excludes meta-dir" list25
+           (listOf step25.mem ["data"])
+       , checkEq "step 25 clock binds 5" (5 : UInt64) step25.mem.clock
+       , checkEq "step 25 nextNodeId binds 16" (16 : NodeId) step25.mem.nextNodeId
+       , checkEq "step 25 nextFh binds 4" (4 : UInt64) step25.mem.handles.nextFh ]
+    ++ okEmptyChecksW "step 26 unlink new.txt" 45 step26
+    ++ [ checkEq "step 26 new.txt entry absent" (none : Option Provider.Entry)
+           (entryOf ["data", "new.txt"] step26.mem)
+       , checkEq "step 26 new.txt resolve notFound" (.notFound : Resolution)
+           (Fuse.Provider.resolve step26.mem.provider owner ["data", "new.txt"])
+       , listEqCase "step 26 list data excludes new.txt" list26
+           (listOf step26.mem ["data"])
+       , checkEq "step 26 nodeId new.txt retained 11" (some (11 : NodeId))
+           (Fuse.Mem.nodeId? step26.mem ["data", "new.txt"])
+       , checkEq "step 26 nodePath 11 retained" (some ["data", "new.txt"])
+           (Fuse.Mem.nodePath? step26.mem 11)
+       , checkBool "step 26 cache lacks owner new.txt"
+           (!cacheHas step26.mem owner ["data", "new.txt"])
+       , checkBool "step 26 cache lacks other new.txt"
+           (!cacheHas step26.mem other ["data", "new.txt"])
+       , checkBool "step 26 cache retains owner keep"
+           (cacheHas step26.mem owner ["data", "keep"])
+       , checkEq "step 26 handle fh1 retained"
+           (some { fh := 1, nodeId := 11, payload := .writableVirtual false })
+           (handleOf step26.mem 1)
+       , checkEq "step 26 handles unchanged" step25.mem.handles step26.mem.handles
+       , checkEq "step 26 nextFh binds 4" (4 : UInt64) step26.mem.handles.nextFh
+       , checkEq "step 26 clock binds 5" (5 : UInt64) step26.mem.clock
+       , checkEq "step 26 nextNodeId binds 16" (16 : NodeId) step26.mem.nextNodeId ]
+    ++ errorStateChecks "step 27 write dangling fh1 badf" 46 .badf step26.mem step27
+    ++ errorStateChecks "step 28 read dangling fh1 badf" 47 .badf step27.mem step28
+    ++ errorStateChecks "step 29 unlink removed new.txt noent" 48 .noent
+        step28.mem step29
+    ++ errorStateChecks "step 30 unlink directory filled isdir" 49 .isdir
+        step29.mem step30
+    ++ errorStateChecks "step 31 unlink reserved metadata rofs" 50 .rofs
+        step30.mem step31
+    ++ errorStateChecks "step 32 unlink missing noent" 51 .noent step31.mem step32
+    ++ errorStateChecks "step 33 rmdir file app.txt notdir" 52 .notdir
+        step32.mem step33
+    ++ errorStateChecks "step 34 rmdir missing noent" 53 .noent step33.mem step34
+    ++ errorStateChecks "step 35 rmdir reserved metadata rofs" 54 .rofs
+        step34.mem step35
+    ++ errorStateChecks "step 36 rmdir removed sub noent" 55 .noent step35.mem step36
+    ++ errorStateChecks "step 37 rmdir root alias busy" 56 .busy step36.mem step37
+    ++ [ checkEq "final clock stays 5" (5 : UInt64) step37.mem.clock
+       , checkEq "final nextNodeId stays 16" (16 : NodeId) step37.mem.nextNodeId
+       , checkEq "final nextFh stays 4" (4 : UInt64) step37.mem.handles.nextFh ]
+  { name := "WM5b", cases := cases }
+
+-- WM6b ------------------------------------------------------------------------------------------
+
+def wm6bGroup : CheckGroup :=
+  let uid : UInt32 := 1000
+  let gid : UInt32 := 2000
+  let owner : Provider.UserScope := { uid := 1000, gid := 2000 }
+  let other : Provider.UserScope := { uid := 1500, gid := 3000 }
+  let na (ino size : UInt64) (mode : UInt32) (nlink : UInt32)
+      (mtime atime ctime : UInt64) : NodeAttr :=
+    { ino := ino, size := size, mode := mode, nlink := nlink, uid := 1000, gid := 2000,
+      mtime := mtime, mtimeNsec := 0, atime := atime, atimeNsec := 0, ctime := ctime,
+      ctimeNsec := 0 }
+  let dirAttrM (ino mtime : UInt64) : NodeAttr :=
+    { ino := ino, size := 0, mode := 0x1ed, nlink := 2, uid := 1000, gid := 2000,
+      mtime := mtime, mtimeNsec := 0 }
+  let fileAttrM (ino size mtime : UInt64) : NodeAttr :=
+    { ino := ino, size := size, mode := 0x1b6, nlink := 1, uid := 1000, gid := 2000,
+      mtime := mtime, mtimeNsec := 0 }
+  let state : Fuse.Mem.State :=
+    let s0 := Fuse.Mem.empty
+    let s1 := Fuse.Mem.putBaseEntry s0
+      { path := [], kind := .directory, writable := true, openPolicy := .mode,
+        attr := dirAttrM 1 0 }
+    let s2 := Fuse.Mem.putBaseEntry s1
+      { path := ["data"], kind := .directory, writable := true, openPolicy := .mode,
+        attr := dirAttrM 10 1 }
+    let s3 := Fuse.Mem.putBaseEntry s2
+      { path := ["data", "dest"], kind := .directory, writable := true,
+        openPolicy := .mode, attr := dirAttrM 11 2 }
+    let s4 := Fuse.Mem.putBaseEntry s3
+      { path := ["data", "src.txt"],
+        kind := .virtual { version := 1, data := bytesOf [1, 2, 3] }, writable := true,
+        openPolicy := .mode, attr := fileAttrM 20 3 10 }
+    let s5 := Fuse.Mem.putBaseEntry s4
+      { path := ["data", "target.txt"],
+        kind := .virtual { version := 1, data := bytesOf [4, 5] }, writable := true,
+        openPolicy := .mode, attr := fileAttrM 21 2 11 }
+    let s6 := Fuse.Mem.putBaseEntry s5
+      { path := ["data", "other.txt"],
+        kind := .virtual { version := 1, data := bytesOf [6] }, writable := true,
+        openPolicy := .mode, attr := fileAttrM 22 1 12 }
+    let s7 := Fuse.Mem.putBaseEntry s6
+      { path := ["data", "dir-src"], kind := .directory, writable := true,
+        openPolicy := .mode, attr := dirAttrM 23 13 }
+    let s8 := Fuse.Mem.putBaseEntry s7
+      { path := ["data", "dir-src", "child.txt"],
+        kind := .virtual { version := 1, data := bytesOf [7, 8] }, writable := true,
+        openPolicy := .mode, attr := fileAttrM 24 2 14 }
+    let s9 := Fuse.Mem.putBaseEntry s8
+      { path := ["data", "dir-src", "sub"], kind := .directory, writable := true,
+        openPolicy := .mode, attr := dirAttrM 25 15 }
+    let s10 := Fuse.Mem.putBaseEntry s9
+      { path := ["data", "dir-src", "sub", "grand.txt"],
+        kind := .virtual { version := 1, data := bytesOf [9] }, writable := true,
+        openPolicy := .mode, attr := fileAttrM 26 1 16 }
+    let s11 := Fuse.Mem.putBaseEntry s10
+      { path := ["data", "dest", "nonempty"], kind := .directory, writable := true,
+        openPolicy := .mode, attr := dirAttrM 27 17 }
+    let s12 := Fuse.Mem.putBaseEntry s11
+      { path := ["data", "dest", "nonempty", "leaf.txt"],
+        kind := .virtual { version := 1, data := bytesOf [10] }, writable := true,
+        openPolicy := .mode, attr := fileAttrM 28 1 18 }
+    let s13 := Fuse.Mem.putBaseEntry s12
+      { path := ["data", "dest", "empty-dir"], kind := .directory, writable := true,
+        openPolicy := .mode, attr := dirAttrM 29 19 }
+    let s14 := Fuse.Mem.putBaseEntry s13
+      { path := ["data", "dest", "meta-only"], kind := .directory, writable := true,
+        openPolicy := .mode, attr := dirAttrM 30 20 }
+    let s15 := Fuse.Mem.putBaseEntry s14
+      { path := ["data", "deny-parent"], kind := .directory, writable := true,
+        openPolicy := .deny .perm, attr := dirAttrM 31 21 }
+    let s16 := Fuse.Mem.putBaseEntry s15
+      { path := ["data", "noexec-parent"], kind := .directory, writable := true,
+        openPolicy := .mode, attr := { dirAttrM 32 22 with mode := 0x180 } }
+    let s17 := Fuse.Mem.putBaseEntry s16
+      { path := ["data", "ro-parent"], kind := .directory, writable := false,
+        openPolicy := .allow, attr := dirAttrM 33 23 }
+    let s18 := Fuse.Mem.putBaseEntry s17
+      { path := ["data", "keep.txt"],
+        kind := .virtual { version := 1, data := bytesOf [11] }, writable := true,
+        openPolicy := .mode, attr := fileAttrM 34 1 24 }
+    let s19 := Fuse.Mem.putRemap s18 { source := ["root-src"], target := [] }
+    let s20 := Fuse.Mem.putRemap s19 { source := ["root-dst"], target := [] }
+    let s21 := Fuse.Mem.putMetadata s20 owner ["data", "dir-src"]
+      { version := 1, entries := [("k", "v")] }
+    let s22 := Fuse.Mem.putMetadata s21 owner ["data", "dir-src", "sub"]
+      { version := 2, entries := [("m", "n")] }
+    let s23 := Fuse.Mem.putMetadata s22 owner ["data", "dest"]
+      { version := 3, entries := [("p", "q")] }
+    let s24 := Fuse.Mem.putMetadata s23 owner ["data", "dest", "meta-only"]
+      { version := 5, entries := [("q", "r")] }
+    let s25 := Fuse.Mem.markCached s24 owner ["data", "src.txt"] 0
+    let s26 := Fuse.Mem.markCached s25 owner ["data", "dest", "moved.txt"] 0
+    let s27 := Fuse.Mem.markCached s26 other ["data", "dest", "moved.txt"] 0
+    let s28 := Fuse.Mem.markCached s27 owner ["data", "keep.txt"] 0
+    let s29 := Fuse.Mem.markCached s28 owner ["data", "dir-src"] 0
+    let s30 := Fuse.Mem.markCached s29 owner ["data", "dir-src", "child.txt"] 0
+    let s31 := Fuse.Mem.markCached s30 owner ["data", "dest", "meta-only"] 0
+    let s32 := Fuse.Mem.markCached s31 owner ["data", "dest", "meta-only", "child.txt"] 0
+    let s33 := Fuse.Mem.markCached s32 owner ["data", "dir-src-keep"] 0
+    let s34 := Fuse.Mem.markCached s33 owner ["data", "other.txt"] 0
+    let s35 := Fuse.Mem.markCached s34 owner ["data", "target.txt"] 0
+    Fuse.Mem.markCached s35 owner ["data", "dest", "empty-dir"] 0
+  let initRun := driveInit (initRequest 1)
+  let lk2 := lookupRequest 2 1 uid gid "data"
+  let run2 := driveRequest initRun.session state lk2
+  let node2 := entryNodeIdOf run2.result
+  let lk3 := lookupRequest 3 2 uid gid "dest"
+  let run3 := driveRequest run2.session run2.mem lk3
+  let node3 := entryNodeIdOf run3.result
+  let lk4 := lookupRequest 4 2 uid gid "src.txt"
+  let run4 := driveRequest run3.session run3.mem lk4
+  let node4 := entryNodeIdOf run4.result
+  let lk5 := lookupRequest 5 2 uid gid "target.txt"
+  let run5 := driveRequest run4.session run4.mem lk5
+  let node5 := entryNodeIdOf run5.result
+  let lk6 := lookupRequest 6 2 uid gid "other.txt"
+  let run6 := driveRequest run5.session run5.mem lk6
+  let node6 := entryNodeIdOf run6.result
+  let lk7 := lookupRequest 7 2 uid gid "dir-src"
+  let run7 := driveRequest run6.session run6.mem lk7
+  let node7 := entryNodeIdOf run7.result
+  let lk8 := lookupRequest 8 7 uid gid "child.txt"
+  let run8 := driveRequest run7.session run7.mem lk8
+  let node8 := entryNodeIdOf run8.result
+  let lk9 := lookupRequest 9 7 uid gid "sub"
+  let run9 := driveRequest run8.session run8.mem lk9
+  let node9 := entryNodeIdOf run9.result
+  let lk10 := lookupRequest 10 9 uid gid "grand.txt"
+  let run10 := driveRequest run9.session run9.mem lk10
+  let node10 := entryNodeIdOf run10.result
+  let lk11 := lookupRequest 11 3 uid gid "nonempty"
+  let run11 := driveRequest run10.session run10.mem lk11
+  let node11 := entryNodeIdOf run11.result
+  let lk12 := lookupRequest 12 3 uid gid "empty-dir"
+  let run12 := driveRequest run11.session run11.mem lk12
+  let node12 := entryNodeIdOf run12.result
+  let lk13 := lookupRequest 13 3 uid gid "meta-only"
+  let run13 := driveRequest run12.session run12.mem lk13
+  let node13 := entryNodeIdOf run13.result
+  let lk14 := lookupRequest 14 2 uid gid "deny-parent"
+  let run14 := driveRequest run13.session run13.mem lk14
+  let node14 := entryNodeIdOf run14.result
+  let lk15 := lookupRequest 15 2 uid gid "noexec-parent"
+  let run15 := driveRequest run14.session run14.mem lk15
+  let node15 := entryNodeIdOf run15.result
+  let lk16 := lookupRequest 16 2 uid gid "ro-parent"
+  let run16 := driveRequest run15.session run15.mem lk16
+  let node16 := entryNodeIdOf run16.result
+  let lk17 := lookupRequest 17 2 uid gid "keep.txt"
+  let run17 := driveRequest run16.session run16.mem lk17
+  let node17 := entryNodeIdOf run17.result
+  let op20 := openFlagsRequest 20 4 0x2 uid gid
+  let run20 := driveRequest run17.session run17.mem op20
+  let fh1 := openFhOf run20.result
+  let op21 := openFlagsRequest 21 4 0x0 uid gid
+  let run21 := driveRequest run20.session run20.mem op21
+  let fh2 := openFhOf run21.result
+  let op22 := openFlagsRequest 22 5 0x1 uid gid
+  let run22 := driveRequest run21.session run21.mem op22
+  let fh3 := openFhOf run22.result
+  let op23 := openFlagsRequest 23 8 0x1 uid gid
+  let run23 := driveRequest run22.session run22.mem op23
+  let fh4 := openFhOf run23.result
+  let name256 := ByteArray.mk (Array.replicate 256 (UInt8.ofNat 0x61))
+  let req24 := writeRequest 24 fh1 0 1 (bytesOf [99]) uid gid
+  let step1 := driveRequest run23.session run23.mem req24
+  let req25 := readRequest 25 fh2 0 16 uid gid
+  let step2 := driveRequest step1.session step1.mem req25
+  let req26 := readRequest 26 fh1 0 16 uid gid
+  let step3 := driveRequest step2.session step2.mem req26
+  let before4 :=
+    let s := Fuse.Mem.markCached step3.mem owner ["data", "src.txt"] 0
+    let s := Fuse.Mem.markCached s owner ["data", "dest", "moved.txt"] 0
+    let s := Fuse.Mem.markCached s other ["data", "dest", "moved.txt"] 0
+    Fuse.Mem.markCached s owner ["data", "keep.txt"] 0
+  let req27 := renameRequest 27 2 3 uid gid "src.txt".toUTF8 "moved.txt".toUTF8
+  let step4 := driveRequest step3.session before4 req27
+  let req28 := writeRequest 28 fh1 0 1 (bytesOf [88]) uid gid
+  let step5 := driveRequest step4.session step4.mem req28
+  let req29 := readRequest 29 fh1 0 16 uid gid
+  let step6 := driveRequest step5.session step5.mem req29
+  let req30 := readRequest 30 fh2 0 16 uid gid
+  let step7 := driveRequest step6.session step6.mem req30
+  let req31 := renameRequest 31 2 2 uid gid "src.txt".toUTF8 "any.txt".toUTF8
+  let step8 := driveRequest step7.session step7.mem req31
+  let req32 := renameRequest 32 2 2 uid gid "a/b".toUTF8 "any.txt".toUTF8
+  let step9 := driveRequest step8.session step8.mem req32
+  let req33 := renameRequest 33 2 2 uid gid "other.txt".toUTF8 "a/b".toUTF8
+  let step10 := driveRequest step9.session step9.mem req33
+  let req34 := renameRequest 34 2 2 uid gid "other.txt".toUTF8 name256
+  let step11 := driveRequest step10.session step10.mem req34
+  let req35 := rename2Request 35 2 2 uid gid 2 "other.txt".toUTF8 "x.txt".toUTF8
+  let step12 := driveRequest step11.session step11.mem req35
+  let req36 := rename2Request 36 2 2 uid gid 4 "other.txt".toUTF8 "x.txt".toUTF8
+  let step13 := driveRequest step12.session step12.mem req36
+  let req37 := rename2Request 37 2 2 uid gid 8 "other.txt".toUTF8 "x.txt".toUTF8
+  let step14 := driveRequest step13.session step13.mem req37
+  let req38 := rename2Request 38 2 2 uid gid 3 "other.txt".toUTF8 "x.txt".toUTF8
+  let step15 := driveRequest step14.session step14.mem req38
+  let req39 := renameRequest 39 2 2 uid gid ".metadata.json".toUTF8 "x.txt".toUTF8
+  let step16 := driveRequest step15.session step15.mem req39
+  let req40 := renameRequest 40 2 2 uid gid "other.txt".toUTF8 ".metadata.json".toUTF8
+  let step17 := driveRequest step16.session step16.mem req40
+  let req41 := renameRequest 41 2 14 uid gid "other.txt".toUTF8 "x.txt".toUTF8
+  let step18 := driveRequest step17.session step17.mem req41
+  let req42 := renameRequest 42 2 15 uid gid "other.txt".toUTF8 "x.txt".toUTF8
+  let step19 := driveRequest step18.session step18.mem req42
+  let req43 := renameRequest 43 2 16 uid gid "other.txt".toUTF8 "x.txt".toUTF8
+  let step20 := driveRequest step19.session step19.mem req43
+  let req44 := rename2Request 44 2 2 uid gid 1 "other.txt".toUTF8 "target.txt".toUTF8
+  let step21 := driveRequest step20.session step20.mem req44
+  let req45 := renameRequest 45 2 2 uid gid "other.txt".toUTF8 "other.txt".toUTF8
+  let step22 := driveRequest step21.session step21.mem req45
+  let req46 := rename2Request 46 2 2 uid gid 0 "other.txt".toUTF8 "other.txt".toUTF8
+  let step23 := driveRequest step22.session step22.mem req46
+  let req47 := renameRequest 47 2 3 uid gid "other.txt".toUTF8 "nonempty".toUTF8
+  let step24 := driveRequest step23.session step23.mem req47
+  let req48 := renameRequest 48 2 2 uid gid "dir-src".toUTF8 "target.txt".toUTF8
+  let step25 := driveRequest step24.session step24.mem req48
+  let req49 := renameRequest 49 2 3 uid gid "dir-src".toUTF8 "nonempty".toUTF8
+  let step26 := driveRequest step25.session step25.mem req49
+  let req50 := renameRequest 50 2 3 uid gid "dir-src".toUTF8 "meta-only".toUTF8
+  let step27 := driveRequest step26.session step26.mem req50
+  let before28 :=
+    let s := Fuse.Mem.markCached step27.mem owner ["data", "dir-src"] 0
+    let s := Fuse.Mem.markCached s owner ["data", "dir-src", "child.txt"] 0
+    let s := Fuse.Mem.markCached s owner ["data", "dest", "meta-only"] 0
+    let s := Fuse.Mem.markCached s owner ["data", "dest", "meta-only", "child.txt"] 0
+    Fuse.Mem.markCached s owner ["data", "dir-src-keep"] 0
+  let req51 := writeRequest 51 fh4 0 1 (bytesOf [77]) uid gid
+  let step28 := driveRequest step27.session before28 req51
+  let req52 := readRequest 52 fh4 0 16 uid gid
+  let step29 := driveRequest step28.session step28.mem req52
+  let before30 :=
+    let s := Fuse.Mem.markCached step29.mem owner ["data", "other.txt"] 0
+    let s := Fuse.Mem.markCached s owner ["data", "target.txt"] 0
+    Fuse.Mem.markCached s owner ["data", "keep.txt"] 0
+  let req53 := renameRequest 53 2 2 uid gid "other.txt".toUTF8 "target.txt".toUTF8
+  let step30 := driveRequest step29.session before30 req53
+  let req54 := writeRequest 54 fh3 0 1 (bytesOf [1]) uid gid
+  let step31 := driveRequest step30.session step30.mem req54
+  let req55 := readRequest 55 fh3 0 16 uid gid
+  let step32 := driveRequest step31.session step31.mem req55
+  let req56 := mkdirRequest 56 2 uid gid 0x1ed 0 "spare-dir".toUTF8
+  let step33 := driveRequest step32.session step32.mem req56
+  let before34 :=
+    let s := Fuse.Mem.markCached step33.mem owner ["data", "spare-dir"] 0
+    let s := Fuse.Mem.markCached s owner ["data", "dest", "empty-dir"] 0
+    Fuse.Mem.markCached s owner ["data", "keep.txt"] 0
+  let req57 := renameRequest 57 2 3 uid gid "spare-dir".toUTF8 "empty-dir".toUTF8
+  let step34 := driveRequest step33.session before34 req57
+  let req58 := renameRequest 58 3 9 uid gid "meta-only".toUTF8 "moved".toUTF8
+  let step35 := driveRequest step34.session step34.mem req58
+  let req59 := renameRequest 59 1 2 uid gid "root-src".toUTF8 "rooted.txt".toUTF8
+  let step36 := driveRequest step35.session step35.mem req59
+  let req60 := renameRequest 60 2 1 uid gid "keep.txt".toUTF8 "root-dst".toUTF8
+  let step37 := driveRequest step36.session step36.mem req60
+  let before38 :=
+    let s := Fuse.Mem.markCached step37.mem owner ["data", "keep.txt"] 0
+    let s := Fuse.Mem.markCached s owner ["data", "dest", "moved-keep.txt"] 0
+    Fuse.Mem.markCached s owner ["data", "dir-src-keep"] 0
+  let req61 := rename2Request 61 2 3 uid gid 1 "keep.txt".toUTF8 "moved-keep.txt".toUTF8
+  let step38 := driveRequest step37.session before38 req61
+  let before39 :=
+    let s := Fuse.Mem.markCached step38.mem owner ["data", "dest", "moved-keep.txt"] 0
+    let s := Fuse.Mem.markCached s owner ["data", "final-keep.txt"] 0
+    Fuse.Mem.markCached s owner ["data", "dir-src-keep"] 0
+  let req62 := rename2Request 62 3 2 uid gid 0 "moved-keep.txt".toUTF8 "final-keep.txt".toUTF8
+  let step39 := driveRequest step38.session before39 req62
+  let handleOf (m : Fuse.Mem.State) (fh : UInt64) : Option Handle :=
+    m.handles.findHandle? fh
+  let entryOf (path : Path) (m : Fuse.Mem.State) : Option Provider.Entry :=
+    Fuse.Provider.findEntry? m.provider path
+  let cacheHas (m : Fuse.Mem.State) (scope : Provider.UserScope) (path : Path) : Bool :=
+    m.provider.cache.any (fun cached => cached.scope == scope && cached.path == path)
+  let metaOf (m : Fuse.Mem.State) (scope : Provider.UserScope)
+      (dir : Path) : Option Provider.Metadata :=
+    (m.provider.metadata.find?
+      (fun record => record.scope == scope && record.path == dir)).map
+      (fun record => record.metadata)
+  let listOf (m : Fuse.Mem.State) (dir : Path) :
+      Except Errno (List Provider.DirEntry) :=
+    Fuse.Provider.list m.provider dir
+  let mkAttr (ino size atime mtime ctime : UInt64)
+      (atimensec mtimensec ctimensec : UInt32) (mode nlink uid gid : UInt32) : Fuse.Attr :=
+    { ino := ino, size := size, blocks := 0, atime := atime, mtime := mtime,
+      ctime := ctime, atimensec := atimensec, mtimensec := mtimensec,
+      ctimensec := ctimensec, mode := mode, nlink := nlink, uid := uid, gid := gid,
+      rdev := 0, blksize := 4096, flags := 0 }
+  let mkEntryOut (nodeid : UInt64) (attr : Fuse.Attr) : EntryOut :=
+    { nodeid := nodeid, generation := 0, entryValid := 0, attrValid := 0,
+      entryValidNsec := 0, attrValidNsec := 0, attr := attr }
+  let stateChecks (label : String) (expected : Fuse.Mem.State)
+      (run : KernelRun) : List CheckCase :=
+    [ checkEq s!"{label} state unchanged" expected run.mem
+    , checkEq s!"{label} handles unchanged" expected.handles run.mem.handles
+    , checkEq s!"{label} nodes unchanged" expected.nodes run.mem.nodes
+    , checkEq s!"{label} nextNodeId unchanged" expected.nextNodeId run.mem.nextNodeId
+    , checkEq s!"{label} provider unchanged" expected.provider run.mem.provider
+    , checkEq s!"{label} clock unchanged" expected.clock run.mem.clock
+    , checkEq s!"{label} dirHandles unchanged" expected.dirHandles run.mem.dirHandles
+    , checkEq s!"{label} nextDirFh unchanged" expected.nextDirFh run.mem.nextDirFh ]
+  let errorStateChecks (label : String) (unique : UInt64) (errno : Errno)
+      (expected : Fuse.Mem.State) (run : KernelRun) : List CheckCase :=
+    errorReplyChecks label errno run.result
+    ++ outHeaderChecks label unique Fuse.outHeaderSize run.result
+    ++ stateChecks label expected run
+  let okEmptyChecksW (label : String) (unique : UInt64)
+      (run : KernelRun) : List CheckCase :=
+    okEmptyChecks label run.result
+    ++ outHeaderChecks label unique Fuse.outHeaderSize run.result
+  let okWriteChecks (label : String) (unique : UInt64) (expectedSize : UInt32)
+      (run : KernelRun) : List CheckCase :=
+    match run.result with
+    | .ok (.write out) =>
+      [ checkEq s!"{label} write size binds expected" expectedSize out.size
+      , checkEq s!"{label} write padding zero" (0 : UInt32) out.padding ]
+      ++ outHeaderChecks label unique (Fuse.outHeaderSize + Fuse.writeOutSize) run.result
+    | other =>
+      [ failCase s!"{label} write reply"
+          s!"expected ok write reply, observed {repr other}" ]
+  let dataChecks (label : String) (unique : UInt64) (expectedBytes : ByteArray)
+      (run : KernelRun) : List CheckCase :=
+    okDataChecks label run.result (fun bytes =>
+      [ checkBytesEq s!"{label} bytes bind expected" expectedBytes bytes ])
+    ++ outHeaderChecks label unique (Fuse.outHeaderSize + expectedBytes.size) run.result
+  let lookupChecks (label : String) (unique expectedNode : UInt64)
+      (run : KernelRun) : List CheckCase :=
+    okEntryChecks label run.result (fun entry =>
+      [ checkEq s!"{label} nodeid binds expected" expectedNode entry.nodeid ])
+    ++ outHeaderChecks label unique (Fuse.outHeaderSize + Fuse.entryOutSize) run.result
+  let listEqCase (label : String) (expected : List Provider.DirEntry)
+      (result : Except Errno (List Provider.DirEntry)) : CheckCase :=
+    match result with
+    | .ok entries => checkEq label expected entries
+    | .error errno =>
+      failCase label s!"expected ok {repr expected}, observed error {repr errno}"
+  let entryChecks (label : String) (expected : Provider.Entry)
+      (m : Fuse.Mem.State) : List CheckCase :=
+    match entryOf expected.path m with
+    | some entry =>
+      [ checkEq s!"{label} entry binds expected" expected entry ]
+    | none =>
+      [ failCase s!"{label} entry" s!"expected some {repr expected}, observed none" ]
+  let entryAbsentChecks (label : String) (path : Path)
+      (m : Fuse.Mem.State) : List CheckCase :=
+    [ checkEq s!"{label} entry absent" (none : Option Provider.Entry)
+        (entryOf path m) ]
+  let nodeIdChecks (label : String) (path : Path) (expected : Option NodeId)
+      (m : Fuse.Mem.State) : List CheckCase :=
+    [ checkEq s!"{label} nodeId binds expected" expected (Fuse.Mem.nodeId? m path) ]
+  let nodePathChecks (label : String) (nodeId : NodeId) (expected : Option Path)
+      (m : Fuse.Mem.State) : List CheckCase :=
+    [ checkEq s!"{label} nodePath binds expected" expected
+        (Fuse.Mem.nodePath? m nodeId) ]
+  let entrySrcV2 : Provider.Entry :=
+    { path := ["data", "src.txt"],
+      kind := .virtual { version := 2, data := bytesOf [99, 2, 3] }, writable := true,
+      openPolicy := .mode, attr := na 20 3 0x1b6 1 1 0 1 }
+  let entryMovedV2 : Provider.Entry :=
+    { path := ["data", "dest", "moved.txt"],
+      kind := .virtual { version := 2, data := bytesOf [99, 2, 3] }, writable := true,
+      openPolicy := .mode, attr := na 20 3 0x1b6 1 1 0 1 }
+  let entryMovedV3 : Provider.Entry :=
+    { path := ["data", "dest", "moved.txt"],
+      kind := .virtual { version := 3, data := bytesOf [88, 2, 3] }, writable := true,
+      openPolicy := .mode, attr := na 20 3 0x1b6 1 2 0 2 }
+  let entryMetaOnlyDir : Provider.Entry :=
+    { path := ["data", "dest", "meta-only"], kind := .directory, writable := true,
+      openPolicy := .mode, attr := na 23 0 0x1ed 2 13 0 0 }
+  let entryMetaOnlyChild : Provider.Entry :=
+    { path := ["data", "dest", "meta-only", "child.txt"],
+      kind := .virtual { version := 1, data := bytesOf [7, 8] }, writable := true,
+      openPolicy := .mode, attr := na 24 2 0x1b6 1 14 0 0 }
+  let entryMetaOnlySub : Provider.Entry :=
+    { path := ["data", "dest", "meta-only", "sub"], kind := .directory, writable := true,
+      openPolicy := .mode, attr := na 25 0 0x1ed 2 15 0 0 }
+  let entryMetaOnlyGrand : Provider.Entry :=
+    { path := ["data", "dest", "meta-only", "sub", "grand.txt"],
+      kind := .virtual { version := 1, data := bytesOf [9] }, writable := true,
+      openPolicy := .mode, attr := na 26 1 0x1b6 1 16 0 0 }
+  let entryMetaOnlyChildV2 : Provider.Entry :=
+    { path := ["data", "dest", "meta-only", "child.txt"],
+      kind := .virtual { version := 2, data := bytesOf [77, 8] }, writable := true,
+      openPolicy := .mode, attr := na 24 2 0x1b6 1 3 0 3 }
+  let entryTargetStep30 : Provider.Entry :=
+    { path := ["data", "target.txt"],
+      kind := .virtual { version := 1, data := bytesOf [6] }, writable := true,
+      openPolicy := .mode, attr := na 22 1 0x1b6 1 12 0 0 }
+  let entrySpareDir : Provider.Entry :=
+    { path := ["data", "spare-dir"], kind := .directory, writable := true,
+      openPolicy := .mode, attr := na 18 0 0x1ed 2 4 4 4 }
+  let entryEmptyDirStep34 : Provider.Entry :=
+    { path := ["data", "dest", "empty-dir"], kind := .directory, writable := true,
+      openPolicy := .mode, attr := na 18 0 0x1ed 2 4 4 4 }
+  let entryMovedKeep : Provider.Entry :=
+    { path := ["data", "dest", "moved-keep.txt"],
+      kind := .virtual { version := 1, data := bytesOf [11] }, writable := true,
+      openPolicy := .mode, attr := na 34 1 0x1b6 1 24 0 0 }
+  let entryFinalKeep : Provider.Entry :=
+    { path := ["data", "final-keep.txt"],
+      kind := .virtual { version := 1, data := bytesOf [11] }, writable := true,
+      openPolicy := .mode, attr := na 34 1 0x1b6 1 24 0 0 }
+  let listDataStep4 : List Provider.DirEntry :=
+    [ { name := ".metadata.json", kind := .virtual }
+    , { name := "deny-parent", kind := .directory }
+    , { name := "dest", kind := .directory }
+    , { name := "dir-src", kind := .directory }
+    , { name := "keep.txt", kind := .virtual }
+    , { name := "noexec-parent", kind := .directory }
+    , { name := "other.txt", kind := .virtual }
+    , { name := "ro-parent", kind := .directory }
+    , { name := "target.txt", kind := .virtual }
+    ]
+  let listDestStep4 : List Provider.DirEntry :=
+    [ { name := ".metadata.json", kind := .virtual }
+    , { name := "empty-dir", kind := .directory }
+    , { name := "meta-only", kind := .directory }
+    , { name := "moved.txt", kind := .virtual }
+    , { name := "nonempty", kind := .directory }
+    ]
+  let listDataStep27 : List Provider.DirEntry :=
+    [ { name := ".metadata.json", kind := .virtual }
+    , { name := "deny-parent", kind := .directory }
+    , { name := "dest", kind := .directory }
+    , { name := "keep.txt", kind := .virtual }
+    , { name := "noexec-parent", kind := .directory }
+    , { name := "other.txt", kind := .virtual }
+    , { name := "ro-parent", kind := .directory }
+    , { name := "target.txt", kind := .virtual }
+    ]
+  let listDestStep27 : List Provider.DirEntry :=
+    [ { name := ".metadata.json", kind := .virtual }
+    , { name := "empty-dir", kind := .directory }
+    , { name := "meta-only", kind := .directory }
+    , { name := "moved.txt", kind := .virtual }
+    , { name := "nonempty", kind := .directory }
+    ]
+  let listDataStep30 : List Provider.DirEntry :=
+    [ { name := ".metadata.json", kind := .virtual }
+    , { name := "deny-parent", kind := .directory }
+    , { name := "dest", kind := .directory }
+    , { name := "keep.txt", kind := .virtual }
+    , { name := "noexec-parent", kind := .directory }
+    , { name := "ro-parent", kind := .directory }
+    , { name := "target.txt", kind := .virtual }
+    ]
+  let runChecks := initRun.checks
+    ++ run2.checks ++ run3.checks ++ run4.checks ++ run5.checks ++ run6.checks
+    ++ run7.checks ++ run8.checks ++ run9.checks ++ run10.checks ++ run11.checks
+    ++ run12.checks ++ run13.checks ++ run14.checks ++ run15.checks ++ run16.checks
+    ++ run17.checks ++ run20.checks ++ run21.checks ++ run22.checks ++ run23.checks
+    ++ step1.checks ++ step2.checks ++ step3.checks ++ step4.checks ++ step5.checks
+    ++ step6.checks ++ step7.checks ++ step8.checks ++ step9.checks ++ step10.checks
+    ++ step11.checks ++ step12.checks ++ step13.checks ++ step14.checks ++ step15.checks
+    ++ step16.checks ++ step17.checks ++ step18.checks ++ step19.checks ++ step20.checks
+    ++ step21.checks ++ step22.checks ++ step23.checks ++ step24.checks ++ step25.checks
+    ++ step26.checks ++ step27.checks ++ step28.checks ++ step29.checks ++ step30.checks
+    ++ step31.checks ++ step32.checks ++ step33.checks ++ step34.checks ++ step35.checks
+    ++ step36.checks ++ step37.checks ++ step38.checks ++ step39.checks
+  let entryOut33 := mkEntryOut 18 (mkAttr 18 0 4 4 4 0 0 0 0x41ed 2 1000 2000)
+  let cases : List CheckCase := runChecks
+    ++ lookupChecks "lookup data" 2 2 run2
+    ++ lookupChecks "lookup dest" 3 3 run3
+    ++ lookupChecks "lookup src.txt" 4 4 run4
+    ++ lookupChecks "lookup target.txt" 5 5 run5
+    ++ lookupChecks "lookup other.txt" 6 6 run6
+    ++ lookupChecks "lookup dir-src" 7 7 run7
+    ++ lookupChecks "lookup child.txt" 8 8 run8
+    ++ lookupChecks "lookup sub" 9 9 run9
+    ++ lookupChecks "lookup grand.txt" 10 10 run10
+    ++ lookupChecks "lookup nonempty" 11 11 run11
+    ++ lookupChecks "lookup empty-dir" 12 12 run12
+    ++ lookupChecks "lookup meta-only" 13 13 run13
+    ++ lookupChecks "lookup deny-parent" 14 14 run14
+    ++ lookupChecks "lookup noexec-parent" 15 15 run15
+    ++ lookupChecks "lookup ro-parent" 16 16 run16
+    ++ lookupChecks "lookup keep.txt" 17 17 run17
+    ++ [ checkEq "lookup binds node2" (2 : UInt64) node2
+       , checkEq "lookup binds node3" (3 : UInt64) node3
+       , checkEq "lookup binds node4" (4 : UInt64) node4
+       , checkEq "lookup binds node5" (5 : UInt64) node5
+       , checkEq "lookup binds node6" (6 : UInt64) node6
+       , checkEq "lookup binds node7" (7 : UInt64) node7
+       , checkEq "lookup binds node8" (8 : UInt64) node8
+       , checkEq "lookup binds node9" (9 : UInt64) node9
+       , checkEq "lookup binds node10" (10 : UInt64) node10
+       , checkEq "lookup binds node11" (11 : UInt64) node11
+       , checkEq "lookup binds node12" (12 : UInt64) node12
+       , checkEq "lookup binds node13" (13 : UInt64) node13
+       , checkEq "lookup binds node14" (14 : UInt64) node14
+       , checkEq "lookup binds node15" (15 : UInt64) node15
+       , checkEq "lookup binds node16" (16 : UInt64) node16
+       , checkEq "lookup binds node17" (17 : UInt64) node17
+       , checkEq "setup nextNodeId binds 18" (18 : NodeId) run17.mem.nextNodeId
+       , checkEq "setup nextFh binds 1" (1 : UInt64) run17.mem.handles.nextFh
+       , checkEq "setup clock binds 0" (0 : UInt64) run17.mem.clock ]
+    ++ [ checkEq "setup fh1 binds open1" (1 : UInt64) fh1
+       , checkEq "setup fh2 binds open2" (2 : UInt64) fh2
+       , checkEq "setup fh3 binds open3" (3 : UInt64) fh3
+       , checkEq "setup fh4 binds open4" (4 : UInt64) fh4
+       , checkEq "setup handle fh1 binds src writable"
+           (some { fh := 1, nodeId := 4, payload := .writableVirtual false })
+           (handleOf run23.mem 1)
+       , checkEq "setup handle fh2 binds src snapshot"
+           (some { fh := 2, nodeId := 4,
+                   payload := .virtual { version := 1, data := bytesOf [1, 2, 3] } })
+           (handleOf run23.mem 2)
+       , checkEq "setup handle fh3 binds target writable"
+           (some { fh := 3, nodeId := 5, payload := .writableVirtual false })
+           (handleOf run23.mem 3)
+       , checkEq "setup handle fh4 binds child writable"
+           (some { fh := 4, nodeId := 8, payload := .writableVirtual false })
+           (handleOf run23.mem 4)
+       , checkEq "setup nextFh binds 5" (5 : UInt64) run23.mem.handles.nextFh
+       , checkEq "setup clock binds 0" (0 : UInt64) run23.mem.clock
+       , checkEq "setup nextNodeId binds 18" (18 : NodeId) run23.mem.nextNodeId ]
+    ++ okWriteChecks "step 1 write src" 24 1 step1
+    ++ entryChecks "step 1 src entry version 2" entrySrcV2 step1.mem
+    ++ [ checkEq "step 1 clock binds 1" (1 : UInt64) step1.mem.clock
+       , checkEq "step 1 handles unchanged" run23.mem.handles step1.mem.handles
+       , checkBool "step 1 cache lacks owner src.txt"
+           (!cacheHas step1.mem owner ["data", "src.txt"])
+       , checkBool "step 1 cache retains owner keep.txt"
+           (cacheHas step1.mem owner ["data", "keep.txt"]) ]
+    ++ dataChecks "step 2 read pinned fh2" 25 (bytesOf [1, 2, 3]) step2
+    ++ stateChecks "step 2 read unchanged" step1.mem step2
+    ++ dataChecks "step 3 read live fh1" 26 (bytesOf [99, 2, 3]) step3
+    ++ stateChecks "step 3 read unchanged" step2.mem step3
+    ++ okEmptyChecksW "step 4 rename src to dest/moved" 27 step4
+    ++ entryAbsentChecks "step 4 src absent" ["data", "src.txt"] step4.mem
+    ++ entryChecks "step 4 moved entry" entryMovedV2 step4.mem
+    ++ nodeIdChecks "step 4 moved nodeId" ["data", "dest", "moved.txt"]
+        (some (4 : NodeId)) step4.mem
+    ++ nodePathChecks "step 4 moved nodePath" 4 (some ["data", "dest", "moved.txt"])
+        step4.mem
+    ++ nodeIdChecks "step 4 old nodeId absent" ["data", "src.txt"] none step4.mem
+    ++ [ checkBool "step 4 cache lacks owner src.txt"
+           (!cacheHas step4.mem owner ["data", "src.txt"])
+       , checkBool "step 4 cache lacks owner dest moved"
+           (!cacheHas step4.mem owner ["data", "dest", "moved.txt"])
+       , checkBool "step 4 cache lacks other dest moved"
+           (!cacheHas step4.mem other ["data", "dest", "moved.txt"])
+       , checkBool "step 4 cache retains owner keep"
+           (cacheHas step4.mem owner ["data", "keep.txt"])
+       , checkEq "step 4 handles unchanged" step3.mem.handles step4.mem.handles
+       , checkEq "step 4 clock binds 1" (1 : UInt64) step4.mem.clock
+       , checkEq "step 4 nextNodeId binds 18" (18 : NodeId) step4.mem.nextNodeId
+       , listEqCase "step 4 list data excludes src.txt" listDataStep4
+           (listOf step4.mem ["data"])
+       , listEqCase "step 4 list dest includes moved.txt" listDestStep4
+           (listOf step4.mem ["data", "dest"]) ]
+    ++ okWriteChecks "step 5 write moved via fh1" 28 1 step5
+    ++ entryChecks "step 5 moved entry version 3" entryMovedV3 step5.mem
+    ++ [ checkEq "step 5 clock binds 2" (2 : UInt64) step5.mem.clock
+       , checkEq "step 5 handles unchanged" step4.mem.handles step5.mem.handles ]
+    ++ dataChecks "step 6 read live moved fh1" 29 (bytesOf [88, 2, 3]) step6
+    ++ stateChecks "step 6 read unchanged" step5.mem step6
+    ++ dataChecks "step 7 read pinned snapshot fh2" 30 (bytesOf [1, 2, 3]) step7
+    ++ stateChecks "step 7 read unchanged" step6.mem step7
+    ++ errorStateChecks "step 8 rename missing source noent" 31 .noent step7.mem step8
+    ++ errorStateChecks "step 9 rename invalid old name inval" 32 .inval step8.mem step9
+    ++ errorStateChecks "step 10 rename invalid new name inval" 33 .inval step9.mem step10
+    ++ errorStateChecks "step 11 rename long new name nametoolong" 34 .nametoolong
+        step10.mem step11
+    ++ errorStateChecks "step 12 rename2 exchange notsupp" 35 .notsupp step11.mem step12
+    ++ errorStateChecks "step 13 rename2 whiteout notsupp" 36 .notsupp step12.mem step13
+    ++ errorStateChecks "step 14 rename2 unknown flag notsupp" 37 .notsupp step13.mem step14
+    ++ errorStateChecks "step 15 rename2 combined unsupported notsupp" 38 .notsupp
+        step14.mem step15
+    ++ errorStateChecks "step 16 rename reserved source rofs" 39 .rofs step15.mem step16
+    ++ errorStateChecks "step 17 rename reserved target rofs" 40 .rofs step16.mem step17
+    ++ errorStateChecks "step 18 rename deny-parent perm" 41 .perm step17.mem step18
+    ++ errorStateChecks "step 19 rename noexec-parent acces" 42 .acces step18.mem step19
+    ++ errorStateChecks "step 20 rename ro-parent rofs" 43 .rofs step19.mem step20
+    ++ errorStateChecks "step 21 rename2 noreplace collision exist" 44 .exist
+        step20.mem step21
+    ++ okEmptyChecksW "step 22 rename same path no-op" 45 step22
+    ++ stateChecks "step 22 no-op state unchanged" step21.mem step22
+    ++ okEmptyChecksW "step 23 rename2 same path no-op" 46 step23
+    ++ stateChecks "step 23 no-op state unchanged" step22.mem step23
+    ++ errorStateChecks "step 24 file over directory isdir" 47 .isdir step23.mem step24
+    ++ errorStateChecks "step 25 directory over file notdir" 48 .notdir step24.mem step25
+    ++ errorStateChecks "step 26 directory over nonempty notempty" 49 .notempty
+        step25.mem step26
+    ++ okEmptyChecksW "step 27 rename dir over meta-only dir" 50 step27
+    ++ entryAbsentChecks "step 27 dir-src absent" ["data", "dir-src"] step27.mem
+    ++ entryAbsentChecks "step 27 child absent"
+        ["data", "dir-src", "child.txt"] step27.mem
+    ++ entryAbsentChecks "step 27 sub absent" ["data", "dir-src", "sub"] step27.mem
+    ++ entryAbsentChecks "step 27 grand absent"
+        ["data", "dir-src", "sub", "grand.txt"] step27.mem
+    ++ entryChecks "step 27 meta-only dir moved" entryMetaOnlyDir step27.mem
+    ++ entryChecks "step 27 meta-only child moved" entryMetaOnlyChild step27.mem
+    ++ entryChecks "step 27 meta-only sub moved" entryMetaOnlySub step27.mem
+    ++ entryChecks "step 27 meta-only grand moved" entryMetaOnlyGrand step27.mem
+    ++ nodeIdChecks "step 27 meta-only nodeId" ["data", "dest", "meta-only"]
+        (some (7 : NodeId)) step27.mem
+    ++ nodeIdChecks "step 27 child nodeId"
+        ["data", "dest", "meta-only", "child.txt"] (some (8 : NodeId)) step27.mem
+    ++ nodeIdChecks "step 27 sub nodeId"
+        ["data", "dest", "meta-only", "sub"] (some (9 : NodeId)) step27.mem
+    ++ nodeIdChecks "step 27 grand nodeId"
+        ["data", "dest", "meta-only", "sub", "grand.txt"] (some (10 : NodeId))
+        step27.mem
+    ++ nodeIdChecks "step 27 old dir-src nodeId absent" ["data", "dir-src"] none
+        step27.mem
+    ++ nodeIdChecks "step 27 old child nodeId absent"
+        ["data", "dir-src", "child.txt"] none step27.mem
+    ++ nodeIdChecks "step 27 old sub nodeId absent" ["data", "dir-src", "sub"] none
+        step27.mem
+    ++ nodeIdChecks "step 27 old grand nodeId absent"
+        ["data", "dir-src", "sub", "grand.txt"] none step27.mem
+    ++ nodePathChecks "step 27 target binding stale" 13 none step27.mem
+    ++ [ checkEq "step 27 metadata old dir-src absent"
+           (none : Option Provider.Metadata)
+           (metaOf step27.mem owner ["data", "dir-src"])
+       , checkEq "step 27 metadata old sub absent"
+           (none : Option Provider.Metadata)
+           (metaOf step27.mem owner ["data", "dir-src", "sub"])
+       , checkEq "step 27 metadata moved meta-only binds source record"
+           (some { version := 1, entries := [("k", "v")] })
+           (metaOf step27.mem owner ["data", "dest", "meta-only"])
+       , checkEq "step 27 metadata moved sub binds source record"
+           (some { version := 2, entries := [("m", "n")] })
+           (metaOf step27.mem owner ["data", "dest", "meta-only", "sub"])
+       , checkEq "step 27 metadata dest retained"
+           (some { version := 3, entries := [("p", "q")] })
+           (metaOf step27.mem owner ["data", "dest"])
+       , checkBool "step 27 no version 5 metadata record remains"
+           (!step27.mem.provider.metadata.any
+             (fun record => record.metadata.version == 5))
+       , checkBool "step 27 cache lacks owner dir-src"
+           (!cacheHas step27.mem owner ["data", "dir-src"])
+       , checkBool "step 27 cache lacks owner dir-src child"
+           (!cacheHas step27.mem owner ["data", "dir-src", "child.txt"])
+       , checkBool "step 27 cache lacks owner meta-only"
+           (!cacheHas step27.mem owner ["data", "dest", "meta-only"])
+       , checkBool "step 27 cache lacks owner meta-only child"
+           (!cacheHas step27.mem owner ["data", "dest", "meta-only", "child.txt"])
+       , checkBool "step 27 cache retains dir-src-keep"
+           (cacheHas step27.mem owner ["data", "dir-src-keep"])
+       , checkEq "step 27 clock binds 2" (2 : UInt64) step27.mem.clock
+       , checkEq "step 27 nextNodeId binds 18" (18 : NodeId) step27.mem.nextNodeId
+       , checkEq "step 27 handles unchanged" step26.mem.handles step27.mem.handles
+       , listEqCase "step 27 list data excludes dir-src" listDataStep27
+           (listOf step27.mem ["data"])
+       , listEqCase "step 27 list dest includes meta-only" listDestStep27
+           (listOf step27.mem ["data", "dest"]) ]
+    ++ okWriteChecks "step 28 write moved descendant fh4" 51 1 step28
+    ++ entryChecks "step 28 moved child entry version 2" entryMetaOnlyChildV2
+        step28.mem
+    ++ [ checkEq "step 28 clock binds 3" (3 : UInt64) step28.mem.clock
+       , checkEq "step 28 handles unchanged" step27.mem.handles step28.mem.handles ]
+    ++ dataChecks "step 29 read moved child fh4" 52 (bytesOf [77, 8]) step29
+    ++ stateChecks "step 29 read unchanged" step28.mem step29
+    ++ okEmptyChecksW "step 30 rename other over target" 53 step30
+    ++ entryAbsentChecks "step 30 other absent" ["data", "other.txt"] step30.mem
+    ++ entryChecks "step 30 target binds source entry" entryTargetStep30 step30.mem
+    ++ nodeIdChecks "step 30 target nodeId" ["data", "target.txt"] (some (6 : NodeId))
+        step30.mem
+    ++ nodePathChecks "step 30 target nodePath" 6 (some ["data", "target.txt"])
+        step30.mem
+    ++ nodeIdChecks "step 30 other nodeId absent" ["data", "other.txt"] none step30.mem
+    ++ nodePathChecks "step 30 replaced target binding stale" 5 none step30.mem
+    ++ [ checkBool "step 30 cache lacks owner other.txt"
+           (!cacheHas step30.mem owner ["data", "other.txt"])
+       , checkBool "step 30 cache lacks owner target.txt"
+           (!cacheHas step30.mem owner ["data", "target.txt"])
+       , checkBool "step 30 cache retains owner keep.txt"
+           (cacheHas step30.mem owner ["data", "keep.txt"])
+       , checkEq "step 30 clock binds 3" (3 : UInt64) step30.mem.clock
+       , checkEq "step 30 nextNodeId binds 18" (18 : NodeId) step30.mem.nextNodeId
+       , checkEq "step 30 handles unchanged" step29.mem.handles step30.mem.handles
+       , listEqCase "step 30 list data excludes other includes target" listDataStep30
+           (listOf step30.mem ["data"]) ]
+    ++ errorStateChecks "step 31 write dangling fh3 badf" 54 .badf step30.mem step31
+    ++ errorStateChecks "step 32 read dangling fh3 badf" 55 .badf step31.mem step32
+    ++ (match step33.result with
+        | .ok (.entry entry) =>
+          [ checkEq "step 33 mkdir entryOut binds expected" entryOut33 entry ]
+        | other =>
+          [ failCase "step 33 mkdir entry reply"
+              s!"expected ok entry reply, observed {repr other}" ])
+    ++ outHeaderChecks "step 33 mkdir spare-dir" 56
+        (Fuse.outHeaderSize + Fuse.entryOutSize) step33.result
+    ++ entryChecks "step 33 spare-dir entry" entrySpareDir step33.mem
+    ++ nodeIdChecks "step 33 spare-dir nodeId" ["data", "spare-dir"]
+        (some (18 : NodeId)) step33.mem
+    ++ [ checkEq "step 33 nextNodeId binds 19" (19 : NodeId) step33.mem.nextNodeId
+       , checkEq "step 33 clock binds 4" (4 : UInt64) step33.mem.clock
+       , checkEq "step 33 handles unchanged" step32.mem.handles step33.mem.handles ]
+    ++ okEmptyChecksW "step 34 rename dir over empty dir" 57 step34
+    ++ entryAbsentChecks "step 34 spare-dir absent" ["data", "spare-dir"] step34.mem
+    ++ entryChecks "step 34 empty-dir binds source entry" entryEmptyDirStep34
+        step34.mem
+    ++ nodeIdChecks "step 34 empty-dir nodeId" ["data", "dest", "empty-dir"]
+        (some (18 : NodeId)) step34.mem
+    ++ nodeIdChecks "step 34 spare-dir nodeId absent" ["data", "spare-dir"] none
+        step34.mem
+    ++ nodePathChecks "step 34 replaced empty-dir binding stale" 12 none step34.mem
+    ++ [ checkBool "step 34 cache lacks owner spare-dir"
+           (!cacheHas step34.mem owner ["data", "spare-dir"])
+       , checkBool "step 34 cache lacks owner dest empty-dir"
+           (!cacheHas step34.mem owner ["data", "dest", "empty-dir"])
+       , checkBool "step 34 cache retains owner keep.txt"
+           (cacheHas step34.mem owner ["data", "keep.txt"])
+       , checkEq "step 34 clock binds 4" (4 : UInt64) step34.mem.clock
+       , checkEq "step 34 nextNodeId binds 19" (19 : NodeId) step34.mem.nextNodeId
+       , checkEq "step 34 handles unchanged" step33.mem.handles step34.mem.handles ]
+    ++ errorStateChecks "step 35 rename into own descendant inval" 58 .inval
+        step34.mem step35
+    ++ errorStateChecks "step 36 old root alias busy" 59 .busy step35.mem step36
+    ++ errorStateChecks "step 37 new root alias busy" 60 .busy step36.mem step37
+    ++ okEmptyChecksW "step 38 rename2 noreplace absent target" 61 step38
+    ++ entryAbsentChecks "step 38 keep.txt absent" ["data", "keep.txt"] step38.mem
+    ++ entryChecks "step 38 moved-keep entry" entryMovedKeep step38.mem
+    ++ nodeIdChecks "step 38 moved-keep nodeId" ["data", "dest", "moved-keep.txt"]
+        (some (17 : NodeId)) step38.mem
+    ++ nodePathChecks "step 38 moved-keep nodePath" 17
+        (some ["data", "dest", "moved-keep.txt"]) step38.mem
+    ++ nodeIdChecks "step 38 old keep nodeId absent" ["data", "keep.txt"] none
+        step38.mem
+    ++ [ checkBool "step 38 cache lacks owner keep.txt"
+           (!cacheHas step38.mem owner ["data", "keep.txt"])
+       , checkBool "step 38 cache lacks owner dest moved-keep"
+           (!cacheHas step38.mem owner ["data", "dest", "moved-keep.txt"])
+       , checkBool "step 38 cache retains dir-src-keep"
+           (cacheHas step38.mem owner ["data", "dir-src-keep"])
+       , checkEq "step 38 clock binds 4" (4 : UInt64) step38.mem.clock
+       , checkEq "step 38 nextNodeId binds 19" (19 : NodeId) step38.mem.nextNodeId
+       , checkEq "step 38 handles unchanged" step37.mem.handles step38.mem.handles ]
+    ++ okEmptyChecksW "step 39 rename2 moved-keep to final" 62 step39
+    ++ entryAbsentChecks "step 39 dest moved-keep absent"
+        ["data", "dest", "moved-keep.txt"] step39.mem
+    ++ entryChecks "step 39 final-keep entry" entryFinalKeep step39.mem
+    ++ nodeIdChecks "step 39 final-keep nodeId" ["data", "final-keep.txt"]
+        (some (17 : NodeId)) step39.mem
+    ++ nodePathChecks "step 39 final-keep nodePath" 17
+        (some ["data", "final-keep.txt"]) step39.mem
+    ++ nodeIdChecks "step 39 dest moved-keep nodeId absent"
+        ["data", "dest", "moved-keep.txt"] none step39.mem
+    ++ [ checkBool "step 39 cache lacks owner dest moved-keep"
+           (!cacheHas step39.mem owner ["data", "dest", "moved-keep.txt"])
+       , checkBool "step 39 cache lacks owner final-keep"
+           (!cacheHas step39.mem owner ["data", "final-keep.txt"])
+       , checkBool "step 39 cache retains dir-src-keep"
+           (cacheHas step39.mem owner ["data", "dir-src-keep"])
+       , checkEq "step 39 metadata dest retained"
+           (some { version := 3, entries := [("p", "q")] })
+           (metaOf step39.mem owner ["data", "dest"])
+       , checkEq "step 39 clock binds 4" (4 : UInt64) step39.mem.clock
+       , checkEq "step 39 nextNodeId binds 19" (19 : NodeId) step39.mem.nextNodeId
+       , checkEq "step 39 handles unchanged" step38.mem.handles step39.mem.handles
+       , checkEq "step 39 nextFh binds 5" (5 : UInt64) step39.mem.handles.nextFh ]
+  { name := "WM6b", cases := cases }
+
+-- WM7a -----------------------------------------------------------------------------------------
+
+def wm7aGroup : CheckGroup :=
+  let uid : UInt32 := 1000
+  let gid : UInt32 := 2000
+  let scope : Provider.UserScope := { uid := 1000, gid := 2000 }
+  let dirAttrA : NodeAttr :=
+    { ino := 10, size := 0, mode := 0x1ed, nlink := 2, uid := 0, gid := 0,
+      mtime := 1, mtimeNsec := 0 }
+  let fileAttrA : NodeAttr :=
+    { ino := 20, size := 4, mode := 0x124, nlink := 1, uid := 1000, gid := 2000,
+      mtime := 10, mtimeNsec := 0 }
+  let fileContent : VirtualContent := { version := 1, data := bytesOf [1, 2, 3, 4] }
+  let resolved : Provider.Resolution :=
+    .found { kind := .virtual fileContent, attr := fileAttrA, openPolicy := .mode } .none
+  let state : Fuse.Mem.State :=
+    let s0 := Fuse.Mem.empty
+    let s1 := Fuse.Mem.putBaseEntry s0
+      { path := ["data"], kind := .directory, openPolicy := .mode, attr := dirAttrA }
+    Fuse.Mem.putBaseEntry s1
+      { path := ["data", "file.txt"], kind := .virtual fileContent,
+        openPolicy := .mode, attr := fileAttrA }
+  let flushRequest (unique fh : UInt64) (uid gid : UInt32) : Request :=
+    { header := memHeader unique 0 uid gid,
+      body := RequestBody.flush
+        { fh := fh, unused := 0, padding := 0, lockOwner := 0 } }
+  let fsyncRequest (unique fh : UInt64) (flags uid gid : UInt32) : Request :=
+    { header := memHeader unique 0 uid gid,
+      body := RequestBody.fsync
+        { fh := fh, fsyncFlags := flags, padding := 0 } }
+  let initRun := driveInit (initRequest 1)
+  let lk2 := lookupRequest 2 1 uid gid "data"
+  let run2 := driveRequest initRun.session state lk2
+  let node2 := entryNodeIdOf run2.result
+  let lk3 := lookupRequest 3 node2 uid gid "file.txt"
+  let run3 := driveRequest run2.session run2.mem lk3
+  let node3 := entryNodeIdOf run3.result
+  let op4 := openFlagsRequest 4 node3 0x0 uid gid
+  let run4 := driveRequest run3.session run3.mem op4
+  let fh1 := openFhOf run4.result
+  let od5 := opendirRequest 5 node2 uid gid
+  let run5 := driveRequest run4.session run4.mem od5
+  let dirFh1 := openFhOf run5.result
+  let od6 := opendirRequest 6 node2 uid gid
+  let run6 := driveRequest run5.session run5.mem od6
+  let dirFh2 := openFhOf run6.result
+  let setupState := run6.mem
+  let req10 := flushRequest 10 fh1 uid gid
+  let step1 := driveRequest run6.session setupState req10
+  let req11 := flushRequest 11 dirFh2 uid gid
+  let step2 := driveRequest step1.session step1.mem req11
+  let req12 := flushRequest 12 99 uid gid
+  let step3 := driveRequest step2.session step2.mem req12
+  let req13 := fsyncRequest 13 fh1 0 uid gid
+  let step4 := driveRequest step3.session step3.mem req13
+  let req14 := fsyncRequest 14 fh1 1 uid gid
+  let step5 := driveRequest step4.session step4.mem req14
+  let req15 := fsyncRequest 15 dirFh2 0 uid gid
+  let step6 := driveRequest step5.session step5.mem req15
+  let req16 := fsyncRequest 16 99 0 uid gid
+  let step7 := driveRequest step6.session step6.mem req16
+  let req17 := fsyncRequest 17 fh1 2 uid gid
+  let step8 := driveRequest step7.session step7.mem req17
+  let req18 := fsyncRequest 18 fh1 3 uid gid
+  let step9 := driveRequest step8.session step8.mem req18
+  let req19 := fsyncRequest 19 fh1 0xffffffff uid gid
+  let step10 := driveRequest step9.session step9.mem req19
+  let req20 := fsyncRequest 20 99 2 uid gid
+  let step11 := driveRequest step10.session step10.mem req20
+  let req21 := readRequest 21 fh1 0 16 uid gid
+  let step12 := driveRequest step11.session step11.mem req21
+  let lookupChecks (label : String) (unique expectedNode : UInt64)
+      (run : KernelRun) : List CheckCase :=
+    okEntryChecks label run.result (fun entry =>
+      [ checkEq s!"{label} nodeid binds expected" expectedNode entry.nodeid ])
+    ++ outHeaderChecks label unique (Fuse.outHeaderSize + Fuse.entryOutSize) run.result
+  let openChecks (label : String) (unique expectedFh : UInt64)
+      (run : KernelRun) : List CheckCase :=
+    okOpenChecks label run.result (fun out =>
+      [ checkEq s!"{label} fh binds expected" expectedFh out.fh
+      , checkEq s!"{label} openFlags zero" (0 : UInt32) out.openFlags
+      , checkEq s!"{label} backingId zero" (0 : Int32) out.backingId ])
+    ++ outHeaderChecks label unique (Fuse.outHeaderSize + Fuse.openOutSize) run.result
+  let stateChecks (label : String) (expected : Fuse.Mem.State)
+      (run : KernelRun) : List CheckCase :=
+    [ checkEq s!"{label} state equals setup" expected run.mem
+    , checkEq s!"{label} handles unchanged" expected.handles run.mem.handles
+    , checkEq s!"{label} dirHandles unchanged" expected.dirHandles run.mem.dirHandles
+    , checkEq s!"{label} nextDirFh unchanged" expected.nextDirFh run.mem.nextDirFh
+    , checkEq s!"{label} nodes unchanged" expected.nodes run.mem.nodes
+    , checkEq s!"{label} nextNodeId unchanged" expected.nextNodeId run.mem.nextNodeId
+    , checkEq s!"{label} provider unchanged" expected.provider run.mem.provider ]
+  let emptyReplyChecks (label : String) (result : Except Errno Reply) : List CheckCase :=
+    match result with
+    | .ok reply => [ checkEq s!"{label} reply binds empty" Reply.empty reply ]
+    | .error errno =>
+      [ failCase s!"{label} reply" s!"expected ok empty reply, observed error {repr errno}" ]
+  let okEmptyStepChecks (label : String) (unique : UInt64)
+      (run : KernelRun) : List CheckCase :=
+    emptyReplyChecks label run.result
+    ++ outHeaderChecks label unique Fuse.outHeaderSize run.result
+    ++ stateChecks label setupState run
+    ++ [ checkEq s!"{label} resolution unchanged" resolved
+           (Fuse.Provider.resolve run.mem.provider scope ["data", "file.txt"]) ]
+  let errorStepChecks (label : String) (unique : UInt64) (errno : Errno)
+      (run : KernelRun) : List CheckCase :=
+    errorReplyChecks label errno run.result
+    ++ outHeaderChecks label unique Fuse.outHeaderSize run.result
+    ++ stateChecks label setupState run
+    ++ [ checkEq s!"{label} resolution unchanged" resolved
+           (Fuse.Provider.resolve run.mem.provider scope ["data", "file.txt"]) ]
+  let runChecks := initRun.checks
+    ++ run2.checks ++ run3.checks ++ run4.checks ++ run5.checks ++ run6.checks
+    ++ step1.checks ++ step2.checks ++ step3.checks ++ step4.checks ++ step5.checks
+    ++ step6.checks ++ step7.checks ++ step8.checks ++ step9.checks ++ step10.checks
+    ++ step11.checks ++ step12.checks
+  let cases : List CheckCase := runChecks
+    ++ lookupChecks "lookup data" 2 2 run2
+    ++ lookupChecks "lookup file.txt" 3 3 run3
+    ++ openChecks "setup open file.txt read-intent" 4 1 run4
+    ++ openChecks "setup opendir data first" 5 1 run5
+    ++ openChecks "setup opendir data second" 6 2 run6
+    ++ [ checkEq "lookup binds node2" (2 : UInt64) node2
+       , checkEq "lookup binds node3" (3 : UInt64) node3
+       , checkEq "setup fh1 binds open1" (1 : UInt64) fh1
+       , checkEq "setup dirFh1 binds opendir1" (1 : UInt64) dirFh1
+       , checkEq "setup dirFh2 binds opendir2" (2 : UInt64) dirFh2
+       , checkEq "setup nextNodeId binds 5" (5 : NodeId) setupState.nextNodeId
+       , checkEq "setup nextFh binds 2" (2 : UInt64) setupState.handles.nextFh
+       , checkEq "setup nextDirFh binds 3" (3 : UInt64) setupState.nextDirFh
+       , checkEq "setup handle fh1 binds virtual snapshot"
+           (some ({ fh := 1, nodeId := 3, payload := HandlePayload.virtual fileContent } : Handle))
+           (setupState.handles.findHandle? 1)
+       , checkEq "setup handle fh2 absent from file handles" (none : Option Handle)
+           (setupState.handles.findHandle? 2)
+       , checkEq "setup file handle list binds only fh1" [1]
+           (setupState.handles.handles.map (fun handle => handle.fh))
+       , checkEq "setup directory handles bind fh1 and fh2 nodes"
+           [(1, 2), (2, 2)]
+           (setupState.dirHandles.map (fun handle => (handle.fh, handle.nodeId)))
+       , checkEq "setup nodeId binds data" (some (2 : NodeId))
+           (Fuse.Mem.nodeId? setupState ["data"])
+       , checkEq "setup nodeId binds file.txt" (some (3 : NodeId))
+           (Fuse.Mem.nodeId? setupState ["data", "file.txt"])
+       , checkEq "setup nodePath binds file.txt" (some ["data", "file.txt"])
+           (Fuse.Mem.nodePath? setupState 3)
+       , checkEq "setup resolution binds virtual target" resolved
+           (Fuse.Provider.resolve setupState.provider scope ["data", "file.txt"]) ]
+    ++ okEmptyStepChecks "step 1 flush known file handle" 10 step1
+    ++ errorStepChecks "step 2 flush directory handle badf" 11 .badf step2
+    ++ errorStepChecks "step 3 flush unknown handle badf" 12 .badf step3
+    ++ okEmptyStepChecks "step 4 fsync known file handle flags 0" 13 step4
+    ++ okEmptyStepChecks "step 5 fsync known file handle flags datasync" 14 step5
+    ++ errorStepChecks "step 6 fsync directory handle badf" 15 .badf step6
+    ++ errorStepChecks "step 7 fsync unknown handle badf" 16 .badf step7
+    ++ errorStepChecks "step 8 fsync unknown flag bit inval" 17 .inval step8
+    ++ errorStepChecks "step 9 fsync datasync plus unknown bit inval" 18 .inval step9
+    ++ errorStepChecks "step 10 fsync all flag bits inval" 19 .inval step10
+    ++ errorStepChecks "step 11 fsync unknown handle invalid flags badf" 20 .badf step11
+    ++ okDataChecks "step 12 read known file handle" step12.result (fun bytes =>
+         [ checkBytesEq "step 12 read bytes bind content" (bytesOf [1, 2, 3, 4]) bytes ])
+    ++ outHeaderChecks "step 12 read" 21 (Fuse.outHeaderSize + 4) step12.result
+    ++ stateChecks "step 12 read" setupState step12
+    ++ [ checkEq "step 12 resolution unchanged" resolved
+           (Fuse.Provider.resolve step12.mem.provider scope ["data", "file.txt"]) ]
+  { name := "WM7a", cases := cases }
+
+-- WM7b -----------------------------------------------------------------------------------------
+
+def wm7bGroup : CheckGroup :=
+  let uid : UInt32 := 1000
+  let gid : UInt32 := 2000
+  let emptyBytes : ByteArray := ByteArray.mk #[]
+  let owner : Provider.UserScope := { uid := 1000, gid := 2000 }
+  let other : Provider.UserScope := { uid := 1500, gid := 3000 }
+  let dirAttrB (ino mtime : UInt64) : NodeAttr :=
+    { ino := ino, size := 0, mode := 0x1ed, nlink := 2, uid := 1000, gid := 2000,
+      mtime := mtime, mtimeNsec := 0 }
+  let fileAttrB (ino size mtime : UInt64) : NodeAttr :=
+    { ino := ino, size := size, mode := 0x1b6, nlink := 1, uid := 1000, gid := 2000,
+      mtime := mtime, mtimeNsec := 0 }
+  let na (ino size : UInt64) (mode : UInt32) (nlink : UInt32)
+      (mtime atime ctime : UInt64) : NodeAttr :=
+    { ino := ino, size := size, mode := mode, nlink := nlink, uid := 1000, gid := 2000,
+      mtime := mtime, mtimeNsec := 0, atime := atime, atimeNsec := 0, ctime := ctime,
+      ctimeNsec := 0 }
+  let mkEntry (path : Path) (kind : NodeKind) (attr : NodeAttr) : Provider.Entry :=
+    { path := path, kind := kind, attr := attr, openPolicy := .mode, writable := true }
+  let entryData := mkEntry ["data"] .directory (dirAttrB 10 1)
+  let entryWfileInitial :=
+    mkEntry ["data", "wfile"] (.virtual { version := 1, data := bytesOf [1, 2, 3, 4] })
+      (fileAttrB 20 4 10)
+  let entryWfile2Initial :=
+    mkEntry ["data", "wfile2"] (.virtual { version := 1, data := bytesOf [5, 6] })
+      (fileAttrB 21 2 11)
+  let entryTruncInitial :=
+    mkEntry ["data", "trunc"] (.virtual { version := 1, data := bytesOf [7, 8, 9] })
+      (fileAttrB 22 3 12)
+  let entryUnlinkInitial :=
+    mkEntry ["data", "unlink-me.txt"] (.virtual { version := 1, data := bytesOf [13] })
+      (fileAttrB 40 1 17)
+  let entryRmdirInitial := mkEntry ["data", "rmdir-me"] .directory (dirAttrB 41 18)
+  let entryDirInitial := mkEntry ["data", "dir"] .directory (dirAttrB 30 13)
+  let entryChildInitial :=
+    mkEntry ["data", "dir", "child.txt"] (.virtual { version := 1, data := bytesOf [10, 11] })
+      (fileAttrB 31 2 14)
+  let entrySubInitial := mkEntry ["data", "dir", "sub"] .directory (dirAttrB 32 15)
+  let entryLeafInitial :=
+    mkEntry ["data", "dir", "sub", "leaf.txt"] (.virtual { version := 1, data := bytesOf [12] })
+      (fileAttrB 33 1 16)
+  let entries : List Provider.Entry :=
+    [ entryData, entryWfileInitial, entryWfile2Initial, entryTruncInitial,
+      entryUnlinkInitial, entryRmdirInitial, entryDirInitial, entryChildInitial,
+      entrySubInitial, entryLeafInitial ]
+  let cacheSpecs : List (Provider.UserScope × Path) :=
+    [ (owner, ["data", "wfile"]), (other, ["data", "wfile"]),
+      (owner, ["data", "wfile-keep"]),
+      (owner, ["data", "wfile2"]), (other, ["data", "wfile2"]),
+      (owner, ["data", "wfile2-keep"]),
+      (owner, ["data", "trunc"]), (other, ["data", "trunc"]),
+      (owner, ["data", "trunc-keep"]),
+      (owner, ["data", "new.txt"]), (other, ["data", "new.txt"]),
+      (owner, ["data", "new.txt", "child"]), (owner, ["data", "new-keep"]),
+      (owner, ["data", "newdir"]), (other, ["data", "newdir", "sub"]),
+      (owner, ["data", "newdir-keep"]),
+      (owner, ["data", "unlink-me.txt"]), (other, ["data", "unlink-me.txt"]),
+      (owner, ["data", "unlink-keep"]),
+      (owner, ["data", "rmdir-me"]), (other, ["data", "rmdir-me"]),
+      (owner, ["data", "rmdir-me", "nested"]), (owner, ["data", "rmdir-keep"]),
+      (owner, ["data", "dir"]), (other, ["data", "dir"]),
+      (owner, ["data", "dir", "sub"]), (other, ["data", "dir", "sub", "leaf.txt"]),
+      (owner, ["data", "moved-dir"]), (owner, ["data", "moved-dir", "sub"]),
+      (owner, ["data", "dir-keep"]) ]
+  let state : Fuse.Mem.State :=
+    let sBase := entries.foldl (fun st entry => Fuse.Mem.putBaseEntry st entry) Fuse.Mem.empty
+    let sMeta :=
+      let s := Fuse.Mem.putMetadata sBase owner ["data", "dir"]
+        { version := 1, entries := [("a", "b")] }
+      let s := Fuse.Mem.putMetadata s owner ["data", "dir", "sub"]
+        { version := 2, entries := [("c", "d")] }
+      let s := Fuse.Mem.putMetadata s owner ["data", "rmdir-me"]
+        { version := 3, entries := [("e", "f")] }
+      let s := Fuse.Mem.putMetadata s owner ["data", "rmdir-me", "nested"]
+        { version := 4, entries := [("g", "h")] }
+      Fuse.Mem.putMetadata s owner ["data", "other"]
+        { version := 5, entries := [("i", "j")] }
+    cacheSpecs.foldl (fun st spec => Fuse.Mem.markCached st spec.1 spec.2 0) sMeta
+  let initRun := driveInit (initRequest 1)
+  let lk2 := lookupRequest 2 1 uid gid "data"
+  let run2 := driveRequest initRun.session state lk2
+  let node2 := entryNodeIdOf run2.result
+  let lk3 := lookupRequest 3 node2 uid gid "wfile"
+  let run3 := driveRequest run2.session run2.mem lk3
+  let node3 := entryNodeIdOf run3.result
+  let lk4 := lookupRequest 4 node2 uid gid "wfile2"
+  let run4 := driveRequest run3.session run3.mem lk4
+  let node4 := entryNodeIdOf run4.result
+  let lk5 := lookupRequest 5 node2 uid gid "trunc"
+  let run5 := driveRequest run4.session run4.mem lk5
+  let node5 := entryNodeIdOf run5.result
+  let lk6 := lookupRequest 6 node2 uid gid "unlink-me.txt"
+  let run6 := driveRequest run5.session run5.mem lk6
+  let node6 := entryNodeIdOf run6.result
+  let lk7 := lookupRequest 7 node2 uid gid "dir"
+  let run7 := driveRequest run6.session run6.mem lk7
+  let node7 := entryNodeIdOf run7.result
+  let setupState := run7.mem
+  let req20 := openFlagsRequest 20 node3 0x1 uid gid
+  let step1 := driveRequest run7.session setupState req20
+  let fh1 := openFhOf step1.result
+  let req21 := writeRequest 21 fh1 1 2 (bytesOf [9, 9]) uid gid
+  let step2 := driveRequest step1.session step1.mem req21
+  let req22 := writeRequest 22 fh1 0 0 emptyBytes uid gid
+  let step3 := driveRequest step2.session step2.mem req22
+  let req23 := openFlagsRequest 23 node4 0x201 uid gid
+  let step4 := driveRequest step3.session step3.mem req23
+  let fh2 := openFhOf step4.result
+  let sa0 : SetattrIn :=
+    { valid := 0, padding := 0, fh := 0, size := 0, lockOwner := 0, atime := 0, mtime := 0,
+      ctime := 0, atimensec := 0, mtimensec := 0, ctimensec := 0, mode := 0, unused4 := 0,
+      uid := 0, gid := 0, unused5 := 0 }
+  let req24 := setattrRequest 24 node5 uid gid
+    { sa0 with valid := fattrSize, size := 2 }
+  let step5 := driveRequest step4.session step4.mem req24
+  let req25 := setattrRequest 25 node5 uid gid
+    { sa0 with valid := fattrSize, size := 2 }
+  let step6 := driveRequest step5.session step5.mem req25
+  let req26 := createRequest 26 node2 uid gid 0x41 0x1b6 0 "new.txt".toUTF8
+  let step7 := driveRequest step6.session step6.mem req26
+  let req27 := mkdirRequest 27 node2 uid gid 0x1ed 0 "newdir".toUTF8
+  let step8 := driveRequest step7.session step7.mem req27
+  let req28 := unlinkRequest 28 node2 uid gid "unlink-me.txt".toUTF8
+  let step9 := driveRequest step8.session step8.mem req28
+  let req29 := rmdirRequest 29 node2 uid gid "rmdir-me".toUTF8
+  let step10 := driveRequest step9.session step9.mem req29
+  let req30 := renameRequest 30 node2 node2 uid gid "dir".toUTF8 "moved-dir".toUTF8
+  let step11 := driveRequest step10.session step10.mem req30
+  let handleOf (m : Fuse.Mem.State) (fh : UInt64) : Option Handle :=
+    m.handles.findHandle? fh
+  let entryOf (path : Path) (m : Fuse.Mem.State) : Option Provider.Entry :=
+    Fuse.Provider.findEntry? m.provider path
+  let cacheHas (m : Fuse.Mem.State) (scope : Provider.UserScope) (path : Path) : Bool :=
+    m.provider.cache.any (fun cached => cached.scope == scope && cached.path == path)
+  let metaOf (m : Fuse.Mem.State) (scope : Provider.UserScope)
+      (dir : Path) : Option Provider.Metadata :=
+    (m.provider.metadata.find?
+      (fun record => record.scope == scope && record.path == dir)).map
+      (fun record => record.metadata)
+  let mkAttr (ino size atime mtime ctime : UInt64)
+      (atimensec mtimensec ctimensec : UInt32) (mode nlink uid gid : UInt32) : Fuse.Attr :=
+    { ino := ino, size := size, blocks := 0, atime := atime, mtime := mtime,
+      ctime := ctime, atimensec := atimensec, mtimensec := mtimensec,
+      ctimensec := ctimensec, mode := mode, nlink := nlink, uid := uid, gid := gid,
+      rdev := 0, blksize := 4096, flags := 0 }
+  let mkEntryOut (nodeid : UInt64) (attr : Fuse.Attr) : EntryOut :=
+    { nodeid := nodeid, generation := 0, entryValid := 0, attrValid := 0,
+      entryValidNsec := 0, attrValidNsec := 0, attr := attr }
+  let stateChecks (label : String) (expected : Fuse.Mem.State)
+      (run : KernelRun) : List CheckCase :=
+    [ checkEq s!"{label} state unchanged" expected run.mem
+    , checkEq s!"{label} handles unchanged" expected.handles run.mem.handles
+    , checkEq s!"{label} nodes unchanged" expected.nodes run.mem.nodes
+    , checkEq s!"{label} nextNodeId unchanged" expected.nextNodeId run.mem.nextNodeId
+    , checkEq s!"{label} provider unchanged" expected.provider run.mem.provider
+    , checkEq s!"{label} clock unchanged" expected.clock run.mem.clock
+    , checkEq s!"{label} dirHandles unchanged" expected.dirHandles run.mem.dirHandles
+    , checkEq s!"{label} nextDirFh unchanged" expected.nextDirFh run.mem.nextDirFh ]
+  let okOpenChecksW (label : String) (unique expectedFh : UInt64)
+      (run : KernelRun) : List CheckCase :=
+    okOpenChecks label run.result (fun out =>
+      [ checkEq s!"{label} fh binds expected" expectedFh out.fh
+      , checkEq s!"{label} openFlags zero" (0 : UInt32) out.openFlags
+      , checkEq s!"{label} backingId zero" (0 : Int32) out.backingId ])
+    ++ outHeaderChecks label unique (Fuse.outHeaderSize + Fuse.openOutSize) run.result
+  let okWriteChecks (label : String) (unique : UInt64) (expectedSize : UInt32)
+      (run : KernelRun) : List CheckCase :=
+    match run.result with
+    | .ok (.write out) =>
+      [ checkEq s!"{label} write size binds expected" expectedSize out.size
+      , checkEq s!"{label} write padding zero" (0 : UInt32) out.padding ]
+      ++ outHeaderChecks label unique (Fuse.outHeaderSize + Fuse.writeOutSize) run.result
+    | other =>
+      [ failCase s!"{label} write reply"
+          s!"expected ok write reply, observed {repr other}" ]
+  let okAttrOutChecks (label : String) (unique : UInt64) (expected : AttrOut)
+      (run : KernelRun) : List CheckCase :=
+    okAttrChecks label run.result (fun out =>
+      [ checkEq s!"{label} attrOut binds expected" expected out ])
+    ++ outHeaderChecks label unique (Fuse.outHeaderSize + Fuse.attrOutSize) run.result
+  let okEntryOutChecks (label : String) (unique : UInt64) (expected : EntryOut)
+      (run : KernelRun) : List CheckCase :=
+    okEntryChecks label run.result (fun entry =>
+      [ checkEq s!"{label} entryOut binds expected" expected entry ])
+    ++ outHeaderChecks label unique (Fuse.outHeaderSize + Fuse.entryOutSize) run.result
+  let okCreateChecks (label : String) (unique : UInt64) (expectedEntry : EntryOut)
+      (expectedOpen : OpenOut) (run : KernelRun) : List CheckCase :=
+    match run.result with
+    | .ok (.create entry openOut) =>
+      [ checkEq s!"{label} entryOut binds expected" expectedEntry entry
+      , checkEq s!"{label} openOut binds expected" expectedOpen openOut ]
+      ++ outHeaderChecks label unique
+          (Fuse.outHeaderSize + Fuse.entryOutSize + Fuse.openOutSize) run.result
+    | other =>
+      [ failCase s!"{label} create reply"
+          s!"expected ok create reply, observed {repr other}" ]
+  let okEmptyChecksW (label : String) (unique : UInt64)
+      (run : KernelRun) : List CheckCase :=
+    okEmptyChecks label run.result
+    ++ outHeaderChecks label unique Fuse.outHeaderSize run.result
+  let entryChecks (label : String) (expected : Provider.Entry)
+      (m : Fuse.Mem.State) : List CheckCase :=
+    match entryOf expected.path m with
+    | some entry =>
+      [ checkEq s!"{label} entry binds expected" expected entry ]
+    | none =>
+      [ failCase s!"{label} entry" s!"expected some {repr expected}, observed none" ]
+  let entryAbsentChecks (label : String) (path : Path)
+      (m : Fuse.Mem.State) : List CheckCase :=
+    [ checkEq s!"{label} entry absent" (none : Option Provider.Entry)
+        (entryOf path m) ]
+  let notFoundChecks (label : String) (path : Path)
+      (m : Fuse.Mem.State) : List CheckCase :=
+    [ checkEq s!"{label} resolve notFound" Resolution.notFound
+        (Fuse.Provider.resolve m.provider owner path) ]
+  let nodeIdChecks (label : String) (path : Path) (expected : Option NodeId)
+      (m : Fuse.Mem.State) : List CheckCase :=
+    [ checkEq s!"{label} nodeId binds expected" expected (Fuse.Mem.nodeId? m path) ]
+  let nodePathChecks (label : String) (nodeId : NodeId) (expected : Option Path)
+      (m : Fuse.Mem.State) : List CheckCase :=
+    [ checkEq s!"{label} nodePath binds expected" expected
+        (Fuse.Mem.nodePath? m nodeId) ]
+  let lookupChecks (label : String) (unique expectedNode : UInt64)
+      (run : KernelRun) : List CheckCase :=
+    okEntryChecks label run.result (fun entry =>
+      [ checkEq s!"{label} nodeid binds expected" expectedNode entry.nodeid ])
+    ++ outHeaderChecks label unique (Fuse.outHeaderSize + Fuse.entryOutSize) run.result
+  let entryWfileStep2 :=
+    mkEntry ["data", "wfile"] (.virtual { version := 2, data := bytesOf [1, 9, 9, 4] })
+      (na 20 4 0x1b6 1 1 0 1)
+  let entryWfile2Step4 :=
+    mkEntry ["data", "wfile2"] (.virtual { version := 2, data := emptyBytes })
+      (na 21 0 0x1b6 1 2 0 2)
+  let entryTruncStep5 :=
+    mkEntry ["data", "trunc"] (.virtual { version := 2, data := bytesOf [7, 8] })
+      (na 22 2 0x1b6 1 3 0 3)
+  let entryNewTxtStep7 :=
+    mkEntry ["data", "new.txt"] (.virtual { version := 1, data := emptyBytes })
+      (na 8 0 0x1b6 1 4 4 4)
+  let entryNewDirStep8 := mkEntry ["data", "newdir"] .directory (na 9 0 0x1ed 2 5 5 5)
+  let entryMovedDir :=
+    mkEntry ["data", "moved-dir"] .directory (na 30 0 0x1ed 2 13 0 0)
+  let entryMovedChild :=
+    mkEntry ["data", "moved-dir", "child.txt"]
+      (.virtual { version := 1, data := bytesOf [10, 11] })
+      (na 31 2 0x1b6 1 14 0 0)
+  let entryMovedSub :=
+    mkEntry ["data", "moved-dir", "sub"] .directory (na 32 0 0x1ed 2 15 0 0)
+  let entryMovedLeaf :=
+    mkEntry ["data", "moved-dir", "sub", "leaf.txt"]
+      (.virtual { version := 1, data := bytesOf [12] })
+      (na 33 1 0x1b6 1 16 0 0)
+  let attrOut5 : AttrOut :=
+    { attrValid := 0, attrValidNsec := 0, dummy := 0,
+      attr := mkAttr 5 2 0 3 3 0 0 0 0x81b6 1 1000 2000 }
+  let entryOut7 := mkEntryOut 8 (mkAttr 8 0 4 4 4 0 0 0 0x81b6 1 1000 2000)
+  let openOut7 : OpenOut := { fh := 3, openFlags := 0, backingId := 0 }
+  let entryOut8 := mkEntryOut 9 (mkAttr 9 0 5 5 5 0 0 0 0x41ed 2 1000 2000)
+  let runChecks := initRun.checks
+    ++ run2.checks ++ run3.checks ++ run4.checks ++ run5.checks ++ run6.checks
+    ++ run7.checks
+    ++ step1.checks ++ step2.checks ++ step3.checks ++ step4.checks ++ step5.checks
+    ++ step6.checks ++ step7.checks ++ step8.checks ++ step9.checks ++ step10.checks
+    ++ step11.checks
+  let setupCacheChecks : List CheckCase :=
+    cacheSpecs.map (fun spec =>
+      checkBool s!"setup cache present {repr spec.2}" (cacheHas setupState spec.1 spec.2))
+  let setupResolveChecks : List CheckCase :=
+    entries.map (fun entry =>
+      checkEq s!"setup resolve {repr entry.path} binds target"
+        (Resolution.found
+          { kind := entry.kind, attr := entry.attr, openPolicy := entry.openPolicy,
+            writable := entry.writable }
+          .none)
+        (Fuse.Provider.resolve setupState.provider owner entry.path))
+  let setupMetaChecks : List CheckCase :=
+    [ checkEq "setup metadata dir"
+        (some ({ version := 1, entries := [("a", "b")] } : Provider.Metadata))
+        (metaOf setupState owner ["data", "dir"])
+    , checkEq "setup metadata dir sub"
+        (some ({ version := 2, entries := [("c", "d")] } : Provider.Metadata))
+        (metaOf setupState owner ["data", "dir", "sub"])
+    , checkEq "setup metadata rmdir-me"
+        (some ({ version := 3, entries := [("e", "f")] } : Provider.Metadata))
+        (metaOf setupState owner ["data", "rmdir-me"])
+    , checkEq "setup metadata rmdir-me nested"
+        (some ({ version := 4, entries := [("g", "h")] } : Provider.Metadata))
+        (metaOf setupState owner ["data", "rmdir-me", "nested"])
+    , checkEq "setup metadata other"
+        (some ({ version := 5, entries := [("i", "j")] } : Provider.Metadata))
+        (metaOf setupState owner ["data", "other"]) ]
+  let cases : List CheckCase := runChecks
+    ++ lookupChecks "lookup data" 2 2 run2
+    ++ lookupChecks "lookup wfile" 3 3 run3
+    ++ lookupChecks "lookup wfile2" 4 4 run4
+    ++ lookupChecks "lookup trunc" 5 5 run5
+    ++ lookupChecks "lookup unlink-me.txt" 6 6 run6
+    ++ lookupChecks "lookup dir" 7 7 run7
+    ++ [ checkEq "lookup binds node2" (2 : UInt64) node2
+       , checkEq "lookup binds node3" (3 : UInt64) node3
+       , checkEq "lookup binds node4" (4 : UInt64) node4
+       , checkEq "lookup binds node5" (5 : UInt64) node5
+       , checkEq "lookup binds node6" (6 : UInt64) node6
+       , checkEq "lookup binds node7" (7 : UInt64) node7
+       , checkEq "setup nextNodeId binds 8" (8 : NodeId) setupState.nextNodeId
+       , checkEq "setup nextFh binds 1" (1 : UInt64) setupState.handles.nextFh
+       , checkEq "setup nextDirFh binds 1" (1 : UInt64) setupState.nextDirFh
+       , checkEq "setup clock binds 0" (0 : UInt64) setupState.clock
+       , checkEq "setup handles empty" ([] : List Handle) setupState.handles.handles
+       , checkEq "setup dirHandles empty" ([] : List Fuse.Mem.DirHandle) setupState.dirHandles ]
+    ++ entries.flatMap (fun entry => entryChecks s!"setup {repr entry.path}" entry setupState)
+    ++ setupResolveChecks
+    ++ setupCacheChecks
+    ++ setupMetaChecks
+    ++ okOpenChecksW "step 1 open wfile write-intent" 20 1 step1
+    ++ [ checkEq "step 1 fh binds 1" (1 : UInt64) fh1
+       , checkEq "step 1 handle fh1 binds writable non-append"
+           (some ({ fh := 1, nodeId := 3,
+                    payload := HandlePayload.writableVirtual false } : Handle))
+           (handleOf step1.mem 1)
+       , checkEq "step 1 nextFh binds 2" (2 : UInt64) step1.mem.handles.nextFh
+       , checkEq "step 1 provider equals setup" setupState.provider step1.mem.provider
+       , checkEq "step 1 clock binds 0" (0 : UInt64) step1.mem.clock
+       , checkEq "step 1 nodes unchanged" setupState.nodes step1.mem.nodes
+       , checkEq "step 1 nextNodeId unchanged" setupState.nextNodeId step1.mem.nextNodeId
+       , checkBool "step 1 cache keeps owner wfile" (cacheHas step1.mem owner ["data", "wfile"])
+       , checkBool "step 1 cache keeps other wfile" (cacheHas step1.mem other ["data", "wfile"])
+       , checkBool "step 1 cache keeps owner wfile-keep"
+           (cacheHas step1.mem owner ["data", "wfile-keep"]) ]
+    ++ entryChecks "step 1 wfile entry unchanged" entryWfileInitial step1.mem
+    ++ okWriteChecks "step 2 write overwrite" 21 2 step2
+    ++ [ checkEq "step 2 handles unchanged" step1.mem.handles step2.mem.handles
+       , checkEq "step 2 clock binds 1" (1 : UInt64) step2.mem.clock
+       , checkBool "step 2 cache lacks owner wfile" (!cacheHas step2.mem owner ["data", "wfile"])
+       , checkBool "step 2 cache lacks other wfile" (!cacheHas step2.mem other ["data", "wfile"])
+       , checkBool "step 2 cache retains owner wfile-keep"
+           (cacheHas step2.mem owner ["data", "wfile-keep"]) ]
+    ++ entryChecks "step 2 wfile entry" entryWfileStep2 step2.mem
+    ++ okWriteChecks "step 3 zero-length write" 22 0 step3
+    ++ stateChecks "step 3 zero-length write" step2.mem step3
+    ++ [ checkEq "step 3 clock remains 1" (1 : UInt64) step3.mem.clock ]
+    ++ okOpenChecksW "step 4 open wfile2 trunc" 23 2 step4
+    ++ [ checkEq "step 4 fh binds 2" (2 : UInt64) fh2
+       , checkEq "step 4 handle fh2 binds writable non-append"
+           (some ({ fh := 2, nodeId := 4,
+                    payload := HandlePayload.writableVirtual false } : Handle))
+           (handleOf step4.mem 2)
+       , checkEq "step 4 nextFh binds 3" (3 : UInt64) step4.mem.handles.nextFh
+       , checkEq "step 4 clock binds 2" (2 : UInt64) step4.mem.clock
+       , checkEq "step 4 handle fh1 retained"
+           (some ({ fh := 1, nodeId := 3,
+                    payload := HandlePayload.writableVirtual false } : Handle))
+           (handleOf step4.mem 1)
+       , checkBool "step 4 cache lacks owner wfile2"
+           (!cacheHas step4.mem owner ["data", "wfile2"])
+       , checkBool "step 4 cache lacks other wfile2"
+           (!cacheHas step4.mem other ["data", "wfile2"])
+       , checkBool "step 4 cache retains owner wfile2-keep"
+           (cacheHas step4.mem owner ["data", "wfile2-keep"]) ]
+    ++ entryChecks "step 4 wfile2 entry" entryWfile2Step4 step4.mem
+    ++ okAttrOutChecks "step 5 setattr truncate" 24 attrOut5 step5
+    ++ [ checkEq "step 5 clock binds 3" (3 : UInt64) step5.mem.clock
+       , checkEq "step 5 handles unchanged" step4.mem.handles step5.mem.handles
+       , checkBool "step 5 cache lacks owner trunc"
+           (!cacheHas step5.mem owner ["data", "trunc"])
+       , checkBool "step 5 cache lacks other trunc"
+           (!cacheHas step5.mem other ["data", "trunc"])
+       , checkBool "step 5 cache retains owner trunc-keep"
+           (cacheHas step5.mem owner ["data", "trunc-keep"]) ]
+    ++ entryChecks "step 5 trunc entry" entryTruncStep5 step5.mem
+    ++ okAttrOutChecks "step 6 equal-size setattr no-op" 25 attrOut5 step6
+    ++ stateChecks "step 6 equal-size setattr no-op" step5.mem step6
+    ++ okCreateChecks "step 7 create new.txt" 26 entryOut7 openOut7 step7
+    ++ [ checkEq "step 7 handle fh3 binds writable non-append"
+           (some ({ fh := 3, nodeId := 8,
+                    payload := HandlePayload.writableVirtual false } : Handle))
+           (handleOf step7.mem 3)
+       , checkEq "step 7 nextFh binds 4" (4 : UInt64) step7.mem.handles.nextFh
+       , checkEq "step 7 nextNodeId binds 9" (9 : NodeId) step7.mem.nextNodeId
+       , checkEq "step 7 clock binds 4" (4 : UInt64) step7.mem.clock
+       , checkEq "step 7 nodeId new.txt" (some (8 : NodeId))
+           (Fuse.Mem.nodeId? step7.mem ["data", "new.txt"])
+       , checkEq "step 7 nodePath 8" (some ["data", "new.txt"])
+           (Fuse.Mem.nodePath? step7.mem 8)
+       , checkEq "step 7 handle fh1 retained"
+           (some ({ fh := 1, nodeId := 3,
+                    payload := HandlePayload.writableVirtual false } : Handle))
+           (handleOf step7.mem 1)
+       , checkEq "step 7 handle fh2 retained"
+           (some ({ fh := 2, nodeId := 4,
+                    payload := HandlePayload.writableVirtual false } : Handle))
+           (handleOf step7.mem 2)
+       , checkBool "step 7 cache lacks owner new.txt"
+           (!cacheHas step7.mem owner ["data", "new.txt"])
+       , checkBool "step 7 cache lacks other new.txt"
+           (!cacheHas step7.mem other ["data", "new.txt"])
+       , checkBool "step 7 cache lacks owner new.txt child"
+           (!cacheHas step7.mem owner ["data", "new.txt", "child"])
+       , checkBool "step 7 cache retains owner new-keep"
+           (cacheHas step7.mem owner ["data", "new-keep"]) ]
+    ++ entryChecks "step 7 new.txt entry" entryNewTxtStep7 step7.mem
+    ++ okEntryOutChecks "step 8 mkdir newdir" 27 entryOut8 step8
+    ++ [ checkEq "step 8 nextNodeId binds 10" (10 : NodeId) step8.mem.nextNodeId
+       , checkEq "step 8 nextFh binds 4 unchanged" (4 : UInt64) step8.mem.handles.nextFh
+       , checkEq "step 8 clock binds 5" (5 : UInt64) step8.mem.clock
+       , checkEq "step 8 nodeId newdir" (some (9 : NodeId))
+           (Fuse.Mem.nodeId? step8.mem ["data", "newdir"])
+       , checkEq "step 8 nodePath 9" (some ["data", "newdir"])
+           (Fuse.Mem.nodePath? step8.mem 9)
+       , checkEq "step 8 handles unchanged" step7.mem.handles step8.mem.handles
+       , checkBool "step 8 cache lacks owner newdir"
+           (!cacheHas step8.mem owner ["data", "newdir"])
+       , checkBool "step 8 cache lacks other newdir sub"
+           (!cacheHas step8.mem other ["data", "newdir", "sub"])
+       , checkBool "step 8 cache retains owner newdir-keep"
+           (cacheHas step8.mem owner ["data", "newdir-keep"]) ]
+    ++ entryChecks "step 8 newdir entry" entryNewDirStep8 step8.mem
+    ++ okEmptyChecksW "step 9 unlink unlink-me.txt" 28 step9
+    ++ entryAbsentChecks "step 9 unlink entry absent" ["data", "unlink-me.txt"] step9.mem
+    ++ notFoundChecks "step 9 unlink resolve" ["data", "unlink-me.txt"] step9.mem
+    ++ nodeIdChecks "step 9 unlink nodeId retained" ["data", "unlink-me.txt"]
+        (some (6 : NodeId)) step9.mem
+    ++ nodePathChecks "step 9 unlink nodePath retained" 6
+        (some ["data", "unlink-me.txt"]) step9.mem
+    ++ [ checkEq "step 9 clock binds 5" (5 : UInt64) step9.mem.clock
+       , checkEq "step 9 nextNodeId binds 10" (10 : NodeId) step9.mem.nextNodeId
+       , checkEq "step 9 nextFh binds 4" (4 : UInt64) step9.mem.handles.nextFh
+       , checkEq "step 9 handles unchanged" step8.mem.handles step9.mem.handles
+       , checkBool "step 9 cache lacks owner unlink-me.txt"
+           (!cacheHas step9.mem owner ["data", "unlink-me.txt"])
+       , checkBool "step 9 cache lacks other unlink-me.txt"
+           (!cacheHas step9.mem other ["data", "unlink-me.txt"])
+       , checkBool "step 9 cache retains owner unlink-keep"
+           (cacheHas step9.mem owner ["data", "unlink-keep"]) ]
+    ++ okEmptyChecksW "step 10 rmdir rmdir-me" 29 step10
+    ++ entryAbsentChecks "step 10 rmdir entry absent" ["data", "rmdir-me"] step10.mem
+    ++ notFoundChecks "step 10 rmdir resolve" ["data", "rmdir-me"] step10.mem
+    ++ [ checkEq "step 10 metadata rmdir-me removed"
+           (none : Option Provider.Metadata)
+           (metaOf step10.mem owner ["data", "rmdir-me"])
+       , checkEq "step 10 metadata rmdir-me nested removed"
+           (none : Option Provider.Metadata)
+           (metaOf step10.mem owner ["data", "rmdir-me", "nested"])
+       , checkEq "step 10 metadata other retained"
+           (some ({ version := 5, entries := [("i", "j")] } : Provider.Metadata))
+           (metaOf step10.mem owner ["data", "other"])
+       , checkBool "step 10 cache lacks owner rmdir-me"
+           (!cacheHas step10.mem owner ["data", "rmdir-me"])
+       , checkBool "step 10 cache lacks other rmdir-me"
+           (!cacheHas step10.mem other ["data", "rmdir-me"])
+       , checkBool "step 10 cache lacks owner rmdir-me nested"
+           (!cacheHas step10.mem owner ["data", "rmdir-me", "nested"])
+       , checkBool "step 10 cache retains owner rmdir-keep"
+           (cacheHas step10.mem owner ["data", "rmdir-keep"])
+       , checkEq "step 10 clock binds 5" (5 : UInt64) step10.mem.clock
+       , checkEq "step 10 nextNodeId binds 10" (10 : NodeId) step10.mem.nextNodeId
+       , checkEq "step 10 nextFh binds 4" (4 : UInt64) step10.mem.handles.nextFh
+       , checkEq "step 10 handles unchanged" step9.mem.handles step10.mem.handles ]
+    ++ okEmptyChecksW "step 11 rename dir moved-dir" 30 step11
+    ++ entryAbsentChecks "step 11 old dir entry absent" ["data", "dir"] step11.mem
+    ++ entryAbsentChecks "step 11 old dir child absent"
+        ["data", "dir", "child.txt"] step11.mem
+    ++ entryAbsentChecks "step 11 old dir sub absent"
+        ["data", "dir", "sub"] step11.mem
+    ++ entryAbsentChecks "step 11 old dir leaf absent"
+        ["data", "dir", "sub", "leaf.txt"] step11.mem
+    ++ entryChecks "step 11 moved-dir entry" entryMovedDir step11.mem
+    ++ entryChecks "step 11 moved-dir child entry" entryMovedChild step11.mem
+    ++ entryChecks "step 11 moved-dir sub entry" entryMovedSub step11.mem
+    ++ entryChecks "step 11 moved-dir leaf entry" entryMovedLeaf step11.mem
+    ++ nodeIdChecks "step 11 moved-dir nodeId" ["data", "moved-dir"]
+        (some (7 : NodeId)) step11.mem
+    ++ nodePathChecks "step 11 moved-dir nodePath" 7
+        (some ["data", "moved-dir"]) step11.mem
+    ++ nodeIdChecks "step 11 old dir nodeId absent" ["data", "dir"] none step11.mem
+    ++ [ checkEq "step 11 metadata old dir removed"
+           (none : Option Provider.Metadata)
+           (metaOf step11.mem owner ["data", "dir"])
+       , checkEq "step 11 metadata old dir sub removed"
+           (none : Option Provider.Metadata)
+           (metaOf step11.mem owner ["data", "dir", "sub"])
+       , checkEq "step 11 metadata moved-dir present"
+           (some ({ version := 1, entries := [("a", "b")] } : Provider.Metadata))
+           (metaOf step11.mem owner ["data", "moved-dir"])
+       , checkEq "step 11 metadata moved-dir sub present"
+           (some ({ version := 2, entries := [("c", "d")] } : Provider.Metadata))
+           (metaOf step11.mem owner ["data", "moved-dir", "sub"])
+       , checkEq "step 11 metadata other retained"
+           (some ({ version := 5, entries := [("i", "j")] } : Provider.Metadata))
+           (metaOf step11.mem owner ["data", "other"])
+       , checkBool "step 11 cache lacks owner dir"
+           (!cacheHas step11.mem owner ["data", "dir"])
+       , checkBool "step 11 cache lacks other dir"
+           (!cacheHas step11.mem other ["data", "dir"])
+       , checkBool "step 11 cache lacks owner dir sub"
+           (!cacheHas step11.mem owner ["data", "dir", "sub"])
+       , checkBool "step 11 cache lacks other dir leaf"
+           (!cacheHas step11.mem other ["data", "dir", "sub", "leaf.txt"])
+       , checkBool "step 11 cache lacks owner moved-dir"
+           (!cacheHas step11.mem owner ["data", "moved-dir"])
+       , checkBool "step 11 cache lacks owner moved-dir sub"
+           (!cacheHas step11.mem owner ["data", "moved-dir", "sub"])
+       , checkBool "step 11 cache retains owner dir-keep"
+           (cacheHas step11.mem owner ["data", "dir-keep"])
+       , checkEq "step 11 clock binds 5" (5 : UInt64) step11.mem.clock
+       , checkEq "step 11 nextNodeId binds 10" (10 : NodeId) step11.mem.nextNodeId
+       , checkEq "step 11 nextFh binds 4" (4 : UInt64) step11.mem.handles.nextFh
+       , checkEq "step 11 handles unchanged" step10.mem.handles step11.mem.handles ]
+  { name := "WM7b", cases := cases }
+
+-- WM8a ------------------------------------------------------------------------------------------
+
+def wm8aGroup : CheckGroup :=
+  let uid : UInt32 := 1000
+  let gid : UInt32 := 2000
+  let owner : Provider.UserScope := { uid := 1000, gid := 2000 }
+  let renderedMetadata : ByteArray :=
+    Provider.Metadata.renderJson { version := 1, entries := [("k", "v")] }
+  let baseAttr (ino size : UInt64) (mode : UInt32) (nlink : UInt32)
+      (ownerUid ownerGid : UInt32) (mtime : UInt64) : NodeAttr :=
+    { ino := ino, size := size, mode := mode, nlink := nlink, uid := ownerUid,
+      gid := ownerGid, mtime := mtime, mtimeNsec := 0 }
+  let state : Fuse.Mem.State :=
+    let s0 := Fuse.Mem.empty
+    let s1 := Fuse.Mem.putBaseEntry s0
+      { path := ["data"], kind := .directory, openPolicy := .mode,
+        attr := baseAttr 10 0 0x1ed 2 0 0 1 }
+    let s2 := Fuse.Mem.putBaseEntry s1
+      { path := ["data", "file.txt"],
+        kind := .virtual { version := 1, data := bytesOf [1, 2, 3] },
+        openPolicy := .mode, attr := baseAttr 20 3 0x1b6 1 1000 2000 10 }
+    let s3 := Fuse.Mem.putBaseEntry s2
+      { path := ["data", "blob.bin"], kind := .backing 42, openPolicy := .mode,
+        attr := baseAttr 21 9000 0x1b6 1 1000 2000 11 }
+    let s4 := Fuse.Mem.putBaseEntry s3
+      { path := ["data", "ro-allow"],
+        kind := .virtual { version := 1, data := bytesOf [1] },
+        openPolicy := .allow, attr := baseAttr 30 1 0x1b6 1 1000 2000 30 }
+    let s5 := Fuse.Mem.putBaseEntry s4
+      { path := ["data", "back-allow"], kind := .backing 43, openPolicy := .allow,
+        attr := baseAttr 31 9000 0x1b6 1 1000 2000 31 }
+    Fuse.Mem.putMetadata s5 owner ["data"]
+      ({ version := 1, entries := [("k", "v")] } : Provider.Metadata)
+  let writeRequest (unique fh offset : UInt64) (size : UInt32) (data : ByteArray)
+      (uid gid : UInt32) : Request :=
+    { header := memHeader unique 0 uid gid,
+      body := RequestBody.write
+        { fh := fh, offset := offset, size := size, writeFlags := 0, lockOwner := 0,
+          flags := 0, padding := 0 } data }
+  let setattrRequest (unique nodeid : UInt64) (uid gid : UInt32)
+      (sa : SetattrIn) : Request :=
+    { header := memHeader unique nodeid uid gid, body := .setattr sa }
+  let flushRequest (unique fh : UInt64) (uid gid : UInt32) : Request :=
+    { header := memHeader unique 0 uid gid,
+      body := .flush { fh := fh, unused := 0, padding := 0, lockOwner := 0 } }
+  let fsyncRequest (unique fh : UInt64) (flags : UInt32) (uid gid : UInt32) : Request :=
+    { header := memHeader unique 0 uid gid,
+      body := .fsync { fh := fh, fsyncFlags := flags, padding := 0 } }
+  let initRun := driveInit (initRequest 1)
+  let lk2 := lookupRequest 2 1 uid gid "data"
+  let run2 := driveRequest initRun.session state lk2
+  let node2 := entryNodeIdOf run2.result
+  let lk3 := lookupRequest 3 node2 uid gid "file.txt"
+  let run3 := driveRequest run2.session run2.mem lk3
+  let node3 := entryNodeIdOf run3.result
+  let lk4 := lookupRequest 4 node2 uid gid "blob.bin"
+  let run4 := driveRequest run3.session run3.mem lk4
+  let node4 := entryNodeIdOf run4.result
+  let lk5 := lookupRequest 5 node2 uid gid ".metadata.json"
+  let run5 := driveRequest run4.session run4.mem lk5
+  let node5 := entryNodeIdOf run5.result
+  let lk6 := lookupRequest 6 node2 uid gid "ro-allow"
+  let run6 := driveRequest run5.session run5.mem lk6
+  let node6 := entryNodeIdOf run6.result
+  let lk7 := lookupRequest 7 node2 uid gid "back-allow"
+  let run7 := driveRequest run6.session run6.mem lk7
+  let node7 := entryNodeIdOf run7.result
+  let req8 := openFlagsRequest 8 node3 0x0 uid gid
+  let run8 := driveRequest run7.session run7.mem req8
+  let fh1 := openFhOf run8.result
+  let req9 := openFlagsRequest 9 node4 0x0 uid gid
+  let run9 := driveRequest run8.session run8.mem req9
+  let fh2 := openFhOf run9.result
+  let req10 := openFlagsRequest 10 node5 0x0 uid gid
+  let run10 := driveRequest run9.session run9.mem req10
+  let fh3 := openFhOf run10.result
+  let od11 := opendirRequest 11 node2 uid gid
+  let run11 := driveRequest run10.session run10.mem od11
+  let od12 := opendirRequest 12 node2 uid gid
+  let run12 := driveRequest run11.session run11.mem od12
+  let od13 := opendirRequest 13 node2 uid gid
+  let run13 := driveRequest run12.session run12.mem od13
+  let od14 := opendirRequest 14 node2 uid gid
+  let run14 := driveRequest run13.session run13.mem od14
+  let rel15 := releaseRequest 15 fh1 uid gid
+  let run15 := driveRequest run14.session run14.mem rel15
+  let setupState := run15.mem
+  let sa0 : SetattrIn :=
+    { valid := 0, padding := 0, fh := 0, size := 0, lockOwner := 0, atime := 0, mtime := 0,
+      ctime := 0, atimensec := 0, mtimensec := 0, ctimensec := 0, mode := 0, unused4 := 0,
+      uid := 0, gid := 0, unused5 := 0 }
+  let req20 := writeRequest 20 1 0 1 (bytesOf [9]) uid gid
+  let run20 := driveRequest run15.session setupState req20
+  let req21 := flushRequest 21 1 uid gid
+  let run21 := driveRequest run20.session run20.mem req21
+  let req22 := fsyncRequest 22 1 0 uid gid
+  let run22 := driveRequest run21.session run21.mem req22
+  let req23 := writeRequest 23 4 0 1 (bytesOf [9]) uid gid
+  let run23 := driveRequest run22.session run22.mem req23
+  let req24 := readRequest 24 4 0 16 uid gid
+  let run24 := driveRequest run23.session run23.mem req24
+  let req25 := flushRequest 25 2 uid gid
+  let run25 := driveRequest run24.session run24.mem req25
+  let req26 := fsyncRequest 26 2 1 uid gid
+  let run26 := driveRequest run25.session run25.mem req26
+  let req27 := readRequest 27 2 0 16 uid gid
+  let run27 := driveRequest run26.session run26.mem req27
+  let req28 := openFlagsRequest 28 5 0x1 uid gid
+  let run28 := driveRequest run27.session run27.mem req28
+  let req29 := setattrRequest 29 5 uid gid { sa0 with valid := fattrSize, size := 5 }
+  let run29 := driveRequest run28.session run28.mem req29
+  let req30 := setattrRequest 30 5 uid gid { sa0 with valid := fattrAtime, atime := 7 }
+  let run30 := driveRequest run29.session run29.mem req30
+  let req31 := accessRequest 31 5 uid gid 2
+  let run31 := driveRequest run30.session run30.mem req31
+  let req32 := accessRequest 32 5 uid gid 4
+  let run32 := driveRequest run31.session run31.mem req32
+  let req33 := writeRequest 33 3 0 1 (bytesOf [9]) uid gid
+  let run33 := driveRequest run32.session run32.mem req33
+  let req34 := flushRequest 34 3 uid gid
+  let run34 := driveRequest run33.session run33.mem req34
+  let req35 := fsyncRequest 35 3 0 uid gid
+  let run35 := driveRequest run34.session run34.mem req35
+  let req36 := readRequest 36 3 0 64 uid gid
+  let run36 := driveRequest run35.session run35.mem req36
+  let req37 := openFlagsRequest 37 6 0x1 uid gid
+  let run37 := driveRequest run36.session run36.mem req37
+  let req38 := openFlagsRequest 38 7 0x201 uid gid
+  let run38 := driveRequest run37.session run37.mem req38
+  let req39 := setattrRequest 39 6 uid gid { sa0 with valid := fattrSize, size := 2 }
+  let run39 := driveRequest run38.session run38.mem req39
+  let handleOf (m : Fuse.Mem.State) (fh : UInt64) : Option Handle :=
+    m.handles.findHandle? fh
+  let stateChecks (label : String) (expected : Fuse.Mem.State)
+      (run : KernelRun) : List CheckCase :=
+    [ checkEq s!"{label} state unchanged" expected run.mem
+    , checkEq s!"{label} handles unchanged" expected.handles run.mem.handles
+    , checkEq s!"{label} nodes unchanged" expected.nodes run.mem.nodes
+    , checkEq s!"{label} nextNodeId unchanged" expected.nextNodeId run.mem.nextNodeId
+    , checkEq s!"{label} provider unchanged" expected.provider run.mem.provider
+    , checkEq s!"{label} dirHandles unchanged" expected.dirHandles run.mem.dirHandles
+    , checkEq s!"{label} nextDirFh unchanged" expected.nextDirFh run.mem.nextDirFh ]
+  let errorStateChecks (label : String) (unique : UInt64) (errno : Errno)
+      (expected : Fuse.Mem.State) (run : KernelRun) : List CheckCase :=
+    errorReplyChecks label errno run.result
+    ++ outHeaderChecks label unique Fuse.outHeaderSize run.result
+    ++ stateChecks label expected run
+  let okEmptyStateChecks (label : String) (unique : UInt64)
+      (expected : Fuse.Mem.State) (run : KernelRun) : List CheckCase :=
+    okEmptyChecks label run.result
+    ++ outHeaderChecks label unique Fuse.outHeaderSize run.result
+    ++ stateChecks label expected run
+  let dataStateChecks (label : String) (unique : UInt64) (expectedBytes : ByteArray)
+      (expected : Fuse.Mem.State) (run : KernelRun) : List CheckCase :=
+    okDataChecks label run.result (fun bytes =>
+      [ checkBytesEq s!"{label} bytes bind expected" expectedBytes bytes ])
+    ++ outHeaderChecks label unique (Fuse.outHeaderSize + expectedBytes.size) run.result
+    ++ stateChecks label expected run
+  let lookupChecks (label : String) (unique expectedNode : UInt64)
+      (run : KernelRun) : List CheckCase :=
+    okEntryChecks label run.result (fun entry =>
+      [ checkEq s!"{label} nodeid binds expected" expectedNode entry.nodeid ])
+    ++ outHeaderChecks label unique (Fuse.outHeaderSize + Fuse.entryOutSize) run.result
+  let openChecks (label : String) (unique expectedFh : UInt64) (nodeId : NodeId)
+      (payload : HandlePayload) (expectedBackingId : Int32)
+      (run : KernelRun) : List CheckCase :=
+    okOpenChecks label run.result (fun out =>
+      [ checkEq s!"{label} fh binds expected handle" expectedFh out.fh
+      , checkEq s!"{label} openFlags zero" (0 : UInt32) out.openFlags
+      , checkEq s!"{label} backingId binds expected" expectedBackingId out.backingId ])
+    ++ outHeaderChecks label unique (Fuse.outHeaderSize + Fuse.openOutSize) run.result
+    ++ [ checkEq s!"{label} stored handle binds fh, nodeId, payload"
+           (some { fh := expectedFh, nodeId := nodeId, payload := payload })
+           (handleOf run.mem expectedFh)
+       , checkEq s!"{label} nextFh binds expected" (expectedFh + 1)
+           run.mem.handles.nextFh ]
+  let opendirChecks (label : String) (unique expectedFh : UInt64)
+      (run : KernelRun) : List CheckCase :=
+    okOpenChecks label run.result (fun out =>
+      [ checkEq s!"{label} fh binds expected directory handle" expectedFh out.fh
+      , checkEq s!"{label} openFlags zero" (0 : UInt32) out.openFlags
+      , checkEq s!"{label} backingId zero" (0 : Int32) out.backingId ])
+    ++ outHeaderChecks label unique (Fuse.outHeaderSize + Fuse.openOutSize) run.result
+  let metadataTarget : Provider.ResolvedTarget :=
+    { kind := .virtual { version := 1, data := renderedMetadata },
+      attr :=
+        { ino := 0, size := UInt64.ofNat renderedMetadata.size, mode := 0x124, nlink := 1,
+          uid := 1000, gid := 2000, mtime := 1, mtimeNsec := 0 },
+      openPolicy := .mode }
+  let setupDirHandles : List Fuse.Mem.DirHandle :=
+    [ { fh := 1, nodeId := 2 }, { fh := 2, nodeId := 2 },
+      { fh := 3, nodeId := 2 }, { fh := 4, nodeId := 2 } ]
+  let cases : List CheckCase :=
+    initRun.checks ++ run2.checks ++ run3.checks ++ run4.checks ++ run5.checks
+    ++ run6.checks ++ run7.checks
+    ++ lookupChecks "lookup data" 2 2 run2
+    ++ lookupChecks "lookup file.txt" 3 3 run3
+    ++ lookupChecks "lookup blob.bin" 4 4 run4
+    ++ lookupChecks "lookup metadata" 5 5 run5
+    ++ lookupChecks "lookup ro-allow" 6 6 run6
+    ++ lookupChecks "lookup back-allow" 7 7 run7
+    ++ run8.checks ++ run9.checks ++ run10.checks
+    ++ run11.checks ++ run12.checks ++ run13.checks ++ run14.checks ++ run15.checks
+    ++ openChecks "setup open file.txt" 8 1 3
+        (.virtual { version := 1, data := bytesOf [1, 2, 3] }) 0 run8
+    ++ openChecks "setup open blob.bin" 9 2 4 (.passthrough 42) 42 run9
+    ++ openChecks "setup open metadata" 10 3 5
+        (.virtual { version := 1, data := renderedMetadata }) 0 run10
+    ++ opendirChecks "setup opendir 1" 11 1 run11
+    ++ opendirChecks "setup opendir 2" 12 2 run12
+    ++ opendirChecks "setup opendir 3" 13 3 run13
+    ++ opendirChecks "setup opendir 4" 14 4 run14
+    ++ [ checkEq "setup open fh1 binds 1" (1 : UInt64) fh1
+       , checkEq "setup open fh2 binds 2" (2 : UInt64) fh2
+       , checkEq "setup open fh3 binds 3" (3 : UInt64) fh3
+       , checkEq "setup dirHandles bind four node-2 entries" setupDirHandles
+           setupState.dirHandles
+       , checkEq "setup nextDirFh binds 5" (5 : UInt64) setupState.nextDirFh
+       , checkEq "setup nextNodeId binds 8" (8 : NodeId) setupState.nextNodeId
+       , checkEq "setup nextFh binds 4" (4 : UInt64) setupState.handles.nextFh
+       , checkEq "setup file handle count binds 2" (2 : Nat)
+           setupState.handles.handles.length
+       , checkEq "setup file handle fh1 released" (none : Option Handle)
+           (handleOf setupState 1)
+       , checkEq "setup nodeId data binds 2" (some (2 : NodeId))
+           (Fuse.Mem.nodeId? setupState ["data"])
+       , checkEq "setup nodeId file.txt binds 3" (some (3 : NodeId))
+           (Fuse.Mem.nodeId? setupState ["data", "file.txt"])
+       , checkEq "setup nodeId blob.bin binds 4" (some (4 : NodeId))
+           (Fuse.Mem.nodeId? setupState ["data", "blob.bin"])
+       , checkEq "setup nodeId metadata binds 5" (some (5 : NodeId))
+           (Fuse.Mem.nodeId? setupState ["data", ".metadata.json"])
+       , checkEq "setup nodeId ro-allow binds 6" (some (6 : NodeId))
+           (Fuse.Mem.nodeId? setupState ["data", "ro-allow"])
+       , checkEq "setup nodeId back-allow binds 7" (some (7 : NodeId))
+           (Fuse.Mem.nodeId? setupState ["data", "back-allow"])
+       , checkEq "setup metadata resolve binds synthetic target"
+           (Resolution.found metadataTarget (.generateMetadata owner ["data"]))
+           (Provider.resolve setupState.provider owner ["data", ".metadata.json"]) ]
+    ++ run20.checks
+    ++ errorStateChecks "step 1 write closed fh 1" 20 .badf setupState run20
+    ++ run21.checks
+    ++ errorStateChecks "step 2 flush closed fh 1" 21 .badf setupState run21
+    ++ run22.checks
+    ++ errorStateChecks "step 3 fsync closed fh 1" 22 .badf setupState run22
+    ++ run23.checks
+    ++ errorStateChecks "step 4 write directory handle value" 23 .badf setupState run23
+    ++ run24.checks
+    ++ errorStateChecks "step 5 read directory handle value" 24 .badf setupState run24
+    ++ run25.checks
+    ++ okEmptyStateChecks "step 6 flush passthrough fh 2" 25 setupState run25
+    ++ run26.checks
+    ++ okEmptyStateChecks "step 7 fsync passthrough fh 2" 26 setupState run26
+    ++ run27.checks
+    ++ errorStateChecks "step 8 read passthrough fh 2" 27 .nosys setupState run27
+    ++ run28.checks
+    ++ errorStateChecks "step 9 write open metadata" 28 .rofs setupState run28
+    ++ run29.checks
+    ++ errorStateChecks "step 10 setattr metadata size" 29 .rofs setupState run29
+    ++ run30.checks
+    ++ errorStateChecks "step 11 setattr metadata atime" 30 .rofs setupState run30
+    ++ run31.checks
+    ++ errorStateChecks "step 12 access metadata write" 31 .rofs setupState run31
+    ++ run32.checks
+    ++ okEmptyStateChecks "step 13 access metadata read" 32 setupState run32
+    ++ run33.checks
+    ++ errorStateChecks "step 14 write metadata read handle" 33 .badf setupState run33
+    ++ run34.checks
+    ++ okEmptyStateChecks "step 15 flush metadata handle" 34 setupState run34
+    ++ run35.checks
+    ++ okEmptyStateChecks "step 16 fsync metadata handle" 35 setupState run35
+    ++ run36.checks
+    ++ dataStateChecks "step 17 read metadata handle" 36 renderedMetadata setupState run36
+    ++ run37.checks
+    ++ errorStateChecks "step 18 write open ro-allow virtual" 37 .rofs setupState run37
+    ++ run38.checks
+    ++ errorStateChecks "step 19 write open back-allow backing" 38 .rofs setupState run38
+    ++ run39.checks
+    ++ errorStateChecks "step 20 setattr ro-allow size" 39 .rofs setupState run39
+    ++ [ checkEq "final state equals setup state" setupState run39.mem
+       , checkEq "final metadata resolve unchanged"
+           (Resolution.found metadataTarget (.generateMetadata owner ["data"]))
+           (Provider.resolve run39.mem.provider owner ["data", ".metadata.json"]) ]
+  { name := "WM8a", cases := cases }
+
+-- WM8b ------------------------------------------------------------------------------------------
+
+def wm8bGroup : CheckGroup :=
+  let uid : UInt32 := 1000
+  let gid : UInt32 := 2000
+  let emptyBytes : ByteArray := ByteArray.mk #[]
+  let owner : Provider.UserScope := { uid := 1000, gid := 2000 }
+  let attrOf (ino size : UInt64) (mode : UInt32) (nlink : UInt32)
+      (mtime ctime : UInt64) : NodeAttr :=
+    { ino := ino, size := size, mode := mode, nlink := nlink, uid := 1000, gid := 2000,
+      mtime := mtime, mtimeNsec := 0, atime := 0, atimeNsec := 0, ctime := ctime,
+      ctimeNsec := 0 }
+  let mkEntry (writable : Bool) (path : Path) (kind : NodeKind) (policy : OpenPolicy)
+      (attr : NodeAttr) : Provider.Entry :=
+    { path := path, kind := kind, attr := attr, openPolicy := policy, writable := writable }
+  let entryData := mkEntry true ["data"] .directory .mode (attrOf 10 0 0x1ed 2 1 0)
+  let entryDeny0 :=
+    mkEntry true ["data", "deny0"] .directory (.deny .perm) (attrOf 11 0 0 2 2 0)
+  let entryDeny0File :=
+    mkEntry true ["data", "deny0-file"] (.virtual { version := 1, data := bytesOf [1, 2, 3] })
+      (.deny .perm) (attrOf 20 3 0 1 10 0)
+  let entryToggle :=
+    mkEntry true ["data", "toggle"] (.virtual { version := 1, data := bytesOf [4, 5] })
+      .allow (attrOf 21 2 0 1 11 0)
+  let entryTree := mkEntry true ["data", "tree"] .directory .mode (attrOf 30 0 0x1ed 2 20 0)
+  let entryOpen :=
+    mkEntry true ["data", "tree", "open.txt"] (.virtual { version := 1, data := bytesOf [7] })
+      .mode (attrOf 31 1 0x1b6 1 21 0)
+  let entries : List Provider.Entry :=
+    [ entryData, entryDeny0, entryDeny0File, entryToggle, entryTree, entryOpen ]
+  let baseState : Fuse.Mem.State :=
+    entries.foldl (fun st entry => Fuse.Mem.putBaseEntry st entry) Fuse.Mem.empty
+  let flushRequest (unique fh : UInt64) (uid gid : UInt32) : Request :=
+    { header := memHeader unique 0 uid gid,
+      body := .flush { fh := fh, unused := 0, padding := 0, lockOwner := 0 } }
+  let fsyncRequest (unique fh : UInt64) (flags : UInt32) (uid gid : UInt32) : Request :=
+    { header := memHeader unique 0 uid gid,
+      body := .fsync { fh := fh, fsyncFlags := flags, padding := 0 } }
+  let initRun := driveInit (initRequest 1)
+  let lk2 := lookupRequest 2 1 uid gid "data"
+  let run2 := driveRequest initRun.session baseState lk2
+  let node2 := entryNodeIdOf run2.result
+  let lk3 := lookupRequest 3 node2 uid gid "deny0"
+  let run3 := driveRequest run2.session run2.mem lk3
+  let node3 := entryNodeIdOf run3.result
+  let lk4 := lookupRequest 4 node2 uid gid "deny0-file"
+  let run4 := driveRequest run3.session run3.mem lk4
+  let node4 := entryNodeIdOf run4.result
+  let lk5 := lookupRequest 5 node2 uid gid "toggle"
+  let run5 := driveRequest run4.session run4.mem lk5
+  let node5 := entryNodeIdOf run5.result
+  let lk6 := lookupRequest 6 node2 uid gid "tree"
+  let run6 := driveRequest run5.session run5.mem lk6
+  let node6 := entryNodeIdOf run6.result
+  let lk7 := lookupRequest 7 node6 uid gid "open.txt"
+  let run7 := driveRequest run6.session run6.mem lk7
+  let node7 := entryNodeIdOf run7.result
+  let req8 := openFlagsRequest 8 node5 0x1 uid gid
+  let run8 := driveRequest run7.session run7.mem req8
+  let fh1 := openFhOf run8.result
+  let s0 := run8.mem
+  let sa0 : SetattrIn :=
+    { valid := 0, padding := 0, fh := 0, size := 0, lockOwner := 0, atime := 0, mtime := 0,
+      ctime := 0, atimensec := 0, mtimensec := 0, ctimensec := 0, mode := 0, unused4 := 0,
+      uid := 0, gid := 0, unused5 := 0 }
+  let req20 := openFlagsRequest 20 node4 0x1 uid gid
+  let run20 := driveRequest run8.session s0 req20
+  let req21 := openFlagsRequest 21 node4 0x201 uid gid
+  let run21 := driveRequest run20.session run20.mem req21
+  let req22 := setattrRequest 22 node4 uid gid { sa0 with valid := fattrSize, size := 1 }
+  let run22 := driveRequest run21.session run21.mem req22
+  let req23 := setattrRequest 23 node4 uid gid { sa0 with valid := fattrAtime, atime := 9 }
+  let run23 := driveRequest run22.session run22.mem req23
+  let req24 := accessRequest 24 node4 uid gid 2
+  let run24 := driveRequest run23.session run23.mem req24
+  let req25 := accessRequest 25 node4 uid gid 6
+  let run25 := driveRequest run24.session run24.mem req25
+  let req26 := createRequest 26 node3 uid gid 0x41 0x1b6 0 "x".toUTF8
+  let run26 := driveRequest run25.session run25.mem req26
+  let req27 := mkdirRequest 27 node3 uid gid 0x1ed 0 "d".toUTF8
+  let run27 := driveRequest run26.session run26.mem req27
+  let req28 := unlinkRequest 28 node3 uid gid "missing".toUTF8
+  let run28 := driveRequest run27.session run27.mem req28
+  let req29 := rmdirRequest 29 node3 uid gid "missing".toUTF8
+  let run29 := driveRequest run28.session run28.mem req29
+  let req30 := renameRequest 30 node3 node2 uid gid "missing".toUTF8 "x".toUTF8
+  let run30 := driveRequest run29.session run29.mem req30
+  let req31 := rename2Request 31 node2 node3 uid gid 0 "deny0-file".toUTF8 "x".toUTF8
+  let run31 := driveRequest run30.session run30.mem req31
+  let s1 := Fuse.Mem.putPolicy s0 ["data", "toggle"] (.deny .perm)
+  let req33 := writeRequest 33 fh1 0 1 (bytesOf [9]) uid gid
+  let run33 := driveRequest run31.session s1 req33
+  let req34 := writeRequest 34 fh1 0 0 emptyBytes uid gid
+  let run34 := driveRequest run33.session run33.mem req34
+  let req35 := setattrRequest 35 node5 uid gid { sa0 with valid := fattrSize, size := 1 }
+  let run35 := driveRequest run34.session run34.mem req35
+  let req36 := setattrRequest 36 node5 uid gid { sa0 with valid := fattrAtime, atime := 9 }
+  let run36 := driveRequest run35.session run35.mem req36
+  let req37 := accessRequest 37 node5 uid gid 2
+  let run37 := driveRequest run36.session run36.mem req37
+  let s2 := Fuse.Mem.putPolicy s1 ["data", "toggle"] .mode
+  let req38 := writeRequest 38 fh1 0 1 (bytesOf [9]) uid gid
+  let run38 := driveRequest run37.session s2 req38
+  let req39 := accessRequest 39 node5 uid gid 2
+  let run39 := driveRequest run38.session run38.mem req39
+  let req40 := setattrRequest 40 node5 uid gid { sa0 with valid := fattrSize, size := 1 }
+  let run40 := driveRequest run39.session run39.mem req40
+  let req41 := openFlagsRequest 41 node7 0x1 uid gid
+  let run41 := driveRequest run40.session run40.mem req41
+  let fh2 := openFhOf run41.result
+  let req42 := flushRequest 42 2 uid gid
+  let run42 := driveRequest run41.session run41.mem req42
+  let req43 := fsyncRequest 43 2 0 uid gid
+  let run43 := driveRequest run42.session run42.mem req43
+  let req44 := writeRequest 44 2 0 1 (bytesOf [8]) uid gid
+  let run44 := driveRequest run43.session run43.mem req44
+  let req45 := unlinkRequest 45 node6 uid gid "open.txt".toUTF8
+  let run45 := driveRequest run44.session run44.mem req45
+  let req46 := rmdirRequest 46 node2 uid gid "tree".toUTF8
+  let run46 := driveRequest run45.session run45.mem req46
+  let req47 := writeRequest 47 2 0 1 (bytesOf [9]) uid gid
+  let run47 := driveRequest run46.session run46.mem req47
+  let req48 := readRequest 48 2 0 16 uid gid
+  let run48 := driveRequest run47.session run47.mem req48
+  let req49 := flushRequest 49 2 uid gid
+  let run49 := driveRequest run48.session run48.mem req49
+  let req50 := fsyncRequest 50 2 1 uid gid
+  let run50 := driveRequest run49.session run49.mem req50
+  let req51 := rename2Request 51 node2 node2 uid gid 0 ".metadata.json".toUTF8 "x".toUTF8
+  let run51 := driveRequest run50.session run50.mem req51
+  let req52 := rename2Request 52 node2 node2 uid gid 0 "toggle".toUTF8 ".metadata.json".toUTF8
+  let run52 := driveRequest run51.session run51.mem req52
+  let handleOf (m : Fuse.Mem.State) (fh : UInt64) : Option Handle :=
+    m.handles.findHandle? fh
+  let entryOf (path : Path) (m : Fuse.Mem.State) : Option Provider.Entry :=
+    Provider.findEntry? m.provider path
+  let stateChecks (label : String) (expected : Fuse.Mem.State)
+      (run : KernelRun) : List CheckCase :=
+    [ checkEq s!"{label} state unchanged" expected run.mem
+    , checkEq s!"{label} handles unchanged" expected.handles run.mem.handles
+    , checkEq s!"{label} nodes unchanged" expected.nodes run.mem.nodes
+    , checkEq s!"{label} nextNodeId unchanged" expected.nextNodeId run.mem.nextNodeId
+    , checkEq s!"{label} provider unchanged" expected.provider run.mem.provider
+    , checkEq s!"{label} clock unchanged" expected.clock run.mem.clock
+    , checkEq s!"{label} dirHandles unchanged" expected.dirHandles run.mem.dirHandles
+    , checkEq s!"{label} nextDirFh unchanged" expected.nextDirFh run.mem.nextDirFh ]
+  let errorStateChecks (label : String) (unique : UInt64) (errno : Errno)
+      (expected : Fuse.Mem.State) (run : KernelRun) : List CheckCase :=
+    errorReplyChecks label errno run.result
+    ++ outHeaderChecks label unique Fuse.outHeaderSize run.result
+    ++ stateChecks label expected run
+  let okEmptyStateChecks (label : String) (unique : UInt64)
+      (expected : Fuse.Mem.State) (run : KernelRun) : List CheckCase :=
+    okEmptyChecks label run.result
+    ++ outHeaderChecks label unique Fuse.outHeaderSize run.result
+    ++ stateChecks label expected run
+  let okWriteReplyChecks (label : String) (unique : UInt64) (expectedSize : UInt32)
+      (run : KernelRun) : List CheckCase :=
+    match run.result with
+    | .ok (.write out) =>
+      [ checkEq s!"{label} write size binds expected" expectedSize out.size
+      , checkEq s!"{label} write padding zero" (0 : UInt32) out.padding ]
+      ++ outHeaderChecks label unique (Fuse.outHeaderSize + Fuse.writeOutSize) run.result
+    | other =>
+      [ failCase s!"{label} write reply"
+          s!"expected ok write reply, observed {repr other}" ]
+  let lookupChecks (label : String) (unique expectedNode : UInt64)
+      (run : KernelRun) : List CheckCase :=
+    okEntryChecks label run.result (fun entry =>
+      [ checkEq s!"{label} nodeid binds expected" expectedNode entry.nodeid ])
+    ++ outHeaderChecks label unique (Fuse.outHeaderSize + Fuse.entryOutSize) run.result
+  let entryChecks (label : String) (expected : Provider.Entry)
+      (m : Fuse.Mem.State) : List CheckCase :=
+    match entryOf expected.path m with
+    | some entry =>
+      [ checkEq s!"{label} entry binds expected" expected entry ]
+    | none =>
+      [ failCase s!"{label} entry" s!"expected some {repr expected}, observed none" ]
+  let entryAbsentChecks (label : String) (path : Path)
+      (m : Fuse.Mem.State) : List CheckCase :=
+    [ checkEq s!"{label} entry absent" (none : Option Provider.Entry)
+        (entryOf path m) ]
+  let resolveChecks (label : String) (entry : Provider.Entry)
+      (m : Fuse.Mem.State) : List CheckCase :=
+    [ checkEq s!"{label} resolve binds target"
+        (Resolution.found
+          { kind := entry.kind, attr := entry.attr, openPolicy := entry.openPolicy,
+            writable := entry.writable }
+          .none)
+        (Provider.resolve m.provider owner entry.path) ]
+  let notFoundChecks (label : String) (path : Path)
+      (m : Fuse.Mem.State) : List CheckCase :=
+    [ checkEq s!"{label} resolve notFound" Resolution.notFound
+        (Provider.resolve m.provider owner path) ]
+  let nodeIdChecks (label : String) (path : Path) (expected : Option NodeId)
+      (m : Fuse.Mem.State) : List CheckCase :=
+    [ checkEq s!"{label} nodeId binds expected" expected (Fuse.Mem.nodeId? m path) ]
+  let nodePathChecks (label : String) (nodeId : NodeId) (expected : Option Path)
+      (m : Fuse.Mem.State) : List CheckCase :=
+    [ checkEq s!"{label} nodePath binds expected" expected
+        (Fuse.Mem.nodePath? m nodeId) ]
+  let listingExpected : List DirEntry :=
+    [ { name := Provider.metadataFileName, kind := .virtual }
+    , { name := "deny0", kind := .directory }
+    , { name := "deny0-file", kind := .virtual }
+    , { name := "toggle", kind := .virtual }
+    , { name := "tree", kind := .directory } ]
+  let entryOpenStep24 : Provider.Entry :=
+    { path := ["data", "tree", "open.txt"],
+      kind := .virtual { version := 2, data := bytesOf [8] },
+      openPolicy := .mode, writable := true,
+      attr := attrOf 31 1 0x1b6 1 1 1 }
+  let cases : List CheckCase :=
+    initRun.checks ++ run2.checks ++ run3.checks ++ run4.checks ++ run5.checks
+    ++ run6.checks ++ run7.checks
+    ++ lookupChecks "lookup data" 2 2 run2
+    ++ lookupChecks "lookup deny0" 3 3 run3
+    ++ lookupChecks "lookup deny0-file" 4 4 run4
+    ++ lookupChecks "lookup toggle" 5 5 run5
+    ++ lookupChecks "lookup tree" 6 6 run6
+    ++ lookupChecks "lookup open.txt" 7 7 run7
+    ++ run8.checks
+    ++ okOpenChecks "setup open toggle write-intent" run8.result (fun out =>
+      [ checkEq "setup open fh binds 1" (1 : UInt64) out.fh
+      , checkEq "setup open openFlags zero" (0 : UInt32) out.openFlags
+      , checkEq "setup open backingId zero" (0 : Int32) out.backingId ])
+    ++ outHeaderChecks "setup open toggle write-intent" 8
+        (Fuse.outHeaderSize + Fuse.openOutSize) run8.result
+    ++ [ checkEq "setup open fh1 binds 1" (1 : UInt64) fh1
+       , checkEq "setup handle fh1 binds writable non-append"
+           (some ({ fh := 1, nodeId := 5,
+                    payload := HandlePayload.writableVirtual false } : Handle))
+           (handleOf s0 1)
+       , checkEq "setup nextFh binds 2" (2 : UInt64) s0.handles.nextFh
+       , checkEq "setup nextNodeId binds 8" (8 : NodeId) s0.nextNodeId
+       , checkEq "setup nextDirFh binds 1" (1 : UInt64) s0.nextDirFh
+       , checkEq "setup clock binds 0" (0 : UInt64) s0.clock
+       , checkEq "setup dirHandles empty" ([] : List Fuse.Mem.DirHandle) s0.dirHandles
+       , checkEq "setup handle count binds 1" (1 : Nat) s0.handles.handles.length
+       , checkEq "setup nodeId data binds 2" (some (2 : NodeId))
+           (Fuse.Mem.nodeId? s0 ["data"])
+       , checkEq "setup nodeId deny0 binds 3" (some (3 : NodeId))
+           (Fuse.Mem.nodeId? s0 ["data", "deny0"])
+       , checkEq "setup nodeId deny0-file binds 4" (some (4 : NodeId))
+           (Fuse.Mem.nodeId? s0 ["data", "deny0-file"])
+       , checkEq "setup nodeId toggle binds 5" (some (5 : NodeId))
+           (Fuse.Mem.nodeId? s0 ["data", "toggle"])
+       , checkEq "setup nodeId tree binds 6" (some (6 : NodeId))
+           (Fuse.Mem.nodeId? s0 ["data", "tree"])
+       , checkEq "setup nodeId open.txt binds 7" (some (7 : NodeId))
+           (Fuse.Mem.nodeId? s0 ["data", "tree", "open.txt"])
+       , checkEq "setup provider equals constructed provider" baseState.provider
+           s0.provider ]
+    ++ entries.flatMap (fun entry => resolveChecks s!"setup {repr entry.path}" entry s0)
+    ++ listChecks "setup list data" listingExpected (Provider.list s0.provider ["data"])
+    ++ run20.checks
+    ++ errorStateChecks "step 1 open deny0-file write 0x1" 20 .perm s0 run20
+    ++ run21.checks
+    ++ errorStateChecks "step 2 open deny0-file truncate" 21 .perm s0 run21
+    ++ run22.checks
+    ++ errorStateChecks "step 3 setattr deny0-file size" 22 .perm s0 run22
+    ++ run23.checks
+    ++ errorStateChecks "step 4 setattr deny0-file atime" 23 .perm s0 run23
+    ++ run24.checks
+    ++ errorStateChecks "step 5 access deny0-file write" 24 .perm s0 run24
+    ++ run25.checks
+    ++ errorStateChecks "step 6 access deny0-file write+read" 25 .perm s0 run25
+    ++ run26.checks
+    ++ errorStateChecks "step 7 create in deny0" 26 .perm s0 run26
+    ++ run27.checks
+    ++ errorStateChecks "step 8 mkdir in deny0" 27 .perm s0 run27
+    ++ run28.checks
+    ++ errorStateChecks "step 9 unlink in deny0" 28 .perm s0 run28
+    ++ run29.checks
+    ++ errorStateChecks "step 10 rmdir in deny0" 29 .perm s0 run29
+    ++ run30.checks
+    ++ errorStateChecks "step 11 rename old parent deny0" 30 .perm s0 run30
+    ++ run31.checks
+    ++ errorStateChecks "step 12 rename2 new parent deny0" 31 .perm s0 run31
+    ++ run33.checks
+    ++ errorStateChecks "step 13 write toggle under deny" 33 .perm s1 run33
+    ++ run34.checks
+    ++ errorStateChecks "step 14 zero-length write toggle under deny" 34 .perm s1 run34
+    ++ run35.checks
+    ++ errorStateChecks "step 15 setattr toggle size under deny" 35 .perm s1 run35
+    ++ run36.checks
+    ++ errorStateChecks "step 16 setattr toggle atime under deny" 36 .perm s1 run36
+    ++ run37.checks
+    ++ errorStateChecks "step 17 access toggle write under deny" 37 .perm s1 run37
+    ++ run38.checks
+    ++ errorStateChecks "step 18 write toggle under mode" 38 .acces s2 run38
+    ++ run39.checks
+    ++ errorStateChecks "step 19 access toggle write under mode" 39 .acces s2 run39
+    ++ run40.checks
+    ++ errorStateChecks "step 20 setattr toggle size under mode" 40 .acces s2 run40
+    ++ entryChecks "step 20 toggle entry unchanged" entryToggle run40.mem
+    ++ [ checkEq "step 20 clock binds 0" (0 : UInt64) run40.mem.clock ]
+    ++ run41.checks
+    ++ okOpenChecks "step 21 open open.txt write-intent" run41.result (fun out =>
+      [ checkEq "step 21 fh binds 2" (2 : UInt64) out.fh
+      , checkEq "step 21 openFlags zero" (0 : UInt32) out.openFlags
+      , checkEq "step 21 backingId zero" (0 : Int32) out.backingId ])
+    ++ outHeaderChecks "step 21 open open.txt write-intent" 41
+        (Fuse.outHeaderSize + Fuse.openOutSize) run41.result
+    ++ [ checkEq "step 21 fh2 binds 2" (2 : UInt64) fh2
+       , checkEq "step 21 handle fh2 binds writable non-append"
+           (some ({ fh := 2, nodeId := 7,
+                    payload := HandlePayload.writableVirtual false } : Handle))
+           (handleOf run41.mem 2)
+       , checkEq "step 21 handle fh1 retained"
+           (some ({ fh := 1, nodeId := 5,
+                    payload := HandlePayload.writableVirtual false } : Handle))
+           (handleOf run41.mem 1)
+       , checkEq "step 21 nextFh binds 3" (3 : UInt64) run41.mem.handles.nextFh
+       , checkEq "step 21 provider equals S2 provider" s2.provider run41.mem.provider
+       , checkEq "step 21 clock binds 0" (0 : UInt64) run41.mem.clock ]
+    ++ run42.checks
+    ++ okEmptyStateChecks "step 22 flush live writable fh 2" 42 run41.mem run42
+    ++ run43.checks
+    ++ okEmptyStateChecks "step 23 fsync live writable fh 2" 43 run41.mem run43
+    ++ run44.checks
+    ++ okWriteReplyChecks "step 24 write open.txt" 44 1 run44
+    ++ [ checkEq "step 24 clock binds 1" (1 : UInt64) run44.mem.clock
+       , checkEq "step 24 handles unchanged" run43.mem.handles run44.mem.handles ]
+    ++ entryChecks "step 24 open.txt entry" entryOpenStep24 run44.mem
+    ++ run45.checks
+    ++ okEmptyChecks "step 25 unlink open.txt" run45.result
+    ++ outHeaderChecks "step 25 unlink open.txt" 45 Fuse.outHeaderSize run45.result
+    ++ entryAbsentChecks "step 25 open.txt absent" ["data", "tree", "open.txt"] run45.mem
+    ++ notFoundChecks "step 25 open.txt resolve" ["data", "tree", "open.txt"] run45.mem
+    ++ nodeIdChecks "step 25 open.txt nodeId retained" ["data", "tree", "open.txt"]
+        (some (7 : NodeId)) run45.mem
+    ++ nodePathChecks "step 25 open.txt nodePath retained" 7
+        (some ["data", "tree", "open.txt"]) run45.mem
+    ++ [ checkEq "step 25 clock binds 1" (1 : UInt64) run45.mem.clock
+       , checkEq "step 25 handles unchanged" run44.mem.handles run45.mem.handles
+       , checkEq "step 25 nextFh binds 3" (3 : UInt64) run45.mem.handles.nextFh ]
+    ++ run46.checks
+    ++ okEmptyChecks "step 26 rmdir tree" run46.result
+    ++ outHeaderChecks "step 26 rmdir tree" 46 Fuse.outHeaderSize run46.result
+    ++ entryAbsentChecks "step 26 tree absent" ["data", "tree"] run46.mem
+    ++ notFoundChecks "step 26 tree resolve" ["data", "tree"] run46.mem
+    ++ nodeIdChecks "step 26 tree nodeId retained" ["data", "tree"]
+        (some (6 : NodeId)) run46.mem
+    ++ nodePathChecks "step 26 tree nodePath retained" 6
+        (some ["data", "tree"]) run46.mem
+    ++ nodeIdChecks "step 26 open.txt nodeId retained" ["data", "tree", "open.txt"]
+        (some (7 : NodeId)) run46.mem
+    ++ nodePathChecks "step 26 open.txt nodePath retained" 7
+        (some ["data", "tree", "open.txt"]) run46.mem
+    ++ [ checkEq "step 26 clock binds 1" (1 : UInt64) run46.mem.clock
+       , checkEq "step 26 handles unchanged" run45.mem.handles run46.mem.handles ]
+    ++ run47.checks
+    ++ errorStateChecks "step 27 dangling write fh 2" 47 .badf run46.mem run47
+    ++ run48.checks
+    ++ errorStateChecks "step 28 dangling read fh 2" 48 .badf run46.mem run48
+    ++ run49.checks
+    ++ okEmptyStateChecks "step 29 flush dangling fh 2" 49 run46.mem run49
+    ++ run50.checks
+    ++ okEmptyStateChecks "step 30 fsync dangling fh 2" 50 run46.mem run50
+    ++ run51.checks
+    ++ errorStateChecks "step 31 rename2 reserved source" 51 .rofs run50.mem run51
+    ++ run52.checks
+    ++ errorStateChecks "step 32 rename2 reserved target" 52 .rofs run50.mem run52
+    ++ entryChecks "step 32 toggle remains present" entryToggle run52.mem
+    ++ [ checkEq "final state equals step 30 state" run50.mem run52.mem ]
+  { name := "WM8b", cases := cases }
+
 def main : IO Unit := do
   let groups :=
     [ mem1Group, mem2Group, mem3Group, mem4Group, mem5Group, mem6Group,
-      mem7Group, mem8Group, mem9Group, mem10Group, mem11Group ]
+      mem7Group, mem8Group, mem9Group, mem10Group, mem11Group, mem12Group,
+      mem13Group, wm1Group, wm2Group, wm3aGroup, wm3bGroup, wm4aGroup, wm4bGroup,
+      wm5aGroup, wm5bGroup, wm6aGroup, wm6bGroup, wm7aGroup, wm7bGroup,
+      wm8aGroup, wm8bGroup ]
   let ok ← runGroups groups
   if !ok then IO.Process.exit 1
 

@@ -1488,6 +1488,626 @@ private def adp13GroupIO : IO CheckGroup := do
   let cases ← adp13Cases
   pure { name := "ADP13", cases := cases }
 
+-- Write-dispatch helpers -------------------------------------------------------------------------
+
+private abbrev RequestObservation := UInt64 × UInt64 × UInt32 × Fuse.RequestBody
+
+private def observationsOf (u : UInt64) (entries : List RequestObservation) :
+    List RequestObservation :=
+  entries.filter (fun entry => entry.1 == u)
+
+private def decodeOpenOutOf (frame : ByteArray) : Option Fuse.OpenOut :=
+  match Fuse.decodeOpenOut frame Fuse.outHeaderSize with
+  | .ok out => some out
+  | .error _ => none
+
+private def decodeWriteOutOf (frame : ByteArray) : Option Fuse.WriteOut :=
+  match Fuse.decodeWriteOut frame Fuse.outHeaderSize with
+  | .ok out => some out
+  | .error _ => none
+
+private def decodeAttrOutOf (frame : ByteArray) : Option Fuse.AttrOut :=
+  match Fuse.decodeAttrOut frame Fuse.outHeaderSize with
+  | .ok out => some out
+  | .error _ => none
+
+private def decodeEntryOutOf (frame : ByteArray) : Option Fuse.EntryOut :=
+  match Fuse.decodeEntryOut frame Fuse.outHeaderSize with
+  | .ok out => some out
+  | .error _ => none
+
+private def decodeCreateOpenOutOf (frame : ByteArray) : Option Fuse.OpenOut :=
+  match Fuse.decodeOpenOut frame (Fuse.outHeaderSize + Fuse.entryOutSize) with
+  | .ok out => some out
+  | .error _ => none
+
+-- ADP14 ------------------------------------------------------------------------------------------
+
+private def adp14Cases (sharedRoute : LeanIn.Task.Item → BaseIO Unit) :
+    LeanIn.Task.Async (List CheckCase) := do
+  let u0 : UInt64 := 0xE001
+  let u1 : UInt64 := 0xE002
+  let u2 : UInt64 := 0xE003
+  let n1 : UInt64 := 0x11
+  let n2 : UInt64 := 0x12
+  let openIn : Fuse.OpenIn := { flags := Fuse.oRDWR ||| Fuse.oAPPEND, openFlags := 0 }
+  let writeData := bytesOf [0x41, 0x42, 0x43, 0x44, 0x45]
+  let writeInInput : Fuse.WriteIn :=
+    { fh := 0x51, offset := 4096, size := 0, writeFlags := 0, lockOwner := 0,
+      flags := 0, padding := 0 }
+  let writeInExpected : Fuse.WriteIn :=
+    { writeInInput with size := UInt32.ofNat writeData.size }
+  let replyOpen : Fuse.OpenOut :=
+    { fh := 0x51, openFlags := Fuse.fopenPassthrough ||| Fuse.fopenDirectIo, backingId := 7 }
+  let replyWrite : Fuse.WriteOut :=
+    { size := UInt32.ofNat writeData.size, padding := 0 }
+  let observations ← Std.Mutex.new ([] : List RequestObservation)
+  let handler : Adapter.Handler :=
+    { handle := fun request _ctx => do
+        observations.atomically do
+          let xs ← get
+          set (xs ++ [(request.header.unique, request.header.nodeid,
+            request.header.opcode, request.body)])
+        if request.header.unique == u1 then
+          pure (.ok (.open replyOpen))
+        else if request.header.unique == u2 then
+          pure (.ok (.write replyWrite))
+        else
+          pure (.error .inval)
+      forget := fun _ _ => pure () }
+  let fake ← FakeDevice.new
+    [initRequestFrame u0,
+      Fuse.encodeRequest (mkRequest u1 n1 (.open openIn)),
+      Fuse.encodeRequest (mkRequest u2 n2 (.write writeInInput writeData))]
+  let adapter ← Adapter.new
+    { maxInFlight := 16, maxQueuedReplies := 16 } fake.toDevice handler
+  let result ← sharedSpawnRoute sharedRoute adapter.runAsync
+  let recorded ← LeanIn.Task.Async.ofIO (observations.atomically do return (← get))
+  let finalSnapshot ← adapter.snapshot
+  let finalFake ← fake.snapshot
+  let frames := finalFake.replies
+  let uniques := uniquesOfFrames frames
+  let allRequesting :=
+    uniques.foldl (fun ok u => ok && (u == u0 || u == u1 || u == u2)) true
+  pure
+    [ checkEq "recorded request observations count is two" (2 : Nat) recorded.length
+    , checkEq "U1 recorded request observation binds decoded write-intent open"
+        [(u1, n1, Fuse.opcodeOpen, .open openIn)] (observationsOf u1 recorded)
+    , checkEq "U2 recorded request observation binds decoded write body"
+        [(u2, n2, Fuse.opcodeWrite, .write writeInExpected writeData)]
+        (observationsOf u2 recorded)
+    , checkCond "adapter returns .ok ()"
+        (runSucceeded result) s!"observed {describeRunResult result}"
+    , checkEq "final inFlight is 0" (0 : Nat) finalSnapshot.inFlight
+    , checkEq "final pendingUniques is empty" ([] : List UInt64) finalSnapshot.pendingUniques
+    , checkEq "final queuedReplies is 0" (0 : Nat) finalSnapshot.queuedReplies
+    , checkEq "reply frame count is three" (3 : Nat) frames.length
+    , checkEq "INIT reply U0 appears exactly once" (1 : Nat) (countU u0 uniques)
+    , checkEq "open reply U1 appears exactly once" (1 : Nat) (countU u1 uniques)
+    , checkEq "write reply U2 appears exactly once" (1 : Nat) (countU u2 uniques)
+    , checkCond "every reply frame unique is a requesting unique"
+        allRequesting (describeReplyFrames frames)
+    , checkCond "every reply frame is a whole frame with len = size = 16 + payload"
+        (framesFramingOk frames) (describeReplyFrames frames)
+    , checkCond "every success reply carries error 0"
+        (framesSuccessOk frames) (describeReplyFrames frames)
+    , checkEq "U1 open reply payload decodes to the typed open reply"
+        (some replyOpen) ((findFrame? u1 frames).bind decodeOpenOutOf)
+    , checkEq "U1 open reply frame length is outHeaderSize + openOutSize"
+        (some (Fuse.outHeaderSize + Fuse.openOutSize))
+        ((findFrame? u1 frames).map ByteArray.size)
+    , checkOptBytes "U1 open reply frame equals Fuse.encodeReply byte-for-byte"
+        (some (Fuse.encodeReply u1 (.ok (.open replyOpen)))) (findFrame? u1 frames)
+    , checkEq "U2 write reply payload decodes to the typed write reply"
+        (some replyWrite) ((findFrame? u2 frames).bind decodeWriteOutOf)
+    , checkEq "U2 write reply frame length is outHeaderSize + writeOutSize"
+        (some (Fuse.outHeaderSize + Fuse.writeOutSize))
+        ((findFrame? u2 frames).map ByteArray.size)
+    , checkOptBytes "U2 write reply frame equals Fuse.encodeReply byte-for-byte"
+        (some (Fuse.encodeReply u2 (.ok (.write replyWrite)))) (findFrame? u2 frames)
+    , checkEq "fake inputRemaining is 0" (0 : Nat) finalFake.inputRemaining
+    , checkEq "fake inputStopped is true" true finalFake.inputStopped
+    , checkEq "fake device is closed" true finalFake.closed
+    , checkEq "fake device close count is one" (1 : Nat) finalFake.closes
+    , checkEq "fake device write count is three" (3 : Nat) finalFake.writes
+    ]
+
+-- ADP15 ------------------------------------------------------------------------------------------
+
+private def adp15Cases (sharedRoute : LeanIn.Task.Item → BaseIO Unit) :
+    LeanIn.Task.Async (List CheckCase) := do
+  let u0 : UInt64 := 0xF001
+  let u1 : UInt64 := 0xF002
+  let u2 : UInt64 := 0xF003
+  let u3 : UInt64 := 0xF004
+  let n1 : UInt64 := 0x21
+  let n2 : UInt64 := 0x22
+  let n3 : UInt64 := 0x23
+  let setattrIn : Fuse.SetattrIn :=
+    { valid := Fuse.fattrSize, padding := 0, fh := 0x61, size := 0x1234,
+      lockOwner := 0, atime := 0, mtime := 0, ctime := 0, atimensec := 0,
+      mtimensec := 0, ctimensec := 0, mode := 0, unused4 := 0, uid := 0, gid := 0,
+      unused5 := 0 }
+  let flushIn : Fuse.FlushIn :=
+    { fh := 0x61, unused := 0, padding := 0, lockOwner := 0x71 }
+  let fsyncIn : Fuse.FsyncIn := { fh := 0x61, fsyncFlags := 1, padding := 0 }
+  let attrTrunc : Fuse.Attr :=
+    { ino := 0x91, size := 0x1234, blocks := 0, atime := 0, mtime := 0, ctime := 0,
+      atimensec := 0, mtimensec := 0, ctimensec := 0, mode := 0x1a4, nlink := 1,
+      uid := 1000, gid := 1000, rdev := 0, blksize := 4096, flags := 0 }
+  let attrOut : Fuse.AttrOut :=
+    { attrValid := 7, attrValidNsec := 0, dummy := 0, attr := attrTrunc }
+  let attrOutBounded : Fuse.AttrOut := { attrOut with attrValid := 0 }
+  let observations ← Std.Mutex.new ([] : List RequestObservation)
+  let handler : Adapter.Handler :=
+    { handle := fun request _ctx => do
+        observations.atomically do
+          let xs ← get
+          set (xs ++ [(request.header.unique, request.header.nodeid,
+            request.header.opcode, request.body)])
+        if request.header.unique == u1 then
+          pure (.ok (.attr attrOut))
+        else if request.header.unique == u2 || request.header.unique == u3 then
+          pure (.ok .empty)
+        else
+          pure (.error .inval)
+      forget := fun _ _ => pure () }
+  let fake ← FakeDevice.new
+    [initRequestFrame u0,
+      Fuse.encodeRequest (mkRequest u1 n1 (.setattr setattrIn)),
+      Fuse.encodeRequest (mkRequest u2 n2 (.flush flushIn)),
+      Fuse.encodeRequest (mkRequest u3 n3 (.fsync fsyncIn))]
+  let adapter ← Adapter.new
+    { maxInFlight := 16, maxQueuedReplies := 16 } fake.toDevice handler
+  let result ← sharedSpawnRoute sharedRoute adapter.runAsync
+  let recorded ← LeanIn.Task.Async.ofIO (observations.atomically do return (← get))
+  let finalSnapshot ← adapter.snapshot
+  let finalFake ← fake.snapshot
+  let frames := finalFake.replies
+  let uniques := uniquesOfFrames frames
+  let allRequesting :=
+    uniques.foldl (fun ok u => ok && (u == u0 || u == u1 || u == u2 || u == u3)) true
+  pure
+    [ checkEq "recorded request observations count is three" (3 : Nat) recorded.length
+    , checkEq "U1 recorded request observation binds decoded setattr"
+        [(u1, n1, Fuse.opcodeSetattr, .setattr setattrIn)] (observationsOf u1 recorded)
+    , checkEq "U2 recorded request observation binds decoded flush"
+        [(u2, n2, Fuse.opcodeFlush, .flush flushIn)] (observationsOf u2 recorded)
+    , checkEq "U3 recorded request observation binds decoded fsync"
+        [(u3, n3, Fuse.opcodeFsync, .fsync fsyncIn)] (observationsOf u3 recorded)
+    , checkCond "adapter returns .ok ()"
+        (runSucceeded result) s!"observed {describeRunResult result}"
+    , checkEq "final inFlight is 0" (0 : Nat) finalSnapshot.inFlight
+    , checkEq "final pendingUniques is empty" ([] : List UInt64) finalSnapshot.pendingUniques
+    , checkEq "final queuedReplies is 0" (0 : Nat) finalSnapshot.queuedReplies
+    , checkEq "reply frame count is four" (4 : Nat) frames.length
+    , checkEq "INIT reply U0 appears exactly once" (1 : Nat) (countU u0 uniques)
+    , checkEq "setattr reply U1 appears exactly once" (1 : Nat) (countU u1 uniques)
+    , checkEq "flush reply U2 appears exactly once" (1 : Nat) (countU u2 uniques)
+    , checkEq "fsync reply U3 appears exactly once" (1 : Nat) (countU u3 uniques)
+    , checkCond "every reply frame unique is a requesting unique"
+        allRequesting (describeReplyFrames frames)
+    , checkCond "every reply frame is a whole frame with len = size = 16 + payload"
+        (framesFramingOk frames) (describeReplyFrames frames)
+    , checkCond "every success reply carries error 0"
+        (framesSuccessOk frames) (describeReplyFrames frames)
+    , checkEq "U1 setattr reply payload decodes to the zero-validity attr reply"
+        (some attrOutBounded) ((findFrame? u1 frames).bind decodeAttrOutOf)
+    , checkEq "U1 setattr reply frame length is outHeaderSize + attrOutSize"
+        (some (Fuse.outHeaderSize + Fuse.attrOutSize))
+        ((findFrame? u1 frames).map ByteArray.size)
+    , checkOptBytes "U1 setattr reply frame equals Fuse.encodeReply byte-for-byte"
+        (some (Fuse.encodeReply u1 (.ok (.attr attrOutBounded)))) (findFrame? u1 frames)
+    , checkEq "U2 flush reply frame length is outHeaderSize"
+        (some Fuse.outHeaderSize) ((findFrame? u2 frames).map ByteArray.size)
+    , checkOptBytes "U2 flush reply frame equals Fuse.encodeReply byte-for-byte"
+        (some (Fuse.encodeReply u2 (.ok .empty))) (findFrame? u2 frames)
+    , checkEq "U3 fsync reply frame length is outHeaderSize"
+        (some Fuse.outHeaderSize) ((findFrame? u3 frames).map ByteArray.size)
+    , checkOptBytes "U3 fsync reply frame equals Fuse.encodeReply byte-for-byte"
+        (some (Fuse.encodeReply u3 (.ok .empty))) (findFrame? u3 frames)
+    , checkEq "fake inputRemaining is 0" (0 : Nat) finalFake.inputRemaining
+    , checkEq "fake inputStopped is true" true finalFake.inputStopped
+    , checkEq "fake device is closed" true finalFake.closed
+    , checkEq "fake device close count is one" (1 : Nat) finalFake.closes
+    , checkEq "fake device write count is four" (4 : Nat) finalFake.writes
+    ]
+
+-- ADP16 ------------------------------------------------------------------------------------------
+
+private def adp16Cases (sharedRoute : LeanIn.Task.Item → BaseIO Unit) :
+    LeanIn.Task.Async (List CheckCase) := do
+  let u0 : UInt64 := 0x1601
+  let u1 : UInt64 := 0x1602
+  let u2 : UInt64 := 0x1603
+  let u3 : UInt64 := 0x1604
+  let u4 : UInt64 := 0x1605
+  let u5 : UInt64 := 0x1606
+  let u6 : UInt64 := 0x1607
+  let n1 : UInt64 := 0x31
+  let n2 : UInt64 := 0x32
+  let n3 : UInt64 := 0x33
+  let n4 : UInt64 := 0x34
+  let n5 : UInt64 := 0x35
+  let n6 : UInt64 := 0x36
+  let newTxt := bytesOf [110, 101, 119, 46, 116, 120, 116]
+  let dirName := bytesOf [100, 105, 114]
+  let oldTxt := bytesOf [111, 108, 100, 46, 116, 120, 116]
+  let emptyDir := bytesOf [101, 109, 112, 116, 121, 100, 105, 114]
+  let nameA := bytesOf [97]
+  let nameB := bytesOf [98]
+  let nameC := bytesOf [99]
+  let nameD := bytesOf [100]
+  let createIn : Fuse.CreateIn :=
+    { flags := Fuse.oCREAT ||| Fuse.oRDWR, mode := 0x1a4, umask := 18, openFlags := 0 }
+  let mkdirIn : Fuse.MkdirIn := { mode := 0x1ed, umask := 18 }
+  let renameIn : Fuse.RenameIn := { newdir := 0x201 }
+  let rename2In : Fuse.Rename2In :=
+    { newdir := 0x202, flags := Fuse.renameNoreplace, padding := 0 }
+  let attr1 : Fuse.Attr :=
+    { ino := 0x201, size := 0, blocks := 0, atime := 0, mtime := 0, ctime := 0,
+      atimensec := 0, mtimensec := 0, ctimensec := 0, mode := 0x81a4, nlink := 1,
+      uid := 1000, gid := 1000, rdev := 0, blksize := 4096, flags := 0 }
+  let entryOut1 : Fuse.EntryOut :=
+    { nodeid := 0x201, generation := 0, entryValid := 1, attrValid := 2,
+      entryValidNsec := 0, attrValidNsec := 0, attr := attr1 }
+  let entryOut1Bounded : Fuse.EntryOut :=
+    { entryOut1 with entryValid := 0, attrValid := 0 }
+  let openOut1 : Fuse.OpenOut := { fh := 0x21, openFlags := 0, backingId := 0 }
+  let attr2 : Fuse.Attr :=
+    { ino := 0x202, size := 0, blocks := 0, atime := 0, mtime := 0, ctime := 0,
+      atimensec := 0, mtimensec := 0, ctimensec := 0, mode := 0x41ed, nlink := 1,
+      uid := 1000, gid := 1000, rdev := 0, blksize := 4096, flags := 0 }
+  let entryOut2 : Fuse.EntryOut :=
+    { nodeid := 0x202, generation := 0, entryValid := 3, attrValid := 4,
+      entryValidNsec := 0, attrValidNsec := 0, attr := attr2 }
+  let entryOut2Bounded : Fuse.EntryOut :=
+    { entryOut2 with entryValid := 0, attrValid := 0 }
+  let observations ← Std.Mutex.new ([] : List RequestObservation)
+  let handler : Adapter.Handler :=
+    { handle := fun request _ctx => do
+        observations.atomically do
+          let xs ← get
+          set (xs ++ [(request.header.unique, request.header.nodeid,
+            request.header.opcode, request.body)])
+        if request.header.unique == u1 then
+          pure (.ok (.create entryOut1 openOut1))
+        else if request.header.unique == u2 then
+          pure (.ok (.entry entryOut2))
+        else if request.header.unique == u3 || request.header.unique == u4 ||
+            request.header.unique == u5 || request.header.unique == u6 then
+          pure (.ok .empty)
+        else
+          pure (.error .inval)
+      forget := fun _ _ => pure () }
+  let fake ← FakeDevice.new
+    [initRequestFrame u0,
+      Fuse.encodeRequest (mkRequest u1 n1 (.create createIn newTxt)),
+      Fuse.encodeRequest (mkRequest u2 n2 (.mkdir mkdirIn dirName)),
+      Fuse.encodeRequest (mkRequest u3 n3 (.unlink oldTxt)),
+      Fuse.encodeRequest (mkRequest u4 n4 (.rmdir emptyDir)),
+      Fuse.encodeRequest (mkRequest u5 n5 (.rename renameIn nameA nameB)),
+      Fuse.encodeRequest (mkRequest u6 n6 (.rename2 rename2In nameC nameD))]
+  let adapter ← Adapter.new
+    { maxInFlight := 16, maxQueuedReplies := 16 } fake.toDevice handler
+  let result ← sharedSpawnRoute sharedRoute adapter.runAsync
+  let recorded ← LeanIn.Task.Async.ofIO (observations.atomically do return (← get))
+  let finalSnapshot ← adapter.snapshot
+  let finalFake ← fake.snapshot
+  let frames := finalFake.replies
+  let uniques := uniquesOfFrames frames
+  let allRequesting :=
+    uniques.foldl (fun ok u =>
+      ok && (u == u0 || u == u1 || u == u2 || u == u3 || u == u4 || u == u5 || u == u6)) true
+  pure
+    [ checkEq "recorded request observations count is six" (6 : Nat) recorded.length
+    , checkEq "U1 recorded request observation binds decoded create"
+        [(u1, n1, Fuse.opcodeCreate, .create createIn newTxt)]
+        (observationsOf u1 recorded)
+    , checkEq "U2 recorded request observation binds decoded mkdir"
+        [(u2, n2, Fuse.opcodeMkdir, .mkdir mkdirIn dirName)]
+        (observationsOf u2 recorded)
+    , checkEq "U3 recorded request observation binds decoded unlink"
+        [(u3, n3, Fuse.opcodeUnlink, .unlink oldTxt)] (observationsOf u3 recorded)
+    , checkEq "U4 recorded request observation binds decoded rmdir"
+        [(u4, n4, Fuse.opcodeRmdir, .rmdir emptyDir)] (observationsOf u4 recorded)
+    , checkEq "U5 recorded request observation binds decoded rename"
+        [(u5, n5, Fuse.opcodeRename, .rename renameIn nameA nameB)]
+        (observationsOf u5 recorded)
+    , checkEq "U6 recorded request observation binds decoded rename2"
+        [(u6, n6, Fuse.opcodeRename2, .rename2 rename2In nameC nameD)]
+        (observationsOf u6 recorded)
+    , checkCond "adapter returns .ok ()"
+        (runSucceeded result) s!"observed {describeRunResult result}"
+    , checkEq "final inFlight is 0" (0 : Nat) finalSnapshot.inFlight
+    , checkEq "final pendingUniques is empty" ([] : List UInt64) finalSnapshot.pendingUniques
+    , checkEq "final queuedReplies is 0" (0 : Nat) finalSnapshot.queuedReplies
+    , checkEq "reply frame count is seven" (7 : Nat) frames.length
+    , checkEq "INIT reply U0 appears exactly once" (1 : Nat) (countU u0 uniques)
+    , checkEq "create reply U1 appears exactly once" (1 : Nat) (countU u1 uniques)
+    , checkEq "mkdir reply U2 appears exactly once" (1 : Nat) (countU u2 uniques)
+    , checkEq "unlink reply U3 appears exactly once" (1 : Nat) (countU u3 uniques)
+    , checkEq "rmdir reply U4 appears exactly once" (1 : Nat) (countU u4 uniques)
+    , checkEq "rename reply U5 appears exactly once" (1 : Nat) (countU u5 uniques)
+    , checkEq "rename2 reply U6 appears exactly once" (1 : Nat) (countU u6 uniques)
+    , checkCond "every reply frame unique is a requesting unique"
+        allRequesting (describeReplyFrames frames)
+    , checkCond "every reply frame is a whole frame with len = size = 16 + payload"
+        (framesFramingOk frames) (describeReplyFrames frames)
+    , checkCond "every success reply carries error 0"
+        (framesSuccessOk frames) (describeReplyFrames frames)
+    , checkEq "U1 create reply entry payload decodes to zero-validity entryOut1"
+        (some entryOut1Bounded) ((findFrame? u1 frames).bind decodeEntryOutOf)
+    , checkEq "U1 create reply open payload decodes to openOut1"
+        (some openOut1) ((findFrame? u1 frames).bind decodeCreateOpenOutOf)
+    , checkEq "U1 create reply frame length is outHeaderSize + entryOutSize + openOutSize"
+        (some (Fuse.outHeaderSize + Fuse.entryOutSize + Fuse.openOutSize))
+        ((findFrame? u1 frames).map ByteArray.size)
+    , checkOptBytes "U1 create reply frame equals Fuse.encodeReply byte-for-byte"
+        (some (Fuse.encodeReply u1 (.ok (.create entryOut1Bounded openOut1))))
+        (findFrame? u1 frames)
+    , checkEq "U2 mkdir reply entry payload decodes to zero-validity entryOut2"
+        (some entryOut2Bounded) ((findFrame? u2 frames).bind decodeEntryOutOf)
+    , checkEq "U2 mkdir reply frame length is outHeaderSize + entryOutSize"
+        (some (Fuse.outHeaderSize + Fuse.entryOutSize))
+        ((findFrame? u2 frames).map ByteArray.size)
+    , checkOptBytes "U2 mkdir reply frame equals Fuse.encodeReply byte-for-byte"
+        (some (Fuse.encodeReply u2 (.ok (.entry entryOut2Bounded)))) (findFrame? u2 frames)
+    , checkEq "U3 unlink reply frame length is outHeaderSize"
+        (some Fuse.outHeaderSize) ((findFrame? u3 frames).map ByteArray.size)
+    , checkOptBytes "U3 unlink reply frame equals Fuse.encodeReply byte-for-byte"
+        (some (Fuse.encodeReply u3 (.ok .empty))) (findFrame? u3 frames)
+    , checkEq "U4 rmdir reply frame length is outHeaderSize"
+        (some Fuse.outHeaderSize) ((findFrame? u4 frames).map ByteArray.size)
+    , checkOptBytes "U4 rmdir reply frame equals Fuse.encodeReply byte-for-byte"
+        (some (Fuse.encodeReply u4 (.ok .empty))) (findFrame? u4 frames)
+    , checkEq "U5 rename reply frame length is outHeaderSize"
+        (some Fuse.outHeaderSize) ((findFrame? u5 frames).map ByteArray.size)
+    , checkOptBytes "U5 rename reply frame equals Fuse.encodeReply byte-for-byte"
+        (some (Fuse.encodeReply u5 (.ok .empty))) (findFrame? u5 frames)
+    , checkEq "U6 rename2 reply frame length is outHeaderSize"
+        (some Fuse.outHeaderSize) ((findFrame? u6 frames).map ByteArray.size)
+    , checkOptBytes "U6 rename2 reply frame equals Fuse.encodeReply byte-for-byte"
+        (some (Fuse.encodeReply u6 (.ok .empty))) (findFrame? u6 frames)
+    , checkEq "fake inputRemaining is 0" (0 : Nat) finalFake.inputRemaining
+    , checkEq "fake inputStopped is true" true finalFake.inputStopped
+    , checkEq "fake device is closed" true finalFake.closed
+    , checkEq "fake device close count is one" (1 : Nat) finalFake.closes
+    , checkEq "fake device write count is seven" (7 : Nat) finalFake.writes
+    ]
+
+-- ADP17 ------------------------------------------------------------------------------------------
+
+private def adp17Cases : IO (List CheckCase) := do
+  let u0 : UInt64 := 0x1701
+  let u1 : UInt64 := 0x1702
+  let u2 : UInt64 := 0x1703
+  let n1 : UInt64 := 0x41
+  let n2 : UInt64 := 0x42
+  let data1 := bytesOf [0x11, 0x22]
+  let data2 := bytesOf [0x33, 0x44, 0x55]
+  let writeIn1Input : Fuse.WriteIn :=
+    { fh := 0x71, offset := 0, size := 0, writeFlags := 0, lockOwner := 0, flags := 0,
+      padding := 0 }
+  let writeIn2Input : Fuse.WriteIn :=
+    { fh := 0x72, offset := 4, size := 0, writeFlags := 0, lockOwner := 0, flags := 0,
+      padding := 0 }
+  let reply1 : Fuse.WriteOut := { size := UInt32.ofNat data1.size, padding := 0 }
+  let reply2 : Fuse.WriteOut := { size := UInt32.ofNat data2.size, padding := 0 }
+  let fake ← FakeDevice.new
+    [initRequestFrame u0,
+      Fuse.encodeRequest (mkRequest u1 n1 (.write writeIn1Input data1)),
+      Fuse.encodeRequest (mkRequest u2 n2 (.write writeIn2Input data2))]
+  let observations ← Std.Mutex.new
+    ([] : List (UInt64 × Nat × Nat × Nat × List UInt64))
+  let adapterCell ← Std.Mutex.new (none : Option Adapter)
+  let e17 ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
+  let handler : Adapter.Handler :=
+    { handle := fun request _ctx => do
+        let fakeSnap ← fake.snapshot
+        let adapter? ← adapterCell.atomically do return (← get)
+        let adapterSnap ←
+          match adapter? with
+          | some adapter => adapter.snapshot
+          | none => pure ({ inFlight := 0, queuedReplies := 0, pendingUniques := [] } :
+              Adapter.Snapshot)
+        observations.atomically do
+          let xs ← get
+          set (xs ++ [(request.header.unique, fakeSnap.reads, fakeSnap.inputRemaining,
+            adapterSnap.inFlight, adapterSnap.pendingUniques)])
+        match request.body with
+        | .write _ data =>
+            pure (.ok (.write { size := UInt32.ofNat data.size, padding := 0 }))
+        | _ => pure (.error .inval)
+      forget := fun _ _ => pure () }
+  let adapter ← Adapter.new
+    { maxInFlight := 1, maxQueuedReplies := 16 } fake.toDevice handler
+  adapterCell.atomically do set (some adapter)
+  let (_, result) ← LeanIn.Runtime.runCarriersWait e17 1 adapter.runAsync
+  let recorded ← observations.atomically do return (← get)
+  let u1Obs := recorded.filter (fun entry => entry.1 == u1)
+  let u2Obs := recorded.filter (fun entry => entry.1 == u2)
+  let finalSnapshot ← adapter.snapshot
+  let finalFake ← fake.snapshot
+  let frames := finalFake.replies
+  let uniques := uniquesOfFrames frames
+  let allRequesting :=
+    uniques.foldl (fun ok u => ok && (u == u0 || u == u1 || u == u2)) true
+  pure
+    [ checkEq "recorded handler-entry observations count is two"
+        (2 : Nat) recorded.length
+    , checkEq "U1 handler-entry observation binds reads 2, remaining 1, inFlight 1, pending [U1]"
+        [(u1, (2 : Nat), (1 : Nat), (1 : Nat), [u1])] u1Obs
+    , checkEq "U2 handler-entry observation binds reads 3, remaining 0, inFlight 1, pending [U2]"
+        [(u2, (3 : Nat), (0 : Nat), (1 : Nat), [u2])] u2Obs
+    , checkCond "adapter returns .ok ()"
+        (runSucceeded result) s!"observed {describeRunResult result}"
+    , checkEq "final inFlight is 0" (0 : Nat) finalSnapshot.inFlight
+    , checkEq "final pendingUniques is empty" ([] : List UInt64) finalSnapshot.pendingUniques
+    , checkEq "final queuedReplies is 0" (0 : Nat) finalSnapshot.queuedReplies
+    , checkEq "reply frame count is three" (3 : Nat) frames.length
+    , checkEq "INIT reply U0 appears exactly once" (1 : Nat) (countU u0 uniques)
+    , checkEq "write reply U1 appears exactly once" (1 : Nat) (countU u1 uniques)
+    , checkEq "write reply U2 appears exactly once" (1 : Nat) (countU u2 uniques)
+    , checkCond "every reply frame unique is a requesting unique"
+        allRequesting (describeReplyFrames frames)
+    , checkCond "every reply frame is a whole frame with len = size = 16 + payload"
+        (framesFramingOk frames) (describeReplyFrames frames)
+    , checkCond "every success reply carries error 0"
+        (framesSuccessOk frames) (describeReplyFrames frames)
+    , checkEq "U1 write reply payload decodes to size 2"
+        (some reply1) ((findFrame? u1 frames).bind decodeWriteOutOf)
+    , checkEq "U1 write reply frame length is outHeaderSize + writeOutSize"
+        (some (Fuse.outHeaderSize + Fuse.writeOutSize))
+        ((findFrame? u1 frames).map ByteArray.size)
+    , checkOptBytes "U1 write reply frame equals Fuse.encodeReply byte-for-byte"
+        (some (Fuse.encodeReply u1 (.ok (.write reply1)))) (findFrame? u1 frames)
+    , checkEq "U2 write reply payload decodes to size 3"
+        (some reply2) ((findFrame? u2 frames).bind decodeWriteOutOf)
+    , checkEq "U2 write reply frame length is outHeaderSize + writeOutSize"
+        (some (Fuse.outHeaderSize + Fuse.writeOutSize))
+        ((findFrame? u2 frames).map ByteArray.size)
+    , checkOptBytes "U2 write reply frame equals Fuse.encodeReply byte-for-byte"
+        (some (Fuse.encodeReply u2 (.ok (.write reply2)))) (findFrame? u2 frames)
+    , checkEq "fake inputRemaining is 0" (0 : Nat) finalFake.inputRemaining
+    , checkEq "fake inputStopped is true" true finalFake.inputStopped
+    , checkEq "fake device is closed" true finalFake.closed
+    , checkEq "fake device close count is one" (1 : Nat) finalFake.closes
+    , checkEq "fake device write count is three" (3 : Nat) finalFake.writes
+    ]
+
+-- ADP18 ------------------------------------------------------------------------------------------
+
+private def adp18Cases (sharedRoute : LeanIn.Task.Item → BaseIO Unit) :
+    LeanIn.Task.Async (List CheckCase) := do
+  let u0 : UInt64 := 0x1801
+  let u1 : UInt64 := 0x1802
+  let ui : UInt64 := 0x1803
+  let n1 : UInt64 := 0x51
+  let writeData := bytesOf [0x5a, 0x5b, 0x5c, 0x5d]
+  let writeInInput : Fuse.WriteIn :=
+    { fh := 0x81, offset := 8, size := 0, writeFlags := 0, lockOwner := 0, flags := 0,
+      padding := 0 }
+  let replyWrite : Fuse.WriteOut := { size := UInt32.ofNat writeData.size, padding := 0 }
+  let barrier ← (LeanIn.Task.Join.new : IO (LeanIn.Task.Join Unit))
+  let readCount ← Std.Mutex.new (0 : Nat)
+  let calls ← Std.Mutex.new (0 : Nat)
+  let observedInterrupted ← Std.Mutex.new (false : Bool)
+  let handler : Adapter.Handler :=
+    { handle := fun request ctx => do
+        if request.header.unique == u1 then
+          calls.atomically do
+            let n ← get
+            set (n + 1)
+          joinWaitIO barrier
+          let interrupted ← ctx.interrupted
+          observedInterrupted.atomically do set interrupted
+          pure (.ok (.write replyWrite))
+        else
+          pure (.error .inval)
+      forget := fun _ _ => pure () }
+  let fake ← FakeDevice.new
+    [initRequestFrame u0,
+      Fuse.encodeRequest (mkRequest u1 n1 (.write writeInInput writeData)),
+      interruptRequestFrame ui u1]
+  let baseDevice := fake.toDevice
+  let device : Device :=
+    { readMessage := do
+        let message? ← baseDevice.readMessage
+        let call ← readCount.atomically do
+          let n ← get
+          set (n + 1)
+          pure (n + 1)
+        if call == 4 then
+          LeanIn.Task.Join.resolveFirst barrier sharedRoute ()
+        pure message?
+      writeReady := baseDevice.writeReady
+      writeReply := baseDevice.writeReply
+      close := baseDevice.close }
+  let adapter ← Adapter.new
+    { maxInFlight := 2, maxQueuedReplies := 16 } device handler
+  let adapterTask ← LeanIn.Task.Async.spawn
+    (sharedSpawnRoute sharedRoute adapter.runAsync)
+  let result ← LeanIn.Task.Async.await adapterTask
+  let callCount ← LeanIn.Task.Async.ofIO (calls.atomically do return (← get))
+  let interrupted ← LeanIn.Task.Async.ofIO
+    (observedInterrupted.atomically do return (← get))
+  let finalSnapshot ← adapter.snapshot
+  let finalFake ← fake.snapshot
+  let frames := finalFake.replies
+  let uniques := uniquesOfFrames frames
+  let initFrameOk :=
+    match findFrame? u0 frames with
+    | some frame => replyFramingOk frame && replySuccessOk frame
+    | none => false
+  pure
+    [ checkEq "U1 handler call count is one" (1 : Nat) callCount
+    , checkEq "U1 handler observes RequestContext.interrupted = true" true interrupted
+    , checkCond "adapter returns .ok ()"
+        (runSucceeded result) s!"observed {describeRunResult result}"
+    , checkEq "final inFlight is 0" (0 : Nat) finalSnapshot.inFlight
+    , checkEq "final pendingUniques is empty" ([] : List UInt64) finalSnapshot.pendingUniques
+    , checkEq "final queuedReplies is 0" (0 : Nat) finalSnapshot.queuedReplies
+    , checkEq "reply frame count is two" (2 : Nat) frames.length
+    , checkEq "INIT reply U0 appears exactly once" (1 : Nat) (countU u0 uniques)
+    , checkEq "WRITE reply U1 appears exactly once" (1 : Nat) (countU u1 uniques)
+    , checkEq "no reply frame binds the interrupt unique Ui" (0 : Nat) (countU ui uniques)
+    , checkCond "INIT reply U0 is a whole success frame" initFrameOk
+        (describeReplyFrames frames)
+    , checkCond "every reply frame is a whole frame with len = size = 16 + payload"
+        (framesFramingOk frames) (describeReplyFrames frames)
+    , checkCond "every success reply carries error 0"
+        (framesSuccessOk frames) (describeReplyFrames frames)
+    , checkEq "U1 write reply payload decodes to the typed write reply"
+        (some replyWrite) ((findFrame? u1 frames).bind decodeWriteOutOf)
+    , checkEq "U1 write reply frame length is outHeaderSize + writeOutSize"
+        (some (Fuse.outHeaderSize + Fuse.writeOutSize))
+        ((findFrame? u1 frames).map ByteArray.size)
+    , checkOptBytes "U1 write reply frame equals Fuse.encodeReply byte-for-byte"
+        (some (Fuse.encodeReply u1 (.ok (.write replyWrite)))) (findFrame? u1 frames)
+    , checkEq "fake inputRemaining is 0" (0 : Nat) finalFake.inputRemaining
+    , checkEq "fake inputStopped is true" true finalFake.inputStopped
+    , checkEq "fake device is closed" true finalFake.closed
+    , checkEq "fake device close count is one" (1 : Nat) finalFake.closes
+    , checkEq "fake device write count is two" (2 : Nat) finalFake.writes
+    ]
+
+private def adp14Group (sharedRoute : LeanIn.Task.Item → BaseIO Unit) :
+    LeanIn.Task.Async CheckGroup := do
+  let cases ← adp14Cases sharedRoute
+  pure { name := "ADP14", cases := cases }
+
+private def adp15Group (sharedRoute : LeanIn.Task.Item → BaseIO Unit) :
+    LeanIn.Task.Async CheckGroup := do
+  let cases ← adp15Cases sharedRoute
+  pure { name := "ADP15", cases := cases }
+
+private def adp16Group (sharedRoute : LeanIn.Task.Item → BaseIO Unit) :
+    LeanIn.Task.Async CheckGroup := do
+  let cases ← adp16Cases sharedRoute
+  pure { name := "ADP16", cases := cases }
+
+private def adp17GroupIO : IO CheckGroup := do
+  let cases ← adp17Cases
+  pure { name := "ADP17", cases := cases }
+
+private def adp18Group (sharedRoute : LeanIn.Task.Item → BaseIO Unit) :
+    LeanIn.Task.Async CheckGroup := do
+  let cases ← adp18Cases sharedRoute
+  pure { name := "ADP18", cases := cases }
+
+private def writeDispatchGroups (sharedRoute : LeanIn.Task.Item → BaseIO Unit) :
+    LeanIn.Task.Async (List CheckGroup) := do
+  let h14 ← LeanIn.Task.Async.spawn (adp14Group sharedRoute)
+  let g14 ← LeanIn.Task.Async.await h14
+  let h15 ← LeanIn.Task.Async.spawn (adp15Group sharedRoute)
+  let g15 ← LeanIn.Task.Async.await h15
+  let h16 ← LeanIn.Task.Async.spawn (adp16Group sharedRoute)
+  let g16 ← LeanIn.Task.Async.await h16
+  let h18 ← LeanIn.Task.Async.spawn (adp18Group sharedRoute)
+  let g18 ← LeanIn.Task.Async.await h18
+  pure [g14, g15, g16, g18]
+
 private def allGroups (sharedRoute : LeanIn.Task.Item → BaseIO Unit) :
     LeanIn.Task.Async (List CheckGroup) := do
   let h1 ← LeanIn.Task.Async.spawn adp1Group
@@ -1531,7 +2151,15 @@ def main : IO UInt32 := do
     catch err =>
       let cases := [failCase "unexpected IO error" (toString err)]
       pure { name := "ADP13", cases := cases })
-  let ok ← runGroups (groups ++ [g10, g12, g13])
+  let g17 ← (try
+      adp17GroupIO
+    catch err =>
+      let cases := [failCase "unexpected IO error" (toString err)]
+      pure { name := "ADP17", cases := cases })
+  let eW ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 3
+  let (_, writeGroups) ← LeanIn.Runtime.runCarriersWait eW 3
+    (writeDispatchGroups (LeanIn.Runtime.sharedPush eW))
+  let ok ← runGroups (groups ++ [g10, g12, g13] ++ writeGroups ++ [g17])
   if ok then return 0 else return 1
 
 end LeanInFuseCheck

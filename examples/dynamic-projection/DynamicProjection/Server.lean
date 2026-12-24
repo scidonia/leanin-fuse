@@ -56,21 +56,21 @@ def Server.handlerOf (projector : Projector) : LeanInFuseDevice.Pump.Handler :=
   { handle := fun request _context => do
       match request.body with
       | .open _ =>
-        let path? ← projector.mutex.atomically do
+        let path? ← LeanIn.Task.Async.ofIO <| projector.mutex.atomically do
           pure (Fuse.Mem.nodePath? (← get) request.header.nodeid)
         match path? with
         | none => pure (.error .noent)
         | some path =>
           let scope := Provider.UserScope.ofHeader request.header
           let cred := Credential.ofHeader request.header
-          match ← projector.openFile scope cred path with
+          match ← LeanIn.Task.Async.ofIO (projector.openFile scope cred path) with
           | .error errno => pure (.error errno)
           | .ok record =>
             pure (.ok (.open
               { fh := record.fh
                 openFlags := 0
                 backingId := record.backingId.getD 0 }))
-      | _ => projector.handleRequest request }
+      | _ => LeanIn.Task.Async.ofIO (projector.handleRequest request) }
 
 /-- Create a server over `config`, a default `layout`, the injected fetcher, metadata source,
 and backing-resource pool. The forwarding sink returns an empty summary until a pump is created

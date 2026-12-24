@@ -1,22 +1,20 @@
 import CachedProjection
 import Fuse.Provider
-import LeanIn.Runtime.Basic
-import LeanIn.Sched.Executor
 import LeanIn.Task.Error
 import MountedProjection.Fixture
 
 /-!
 # `MountedProjection.Control`
 
-The synchronous server test-control channel. A client writes one command line to the control
+The asynchronous server test-control channel. A client writes one command line to the control
 file named on the server command line and then issues a `lookup` of a unique magic name
 `.control-apply-<seq>` in the mount root; the thin handler intercepts that lookup, reads the
-control file, applies exactly one command through the dedicated LeanIn task executor, emits
+control file on its blocking pool, applies exactly one command through the public
+`CachedProjection.Service` setup operations awaited on the pump runtime, emits
 `CONTROL seq=<n> status=ok|error detail=<token>` to the report, and replies `ENOENT`.
 
-The dedicated executor uses the same LeanIn submission pattern as `CachedProjection.Bridge`:
-one `LeanIn.Sched.Executor` with started carriers and a `LeanIn.Runtime.Handle`, a fresh
-per-submission stop task, and `LeanIn.Runtime.Handle.submit` awaited on the calling thread.
+Control commands run as `LeanIn.Task.Async` computations awaited by the mounted handler on the
+pump runtime; no separate executor or carrier set is created.
 
 ## Control file grammar
 
@@ -60,69 +58,6 @@ namespace Control
 
 /-- The unique lookup name prefix that triggers the control channel at the mount root. -/
 def lookupPrefix : String := ".control-apply-"
-
-/-- A dedicated LeanIn task executor for synchronous control commands (and initial fixture
-setup), matching the `CachedProjection.Bridge` submission pattern. -/
-structure Executor where
-  taskHandle : LeanIn.Runtime.Handle LeanIn.Task.Item 256
-  carriers : LeanIn.Runtime.Carriers 256
-  closed : Std.Mutex Bool
-
-namespace Executor
-
-private def capacity : Nat := 256
-
-/-- Create an executor with the given positive carrier count and start its carriers. -/
-def new (workers : Nat := 2) : IO Executor := do
-  if workers == 0 then
-    throw (IO.userError "MountedProjection.Control.Executor.new: workers must be positive")
-  let executor ← LeanIn.Sched.Executor.new LeanIn.Task.Item capacity workers
-  let carriers ← LeanIn.Runtime.startCarriers executor workers
-  let taskHandle : LeanIn.Runtime.Handle LeanIn.Task.Item capacity :=
-    LeanIn.Runtime.handle executor
-  let closed ← Std.Mutex.new false
-  pure { taskHandle, carriers, closed }
-
-/-- Submit one error-carrying async action through the executor and block the calling thread until
-it settles. An `IO.Error` from submission, cancellation, or a stopped executor is flattened to
-`EIO`; a typed `Fuse.Errno` passes through unchanged. After `close`, returns `EIO` without
-submitting. -/
-def submit {α : Type} (exec : Executor) (task : LeanIn.Task.Async (Except Fuse.Errno α)) :
-    IO (Except Fuse.Errno α) := do
-  let isClosed ← exec.closed.atomically do
-    pure (← get)
-  if isClosed then
-    pure (.error .io)
-  else
-    let stop : LeanIn.Task.Task Unit :=
-      LeanIn.Task.Task.mk (← LeanIn.Task.Join.new) (← LeanIn.Task.Cancel.new)
-    let submission : LeanIn.Task.EAsync IO.Error (Except Fuse.Errno α) :=
-      LeanIn.Task.EAsync.ofAsync task
-    let result ←
-      try
-        LeanIn.Runtime.Handle.submit exec.taskHandle stop submission
-      catch error =>
-        pure (.error error)
-    pure <|
-      match result with
-      | .ok (.ok value) => .ok value
-      | .ok (.error errno) => .error errno
-      | .error _ => .error .io
-
-/-- Stop and join the executor's carriers idempotently. -/
-def close (exec : Executor) : IO Unit := do
-  let shouldClose ← exec.closed.atomically do
-    let closed ← get
-    if closed then
-      pure false
-    else
-      set true
-      pure true
-  if shouldClose then
-    LeanIn.Runtime.Carriers.stop exec.carriers
-    LeanIn.Runtime.Carriers.join exec.carriers
-
-end Executor
 
 /-- A parsed control command. -/
 inductive Command where
@@ -199,6 +134,11 @@ private def parseErrno? : String → Option Fuse.Errno
   | "notsupp" => some .notsupp
   | "overflow" => some .overflow
   | "proto" => some .proto
+  | "busy" => some .busy
+  | "xdev" => some .xdev
+  | "fbig" => some .fbig
+  | "nospc" => some .nospc
+  | "dquot" => some .dquot
   | _ => none
 
 /-- The single-token errno name used in `service-error-<name>` control details. -/
@@ -221,6 +161,11 @@ def errnoToken : Fuse.Errno → String
   | .notsupp => "notsupp"
   | .overflow => "overflow"
   | .proto => "proto"
+  | .busy => "busy"
+  | .xdev => "xdev"
+  | .fbig => "fbig"
+  | .nospc => "nospc"
+  | .dquot => "dquot"
 
 private def parseScope (uidToken gidToken : String) : Option UserScope :=
   match parseU32? uidToken, parseU32? gidToken with
@@ -291,47 +236,48 @@ def parseCommand (line : String) : Except String Command :=
       | "invalidate" | "invalidate-scope" | "counters" => .error "wrong-arity"
       | _ => .error "unknown-command"
 
-private def submitUnit (exec : Executor) (task : LeanIn.Task.Async (Except Fuse.Errno Unit)) :
-    IO (Except String Unit) := do
-  match ← Executor.submit exec task with
+private def submitUnit (task : LeanIn.Task.Async (Except Fuse.Errno Unit)) :
+    LeanIn.Task.Async (Except String Unit) := do
+  match ← task with
   | .ok () => pure (.ok ())
   | .error errno => pure (.error s!"service-error-{errnoToken errno}")
 
-/-- Apply one parsed command through the public `Service` setup operations on the dedicated
-executor, blocking until the operation settles. Errors are single tokens. -/
-def applyCommand (store : Fixture.MetadataStore) (service : CachedProjection.Service)
-    (exec : Executor) : Command → IO (Except String Unit)
+/-- Apply one parsed command through the public `Service` setup operations awaited on the pump
+runtime. Errors are single tokens. -/
+def applyCommand (store : Fixture.MetadataStore) (service : CachedProjection.Service) :
+    Command → LeanIn.Task.Async (Except String Unit)
   | .policyAllow path =>
-    submitUnit exec (CachedProjection.Service.putPolicy service path .allow)
+    submitUnit (CachedProjection.Service.putPolicy service path .allow)
   | .policyDeny path errno =>
-    submitUnit exec (CachedProjection.Service.putPolicy service path (.deny errno))
+    submitUnit (CachedProjection.Service.putPolicy service path (.deny errno))
   | .policyMode path =>
-    submitUnit exec (CachedProjection.Service.putPolicy service path .mode)
+    submitUnit (CachedProjection.Service.putPolicy service path .mode)
   | .shadowPerm path mode uid gid =>
     match Fixture.virtualContentFor? path with
     | none => pure (.error "shadow-path-unsupported")
     | some bytes =>
       let entry := Fixture.virtualEntry path bytes mode uid gid
-      submitUnit exec (CachedProjection.Service.putShadowEntry service entry)
+      submitUnit (CachedProjection.Service.putShadowEntry service entry)
   | .metadataUpdate scope dir version => do
-    Fixture.MetadataStore.setVersion store scope dir version
-    submitUnit exec
+    let _ ← LeanIn.Task.Async.ofIO (Fixture.MetadataStore.setVersion store scope dir version)
+    submitUnit
       (CachedProjection.Service.putMetadata service scope dir
         (Fixture.metadataFor scope dir version))
   | .invalidate scope path =>
-    submitUnit exec (CachedProjection.Service.invalidate service scope path)
+    submitUnit (CachedProjection.Service.invalidate service scope path)
   | .invalidateScope scope =>
-    submitUnit exec (CachedProjection.Service.invalidateScope service scope)
+    submitUnit (CachedProjection.Service.invalidateScope service scope)
   | .counters =>
     pure (.ok ())
 
-/-- Parse and apply one control file line; on success returns the command name in `detail`. -/
+/-- Parse and apply one control file line on the pump runtime; on success returns the command
+name in `detail`. -/
 def applyLine (store : Fixture.MetadataStore) (service : CachedProjection.Service)
-    (exec : Executor) (line : String) : IO (Except String String) := do
+    (line : String) : LeanIn.Task.Async (Except String String) := do
   match parseCommand line with
   | .error detail => pure (.error detail)
   | .ok command =>
-    match ← applyCommand store service exec command with
+    match ← applyCommand store service command with
     | .ok () => pure (.ok command.name)
     | .error detail => pure (.error detail)
 

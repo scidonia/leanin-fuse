@@ -1,8 +1,9 @@
 /-!
 # `Fuse.Wire`
 
-Pure, FFI-free Linux FUSE kernel wire codecs for the read-only protocol subset. Every structure
-is encoded little-endian at the fixed offsets defined by `<linux/fuse.h>`; every decoder checks
+Pure, FFI-free Linux FUSE kernel wire codecs for the read-only and core write protocol subsets.
+Every structure is encoded little-endian at the fixed offsets defined by `<linux/fuse.h>`; every
+decoder checks
 the input length before reading a field and returns a typed `DecodeError` on a short buffer.
 
 The module imports no `LeanIn` and no `Std.Async`, performs no `IO`, and touches no device. The
@@ -59,6 +60,57 @@ def statfsOutSize : Nat := 80
 def direntHeaderSize : Nat := 24
 def invalInodeOutSize : Nat := 24
 def invalEntryOutSize : Nat := 16
+def writeInSize : Nat := 40
+def writeOutSize : Nat := 8
+def setattrInSize : Nat := 88
+def createInSize : Nat := 16
+def mkdirInSize : Nat := 8
+def renameInSize : Nat := 8
+def rename2InSize : Nat := 16
+def flushInSize : Nat := 24
+def fsyncInSize : Nat := 16
+
+/-- Open flags from `<fcntl.h>` as carried in `fuse_open_in.flags` and `fuse_create_in.flags`. -/
+def oRDONLY : UInt32 := 0
+def oWRONLY : UInt32 := 1
+def oRDWR : UInt32 := 2
+def oCREAT : UInt32 := 0x40
+def oEXCL : UInt32 := 0x80
+def oTRUNC : UInt32 := 0x200
+def oAPPEND : UInt32 := 0x400
+def oDIRECT : UInt32 := 0x4000
+def oDIRECTORY : UInt32 := 0x10000
+def oNOFOLLOW : UInt32 := 0x20000
+def oCLOEXEC : UInt32 := 0x80000
+
+/-- `FOPEN_*` flags from `<linux/fuse.h>` as returned in `fuse_open_out.open_flags`. -/
+def fopenDirectIo : UInt32 := 0x1
+def fopenKeepCache : UInt32 := 0x2
+def fopenNonseekable : UInt32 := 0x4
+def fopenCacheDir : UInt32 := 0x8
+def fopenStream : UInt32 := 0x10
+def fopenNoflush : UInt32 := 0x20
+def fopenParallelDirectWrites : UInt32 := 0x40
+def fopenPassthrough : UInt32 := 0x80
+
+/-- `FATTR_*` valid bits from `<linux/fuse.h>` as carried in `fuse_setattr_in.valid`. -/
+def fattrMode : UInt32 := 1
+def fattrUid : UInt32 := 2
+def fattrGid : UInt32 := 4
+def fattrSize : UInt32 := 8
+def fattrAtime : UInt32 := 16
+def fattrMtime : UInt32 := 32
+def fattrFh : UInt32 := 64
+def fattrAtimeNow : UInt32 := 128
+def fattrMtimeNow : UInt32 := 256
+def fattrLockowner : UInt32 := 512
+def fattrCtime : UInt32 := 1024
+def fattrKillSuidgid : UInt32 := 2048
+
+/-- `RENAME_*` flags from `<linux/fs.h>` as carried in `fuse_rename2_in.flags`. -/
+def renameNoreplace : UInt32 := 1
+def renameExchange : UInt32 := 2
+def renameWhiteout : UInt32 := 4
 
 private def align8 (n : Nat) : Nat := ((n + 7) / 8) * 8
 
@@ -692,5 +744,229 @@ def decodeInvalEntryOut (b : ByteArray) (off : Nat := 0) :
   let namelen ← getU32 b (off + 8)
   let flags ← getU32 b (off + 12)
   pure { parent, namelen, flags }
+/-- `struct fuse_write_in`: the WRITE request header followed by `size` data bytes. -/
+structure WriteIn where
+  fh : UInt64
+  offset : UInt64
+  size : UInt32
+  writeFlags : UInt32
+  lockOwner : UInt64
+  flags : UInt32
+  padding : UInt32
+  deriving Repr, BEq, Inhabited
+
+def decodeWriteIn (b : ByteArray) (off : Nat := 0) : Except DecodeError WriteIn := do
+  requireSize b off writeInSize
+  let fh ← getU64 b off
+  let offset ← getU64 b (off + 8)
+  let size ← getU32 b (off + 16)
+  let writeFlags ← getU32 b (off + 20)
+  let lockOwner ← getU64 b (off + 24)
+  let flags ← getU32 b (off + 32)
+  let padding ← getU32 b (off + 36)
+  pure { fh, offset, size, writeFlags, lockOwner, flags, padding }
+
+def encodeWriteIn (w : WriteIn) : ByteArray :=
+  let b := emptyBytes writeInSize
+  let b := putU64 b 0 w.fh
+  let b := putU64 b 8 w.offset
+  let b := putU32 b 16 w.size
+  let b := putU32 b 20 w.writeFlags
+  let b := putU64 b 24 w.lockOwner
+  let b := putU32 b 32 w.flags
+  putU32 b 36 w.padding
+
+/-- `struct fuse_write_out`: the WRITE reply payload. -/
+structure WriteOut where
+  size : UInt32
+  padding : UInt32
+  deriving Repr, BEq, Inhabited
+
+def decodeWriteOut (b : ByteArray) (off : Nat := 0) : Except DecodeError WriteOut := do
+  requireSize b off writeOutSize
+  let size ← getU32 b off
+  let padding ← getU32 b (off + 4)
+  pure { size, padding }
+
+def encodeWriteOut (w : WriteOut) : ByteArray :=
+  let b := emptyBytes writeOutSize
+  let b := putU32 b 0 w.size
+  putU32 b 4 w.padding
+
+/-- `struct fuse_setattr_in`. -/
+structure SetattrIn where
+  valid : UInt32
+  padding : UInt32
+  fh : UInt64
+  size : UInt64
+  lockOwner : UInt64
+  atime : UInt64
+  mtime : UInt64
+  ctime : UInt64
+  atimensec : UInt32
+  mtimensec : UInt32
+  ctimensec : UInt32
+  mode : UInt32
+  unused4 : UInt32
+  uid : UInt32
+  gid : UInt32
+  unused5 : UInt32
+  deriving Repr, BEq, Inhabited
+
+def decodeSetattrIn (b : ByteArray) (off : Nat := 0) : Except DecodeError SetattrIn := do
+  requireSize b off setattrInSize
+  let valid ← getU32 b off
+  let padding ← getU32 b (off + 4)
+  let fh ← getU64 b (off + 8)
+  let size ← getU64 b (off + 16)
+  let lockOwner ← getU64 b (off + 24)
+  let atime ← getU64 b (off + 32)
+  let mtime ← getU64 b (off + 40)
+  let ctime ← getU64 b (off + 48)
+  let atimensec ← getU32 b (off + 56)
+  let mtimensec ← getU32 b (off + 60)
+  let ctimensec ← getU32 b (off + 64)
+  let mode ← getU32 b (off + 68)
+  let unused4 ← getU32 b (off + 72)
+  let uid ← getU32 b (off + 76)
+  let gid ← getU32 b (off + 80)
+  let unused5 ← getU32 b (off + 84)
+  pure { valid, padding, fh, size, lockOwner, atime, mtime, ctime,
+         atimensec, mtimensec, ctimensec, mode, unused4, uid, gid, unused5 }
+
+def encodeSetattrIn (s : SetattrIn) : ByteArray :=
+  let b := emptyBytes setattrInSize
+  let b := putU32 b 0 s.valid
+  let b := putU32 b 4 s.padding
+  let b := putU64 b 8 s.fh
+  let b := putU64 b 16 s.size
+  let b := putU64 b 24 s.lockOwner
+  let b := putU64 b 32 s.atime
+  let b := putU64 b 40 s.mtime
+  let b := putU64 b 48 s.ctime
+  let b := putU32 b 56 s.atimensec
+  let b := putU32 b 60 s.mtimensec
+  let b := putU32 b 64 s.ctimensec
+  let b := putU32 b 68 s.mode
+  let b := putU32 b 72 s.unused4
+  let b := putU32 b 76 s.uid
+  let b := putU32 b 80 s.gid
+  putU32 b 84 s.unused5
+
+/-- `struct fuse_create_in`: field order is `flags, mode, umask, open_flags`. -/
+structure CreateIn where
+  flags : UInt32
+  mode : UInt32
+  umask : UInt32
+  openFlags : UInt32
+  deriving Repr, BEq, Inhabited
+
+def decodeCreateIn (b : ByteArray) (off : Nat := 0) : Except DecodeError CreateIn := do
+  requireSize b off createInSize
+  let flags ← getU32 b off
+  let mode ← getU32 b (off + 4)
+  let umask ← getU32 b (off + 8)
+  let openFlags ← getU32 b (off + 12)
+  pure { flags, mode, umask, openFlags }
+
+def encodeCreateIn (c : CreateIn) : ByteArray :=
+  let b := emptyBytes createInSize
+  let b := putU32 b 0 c.flags
+  let b := putU32 b 4 c.mode
+  let b := putU32 b 8 c.umask
+  putU32 b 12 c.openFlags
+
+/-- `struct fuse_mkdir_in`. -/
+structure MkdirIn where
+  mode : UInt32
+  umask : UInt32
+  deriving Repr, BEq, Inhabited
+
+def decodeMkdirIn (b : ByteArray) (off : Nat := 0) : Except DecodeError MkdirIn := do
+  requireSize b off mkdirInSize
+  let mode ← getU32 b off
+  let umask ← getU32 b (off + 4)
+  pure { mode, umask }
+
+def encodeMkdirIn (m : MkdirIn) : ByteArray :=
+  let b := emptyBytes mkdirInSize
+  let b := putU32 b 0 m.mode
+  putU32 b 4 m.umask
+
+/-- `struct fuse_rename_in`. -/
+structure RenameIn where
+  newdir : UInt64
+  deriving Repr, BEq, Inhabited
+
+def decodeRenameIn (b : ByteArray) (off : Nat := 0) : Except DecodeError RenameIn := do
+  requireSize b off renameInSize
+  let newdir ← getU64 b off
+  pure { newdir }
+
+def encodeRenameIn (r : RenameIn) : ByteArray :=
+  putU64 (emptyBytes renameInSize) 0 r.newdir
+
+/-- `struct fuse_rename2_in`. -/
+structure Rename2In where
+  newdir : UInt64
+  flags : UInt32
+  padding : UInt32
+  deriving Repr, BEq, Inhabited
+
+def decodeRename2In (b : ByteArray) (off : Nat := 0) : Except DecodeError Rename2In := do
+  requireSize b off rename2InSize
+  let newdir ← getU64 b off
+  let flags ← getU32 b (off + 8)
+  let padding ← getU32 b (off + 12)
+  pure { newdir, flags, padding }
+
+def encodeRename2In (r : Rename2In) : ByteArray :=
+  let b := emptyBytes rename2InSize
+  let b := putU64 b 0 r.newdir
+  let b := putU32 b 8 r.flags
+  putU32 b 12 r.padding
+
+/-- `struct fuse_flush_in`: field order is `fh, unused, padding, lock_owner`. -/
+structure FlushIn where
+  fh : UInt64
+  unused : UInt32
+  padding : UInt32
+  lockOwner : UInt64
+  deriving Repr, BEq, Inhabited
+
+def decodeFlushIn (b : ByteArray) (off : Nat := 0) : Except DecodeError FlushIn := do
+  requireSize b off flushInSize
+  let fh ← getU64 b off
+  let unused ← getU32 b (off + 8)
+  let padding ← getU32 b (off + 12)
+  let lockOwner ← getU64 b (off + 16)
+  pure { fh, unused, padding, lockOwner }
+
+def encodeFlushIn (f : FlushIn) : ByteArray :=
+  let b := emptyBytes flushInSize
+  let b := putU64 b 0 f.fh
+  let b := putU32 b 8 f.unused
+  let b := putU32 b 12 f.padding
+  putU64 b 16 f.lockOwner
+
+/-- `struct fuse_fsync_in`. -/
+structure FsyncIn where
+  fh : UInt64
+  fsyncFlags : UInt32
+  padding : UInt32
+  deriving Repr, BEq, Inhabited
+
+def decodeFsyncIn (b : ByteArray) (off : Nat := 0) : Except DecodeError FsyncIn := do
+  requireSize b off fsyncInSize
+  let fh ← getU64 b off
+  let fsyncFlags ← getU32 b (off + 8)
+  let padding ← getU32 b (off + 12)
+  pure { fh, fsyncFlags, padding }
+
+def encodeFsyncIn (f : FsyncIn) : ByteArray :=
+  let b := emptyBytes fsyncInSize
+  let b := putU64 b 0 f.fh
+  let b := putU32 b 8 f.fsyncFlags
+  putU32 b 12 f.padding
 
 end Fuse

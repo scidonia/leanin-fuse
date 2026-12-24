@@ -27,15 +27,41 @@ Setup operations delegate to the provider model and preserve handles, node bindi
 directory handles. Resolution reports the resolved node and cache-miss action, and opening
 evaluates the freshly resolved node's policy against the request credential through the
 projection handle table, so a policy or attribute change is visible on the next open while an
-open handle keeps its pinned virtual content snapshot. The request handler serves the read-only
-Session-dispatched operations: lookup, getattr, open, read, release, opendir, readdir, releasedir,
-access, and statfs. Virtual reads are bounded by the pinned snapshot; passthrough reads answer
-`ENOSYS` because backing data is read kernel-side; directory opens check the POSIX read bit with
-owner, group, and other precedence; access refuses writes with `EROFS` and checks read and execute
-bits; statfs reports fixed read-only constants.
+open handle keeps its pinned virtual content snapshot; writable handles read and write the
+provider's live content.
 
-The module is pure: it imports only `Fuse.Provider`, performs no `IO`, reads no clock, and touches
-no backend, device, filesystem, or mount.
+The request handler serves both read and write operations dispatched by the session: LOOKUP,
+GETATTR, read-intent OPEN, write-intent OPEN, READ (pinned read-only virtual snapshot and live
+writable content), WRITE, RELEASE, OPENDIR, READDIR, RELEASEDIR, SETATTR, CREATE, MKDIR, UNLINK,
+RMDIR, RENAME, RENAME2, FLUSH, FSYNC, ACCESS (read and execute bits plus write authorization),
+and STATFS.
+
+A write-intent open resolves the target, refuses directories with `EISDIR`, backing nodes and
+non-writable virtual nodes with `EROFS`, and authorizes a writable virtual node against its write
+policy and mode bits; a granted open records the append flag, allocates the node binding and a
+writable handle, and truncates the content on `O_TRUNC`, while any refusal leaves state
+unchanged. Read opens preserve policy evaluation and handle allocation, and pinned read-only
+virtual snapshots stay immutable. WRITE overwrites or extends writable virtual content with
+zero-filled gaps, appends at end of file for append handles, and bumps content version and
+attributes on accepted non-empty mutations. SETATTR truncates or extends writable virtual
+content and updates explicit or logical-clock timestamps under owner, root, or allow-policy
+authorization, rejecting unsupported valid bits with `ENOTSUP`. Namespace mutations CREATE,
+MKDIR, UNLINK, RMDIR, RENAME, and RENAME2 validate parent writability and names, create writable
+virtual files and directories, remove entries or subtrees, and move entries, descendants,
+metadata, and node bindings; the provider mutation helpers drop affected cache entries and
+metadata records. Write authorization evaluates the node or parent policy (`.allow`,
+`.deny errno`, `.mode`) and owner, group, and other mode bits with primary-group precedence;
+typed refusals for non-writable, backing, read-only-policy, reserved-name, and wrong-handle
+requests leave state unchanged. FLUSH and FSYNC validate file handles and fsync flags and reply
+empty without mutating state. The deterministic logical `clock` in `State` is advanced when an
+accepted mutation stamps timestamps; no wall clock is read. Passthrough reads and writes answer
+`ENOSYS` because backing data is served kernel-side; directory opens check the POSIX read bit
+with owner, group, and other precedence; ACCESS authorizes write requests against writability
+and write policy or mode bits and checks read and execute bits; STATFS reports fixed read-only
+constants.
+
+The module is pure: it imports only `Fuse.Provider`, performs no `IO`, reads no wall clock, and
+touches no backend, device, filesystem, or mount.
 -/
 
 namespace Fuse
@@ -77,6 +103,7 @@ structure State where
   nextNodeId : NodeId := 2
   snapshots : List Provider.Snapshot := []
   retiredNodeIds : List NodeId := []
+  clock : UInt64 := 0
   deriving Repr, BEq, Inhabited
 
 /-- The initial in-memory state: the provider has one directory base entry at the root path with
@@ -202,20 +229,22 @@ resolved target of a synthetic `.metadata.json` path (whose kind carries the ver
 the stored entry's kind, attributes, policy, and effective content version. A path with no
 resolvable target has fingerprint `none`. -/
 private def pathFingerprint (snap : Provider.Snapshot) (logicalPath : Provider.Path) :
-    Option (NodeKind × NodeAttr × Option UInt64) :=
+    Option (NodeKind × NodeAttr × OpenPolicy × Bool × Option UInt64) :=
   if !Provider.Path.isNormal logicalPath then
     none
   else
-    let storagePath := Provider.applyRemap snap.remaps logicalPath
-    match metadataParent? storagePath with
-    | some _ =>
-      match (Provider.Snapshot.resolve snap logicalPath).1 with
-      | .found target _ => some (target.kind, target.attr, none)
-      | _ => none
-    | none =>
-      match (Provider.Snapshot.lookup snap logicalPath).1 with
-      | some entry => some (entry.kind, entry.attr, some entry.effectiveVersion)
-      | none => none
+    match (Provider.Snapshot.resolve snap logicalPath).1 with
+    | .found target _ =>
+      let storagePath := Provider.applyRemap snap.remaps logicalPath
+      let version? :=
+        match metadataParent? storagePath with
+        | some _ => none
+        | none =>
+          match (Provider.Snapshot.lookup snap logicalPath).1 with
+          | some entry => some entry.effectiveVersion
+          | none => none
+      some (target.kind, target.attr, target.openPolicy, target.writable, version?)
+    | _ => none
 
 private def baselineSnapshot (state : State) (scope : Provider.UserScope)
     (generation : UInt64) : Provider.Snapshot :=
@@ -275,7 +304,8 @@ private def resolveSnapshotResult (state : State) (path : Provider.Path)
       { id := nodeId
         kind := target.kind
         attr := target.attr
-        openPolicy := target.openPolicy }
+        openPolicy := target.openPolicy
+        writable := target.writable }
     (state', .found node miss)
   | .pending miss => (state, .pending miss)
   | .notFound => (state, .notFound)
@@ -294,6 +324,11 @@ found target. Pending and not-found resolutions allocate no node identifier. -/
 def resolveNode (state : State) (scope : Provider.UserScope) (path : Provider.Path) :
     State × ResolveResult :=
   resolveNodeWithSnapshot state (snapshotFor? state scope) scope path
+
+/-- Resolve a logical path against the live provider state, ignoring any installed snapshot. -/
+private def resolveLiveNode (state : State) (scope : Provider.UserScope) (path : Provider.Path) :
+    State × ResolveResult :=
+  resolveSnapshotResult state path (Provider.resolve state.provider scope path)
 
 /-- The result of opening a logical path: the next state, the authorization outcome, the
 cache-miss action, and the granted file handle value when the open succeeded. -/
@@ -319,6 +354,7 @@ private def openPathWithSnapshot (state : State) (snapshot? : Option Provider.Sn
       | .denied _ => none
       | .passthrough _ => some priorNextFh
       | .virtual _ => some priorNextFh
+      | .writable _ _ => some priorNextFh
     { state := state''
       outcome := outcome
       miss := miss
@@ -355,12 +391,12 @@ def wireAttr (node : Node) : Attr :=
   { ino := node.id
     size := node.attr.size
     blocks := 0
-    atime := 0
+    atime := node.attr.atime
     mtime := node.attr.mtime
-    ctime := 0
-    atimensec := 0
+    ctime := node.attr.ctime
+    atimensec := node.attr.atimeNsec
     mtimensec := node.attr.mtimeNsec
-    ctimensec := 0
+    ctimensec := node.attr.ctimeNsec
     mode := node.attr.mode ||| kindTypeBits node.kind
     nlink := node.attr.nlink
     uid := node.attr.uid
@@ -384,6 +420,9 @@ private def readBit (attr : NodeAttr) (cred : Credential) : UInt32 :=
 private def execBit (attr : NodeAttr) (cred : Credential) : UInt32 :=
   permBit attr cred 0x40 0x8 0x1
 
+private def writeBit (attr : NodeAttr) (cred : Credential) : UInt32 :=
+  permBit attr cred 0x80 0x10 0x2
+
 private def authorizeDirectory (policy : OpenPolicy) (attr : NodeAttr)
     (cred : Credential) : Except Errno Unit :=
   match policy with
@@ -394,6 +433,592 @@ private def authorizeDirectory (policy : OpenPolicy) (attr : NodeAttr)
       .ok ()
     else
       .error .acces
+
+/-- Authorize write permission against a policy and the owner/group/other write bit: an explicit
+deny returns its error, `.allow` permits, and `.mode` requires the selected write bit. -/
+private def authorizeWrite (policy : OpenPolicy) (attr : NodeAttr)
+    (cred : Credential) : Except Errno Unit :=
+  match policy with
+  | .allow => .ok ()
+  | .deny errno => .error errno
+  | .mode =>
+    if (attr.mode &&& writeBit attr cred) != 0 then
+      .ok ()
+    else
+      .error .acces
+
+/-- Authorize a namespace mutation of a directory: the node must be writable first (a
+non-writable node refuses with `EROFS`), then the policy is evaluated (`.deny errno` returns its
+error, `.allow` bypasses the mode bits), and `.mode` requires both the selected write bit and the
+selected execute bit. -/
+private def authorizeDirectoryMutation (writable : Bool) (policy : OpenPolicy)
+    (attr : NodeAttr) (cred : Credential) : Except Errno Unit :=
+  if !writable then
+    .error .rofs
+  else
+    match policy with
+    | .allow => .ok ()
+    | .deny errno => .error errno
+    | .mode =>
+      if (attr.mode &&& writeBit attr cred) != 0 &&
+          (attr.mode &&& execBit attr cred) != 0 then
+        .ok ()
+      else
+        .error .acces
+
+private def isDirectoryNodeKind : NodeKind → Bool
+  | .directory => true
+  | _ => false
+
+/-- Validate a namespace mutation name: valid UTF-8, non-empty, neither `.` nor `..`, no slash,
+and at most 255 bytes. Malformed syntax is `EINVAL`; an over-long name is `ENAMETOOLONG`. -/
+private def decodeMutationName (name : ByteArray) : Except Errno String :=
+  match String.fromUTF8? name with
+  | none => .error .inval
+  | some decoded =>
+    if decoded == "" || decoded == "." || decoded == ".." ||
+        decoded.toList.any (fun c => c == '/') then
+      .error .inval
+    else if name.size > 255 then
+      .error .nametoolong
+    else
+      .ok decoded
+
+/-- Resolve a request header nodeid to its logical path and effective target, requiring the
+target to be a directory. -/
+private def resolveDirectoryParent (state : State) (scope : Provider.UserScope)
+    (nodeid : UInt64) : Except Errno (Provider.Path × Provider.ResolvedTarget) :=
+  match nodePath? state nodeid with
+  | none => .error .noent
+  | some path =>
+    match Provider.resolve state.provider scope path with
+    | .found target _ =>
+      if isDirectoryNodeKind target.kind then
+        .ok (path, target)
+      else
+        .error .notdir
+    | .pending _ => .error .noent
+    | .notFound => .error .noent
+
+/-- Bind a logical path to a fresh node identifier, clearing any stale binding at that path so an
+identifier is never reused for a new entry. -/
+private def allocateFreshNodeId (state : State) (path : Provider.Path) : State × NodeId :=
+  let cleared :=
+    { state with nodes := state.nodes.filter (fun binding => binding.1 != path) }
+  ensureNodeId cleared path
+
+/-- Whether the provider stores any entry strictly below `pre` in the base or shadow lists.
+Synthetic metadata is not stored and does not count. -/
+private def hasStoredDescendant (state : State) (pre : Provider.Path) : Bool :=
+  let below (entry : Provider.Entry) : Bool :=
+    Provider.Path.isPrefix pre entry.path && entry.path != pre
+  state.provider.baseEntries.any below || state.provider.shadowEntries.any below
+
+/-- Rebind logical node identities for a moved subtree: every binding at or below `oldPrefix`
+moves to the corresponding path under `newPrefix`, and any binding at or below `newPrefix`
+belonging to a replaced target is dropped. -/
+private def rebindMovedSubtree (state : State) (oldPrefix newPrefix : Provider.Path) : State :=
+  let rewrite (binding : Provider.Path × NodeId) : Option (Provider.Path × NodeId) :=
+    if Provider.Path.isPrefix oldPrefix binding.1 then
+      some (newPrefix ++ binding.1.drop oldPrefix.length, binding.2)
+    else if Provider.Path.isPrefix newPrefix binding.1 then
+      none
+    else
+      some binding
+  { state with nodes := state.nodes.filterMap rewrite }
+
+private def nodeFromEntry (nodeId : NodeId) (entry : Provider.Entry) : Node :=
+  { id := nodeId
+    kind := entry.kind
+    attr := entry.attr
+    openPolicy := entry.openPolicy
+    writable := entry.writable }
+
+private def entryOutOf (node : Node) : EntryOut :=
+  { nodeid := node.id
+    generation := 0
+    entryValid := 0
+    attrValid := 0
+    entryValidNsec := 0
+    attrValidNsec := 0
+    attr := wireAttr node }
+
+/-- `FUSE_FSYNC_FDATASYNC` from `<linux/fuse.h>`: the only fsync flag bit accepted besides `0`. -/
+private def fsyncDataSyncFlag : UInt32 := 1
+
+private def setattrSupportedMask : UInt32 :=
+  fattrSize ||| fattrAtime ||| fattrMtime ||| fattrCtime ||| fattrAtimeNow |||
+    fattrMtimeNow ||| fattrFh
+
+private def setattrTimeMask : UInt32 :=
+  fattrAtime ||| fattrMtime ||| fattrCtime ||| fattrAtimeNow ||| fattrMtimeNow
+
+/-- Authorize a timestamp-only SETATTR: an explicit deny returns its error, `.allow` permits, and
+`.mode` requires the caller to be the owner or root. -/
+private def authorizeTimestamp (node : Node) (cred : Credential) : Except Errno Unit :=
+  match node.openPolicy with
+  | .deny errno => .error errno
+  | .allow => .ok ()
+  | .mode =>
+    if cred.uid == node.attr.uid || cred.uid == 0 then
+      .ok ()
+    else
+      .error .perm
+
+private def applySetattrTimes (attr : NodeAttr) (sa : SetattrIn) (valid : UInt32)
+    (now : UInt64) : NodeAttr :=
+  let attr :=
+    if (valid &&& fattrAtime) != 0 then
+      { attr with atime := sa.atime, atimeNsec := sa.atimensec }
+    else if (valid &&& fattrAtimeNow) != 0 then
+      { attr with atime := now, atimeNsec := 0 }
+    else
+      attr
+  let attr :=
+    if (valid &&& fattrMtime) != 0 then
+      { attr with mtime := sa.mtime, mtimeNsec := sa.mtimensec }
+    else if (valid &&& fattrMtimeNow) != 0 then
+      { attr with mtime := now, mtimeNsec := 0 }
+    else
+      attr
+  if (valid &&& fattrCtime) != 0 then
+    { attr with ctime := sa.ctime, ctimeNsec := sa.ctimensec }
+  else
+    attr
+
+private def setattrReply : Node → Reply := fun node =>
+  .attr
+    { attrValid := 0
+      attrValidNsec := 0
+      dummy := 0
+      attr := wireAttr node }
+
+private def handleSetattr (state : State) (scope : Provider.UserScope)
+    (cred : Credential) (nodeid : UInt64) (sa : SetattrIn) : State × Except Errno Reply :=
+  match nodePath? state nodeid with
+  | none => (state, .error .noent)
+  | some path =>
+    match resolveLiveNode state scope path with
+    | (state1, .found node _) =>
+      let valid := sa.valid
+      let handleCheck : Except Errno Unit :=
+        if (valid &&& fattrFh) != 0 && sa.fh != 0 then
+          match state1.handles.findHandle? sa.fh with
+          | none => .error .badf
+          | some handle =>
+            if handle.nodeId == node.id then .ok () else .error .inval
+        else
+          .ok ()
+      match handleCheck with
+      | .error errno => (state1, .error errno)
+      | .ok () =>
+        if (valid &&& setattrSupportedMask) != valid then
+          (state1, .error .notsupp)
+        else if ((valid &&& fattrAtime) != 0 && (valid &&& fattrAtimeNow) != 0) ||
+            ((valid &&& fattrMtime) != 0 && (valid &&& fattrMtimeNow) != 0) then
+          (state1, .error .inval)
+        else
+          let hasSize := (valid &&& fattrSize) != 0
+          let hasTime := (valid &&& setattrTimeMask) != 0
+          let sizeChangesContent :=
+            match node.kind with
+            | .virtual content => hasSize && sa.size != content.size
+            | _ => false
+          let sizeAuth : Except Errno Unit :=
+            if !hasSize then
+              .ok ()
+            else
+              match node.kind with
+              | .directory => .error .isdir
+              | .backing _ => .error .rofs
+              | .virtual _ =>
+                if !node.writable then
+                  .error .rofs
+                else
+                  authorizeWrite node.openPolicy node.attr cred
+          match sizeAuth with
+          | .error errno => (state1, .error errno)
+          | .ok () =>
+            let timeAuth : Except Errno Unit :=
+              if sizeChangesContent || !hasTime then
+                .ok ()
+              else
+                authorizeTimestamp node cred
+            match timeAuth with
+            | .error errno => (state1, .error errno)
+            | .ok () =>
+              if !hasSize && !hasTime then
+                (state1, .ok (setattrReply node))
+              else
+                let storagePath := Provider.applyRemap state1.provider.remaps path
+                match Provider.findEntry? state1.provider storagePath with
+                | none => (state1, .error .rofs)
+                | some entry =>
+                  match entry.kind with
+                  | .virtual content =>
+                    let sizeChanged := hasSize && sa.size != content.size
+                    if hasSize && !sizeChanged && !hasTime then
+                      (state1, .ok (setattrReply node))
+                    else
+                      let now := state1.clock + 1
+                      let contentOpt : Option VirtualContent :=
+                        if sizeChanged then
+                          some (content.truncated sa.size)
+                        else
+                          none
+                      let attrStage : NodeAttr :=
+                        if sizeChanged then
+                          { entry.attr with
+                            size := sa.size
+                            mtime := now
+                            ctime := now
+                            mtimeNsec := 0
+                            ctimeNsec := 0 }
+                        else
+                          entry.attr
+                      let attrFinal :=
+                        if hasTime then
+                          applySetattrTimes attrStage sa valid now
+                        else
+                          attrStage
+                      let contentFinal : VirtualContent :=
+                        match contentOpt with
+                        | some content' => content'
+                        | none => content
+                      if contentFinal == content && attrFinal == entry.attr then
+                        (state1, .ok (setattrReply node))
+                      else
+                        let kind' :=
+                          match contentOpt with
+                          | some content' => NodeKind.virtual content'
+                          | none => entry.kind
+                        let entry' := { entry with kind := kind', attr := attrFinal }
+                        let provider' := Provider.updateEntry state1.provider entry'
+                        let state2 :=
+                          { state1 with provider := provider', clock := now }
+                        let node' := { node with kind := kind', attr := attrFinal }
+                        (state2, .ok (setattrReply node'))
+                  | _ =>
+                    if hasSize then
+                      (state1, .error .rofs)
+                    else
+                      let now := state1.clock + 1
+                      let attrFinal := applySetattrTimes entry.attr sa valid now
+                      if attrFinal == entry.attr then
+                        (state1, .ok (setattrReply node))
+                      else
+                        let entry' := { entry with attr := attrFinal }
+                        let provider' := Provider.updateEntry state1.provider entry'
+                        let state2 :=
+                          { state1 with provider := provider', clock := now }
+                        let node' := { node with attr := attrFinal }
+                        (state2, .ok (setattrReply node'))
+    | (state1, .pending _) => (state1, .error .noent)
+    | (state1, .notFound) => (state1, .error .noent)
+
+private def writeIntentOpen (state : State) (scope : Provider.UserScope)
+    (cred : Credential) (nodeid : UInt64) (flags : UInt32) :
+    State × Except Errno Reply :=
+  match nodePath? state nodeid with
+  | none => (state, .error .noent)
+  | some path =>
+    match Provider.resolve state.provider scope path with
+    | .notFound => (state, .error .noent)
+    | .pending _ => (state, .error .noent)
+    | .found target _ =>
+      let append := (flags &&& 0x400) != 0
+      let truncate := (flags &&& 0x200) != 0
+      let pendingNodeId :=
+        match nodeId? state path with
+        | some id => id
+        | none => state.nextNodeId
+      let node : Node :=
+        { id := pendingNodeId
+          kind := target.kind
+          attr := target.attr
+          openPolicy := target.openPolicy
+          writable := target.writable }
+      let priorNextFh := state.handles.nextFh
+      let (handles', outcome) :=
+        HandleTable.openNodeWritable state.handles node cred truncate append
+      match outcome with
+      | .denied errno => (state, .error errno)
+      | .writable content' _ =>
+        let (state1, _) := ensureNodeId state path
+        let state2 := { state1 with handles := handles' }
+        let state3 :=
+          if truncate then
+            let newClock := state2.clock + 1
+            let storagePath := Provider.applyRemap state2.provider.remaps path
+            match Provider.findEntry? state2.provider storagePath with
+            | some entry =>
+              let attr' :=
+                { entry.attr with
+                  size := content'.size
+                  mtime := newClock
+                  ctime := newClock
+                  mtimeNsec := 0
+                  ctimeNsec := 0 }
+              let entry' := { entry with kind := .virtual content', attr := attr' }
+              { state2 with
+                provider := Provider.updateEntry state2.provider entry'
+                clock := newClock }
+            | none => state2
+          else state2
+        (state3, .ok (.open { fh := priorNextFh, openFlags := 0, backingId := 0 }))
+      | _ => (state, .error .inval)
+
+private def handleCreate (state : State) (scope : Provider.UserScope)
+    (cred : Credential) (header : InHeader) (create : CreateIn) (name : ByteArray) :
+    State × Except Errno Reply :=
+  match resolveDirectoryParent state scope header.nodeid with
+  | .error errno => (state, .error errno)
+  | .ok (parentPath, parentTarget) =>
+    match authorizeDirectoryMutation parentTarget.writable parentTarget.openPolicy
+        parentTarget.attr cred with
+    | .error errno => (state, .error errno)
+    | .ok () =>
+      match decodeMutationName name with
+      | .error errno => (state, .error errno)
+      | .ok childName =>
+        if childName == Provider.metadataFileName then
+          (state, .error .exist)
+        else
+          let childPath := parentPath ++ [childName]
+          let storagePath := Provider.applyRemap state.provider.remaps childPath
+          match Provider.findEntry? state.provider storagePath with
+          | some _ => (state, .error .exist)
+          | none =>
+            let newClock := state.clock + 1
+            let (state1, nodeId) := allocateFreshNodeId state childPath
+            let mode := (create.mode &&& 0o7777) &&& ~~~create.umask
+            let content : VirtualContent :=
+              { version := 1, data := ByteArray.mk #[] }
+            let attr : NodeAttr :=
+              { ino := nodeId
+                size := 0
+                mode := mode
+                nlink := 1
+                uid := header.uid
+                gid := header.gid
+                mtime := newClock
+                mtimeNsec := 0
+                atime := newClock
+                atimeNsec := 0
+                ctime := newClock
+                ctimeNsec := 0 }
+            let entry : Provider.Entry :=
+              { path := storagePath
+                kind := .virtual content
+                attr := attr
+                openPolicy := .mode
+                writable := true }
+            let provider' := Provider.createEntry state1.provider entry
+            let writeIntent := isWriteIntentOpen create.flags
+            let append := (create.flags &&& 0x400) != 0
+            let payload : HandlePayload :=
+              if writeIntent then
+                .writableVirtual append
+              else
+                .virtual content
+            let fh := state1.handles.nextFh
+            let handle : Handle := { fh := fh, nodeId := nodeId, payload := payload }
+            let handles' :=
+              { state1.handles with
+                nextFh := state1.handles.nextFh + 1
+                handles := state1.handles.handles ++ [handle] }
+            let state2 :=
+              { state1 with
+                provider := provider'
+                handles := handles'
+                clock := newClock }
+            let node := nodeFromEntry nodeId entry
+            (state2, .ok (.create (entryOutOf node)
+              { fh := fh, openFlags := 0, backingId := 0 }))
+
+private def handleMkdir (state : State) (scope : Provider.UserScope)
+    (cred : Credential) (header : InHeader) (mkdir : MkdirIn) (name : ByteArray) :
+    State × Except Errno Reply :=
+  match resolveDirectoryParent state scope header.nodeid with
+  | .error errno => (state, .error errno)
+  | .ok (parentPath, parentTarget) =>
+    match authorizeDirectoryMutation parentTarget.writable parentTarget.openPolicy
+        parentTarget.attr cred with
+    | .error errno => (state, .error errno)
+    | .ok () =>
+      match decodeMutationName name with
+      | .error errno => (state, .error errno)
+      | .ok childName =>
+        if childName == Provider.metadataFileName then
+          (state, .error .exist)
+        else
+          let childPath := parentPath ++ [childName]
+          let storagePath := Provider.applyRemap state.provider.remaps childPath
+          match Provider.findEntry? state.provider storagePath with
+          | some _ => (state, .error .exist)
+          | none =>
+            let newClock := state.clock + 1
+            let (state1, nodeId) := allocateFreshNodeId state childPath
+            let mode := (mkdir.mode &&& 0o7777) &&& ~~~mkdir.umask
+            let attr : NodeAttr :=
+              { ino := nodeId
+                size := 0
+                mode := mode
+                nlink := 2
+                uid := header.uid
+                gid := header.gid
+                mtime := newClock
+                mtimeNsec := 0
+                atime := newClock
+                atimeNsec := 0
+                ctime := newClock
+                ctimeNsec := 0 }
+            let entry : Provider.Entry :=
+              { path := storagePath
+                kind := .directory
+                attr := attr
+                openPolicy := .mode
+                writable := true }
+            let provider' := Provider.createEntry state1.provider entry
+            let state2 :=
+              { state1 with provider := provider', clock := newClock }
+            let node := nodeFromEntry nodeId entry
+            (state2, .ok (.entry (entryOutOf node)))
+
+private def handleUnlink (state : State) (scope : Provider.UserScope)
+    (cred : Credential) (header : InHeader) (name : ByteArray) :
+    State × Except Errno Reply :=
+  match resolveDirectoryParent state scope header.nodeid with
+  | .error errno => (state, .error errno)
+  | .ok (parentPath, parentTarget) =>
+    match authorizeDirectoryMutation parentTarget.writable parentTarget.openPolicy
+        parentTarget.attr cred with
+    | .error errno => (state, .error errno)
+    | .ok () =>
+      match decodeMutationName name with
+      | .error errno => (state, .error errno)
+      | .ok childName =>
+        if childName == Provider.metadataFileName then
+          (state, .error .rofs)
+        else
+          let childPath := parentPath ++ [childName]
+          let storagePath := Provider.applyRemap state.provider.remaps childPath
+          match Provider.findEntry? state.provider storagePath with
+          | none => (state, .error .noent)
+          | some entry =>
+            if isDirectoryNodeKind entry.kind then
+              (state, .error .isdir)
+            else
+              let provider' := Provider.removeEntry state.provider storagePath
+              ({ state with provider := provider' }, .ok .empty)
+
+private def handleRmdir (state : State) (scope : Provider.UserScope)
+    (cred : Credential) (header : InHeader) (name : ByteArray) :
+    State × Except Errno Reply :=
+  match resolveDirectoryParent state scope header.nodeid with
+  | .error errno => (state, .error errno)
+  | .ok (parentPath, parentTarget) =>
+    match authorizeDirectoryMutation parentTarget.writable parentTarget.openPolicy
+        parentTarget.attr cred with
+    | .error errno => (state, .error errno)
+    | .ok () =>
+      match decodeMutationName name with
+      | .error errno => (state, .error errno)
+      | .ok childName =>
+        if childName == Provider.metadataFileName then
+          (state, .error .rofs)
+        else
+          let childPath := parentPath ++ [childName]
+          let storagePath := Provider.applyRemap state.provider.remaps childPath
+          match Provider.findEntry? state.provider storagePath with
+          | none => (state, .error .noent)
+          | some entry =>
+            if !isDirectoryNodeKind entry.kind then
+              (state, .error .notdir)
+            else if storagePath == [] then
+              (state, .error .busy)
+            else if hasStoredDescendant state storagePath then
+              (state, .error .notempty)
+            else
+              let provider' := Provider.removeSubtree state.provider storagePath
+              ({ state with provider := provider' }, .ok .empty)
+
+private def handleRename (state : State) (scope : Provider.UserScope)
+    (cred : Credential) (header : InHeader) (newdir : UInt64) (flags : UInt32)
+    (oldNameBytes newNameBytes : ByteArray) : State × Except Errno Reply :=
+  match resolveDirectoryParent state scope header.nodeid with
+  | .error errno => (state, .error errno)
+  | .ok (oldParentPath, oldParentTarget) =>
+    match resolveDirectoryParent state scope newdir with
+    | .error errno => (state, .error errno)
+    | .ok (newParentPath, newParentTarget) =>
+      match authorizeDirectoryMutation oldParentTarget.writable oldParentTarget.openPolicy
+          oldParentTarget.attr cred with
+      | .error errno => (state, .error errno)
+      | .ok () =>
+        match authorizeDirectoryMutation newParentTarget.writable newParentTarget.openPolicy
+            newParentTarget.attr cred with
+        | .error errno => (state, .error errno)
+        | .ok () =>
+          match decodeMutationName oldNameBytes with
+          | .error errno => (state, .error errno)
+          | .ok oldName =>
+            match decodeMutationName newNameBytes with
+            | .error errno => (state, .error errno)
+            | .ok newName =>
+              if oldName == Provider.metadataFileName ||
+                  newName == Provider.metadataFileName then
+                (state, .error .rofs)
+              else
+                let oldLogical := oldParentPath ++ [oldName]
+                let newLogical := newParentPath ++ [newName]
+                let oldStorage := Provider.applyRemap state.provider.remaps oldLogical
+                let newStorage := Provider.applyRemap state.provider.remaps newLogical
+                match Provider.findEntry? state.provider oldStorage with
+                | none => (state, .error .noent)
+                | some oldEntry =>
+                  if oldStorage == [] || newStorage == [] then
+                    (state, .error .busy)
+                  else if oldStorage == newStorage then
+                    (state, .ok .empty)
+                  else if (flags &&& ~~~renameNoreplace) != 0 then
+                    (state, .error .notsupp)
+                  else
+                    let oldIsDir := isDirectoryNodeKind oldEntry.kind
+                    let intoOwnDescendant :=
+                      oldIsDir && Provider.Path.isPrefix oldStorage newStorage &&
+                        oldStorage != newStorage
+                    if intoOwnDescendant then
+                      (state, .error .inval)
+                    else
+                      match Provider.findEntry? state.provider newStorage with
+                      | none =>
+                        let provider1 :=
+                          Provider.movePath state.provider oldStorage newStorage
+                        let state2 := rebindMovedSubtree
+                          { state with provider := provider1 } oldLogical newLogical
+                        (state2, .ok .empty)
+                      | some targetEntry =>
+                        let targetIsDir := isDirectoryNodeKind targetEntry.kind
+                        if (flags &&& renameNoreplace) != 0 then
+                          (state, .error .exist)
+                        else if oldIsDir && !targetIsDir then
+                          (state, .error .notdir)
+                        else if !oldIsDir && targetIsDir then
+                          (state, .error .isdir)
+                        else if targetIsDir && hasStoredDescendant state newStorage then
+                          (state, .error .notempty)
+                        else
+                          let provider1 :=
+                            if targetIsDir then
+                              Provider.removeSubtree state.provider newStorage
+                            else
+                              Provider.removeEntry state.provider newStorage
+                          let provider2 :=
+                            Provider.movePath provider1 oldStorage newStorage
+                          let state2 := rebindMovedSubtree
+                            { state with provider := provider2 } oldLogical newLogical
+                          (state2, .ok .empty)
 
 private def decodeLookupName (name : ByteArray) : Except Errno String :=
   match String.fromUTF8? name with
@@ -434,11 +1059,12 @@ private def packDirents (limit : Nat) : Nat → List (Nat × Dirent) → List Di
     else
       []
 
-/-- Handle one decoded kernel request in the read-only model. The scope for path resolution is
-the request header's user scope and the credential for open and access checks is the request
-header's credential; both are read from the request on every call. Session-dispatched operations
-return their typed reply or refusal with the updated state; operations not dispatched to this
-handler return `EINVAL`. -/
+/-- Handle one decoded kernel request in the in-memory pure model, covering the read and write
+operations dispatched to this handler. The scope for path resolution is the request header's
+user scope and the credential for open, access, and authorization checks is the request header's
+credential; both are read from the request on every call. Dispatched operations return their
+typed reply or refusal with the updated state; operations not dispatched to this handler return
+`EINVAL`. -/
 def handleRequest (state : State) (request : Request) :
     State × Except Errno Reply :=
   let scope := Provider.UserScope.ofHeader request.header
@@ -485,27 +1111,37 @@ def handleRequest (state : State) (request : Request) :
             attr := wireAttr node }))
       | (state', .pending _) => (state', .error .noent)
       | (state', .notFound) => (state', .error .noent)
-  | .open _openIn =>
-    match nodePath? state request.header.nodeid with
-    | none => (state, .error .noent)
-    | some path =>
-      let result := openPathWithSnapshot state snapshot? scope cred path
-      match result.outcome with
-      | .denied errno => (result.state, .error errno)
-      | .passthrough backingId =>
-        let fh :=
-          match result.fh with
-          | some value => value
-          | none => 0
-        (result.state, .ok (.open
-          { fh := fh, openFlags := 0, backingId := backingId }))
-      | .virtual _ =>
-        let fh :=
-          match result.fh with
-          | some value => value
-          | none => 0
-        (result.state, .ok (.open
-          { fh := fh, openFlags := 0, backingId := 0 }))
+  | .open openIn =>
+    if isWriteIntentOpen openIn.flags then
+      writeIntentOpen state scope cred request.header.nodeid openIn.flags
+    else
+      match nodePath? state request.header.nodeid with
+      | none => (state, .error .noent)
+      | some path =>
+        let result := openPathWithSnapshot state snapshot? scope cred path
+        match result.outcome with
+        | .denied errno => (result.state, .error errno)
+        | .passthrough backingId =>
+          let fh :=
+            match result.fh with
+            | some value => value
+            | none => 0
+          (result.state, .ok (.open
+            { fh := fh, openFlags := 0, backingId := backingId }))
+        | .virtual _ =>
+          let fh :=
+            match result.fh with
+            | some value => value
+            | none => 0
+          (result.state, .ok (.open
+            { fh := fh, openFlags := 0, backingId := 0 }))
+        | .writable _ _ =>
+          let fh :=
+            match result.fh with
+            | some value => value
+            | none => 0
+          (result.state, .ok (.open
+            { fh := fh, openFlags := 0, backingId := 0 }))
   | .read readIn =>
     match state.handles.findHandle? readIn.fh with
     | none => (state, .error .badf)
@@ -514,6 +1150,21 @@ def handleRequest (state : State) (request : Request) :
       | .virtual snapshot =>
         (state, .ok (.data (snapshot.read readIn.offset readIn.size)))
       | .passthrough _ => (state, .error .nosys)
+      | .writableVirtual _ =>
+        match nodePath? state handle.nodeId with
+        | none => (state, .error .badf)
+        | some path =>
+          let storagePath := Provider.applyRemap state.provider.remaps path
+          match Provider.findEntry? state.provider storagePath with
+          | none => (state, .error .badf)
+          | some entry =>
+            match entry.kind with
+            | .virtual content =>
+              if entry.writable then
+                (state, .ok (.data (content.read readIn.offset readIn.size)))
+              else
+                (state, .error .badf)
+            | _ => (state, .error .badf)
   | .release releaseIn =>
     let handles := state.handles.releaseHandle releaseIn.fh
     ({ state with handles := handles }, .ok .empty)
@@ -578,21 +1229,93 @@ def handleRequest (state : State) (request : Request) :
     match nodePath? state request.header.nodeid with
     | none => (state, .error .noent)
     | some path =>
-      match resolveNodeWithSnapshot state snapshot? scope path with
-      | (state', .found node _) =>
-        let mask := accessIn.mask
+      let mask := accessIn.mask
+      let writeAuth (node : Node) : Except Errno Unit :=
+        match node.kind with
+        | .directory =>
+          authorizeDirectoryMutation node.writable node.openPolicy node.attr cred
+        | .backing _ => .error .rofs
+        | .virtual _ =>
+          if !node.writable then
+            .error .rofs
+          else
+            authorizeWrite node.openPolicy node.attr cred
+      let (stateW, writeCheck) : State × Except Errno Unit :=
         if (mask &&& 2) != 0 then
-          (state', .error .rofs)
-        else if (mask &&& 4) != 0 &&
-            (node.attr.mode &&& readBit node.attr cred) == 0 then
-          (state', .error .acces)
-        else if (mask &&& 1) != 0 &&
-            (node.attr.mode &&& execBit node.attr cred) == 0 then
-          (state', .error .acces)
+          match resolveLiveNode state scope path with
+          | (state', .found node _) => (state', writeAuth node)
+          | (state', .pending _) => (state', .error .noent)
+          | (state', .notFound) => (state', .error .noent)
         else
-          (state', .ok .empty)
-      | (state', .pending _) => (state', .error .noent)
-      | (state', .notFound) => (state', .error .noent)
+          (state, .ok ())
+      match writeCheck with
+      | .error errno => (stateW, .error errno)
+      | .ok () =>
+        if (mask &&& 4) != 0 || (mask &&& 1) != 0 then
+          match resolveNodeWithSnapshot stateW snapshot? scope path with
+          | (state', .found node _) =>
+            if (mask &&& 4) != 0 &&
+                (node.attr.mode &&& readBit node.attr cred) == 0 then
+              (state', .error .acces)
+            else if (mask &&& 1) != 0 &&
+                (node.attr.mode &&& execBit node.attr cred) == 0 then
+              (state', .error .acces)
+            else
+              (state', .ok .empty)
+          | (state', .pending _) => (state', .error .noent)
+          | (state', .notFound) => (state', .error .noent)
+        else
+          (stateW, .ok .empty)
+  | .write writeIn data =>
+    match state.handles.findHandle? writeIn.fh with
+    | none => (state, .error .badf)
+    | some handle =>
+      match handle.payload with
+      | .virtual _ => (state, .error .badf)
+      | .passthrough _ => (state, .error .nosys)
+      | .writableVirtual append =>
+        if data.size != writeIn.size.toNat then
+          (state, .error .inval)
+        else
+          match nodePath? state handle.nodeId with
+          | none => (state, .error .badf)
+          | some path =>
+            let storagePath := Provider.applyRemap state.provider.remaps path
+            match Provider.findEntry? state.provider storagePath with
+            | none => (state, .error .badf)
+            | some entry =>
+              match entry.kind with
+              | .virtual content =>
+                if !entry.writable then
+                  (state, .error .rofs)
+                else
+                  let policy :=
+                    match Provider.resolve state.provider scope path with
+                    | .found target _ => target.openPolicy
+                    | _ => entry.openPolicy
+                  match authorizeWrite policy entry.attr cred with
+                  | .error errno => (state, .error errno)
+                  | .ok () =>
+                    let offset := if append then content.size else writeIn.offset
+                    match content.written offset data with
+                    | .error errno => (state, .error errno)
+                    | .ok content' =>
+                      if data.size == 0 then
+                        (state, .ok (.write { size := 0, padding := 0 }))
+                      else
+                        let newClock := state.clock + 1
+                        let attr' :=
+                          { entry.attr with
+                            size := content'.size
+                            mtime := newClock
+                            ctime := newClock
+                            mtimeNsec := 0
+                            ctimeNsec := 0 }
+                        let entry' := { entry with kind := .virtual content', attr := attr' }
+                        let provider' := Provider.updateEntry state.provider entry'
+                        ({ state with provider := provider', clock := newClock },
+                          .ok (.write { size := UInt32.ofNat data.size, padding := 0 }))
+              | _ => (state, .error .rofs)
   | .statfs =>
     (state, .ok (.statfs
       { st :=
@@ -607,6 +1330,32 @@ def handleRequest (state : State) (request : Request) :
           padding := 0 } }))
   | .init _ | .forget _ | .batchForget _ _ | .interrupt _ | .destroy | .unknown _ =>
     (state, .error .inval)
+  | .setattr setattrIn =>
+    handleSetattr state scope cred request.header.nodeid setattrIn
+  | .create create name =>
+    handleCreate state scope cred request.header create name
+  | .mkdir mkdir name =>
+    handleMkdir state scope cred request.header mkdir name
+  | .unlink name =>
+    handleUnlink state scope cred request.header name
+  | .rmdir name =>
+    handleRmdir state scope cred request.header name
+  | .rename rename oldname newname =>
+    handleRename state scope cred request.header rename.newdir 0 oldname newname
+  | .rename2 rename2 oldname newname =>
+    handleRename state scope cred request.header rename2.newdir rename2.flags oldname newname
+  | .flush flushIn =>
+    match state.handles.findHandle? flushIn.fh with
+    | some _ => (state, .ok .empty)
+    | none => (state, .error .badf)
+  | .fsync fsyncIn =>
+    match state.handles.findHandle? fsyncIn.fh with
+    | none => (state, .error .badf)
+    | some _ =>
+      if fsyncIn.fsyncFlags != 0 && fsyncIn.fsyncFlags != fsyncDataSyncFlag then
+        (state, .error .inval)
+      else
+        (state, .ok .empty)
 
 end Mem
 

@@ -21,18 +21,44 @@ refresh path (see `tests/dynamic/README.md`); and `tests/dynamic-example/` verif
 example with 577 deterministic cases and 7 audit checks. This note records what the Linux FUSE
 kernel interface requires, the pure model and its verification, the LeanIn adapter shape, and the
 delivered roadmap.
+Status: roadmap P1–P7 and the follow-on write-support items U1, G1, A1, W1–W5, and D1 are landed.
+The pure `Fuse` library provides wire/session codecs with read and core write operations, the
+projection and provider model with writable virtual entries and namespaces, and the in-memory
+reference filesystem (`Fuse.Wire`, `Fuse.Op`, `Fuse.Session`, `Fuse.Projection`, `Fuse.Provider`,
+`Fuse.Mem`); `packages/leanin-fuse` provides the transport-neutral adapter and fake device;
+`packages/leanin-fuse-device` provides the native read-only/writable mount shim, async LeanIn
+`IoSource` pump, and kernel passthrough backing adapter for read-intent and write-intent backing
+opens; `examples/cached-projection` and `examples/writable-projection` are the read-only and
+writable consumer reference compositions; `tests/mounted/` verifies the unprivileged host blocker
+and the privileged NixOS QEMU guest-root read passthrough path; and `tests/writable-mounted/`
+verifies the writable host and privileged VM path, including kernel read and write passthrough.
+This note records what the Linux FUSE kernel interface requires, the pure model and its
+verification, the LeanIn adapter shape, and the delivered roadmap.
 
-End goal: a read-only FUSE filesystem serving a user-scoped file cache, with dynamic permissions
-checked on every open. One mount mixes backing files (which can use kernel FUSE passthrough so
-reads happen in-kernel), remapped or shadowed entries, and synthetic virtual files generated from
-metadata (for example `.metadata.json`) that have no corresponding file on disk. Each node has its
-own owner and permission attributes, and every operation is handled as a LeanIn task while the
-root package remains FFI-free and backend-free.
+Core write support: `WRITE` (overwrite, zero-filled extension, append), `SETATTR` (size/truncate
+and timestamps), `CREATE`, `MKDIR`, `UNLINK`, `RMDIR`, `RENAME`, `RENAME2`, `FLUSH`, `FSYNC`,
+write-intent `OPEN`, and write-mode kernel passthrough on writable backing entries. Extended POSIX
+operations — `LINK`, `SYMLINK`, `READLINK`, `MKNOD`, `FALLOCATE`, `COPY_FILE_RANGE`, and xattrs —
+remain out of scope: they decode as unknown opcodes and the session answers them `ENOSYS`.
+Writeback cache is not implemented or negotiated. Kernel backing passthrough (read and write)
+requires initial-namespace `CAP_SYS_ADMIN`; unprivileged hosts report the exact `EPERM` blocker
+and serve userspace operations (including userspace writes and namespace mutations).
+
+End goal: a FUSE filesystem serving a user-scoped file cache, with dynamic permissions checked on
+every open, over read-only and writable projections. One mount mixes backing files (which can use
+kernel FUSE passthrough so reads and writes happen in-kernel), remapped or shadowed entries, and
+synthetic virtual files generated from metadata (for example `.metadata.json`) that have no
+corresponding file on disk. Each node has its own owner and permission attributes, and every
+operation is handled as a LeanIn task while the root package remains FFI-free and backend-free.
+The read-only cached projection was delivered by P1–P7; the follow-on write-support additions add
+the core write operation surface across the pure model, adapter/device path, writable reference
+composition, and mounted verification.
 
 References measured against:
 
 - LeanIn releases measured during exploration through `v0.29.2`; the delivered packages pin
   `v0.34.0`.
+  `v0.34.0` (commit `49e73fd50da0d53ab2f9dbf07b659b24ef84397d`).
 - Linux kernel header `linux/fuse.h` from version 6.18: `FUSE_KERNEL_VERSION 7`,
   `FUSE_KERNEL_MINOR_VERSION 45`, opcodes 1–53, and `FUSE_MIN_READ_BUFFER 8192`.
 - A Linux 6.18.68 development host with `/dev/fuse` present and openable, `fusermount3` 3.18.2,
@@ -50,8 +76,8 @@ naturally become concurrent tasks that await backing-store work.
 
 The hard parts are not the task model:
 
-1. **Device integration.** LeanIn now has generic `IoSource` support on release/0.31.0 (commit
-   `eb4b065`): carrier-loop readiness, one-shot read/write over `ByteArray`, exact-ticket
+1. **Device integration.** LeanIn `v0.34.0` provides generic `IoSource` support:
+   carrier-loop readiness, one-shot read/write over `ByteArray`, exact-ticket
    withdrawal, close safety, and a `rawFd?` accessor. A FUSE adapter can therefore own one
    `IoSource` for `/dev/fuse` and one for the stop descriptor without dedicated reader/writer
    threads. Mount/open/`fusermount3`/`SCM_RIGHTS` and the passthrough ioctl remain in a small C
@@ -71,6 +97,10 @@ zero-validity staleness policy, kernel passthrough adapter, consumer reference c
 mounted host/VM verification, dynamic deterministic/mounted verification, and the dynamic
 reference example with its deterministic checks and audit. The v0.2.0 and v0.3.0 tags are cut;
 the follow-up `dag/notify-enoent` DAG (F1–F2) targets v0.3.1 and includes no write-support path.
+All P1–P7 items and the write-support additions U1, G1, A1, W1–W5, and D1 have landed: the pure
+core with core write operations, LeanIn adapter, native read-only/writable device shim and
+`IoSource` pump, kernel passthrough backing adapter, read-only and writable consumer reference
+compositions, and mounted read-only and writable host/VM verification.
 
 ## 2. What Linux FUSE requires
 
@@ -97,8 +127,11 @@ Required protocol pieces:
 - **Operation subset.** Read-only goal: `INIT`, `LOOKUP`, `GETATTR`, `OPEN`, `READ`, `RELEASE`,
   `OPENDIR`, `READDIR`, `RELEASEDIR`, `FORGET`, `BATCH_FORGET`, `INTERRUPT`, `ACCESS`, `STATFS`,
   and `DESTROY`. `READ` is required for virtual files even when backing files use passthrough.
-  Read-write later adds `CREATE`, `MKDIR`, `WRITE`, `UNLINK`, `RMDIR`, `RENAME2`, `SETATTR`,
-  `FLUSH`, `FSYNC`, and eventually `READDIRPLUS`, `STATX`, and others.
+  The landed core write surface adds `WRITE`, `SETATTR` (size/truncate and timestamps), `CREATE`,
+  `MKDIR`, `UNLINK`, `RMDIR`, `RENAME`, `RENAME2`, `FLUSH`, `FSYNC`, and write-intent `OPEN`.
+  `READDIRPLUS`, `STATX`, and the extended POSIX operations (`LINK`, `SYMLINK`, `READLINK`,
+  `MKNOD`, `FALLOCATE`, `COPY_FILE_RANGE`, and xattrs) remain out of scope; they decode as unknown
+  opcodes and are answered `ENOSYS` at session level.
 - **Names and inodes.** Node id `1` is the root. `LOOKUP` returns a `fuse_entry_out` with a node
   id, generation, validity times and `fuse_attr`; lookup counts are incremented and `FORGET` /
   `BATCH_FORGET` decrement them with **no reply**. Inode lifetime must not free a nodeid the
@@ -126,31 +159,38 @@ The root `fuse` package contains no `LeanIn`, no `Std.Async`, no `IO`, no clock,
 operations. Proposed modules:
 
 - **`Fuse.Wire`** — explicit little-endian codecs for the supported kernel structures and
-  headers, with fixed offsets and total checked decoders. A short or malformed buffer returns a
-  typed error rather than indexing unchecked. (Landed; `DecodeError.malformed` covers structurally
-  invalid framing.)
+  headers, including the read and core write request/reply structs, with fixed offsets and total
+  checked decoders. A short or malformed buffer returns a typed error rather than indexing
+  unchecked. (Landed; `DecodeError.malformed` covers structurally invalid framing, and the kernel
+  ABI fixture binds every added struct layout.)
 - **`Fuse.Op`** — typed requests and replies for the supported operation subset, plus the
   negative-errno representation. Wire codecs translate between these values and `ByteArray`.
-  (Landed; read-only typed requests/replies, total checked `decodeRequest`, canonical
-  `encodeRequest`, and `encodeReply`.)
+  (Landed; read-only and core write typed requests/replies, write-intent open flags, total checked
+  `decodeRequest`, canonical `encodeRequest`, and `encodeReply`; out-of-scope opcodes decode as
+  unknown and are answered `ENOSYS` at session level.)
 - **`Fuse.Session`** — pure protocol state machine. It starts uninitialized, negotiates `INIT`
   parameters once, tracks pending request ids for `INTERRUPT` and reply correlation, emits typed
   actions (dispatch an operation, encode a reply, close), handles `FORGET` with no reply, answers
   unknown opcodes with `ENOSYS`, and moves to destroyed after `DESTROY`. (Landed; `Fuse.Session`
   exports `Config`, `Phase`, `State`, `Action`, `StepResult`, `init`, `onMessage`, `onReply`, and
-  read-only state observations.)
+  state observations, and dispatches the read and core write operation subsets.)
 - **Projection model** — mixed node kinds in one tree: directory, backing file (passthrough
   eligible), and virtual file (served by userspace `READ`; for example generated `.metadata.json`).
-  Each node carries `uid`, `gid`, `mode`, timestamps, and validity. `OPEN` is the authorization and
-  routing decision point: allow as passthrough, allow as virtual handle, or deny. Virtual handles
-  snapshot or version generated content so `GETATTR` size and `READ` offsets agree. (Landed.)
+  Each node carries `uid`, `gid`, `mode`, timestamps, validity, and writability. `OPEN` is the
+  authorization and routing decision point: allow as passthrough, allow as a read-only snapshot or
+  writable virtual handle, or deny. Read-only virtual handles pin a snapshot so `GETATTR` size and
+  `READ` offsets agree; writable virtual handles see live content and record `O_APPEND` state.
+  (Landed.)
 - **`Fuse.Mem`** — pure in-memory reference filesystem and provider over explicit state: inode
   table, directory entries, backing and virtual nodes, file bytes, open handles, offsets, policy
-  decisions, and lookup counts. It performs no real filesystem access. (Landed.)
+  decisions, and lookup counts. It performs no real filesystem access. (Landed; writable virtual
+  files and directories support `WRITE`, `SETATTR` truncate/timestamps, `CREATE`, `MKDIR`,
+  `UNLINK`, `RMDIR`, `RENAME`, `RENAME2`, `FLUSH`, `FSYNC`, write-intent authorization, and
+  per-operation permission refusals; non-writable and backing entries refuse writes with `EROFS`.)
 - **Fake kernel harness** — a deterministic driver that sends encoded requests into the session
   and asserts on the captured reply bytes. It drives `Session` plus `Mem` and the projection
   provider without `/dev/fuse` and without a mount. (Landed: `fuse-session-check`,
-  `FuseProjectionCheck`, and `FuseMemCheck` under `tests/`.)
+  `FuseProjectionCheck`, and `FuseMemCheck` under `tests/`, including the write-model scenarios.)
 
 ### ABI oracle
 
@@ -188,10 +228,10 @@ provides the kernel passthrough backing adapter.
 
 ### Device boundary
 
-LeanIn's release/0.31.0 IoSource work (commit `eb4b065`) provides owned/borrowed
+LeanIn `v0.34.0` provides the generic IoSource support: owned/borrowed
 adopt/register, carrier-loop readiness, one-shot read/write over `ByteArray`, exact-ticket
-withdrawal, close safety, and a `rawFd?` accessor; it deliberately contains no writev and no FUSE
-protocol knowledge. Its contract determines the FUSE pump:
+withdrawal, close safety, and a `rawFd?` accessor; it contains no writev and no FUSE protocol
+knowledge. Its contract determines the FUSE pump:
 
 - one `IoSource.read size` is one nonblocking syscall returning `none` or the exact bytes read,
   with no coalescing; the adapter supplies a buffer at least `FUSE_MIN_READ_BUFFER` (8192) and
@@ -232,9 +272,9 @@ transport-neutral adapter in checks without a mount.
 
 `FakeDevice` checks cover concurrent requests, interrupt handling, bounded in-flight work, and
 shutdown drain without `/dev/fuse`; the mounted checks cover mount/unmount, `ls`/`cat`, concurrent
-readers, and passthrough data paths. The mount shim reports the mount tool and negotiated protocol
-version. FUSE framing, passthrough ioctl, the `fusermount3` handshake, and interrupt semantics stay
-in this repository either way.
+readers, userspace writes and namespace mutations, and passthrough data paths. The mount shim
+reports the mount tool and negotiated protocol version. FUSE framing, passthrough ioctl, the
+`fusermount3` handshake, and interrupt semantics stay in this repository either way.
 
 ## 5. End-to-end roadmap: user-scoped cached read-only projection
 
@@ -274,8 +314,8 @@ dependency-ordered items below are the delivery record.
    item contains no `/dev/fuse`, mount, or dedicated reader/writer thread code.
 1. **P4 — Native mount/device shim and LeanIn IoSource pump.** Add the `/dev/fuse` mount shim
    (`/dev/fuse` open, `fusermount3`/`SCM_RIGHTS`, unmount, stop descriptor, raw-fd ioctl hook) and
-   the carrier-loop pump over LeanIn's generic IoSource API (pinned at release/0.31.0 commit
-   `eb4b065`): one request per read, one complete reply per write with short-write abort, separate
+   the carrier-loop pump over LeanIn's generic IoSource API (pinned at LeanIn v0.34.0 commit
+   `49e73fd50da0d53ab2f9dbf07b659b24ef84397d`): one request per read, one complete reply per write with short-write abort, separate
    fuse and stop readiness waits, bounded in-flight requests, per-request tasks, reply
    correlation, and shutdown drain. Run a mounted read-only smoke over the in-memory provider
    (`ls`, `cat`, concurrent readers, clean unmount); no dedicated reader/writer threads.
@@ -296,8 +336,10 @@ dependency-ordered items below are the delivery record.
    latency/throughput measurement.
 
 Dependency shape: P1 is foundational; P2 and P3 can run in parallel after P1; P4 follows P2 and
-P3; P5 follows P1, P2, and P4; P6 follows P2; P7 follows P4, P5, and P6. Write operations, full
-POSIX ACLs, and cache writeback are outside this goal unless they become a measured prerequisite.
+P3; P5 follows P1, P2, and P4; P6 follows P2; P7 follows P4, P5, and P6. This original goal left
+write operations, full POSIX ACLs, and cache writeback outside scope; the follow-on write-support
+items add the core write surface described above, while full POSIX ACLs, extended POSIX
+operations, and cache writeback remain out of scope.
 
 Dynamic-follow-on delivery: N1 added immutable per-scope `Fuse.Provider.Snapshot` values,
 indexed lookup/listing, refresh reports, generation-checked cache fills, `Fuse.Mem` snapshot
@@ -349,9 +391,16 @@ per-`UserScope` provider-state versus coarser consumer cache-root guidance, targ
   must report the mount tool and negotiated protocol version.
 - **Linux-only scope.** LeanIn targets Linux; macOS/Windows FUSE is out of scope.
 - **LeanIn version pin.** The adapter packages pin released LeanIn tag `v0.34.0` rather than
-  depending on `main`; upstream `v0.32.1` is available for a later pin bump.
+  depending on `main`; upstream `v0.34.0` is available for a later pin bump.
+- **LeanIn version pin.** All LeanIn-dependent packages pin released LeanIn tag `v0.34.0`
+  (commit `49e73fd50da0d53ab2f9dbf07b659b24ef84397d`) rather than depending on `main`.
+- **Write scope boundaries.** The pure model supports writable virtual entries and directories;
+  backing entries stay read-only in `Fuse.Mem` and are writable only through the device package's
+  kernel passthrough path. Extended POSIX operations remain `ENOSYS`, and write passthrough on a
+  writable backing entry requires initial-namespace `CAP_SYS_ADMIN` (the unprivileged host keeps
+  the exact `EPERM` blocker and serves userspace writes).
 
-## 7. Work-DAG manifest for the projection foundation
+## 7. Work-DAG manifests
 
 This manifest covers the whole path from the pure model through the mounted user-scoped cached
 projection and dynamic-filesystem verification; all items P1–P7 and N1–N4 have landed, the
@@ -420,5 +469,568 @@ block is the plan of record:
    "commit": "Document notification suppression and refresh patterns"
   }
  ]
+}
+```
+
+The projection foundation items P1–P7 and the follow-on write-support items have landed on
+`dag/write-support` and the collector: U1 (LeanIn v0.34.0 pin across packages), G1 (easy
+library/adapter gaps), A1 (async pump handler and single-runtime bridge removal), W1–W5 (core
+write protocol/session, writable pure provider and in-memory handler, adapter/device write path,
+reference writable cached-projection composition, and mounted writable verification), and D1
+(reader-facing documentation). The real device pump uses LeanIn's generic `IoSource` support
+rather than a dedicated reader/writer-thread workaround. The JSON block is the plan of record for
+the roadmap:
+
+```json
+{
+  "version": 2,
+  "amendments": [
+    {
+      "revision": 2,
+      "source": "#user",
+      "reason": "P6 must not ship an application-shaped cache/download backend as library API; replace it with a reference composition example over existing library primitives, and update P7 accordingly",
+      "changes": [
+        {
+          "item": "P6",
+          "field": "ownedPaths",
+          "kind": "ownership",
+          "from": [
+            "packages/cache-backend",
+            "tests/backend"
+          ],
+          "to": [
+            "examples/cached-projection",
+            "tests/example"
+          ],
+          "basis": "boundary"
+        },
+        {
+          "item": "P6",
+          "field": "evidence",
+          "kind": "criterion",
+          "from": [
+            "backend contract tests for per-user cache isolation, download-on-miss, .metadata.json content stability, policy changes between opens, and invalidation",
+            "integration tests over the P2 provider interface without a mount",
+            "the cache remains read-only and never exposes cached data across user scopes without policy authorization"
+          ],
+          "to": [
+            "composition checks over the public library primitives for per-user cache isolation, download-on-miss, .metadata.json content stability, policy changes between opens, invalidation, and read-only errors",
+            "no new cache/download/metadata/permission backend API is added to the Fuse library; any missing primitive is recorded as a library gap rather than implemented in the example",
+            "the example remains read-only and never exposes cached data across user scopes without policy authorization"
+          ]
+        },
+        {
+          "item": "P6",
+          "field": "outcome",
+          "kind": "criterion",
+          "from": "A separate packages/cache-backend package implements the user-scoped read-only projection behind the P2 provider: download-on-miss into a persistent per-user cache through the LeanIn blocking pool, metadata database records rendered as virtual .metadata.json files with stable per-open content, and a changing permission store evaluated on every OPEN; cache locks, invalidation on policy change, and read-only errors are defined and tested.",
+          "to": "A consumer example package under examples/cached-projection builds the user-scoped read-only projection on the existing library primitives without adding cache/download/metadata/permission backend APIs: it composes Fuse.Provider, Fuse.Mem, and LeanIn tasks, BlockingPool, and keyed locks to implement download-on-miss into a persistent per-user cache, metadata records rendered as virtual .metadata.json files with stable per-open content, and a changing permission policy evaluated on every OPEN; composition checks show the primitives suffice for this shape."
+        },
+        {
+          "item": "P7",
+          "field": "evidence",
+          "kind": "criterion",
+          "from": [
+            "mounted multi-user end-to-end suite covering permission changes between opens, mixed passthrough/virtual/shadowed entries, .metadata.json, cache misses, concurrent opens, errors, and clean unmount",
+            "measured control-plane latency and throughput with the LeanIn IoSource pump and passthrough path",
+            "reported mount tool, negotiated FUSE protocol version, and no dedicated reader/writer or foreign-thread workaround"
+          ],
+          "to": [
+            "mounted multi-user end-to-end suite covering permission changes between opens, mixed passthrough/virtual/shadowed entries, .metadata.json, cache misses through the reference composition, concurrent opens, errors, and clean unmount",
+            "measured control-plane latency and throughput with the LeanIn IoSource pump and passthrough path",
+            "reported mount tool, negotiated FUSE protocol version, and no dedicated reader/writer or foreign-thread workaround"
+          ]
+        },
+        {
+          "item": "P7",
+          "field": "outcome",
+          "kind": "criterion",
+          "from": "The complete user-scoped cached read-only projection is verified on a mounted FUSE filesystem: multiple users observe changing permissions on reopen, backing files use kernel passthrough while virtual .metadata.json and shadowed/remapped entries stay in userspace, cache misses over the real backend work, concurrent opens and error paths behave, shutdown/unmount is clean, and control-plane latency/throughput is measured; no fallback device workaround remains.",
+          "to": "The complete user-scoped cached read-only projection is verified on a mounted FUSE filesystem: multiple users observe changing permissions on reopen, backing files use kernel passthrough while virtual .metadata.json and shadowed/remapped entries stay in userspace, cache misses through the reference composition work, concurrent opens and error paths behave, shutdown/unmount is clean, and control-plane latency/throughput is measured; no fallback device workaround remains."
+        }
+      ]
+    },
+    {
+      "revision": 3,
+      "source": "#proposal",
+      "reason": "D1 docs must cover ROADMAP status and module descriptions for write support",
+      "changes": [
+        {
+          "item": "D1",
+          "field": "ownedPaths",
+          "kind": "scope",
+          "from": [
+            "README.md",
+            "AGENTS.md",
+            "examples/cached-projection/README.md",
+            "packages/leanin-fuse-device/README.md",
+            "tests/mounted/README.md"
+          ],
+          "to": [
+            "README.md",
+            "AGENTS.md",
+            "ROADMAP.md",
+            "examples/cached-projection/README.md",
+            "packages/leanin-fuse-device/README.md",
+            "tests/mounted/README.md"
+          ]
+        }
+      ]
+    }
+  ],
+  "collector": "dag/write-support",
+  "base": "main",
+  "merge": "merge",
+  "delivery": "branch",
+  "ci": "advisory",
+  "gate": "nix develop \"path:$PWD\" -c bash -c 'set -e; lake build; lake build fuse-check; lake exe fuse-check; lake build fuse-session-check; lake exe fuse-session-check; for f in tests/FuseProjectionCheck.lean tests/FuseMemCheck.lean tests/FuseWriteCheck.lean; do if [ -f \"$f\" ]; then lake env lean --run \"$f\"; fi; done; if [ -d packages/leanin-fuse ]; then (cd packages/leanin-fuse && lake build && lake exe leanin-fuse-check); fi; if [ -d packages/leanin-fuse-device ]; then (cd packages/leanin-fuse-device && lake build); fi; if [ -f tests/device/run.sh ]; then bash tests/device/run.sh; fi; if [ -f tests/passthrough/run.sh ]; then bash tests/passthrough/run.sh; fi; if [ -d examples/cached-projection ]; then (cd examples/cached-projection && lake build); fi; if [ -f tests/example/run.sh ]; then bash tests/example/run.sh; fi; if [ -f tests/mounted/run.sh ]; then bash tests/mounted/run.sh; fi; if [ -d examples/writable-projection ]; then (cd examples/writable-projection && lake build); fi; if [ -f tests/writable-example/run.sh ]; then bash tests/writable-example/run.sh; fi; if [ -f tests/writable-mounted/run.sh ]; then bash tests/writable-mounted/run.sh; fi'",
+  "interfaces": [
+    {
+      "id": "PRJ",
+      "name": "pure projection and authorization model",
+      "owner": "P1",
+      "surface": [
+        "Fuse/Projection.lean",
+        "Fuse/Op.lean",
+        "Fuse/Session.lean"
+      ]
+    }
+  ],
+  "items": [
+    {
+      "id": "P1",
+      "title": "Pure projection and authorization model",
+      "outcome": "The pure core exposes a transport-neutral projection and authorization model: Directory, Backing, and Virtual node kinds with per-node attributes, credential and open-policy values, virtual content snapshot/version semantics, and OpenOutcome (passthrough, virtual, or denied); the wire, operation, and session layers dispatch ACCESS, negotiate FUSE_PASSTHROUGH in flags2, and carry OpenOut.backingId and InitOut.maxStackDepth without any backend, LeanIn, IO, or mount.",
+      "dependsOn": [],
+      "ownedPaths": [
+        "Fuse/Projection.lean",
+        "Fuse/Wire.lean",
+        "Fuse/Op.lean",
+        "Fuse/Session.lean",
+        "Fuse.lean",
+        "tests/FuseCheck.lean",
+        "tests/FuseSessionCheck.lean",
+        "tests/session.contract.md",
+        "tests/abi/fuse_abi.c",
+        "tests/FuseProjectionCheck.lean",
+        "tests/projection.contract.md"
+      ],
+      "profile": "Assurance",
+      "workflow": "build-first",
+      "delivery": "branch",
+      "evidence": [
+        "pure fake-kernel contract tests for mixed node kinds, open authorization outcomes, virtual content snapshots, ACCESS, and passthrough negotiation",
+        "existing wire and session checks pass and cover the extended opcode and flags",
+        "a pinned behavioral contract or a recorded new-surface/focused-alternative classification for each ledger outcome"
+      ],
+      "commit": "Add pure projection and authorization model"
+    },
+    {
+      "id": "P2",
+      "title": "In-memory provider, cache, and policy model",
+      "outcome": "A pure projection provider contract and in-memory reference provider exist: path resolution with remapping and shadowing, user-scoped metadata, synthetic virtual files such as .metadata.json generated from metadata with stable per-open content, cache-miss actions and invalidation rules, and per-open credential policy evaluated for every open; fake-kernel checks drive Session plus Mem without a backend or mount.",
+      "dependsOn": [
+        "P1"
+      ],
+      "consumes": [
+        "PRJ"
+      ],
+      "ownedPaths": [
+        "Fuse/Provider.lean",
+        "Fuse/Mem.lean",
+        "tests/FuseMemCheck.lean",
+        "tests/mem.contract.md"
+      ],
+      "profile": "Assurance",
+      "workflow": "build-first",
+      "delivery": "branch",
+      "evidence": [
+        "pure fake-kernel contract for projection resolution, shadowing, .metadata.json virtual files, cache-miss and invalidation behavior, and per-open authorization",
+        "the pure library still imports no LeanIn, Std.Async, or IO and opens no device",
+        "a pinned behavioral contract or a recorded new-surface/focused-alternative classification for each ledger outcome"
+      ],
+      "commit": "Add in-memory projection provider and policy model"
+    },
+    {
+      "id": "P3",
+      "title": "Transport-neutral LeanIn adapter core and fake device",
+      "outcome": "A separate packages/leanin-fuse package provides a transport-neutral message device boundary, deterministic fake device, per-request LeanIn task dispatch over Fuse.Session actions, pending/handle/reply correlation, bounded in-flight request and reply semantics, and shutdown drain, with no /dev/fuse, mount, or dedicated reader/writer threads; its fake-device check proves concurrent requests, interrupt handling, and clean drain.",
+      "dependsOn": [
+        "P1"
+      ],
+      "consumes": [
+        "PRJ"
+      ],
+      "ownedPaths": [
+        "packages/leanin-fuse/"
+      ],
+      "profile": "Assurance",
+      "workflow": "build-first",
+      "delivery": "branch",
+      "evidence": [
+        "fake-device check over LeanIn tasks covering concurrent requests, interrupt handling, bounded in-flight work, and shutdown drain",
+        "the nested adapter package builds against a pinned LeanIn release and links the native runtime libraries it uses",
+        "no /dev/fuse, mount, or dedicated reader/writer thread implementation is present in this item"
+      ],
+      "commit": "Add transport-neutral LeanIn adapter core and fake device"
+    },
+    {
+      "id": "P4",
+      "title": "Native mount and device shim with LeanIn IoSource pump",
+      "outcome": "A separate packages/leanin-fuse-device package mounts and unmounts a read-only FUSE filesystem through /dev/fuse (using fusermount3 and its SCM_RIGHTS handshake when unprivileged), provides the stop descriptor and raw-fd/ioctl hooks, and pumps requests and replies on LeanIn's carrier loop through the generic IoSource API at LeanIn v0.34.0 (commit 49e73fd50da0d53ab2f9dbf07b659b24ef84397d); the pump preserves one request per read, one complete reply per write with short-write abort, bounded in-flight requests, per-request tasks, reply correlation, and shutdown drain without dedicated reader/writer threads; a mounted smoke check over the in-memory provider exercises ls, cat, concurrent readers, and clean unmount.",
+      "dependsOn": [
+        "P2",
+        "P3"
+      ],
+      "ownedPaths": [
+        "packages/leanin-fuse-device/",
+        "tests/device/"
+      ],
+      "profile": "Assurance",
+      "workflow": "build-first",
+      "delivery": "branch",
+      "evidence": [
+        "mounted smoke check over the in-memory provider (ls, cat, concurrent readers, clean unmount) reporting the mount tool and negotiated FUSE protocol version",
+        "device-pump contract tests for one-request reads, complete-reply writes with short-write abort, separate fuse and stop readiness, bounded in-flight work, interrupt handling, and shutdown drain",
+        "no dedicated reader/writer thread or foreign-thread workaround remains; the real pump uses LeanIn IoSource at the pinned LeanIn v0.34.0 commit 49e73fd50da0d53ab2f9dbf07b659b24ef84397d"
+      ],
+      "commit": "Add native FUSE mount shim and LeanIn device pump"
+    },
+    {
+      "id": "P5",
+      "title": "Kernel passthrough backing path",
+      "outcome": "Backing nodes can be opened as kernel FUSE passthrough: the adapter registers a backing file descriptor with FUSE_DEV_IOC_BACKING_OPEN through the raw-fd ioctl hook, maps backing ids across open/release, returns FOPEN_PASSTHROUGH with a backing_id on allowed opens, and cleans up ids on release/unmount; mixed trees verify backing data reads stay in kernel while virtual files continue to dispatch READ.",
+      "dependsOn": [
+        "P1",
+        "P2",
+        "P4"
+      ],
+      "ownedPaths": [
+        "packages/leanin-fuse-device/",
+        "tests/passthrough/"
+      ],
+      "profile": "Assurance",
+      "workflow": "build-first",
+      "delivery": "branch",
+      "evidence": [
+        "mounted passthrough contract proving backing reads bypass userspace while virtual files and metadata still dispatch READ/OPEN",
+        "backing id lifecycle tests across open, release, errors, and unmount",
+        "raw-fd ioctl path uses the pinned LeanIn IoSource interface and keeps all FUSE-specific knowledge in this repository"
+      ],
+      "commit": "Add kernel FUSE passthrough backing path"
+    },
+    {
+      "id": "P6",
+      "title": "Reference cached-projection composition using library primitives",
+      "outcome": "A consumer example package under examples/cached-projection builds the user-scoped read-only projection on the existing library primitives without adding cache/download/metadata/permission backend APIs: it composes Fuse.Provider, Fuse.Mem, and LeanIn tasks, BlockingPool, and keyed locks to implement download-on-miss into a persistent per-user cache, metadata records rendered as virtual .metadata.json files with stable per-open content, and a changing permission policy evaluated on every OPEN; composition checks show the primitives suffice for this shape.",
+      "dependsOn": [
+        "P2"
+      ],
+      "ownedPaths": [
+        "examples/cached-projection",
+        "tests/example"
+      ],
+      "profile": "Assurance",
+      "workflow": "build-first",
+      "delivery": "branch",
+      "evidence": [
+        "composition checks over the public library primitives for per-user cache isolation, download-on-miss, .metadata.json content stability, policy changes between opens, invalidation, and read-only errors",
+        "no new cache/download/metadata/permission backend API is added to the Fuse library; any missing primitive is recorded as a library gap rather than implemented in the example",
+        "the example remains read-only and never exposes cached data across user scopes without policy authorization"
+      ],
+      "commit": "Add reference cached projection composition example"
+    },
+    {
+      "id": "P7",
+      "title": "End-to-end mounted projection verification and hardening",
+      "outcome": "The complete user-scoped cached read-only projection is verified on a mounted FUSE filesystem: multiple users observe changing permissions on reopen, backing files use kernel passthrough while virtual .metadata.json and shadowed/remapped entries stay in userspace, cache misses through the reference composition work, concurrent opens and error paths behave, shutdown/unmount is clean, and control-plane latency/throughput is measured; no fallback device workaround remains.",
+      "dependsOn": [
+        "P4",
+        "P5",
+        "P6"
+      ],
+      "ownedPaths": [
+        "tests/mounted/"
+      ],
+      "profile": "Assurance",
+      "workflow": "build-first",
+      "delivery": "branch",
+      "evidence": [
+        "mounted multi-user end-to-end suite covering permission changes between opens, mixed passthrough/virtual/shadowed entries, .metadata.json, cache misses through the reference composition, concurrent opens, errors, and clean unmount",
+        "measured control-plane latency and throughput with the LeanIn IoSource pump and passthrough path",
+        "reported mount tool, negotiated FUSE protocol version, and no dedicated reader/writer or foreign-thread workaround"
+      ],
+      "commit": "Verify mounted cached projection end to end"
+    },
+    {
+      "id": "U1",
+      "title": "Upgrade LeanIn pins to v0.34.0",
+      "outcome": "Every LeanIn-dependent package in the repository (packages/leanin-fuse, packages/leanin-fuse-device, examples/cached-projection, and tests/mounted) pins and resolves LeanIn v0.34.0, the version-pinned example audit and contract agree with that pin, and the full root, nested-package, example, and mounted build/check suite passes without changing the IoSource API.",
+      "dependsOn": [
+        "P3",
+        "P4",
+        "P5",
+        "P6",
+        "P7"
+      ],
+      "ownedPaths": [
+        "packages/leanin-fuse/lakefile.lean",
+        "packages/leanin-fuse/lake-manifest.json",
+        "packages/leanin-fuse-device/lakefile.lean",
+        "packages/leanin-fuse-device/lake-manifest.json",
+        "examples/cached-projection/lakefile.lean",
+        "examples/cached-projection/lake-manifest.json",
+        "tests/mounted/lakefile.lean",
+        "tests/mounted/lake-manifest.json",
+        "tests/example/audit.sh",
+        "tests/example/cached-projection.contract.md"
+      ],
+      "profile": "Focused",
+      "workflow": "build-first",
+      "delivery": "branch",
+      "evidence": [
+        "all LeanIn-dependent packages and their manifests resolve LeanIn tag v0.34.0 (commit 49e73fd50da0d53ab2f9dbf07b659b24ef84397d), including the writable-projection and writable-mounted packages added later, and no earlier LeanIn pin remains",
+        "the version-pinned example audit and its contract agree with the new pin",
+        "root and nested builds plus the existing checks pass against the upgraded pin without public API or FUSE behavior changes"
+      ],
+      "commit": "Pin LeanIn v0.34.0 across packages"
+    },
+    {
+      "id": "G1",
+      "title": "Close the easy library and adapter gaps",
+      "outcome": "The read-only library closes its mechanical gaps without a hard adapter redesign: Fuse.Mem rejects write-intent file opens with EROFS while preserving read opens, Fuse.Provider exposes removal operations for policy, metadata, and remap records with invalidation, the device shim exposes a header-derived FOPEN_DIRECT_IO accessor, and passthrough documentation states the kernel one-active-backing-handle-per-inode rule and its EIO behavior; no cache, download, metadata, or permission backend API is added.",
+      "dependsOn": [
+        "P1",
+        "P2",
+        "P4",
+        "P5"
+      ],
+      "ownedPaths": [
+        "Fuse/Mem.lean",
+        "Fuse/Provider.lean",
+        "Fuse/Projection.lean",
+        "tests/FuseMemCheck.lean",
+        "tests/FuseProjectionCheck.lean",
+        "tests/mem.contract.md",
+        "tests/projection.contract.md",
+        "packages/leanin-fuse-device/LeanInFuseDevice/Shim.lean",
+        "packages/leanin-fuse-device/c/fuse_device_shim.c",
+        "packages/leanin-fuse-device/tests/",
+        "packages/leanin-fuse-device/README.md",
+        "tests/device/"
+      ],
+      "profile": "Standard",
+      "workflow": "build-first",
+      "delivery": "branch",
+      "evidence": [
+        "behavior contracts for Fuse.Mem write-intent open refusal, Fuse.Provider policy/metadata/remap removal and invalidation, and the header-derived FOPEN_DIRECT_IO accessor matching <linux/fuse.h>",
+        "existing device, projection, and memory checks pass; kernel per-inode backing rule and EIO behavior are documented in the adapter surface",
+        "no hard generic-handler, user-scope backing-id, or one-handle policy redesign is included"
+      ],
+      "commit": "Close easy FUSE library and adapter gaps"
+    },
+    {
+      "id": "A1",
+      "title": "Async pump handler and single-runtime execution",
+      "outcome": "Pump.Handler is asynchronous over LeanIn Task.Async: the IoSource pump awaits handlers directly on its own carrier loop instead of calling synchronous IO on a carrier, Mem and Passthrough expose async handlers (with explicit sync/blocking adapters such as Handler.ofIO and Handler.ofBlockingIO for handlers that need them), CachedProjection.Bridge and its second executor and carrier set are removed, the cached-projection example and mounted server compose the async Service handler directly, interrupt and stop propagation reaches in-flight handlers, and true blocking file, network, and ioctl work remains on BlockingPool; existing read-only mounted behavior and checks pass with no dedicated reader/writer thread, foreign-thread workaround, or nested bridge runtime.",
+      "dependsOn": [
+        "P3",
+        "P4",
+        "P5",
+        "P6",
+        "P7",
+        "U1",
+        "G1"
+      ],
+      "ownedPaths": [
+        "packages/leanin-fuse-device/LeanInFuseDevice/",
+        "packages/leanin-fuse-device/README.md",
+        "packages/leanin-fuse-device/tests/",
+        "examples/cached-projection/",
+        "tests/example/",
+        "tests/device/",
+        "tests/passthrough/",
+        "tests/mounted/"
+      ],
+      "profile": "Assurance",
+      "workflow": "build-first",
+      "delivery": "branch",
+      "evidence": [
+        "deterministic pump and device contracts showing async handlers awaited on the pump runtime with bounded in-flight work, interrupts, and clean shutdown",
+        "no CachedProjection.Bridge, second executor/carrier set, or synchronous handler blocked on a pump carrier remains in the example, mounted server, or adapter",
+        "blocking filesystem, network, and ioctl work is confined to BlockingPool or explicit blocking handler adapters, and read-only mounted host and VM checks pass unchanged in behavior"
+      ],
+      "commit": "Make the pump handler asynchronous and remove the bridge"
+    },
+    {
+      "id": "W1",
+      "title": "Write protocol and session core",
+      "outcome": "The pure Fuse wire, operation, and session layers support the core write surface: WRITE, SETATTR (size/truncate and timestamps), CREATE, MKDIR, UNLINK, RMDIR, RENAME, RENAME2, FLUSH, FSYNC, write-intent OPEN flags, and the corresponding replies and error values; the kernel ABI fixture binds every added struct layout, session dispatch handles the new operations, and the pure library still performs no IO and imports no LeanIn or Std.Async; extended POSIX operations remain out of scope.",
+      "dependsOn": [
+        "P1"
+      ],
+      "ownedPaths": [
+        "Fuse/Wire.lean",
+        "Fuse/Op.lean",
+        "Fuse/Session.lean",
+        "Fuse.lean",
+        "lakefile.lean",
+        "tests/FuseCheck.lean",
+        "tests/FuseSessionCheck.lean",
+        "tests/abi/",
+        "tests/session.contract.md",
+        "tests/wire.contract.md"
+      ],
+      "profile": "Assurance",
+      "workflow": "build-first",
+      "delivery": "branch",
+      "evidence": [
+        "independent <linux/fuse.h> fixture and deterministic wire checks for every added request/reply struct and opcode layout",
+        "fake-kernel session contracts for write op dispatch, replies, and malformed/unknown handling",
+        "the pure Fuse library imports no LeanIn, Std.Async, or IO and contains no backend or mount",
+        "each ledger outcome carries a pinned behavioral contract or a recorded new-surface/focused-alternative classification"
+      ],
+      "commit": "Add core write protocol and session support"
+    },
+    {
+      "id": "W2",
+      "title": "Writable pure provider and in-memory handler",
+      "outcome": "The pure projection provider and in-memory reference handler model the core write surface without IO: mutable virtual content and handle write/truncate/append behavior, create/mkdir/unlink/rmdir/rename/rename2 namespace mutations, write-intent authorization, per-operation permission and read-only policy enforcement, flush/fsync semantics, and invalidation/version behavior; non-writable or backing nodes follow the defined typed refusal rather than silently serving data, and existing read-only projection behavior remains intact.",
+      "dependsOn": [
+        "W1",
+        "G1",
+        "P2"
+      ],
+      "ownedPaths": [
+        "Fuse/Projection.lean",
+        "Fuse/Provider.lean",
+        "Fuse/Mem.lean",
+        "tests/FuseProjectionCheck.lean",
+        "tests/FuseMemCheck.lean",
+        "tests/projection.contract.md",
+        "tests/mem.contract.md",
+        "tests/write-model.contract.md"
+      ],
+      "profile": "Assurance",
+      "workflow": "build-first",
+      "delivery": "branch",
+      "evidence": [
+        "deterministic fake-kernel contracts for writable virtual content, truncate/append, create/mkdir/unlink/rmdir/rename, flush/fsync, permissions, and errors",
+        "per-open and per-operation policy checks preserve existing read-only behavior and refuse unauthorized mutations",
+        "the pure library imports no LeanIn, Std.Async, or IO and performs no backend or mount work"
+      ],
+      "commit": "Add writable pure provider and in-memory handler"
+    },
+    {
+      "id": "W3",
+      "title": "Adapter and device write path",
+      "outcome": "The LeanIn adapter and native device package dispatch the core write operations as Lean tasks through the existing message/device boundary: userspace write, truncate, create/mkdir/unlink/rmdir/rename, flush, fsync, and write-intent open replies are routed through Pump.Handler and the shim; write-mode kernel passthrough is supported when negotiated and backed by an initial-namespace CAP_SYS_ADMIN mount, while the unprivileged host reports the exact EPERM blocker; the IoSource pump preserves bounded in-flight work, interrupts, framing, and clean shutdown without dedicated reader/writer threads.",
+      "dependsOn": [
+        "W1",
+        "W2",
+        "A1",
+        "U1",
+        "G1",
+        "P3",
+        "P4",
+        "P5"
+      ],
+      "ownedPaths": [
+        "packages/leanin-fuse/LeanInFuse.lean",
+        "packages/leanin-fuse/LeanInFuse/",
+        "packages/leanin-fuse/tests/",
+        "packages/leanin-fuse-device/LeanInFuseDevice.lean",
+        "packages/leanin-fuse-device/LeanInFuseDevice/",
+        "packages/leanin-fuse-device/c/",
+        "packages/leanin-fuse-device/tests/",
+        "tests/device/",
+        "tests/passthrough/"
+      ],
+      "profile": "Assurance",
+      "workflow": "build-first",
+      "delivery": "branch",
+      "evidence": [
+        "adapter/device write contracts and mounted write smoke over the reference handler, including userspace writes and privileged NixOS VM write passthrough",
+        "the unprivileged host reports the exact EPERM blocker without masking it; writes that cannot use kernel passthrough stay on the userspace path",
+        "no dedicated reader/writer thread or foreign-thread workaround remains; the pump uses LeanIn IoSource"
+      ],
+      "commit": "Add adapter and device write path"
+    },
+    {
+      "id": "W4",
+      "title": "Reference writable cached-projection composition",
+      "outcome": "A consumer example under examples/writable-projection composes the public Fuse and LeanIn primitives into a user-scoped writable cached projection without adding cache, download, metadata, or permission backend APIs to the library: virtual .metadata.json records, per-open permission policy, a fake remote-storage download-on-miss and write-through cache flow, and the core write operations are demonstrated; deterministic composition checks run with fake storage and metadata sources and no network, clock, sleep, or mount.",
+      "dependsOn": [
+        "W2",
+        "A1",
+        "U1"
+      ],
+      "ownedPaths": [
+        "examples/writable-projection/",
+        "tests/writable-example/"
+      ],
+      "profile": "Standard",
+      "workflow": "build-first",
+      "delivery": "branch",
+      "evidence": [
+        "composition checks over public primitives for user-scoped cache isolation, write-through/download-on-miss, .metadata.json, per-open permissions, core write operations, invalidation, and error paths",
+        "no cache/download/metadata/permission backend API is added to the Fuse library; any missing primitive is recorded as a library gap",
+        "the example checks run without network, clock, sleep, or a mount"
+      ],
+      "commit": "Add writable cached projection reference composition"
+    },
+    {
+      "id": "W5",
+      "title": "Mounted writable end-to-end verification",
+      "outcome": "The writable cached-projection composition is verified on a mounted FUSE filesystem through the LeanIn IoSource pump and device shim: userspace writes, truncate/append, fsync, create/mkdir/unlink/rmdir/rename, changing permissions on reopen, virtual .metadata.json, cache-miss/write composition, concurrent writers, errors, and clean unmount behave; kernel write passthrough is verified in a privileged NixOS QEMU guest-root run while an unprivileged host reports the exact CAP_SYS_ADMIN blocker and still serves userspace writes; the suite reports the mount tool, protocol version, and latency/throughput without dedicated threads.",
+      "dependsOn": [
+        "W3",
+        "W4",
+        "P7"
+      ],
+      "ownedPaths": [
+        "tests/writable-mounted/"
+      ],
+      "profile": "Assurance",
+      "workflow": "build-first",
+      "delivery": "branch",
+      "evidence": [
+        "mounted host and privileged NixOS VM suites covering userspace writes, passthrough writes, namespace mutations, permissions, concurrency, errors, and clean unmount",
+        "the unprivileged host reports the exact EPERM blocker without masking it, and the privileged VM proves kernel write passthrough where negotiated",
+        "measured write-path latency/throughput with the LeanIn IoSource pump and no dedicated reader/writer threads"
+      ],
+      "commit": "Verify mounted writable projection end to end"
+    },
+    {
+      "id": "D1",
+      "title": "Document LeanIn upgrade and write-capable FUSE support",
+      "outcome": "Reader-facing root documentation and the stale package, example, and mounted status pages accurately describe the upgraded LeanIn pin, the core write-operation support, the remaining out-of-scope extended POSIX operations, and the privilege requirements for write passthrough; documented check commands and counts match the final tree.",
+      "dependsOn": [
+        "U1",
+        "G1",
+        "W1",
+        "W2",
+        "W3",
+        "W4",
+        "W5"
+      ],
+      "ownedPaths": [
+        "README.md",
+        "AGENTS.md",
+        "ROADMAP.md",
+        "examples/cached-projection/README.md",
+        "packages/leanin-fuse-device/README.md",
+        "tests/mounted/README.md"
+      ],
+      "profile": "Focused",
+      "workflow": "build-first",
+      "delivery": "branch",
+      "evidence": [
+        "every documented LeanIn pin, check command, count, and write-support status sentence matches the final tree",
+        "no documentation advertises an out-of-scope operation or passthrough capability that the tests do not verify"
+      ],
+      "commit": "Document write-capable FUSE support and LeanIn v0.34.0"
+    }
+  ]
 }
 ```

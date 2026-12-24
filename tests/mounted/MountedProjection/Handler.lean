@@ -12,20 +12,22 @@ import MountedProjection.Platform
 /-!
 # `MountedProjection.Handler`
 
-The thin `LeanInFuseDevice.Pump.Handler` over `CachedProjection.Bridge.handle`. It adds only the
-mounted harness concerns the library handler cannot express over a `CachedProjection.Service`:
+The thin `LeanInFuseDevice.Pump.Handler` over `CachedProjection.Service.handleRequestAsync`. It
+adds only the mounted harness concerns the library handler cannot express over a
+`CachedProjection.Service`:
 
 * **Control lookup interception.** A `lookup` of a unique magic name `.control-apply-<seq>` at the
-  mount root (node id `1`) reads the control file, applies one command through the dedicated
-  `Control.Executor`, emits `CONTROL seq=<n> status=ok|error detail=<token>`, and replies `ENOENT`;
-  normal lookups delegate to `Bridge.handle`.
+  mount root (node id `1`) reads the control file on the handler's blocking pool, applies one
+  command through `Control.applyLine` awaited on the pump runtime, emits
+  `CONTROL seq=<n> status=ok|error detail=<token>`, and replies `ENOENT`; normal lookups await
+  `Service.handleRequestAsync`.
 * **Kernel passthrough open rewrite.** A successful `.open` reply whose model `backingId` is
-  nonzero is registered with the request-scope adapter from `Platform.Registry` for
-  `(fh, header.nodeid, logicalId)`, and the reply is rewritten to
+  nonzero is registered on the handler's blocking pool with the request-scope adapter from
+  `Platform.Registry` for `(fh, header.nodeid, logicalId)`, and the reply is rewritten to
   `openFlags = abi.fopenPassthrough` and `backingId = <kernel id>`. A registration failure rolls
-  the Service handle back through a synthetic `.release` request on `Bridge.handle`, counts
-  `registerFailures`, maps the error through the local errno table, and — for an `EPERM`
-  (initial-namespace `CAP_SYS_ADMIN` refusal) — emits one exact
+  the Service handle back through a synthetic `.release` request awaited on
+  `Service.handleRequestAsync`, counts `registerFailures`, maps the error through the local errno
+  table, and — for an `EPERM` (initial-namespace `CAP_SYS_ADMIN` refusal) — emits one exact
   `BLOCKED phase=backing-open errno=<n> detail=<...> mountTool=... protocol=... mountpoint=...`
   line and signals the stop descriptor so the unprivileged host exits honestly without claiming
   mounted success. No backing bytes are ever served in userspace.
@@ -34,15 +36,17 @@ mounted harness concerns the library handler cannot express over a `CachedProjec
   `mounted_abi` extern fixture. Direct I/O bypasses the shared kernel page cache so each user's
   `.metadata.json` content and each open handle's pinned virtual snapshot are read through the
   Service handle rather than through an inode page cache shared across users or opens.
-* **Release routing.** `RELEASE` delegates to `Bridge.handle` and then releases the adapter
-  mapping for `fh` (the fh→scope/backing table is held here), removing the mapping even when the
-  adapter's close fails.
+* **Release routing.** `RELEASE` awaits `Service.handleRequestAsync` and then releases the adapter
+  mapping for `fh` on the handler's blocking pool (the fh→scope/backing table is held here),
+  removing the mapping even when the adapter's close fails.
 * **Statistics.** Handler counters (`opensBacking`, `opensVirtual`, `readsBacking`,
   `readsVirtual`, `metadataRequests`, `releases`, `deniedOpens`, `registerFailures`,
   `releaseFailures`, `controlApplied`, plus `lastError`) are reported in `STATS`; the `counters`
   control command emits the same fields as a `COUNTERS seq=<n> ...` snapshot.
+* **Blocking work.** Control-file reads and backing adapter registration/release run on the
+  injected `Pump.BlockingRunner`'s pool; pure bookkeeping and service state steps stay inline.
 
-All other requests delegate to `Bridge.handle` unchanged. The errno mapping is the local
+All other requests await `Service.handleRequestAsync` unchanged. The errno mapping is the local
 `Backing.Error.toErrno` / `Passthrough.errnoToFuse` idiom (`1→perm`, `2→noent`, `21→isdir`,
 `22→inval`, `95→notsupp`, everything else `io`).
 -/
@@ -152,11 +156,10 @@ private def isRegistrationError : Backing.Error → Bool
 structure Context where
   abi : Shim.Abi
   fopenDirectIo : UInt32
-  bridge : CachedProjection.Bridge
   service : CachedProjection.Service
   metadataStore : Fixture.MetadataStore
   registry : Platform.Registry
-  controlExec : Control.Executor
+  blocking : Pump.BlockingRunner
   controlFile : String
   report : Reporter
   stop : Shim.StopDescriptor
@@ -259,135 +262,175 @@ private def takeHandle (handles : Std.Mutex (List HandleInfo)) (fh : UInt64) :
     | none => pure none
 
 private def rollbackServiceHandle (ctx : Context) (header : Fuse.InHeader) (fh : UInt64) :
-    IO Unit := do
+    LeanIn.Task.Async Unit := do
   let request : Fuse.Request :=
     { header := header
       body := .release { fh := fh, flags := 0, releaseFlags := 0, lockOwner := 0 } }
-  match ← CachedProjection.Bridge.handle ctx.bridge request with
+  match ← CachedProjection.Service.handleRequestAsync ctx.service request with
   | .ok _ => pure ()
   | .error errno =>
-    recordError ctx s!"rollback-release-failed fh={fh} errno={Control.errnoToken errno}"
+    LeanIn.Task.Async.ofIO <|
+      recordError ctx s!"rollback-release-failed fh={fh} errno={Control.errnoToken errno}"
 
 private def handleControlLookup (ctx : Context) (stats : StatsCell) (seq : Nat) :
-    IO (Except Fuse.Errno Fuse.Reply) := do
-  let fileResult : Except String String ←
-    try
-      let content ← IO.FS.readFile ctx.controlFile
+    LeanIn.Task.Async (Except Fuse.Errno Fuse.Reply) := do
+  let readResult ←
+    Pump.runBlocking ctx.blocking.pool ctx.blocking.hooks (IO.FS.readFile ctx.controlFile)
+  let fileResult : Except String String :=
+    match readResult with
+    | .error _ => .error "control-file-unreadable"
+    | .ok content =>
       let lines :=
         (content.splitOn "\n").map trimControlLine |>.filter (fun line => !line.isEmpty)
-      pure <|
-        match lines with
-        | [line] => .ok line
-        | [] => .error "control-file-empty"
-        | _ => .error "control-file-multiple-commands"
-    catch _ =>
-      pure (.error "control-file-unreadable")
+      match lines with
+      | [line] => .ok line
+      | [] => .error "control-file-empty"
+      | _ => .error "control-file-multiple-commands"
   match fileResult with
   | .error detail =>
-    emitControl ctx seq "error" detail
+    LeanIn.Task.Async.ofIO (emitControl ctx seq "error" detail)
     pure (.error .noent)
   | .ok line =>
-    match ← Control.applyLine ctx.metadataStore ctx.service ctx.controlExec line with
+    match ← Control.applyLine ctx.metadataStore ctx.service line with
     | .ok commandName =>
       if commandName == "counters" then
-        emitCounters ctx stats seq
-        emitControl ctx seq "ok" commandName
+        LeanIn.Task.Async.ofIO (emitCounters ctx stats seq)
+        LeanIn.Task.Async.ofIO (emitControl ctx seq "ok" commandName)
         pure (.error .noent)
       else
-        StatsCell.modify stats fun current =>
-          { current with controlApplied := current.controlApplied + 1 }
-        emitControl ctx seq "ok" commandName
+        LeanIn.Task.Async.ofIO <|
+          StatsCell.modify stats fun current =>
+            { current with controlApplied := current.controlApplied + 1 }
+        LeanIn.Task.Async.ofIO (emitControl ctx seq "ok" commandName)
         pure (.error .noent)
     | .error detail =>
-      emitControl ctx seq "error" detail
+      LeanIn.Task.Async.ofIO (emitControl ctx seq "error" detail)
       pure (.error .noent)
 
 private def handleNormal (ctx : Context) (stats : StatsCell)
     (handles : Std.Mutex (List HandleInfo)) (request : Fuse.Request) :
-    IO (Except Fuse.Errno Fuse.Reply) := do
+    LeanIn.Task.Async (Except Fuse.Errno Fuse.Reply) := do
   match request.body with
   | .open _ =>
-    let result ← CachedProjection.Bridge.handle ctx.bridge request
+    let result ← CachedProjection.Service.handleRequestAsync ctx.service request
     match result with
     | .error errno =>
-      StatsCell.modify stats fun current =>
-        { current with deniedOpens := current.deniedOpens + 1 }
+      LeanIn.Task.Async.ofIO <|
+        StatsCell.modify stats fun current =>
+          { current with deniedOpens := current.deniedOpens + 1 }
       pure (.error errno)
     | .ok (.open out) =>
       if out.backingId != 0 then
         let scope := Provider.UserScope.ofHeader request.header
-        let adapter ← Platform.Registry.adapterFor ctx.registry scope
-        match ← Backing.Adapter.register adapter out.fh request.header.nodeid out.backingId with
-        | .ok kernelId =>
-          putHandle handles
+        let adapter ← LeanIn.Task.Async.ofIO (Platform.Registry.adapterFor ctx.registry scope)
+        match ← Pump.runBlocking ctx.blocking.pool ctx.blocking.hooks
+            (Backing.Adapter.register adapter out.fh request.header.nodeid out.backingId) with
+        | .ok (.ok kernelId) =>
+          LeanIn.Task.Async.ofIO <| putHandle handles
             { fh := out.fh, kind := .backing, adapter := some adapter }
-          StatsCell.modify stats fun current =>
-            { current with opensBacking := current.opensBacking + 1 }
+          LeanIn.Task.Async.ofIO <|
+            StatsCell.modify stats fun current =>
+              { current with opensBacking := current.opensBacking + 1 }
           pure (.ok (.open
             { out with
               openFlags := ctx.abi.fopenPassthrough
               backingId := Int32.ofUInt32 kernelId }))
-        | .error err =>
+        | .ok (.error err) =>
           rollbackServiceHandle ctx request.header out.fh
           let rawErrno := Backing.Error.toErrno err
           let detail := Backing.Error.describe err
-          StatsCell.modify stats fun current =>
-            { current with
-              registerFailures := current.registerFailures + 1
-              lastError := some
-                s!"open backing fh={out.fh} node={request.header.nodeid}: {detail} (errno {rawErrno})" }
+          LeanIn.Task.Async.ofIO <|
+            StatsCell.modify stats fun current =>
+              { current with
+                registerFailures := current.registerFailures + 1
+                lastError := some
+                  s!"open backing fh={out.fh} node={request.header.nodeid}: {detail} (errno {rawErrno})" }
           if isRegistrationError err && rawErrno == 1 then
-            emitBlockedBackingOpen ctx rawErrno detail
+            LeanIn.Task.Async.ofIO (emitBlockedBackingOpen ctx rawErrno detail)
           else
-            recordError ctx
-              s!"backing registration failed fh={out.fh} node={request.header.nodeid} errno={rawErrno} detail={detail}"
+            LeanIn.Task.Async.ofIO <|
+              recordError ctx
+                s!"backing registration failed fh={out.fh} node={request.header.nodeid} errno={rawErrno} detail={detail}"
           pure (.error (errnoToFuse rawErrno))
+        | .error ioErr =>
+          rollbackServiceHandle ctx request.header out.fh
+          let detail := s!"blocking job failed: {toString ioErr}"
+          LeanIn.Task.Async.ofIO <|
+            StatsCell.modify stats fun current =>
+              { current with
+                registerFailures := current.registerFailures + 1
+                lastError := some
+                  s!"open backing fh={out.fh} node={request.header.nodeid}: {detail}" }
+          LeanIn.Task.Async.ofIO <|
+            recordError ctx
+              s!"backing registration failed fh={out.fh} node={request.header.nodeid} errno=5 detail={detail}"
+          pure (.error .io)
       else
-        putHandle handles { fh := out.fh, kind := .virtual, adapter := none }
-        StatsCell.modify stats fun current =>
-          { current with opensVirtual := current.opensVirtual + 1 }
+        LeanIn.Task.Async.ofIO <| putHandle handles
+          { fh := out.fh, kind := .virtual, adapter := none }
+        LeanIn.Task.Async.ofIO <|
+          StatsCell.modify stats fun current =>
+            { current with opensVirtual := current.opensVirtual + 1 }
         pure (.ok (.open { out with openFlags := ctx.fopenDirectIo }))
     | .ok other => pure (.ok other)
   | .read readIn =>
-    let kind? ← handleKind? handles readIn.fh
-    let result ← CachedProjection.Bridge.handle ctx.bridge request
+    let kind? ← LeanIn.Task.Async.ofIO (handleKind? handles readIn.fh)
+    let result ← CachedProjection.Service.handleRequestAsync ctx.service request
     match kind? with
     | some .backing =>
-      StatsCell.modify stats fun current =>
-        { current with readsBacking := current.readsBacking + 1 }
+      LeanIn.Task.Async.ofIO <|
+        StatsCell.modify stats fun current =>
+          { current with readsBacking := current.readsBacking + 1 }
     | some .virtual =>
-      StatsCell.modify stats fun current =>
-        { current with readsVirtual := current.readsVirtual + 1 }
+      LeanIn.Task.Async.ofIO <|
+        StatsCell.modify stats fun current =>
+          { current with readsVirtual := current.readsVirtual + 1 }
     | none => pure ()
     pure result
   | .release releaseIn =>
-    StatsCell.modify stats fun current =>
-      { current with releases := current.releases + 1 }
-    let delegated ← CachedProjection.Bridge.handle ctx.bridge request
-    let info? ← takeHandle handles releaseIn.fh
+    LeanIn.Task.Async.ofIO <|
+      StatsCell.modify stats fun current =>
+        { current with releases := current.releases + 1 }
+    let delegated ← CachedProjection.Service.handleRequestAsync ctx.service request
+    let info? ← LeanIn.Task.Async.ofIO (takeHandle handles releaseIn.fh)
     match info? with
     | some info =>
       match info.adapter with
       | some adapter =>
-        match ← Backing.Adapter.release adapter releaseIn.fh with
-        | .ok () => pure delegated
-        | .error err =>
+        match ← Pump.runBlocking ctx.blocking.pool ctx.blocking.hooks
+            (Backing.Adapter.release adapter releaseIn.fh) with
+        | .ok (.ok ()) => pure delegated
+        | .ok (.error err) =>
           let rawErrno := Backing.Error.toErrno err
           let detail := Backing.Error.describe err
-          StatsCell.modify stats fun current =>
-            { current with
-              releaseFailures := current.releaseFailures + 1
-              lastError := some
-                s!"release fh={releaseIn.fh}: {detail} (errno {rawErrno})" }
-          recordError ctx
-            s!"release failed fh={releaseIn.fh} errno={rawErrno} detail={detail}"
+          LeanIn.Task.Async.ofIO <|
+            StatsCell.modify stats fun current =>
+              { current with
+                releaseFailures := current.releaseFailures + 1
+                lastError := some
+                  s!"release fh={releaseIn.fh}: {detail} (errno {rawErrno})" }
+          LeanIn.Task.Async.ofIO <|
+            recordError ctx
+              s!"release failed fh={releaseIn.fh} errno={rawErrno} detail={detail}"
           pure (.error (errnoToFuse rawErrno))
+        | .error ioErr =>
+          let detail := s!"blocking job failed: {toString ioErr}"
+          LeanIn.Task.Async.ofIO <|
+            StatsCell.modify stats fun current =>
+              { current with
+                releaseFailures := current.releaseFailures + 1
+                lastError := some s!"release fh={releaseIn.fh}: {detail}" }
+          LeanIn.Task.Async.ofIO <|
+            recordError ctx
+              s!"release failed fh={releaseIn.fh} errno=5 detail={detail}"
+          pure (.error .io)
       | none => pure delegated
     | none => pure delegated
   | _ =>
-    StatsCell.modify stats fun current =>
-      { current with metadataRequests := current.metadataRequests + 1 }
-    CachedProjection.Bridge.handle ctx.bridge request
+    LeanIn.Task.Async.ofIO <|
+      StatsCell.modify stats fun current =>
+        { current with metadataRequests := current.metadataRequests + 1 }
+    CachedProjection.Service.handleRequestAsync ctx.service request
 
 /-- Create the thin mounted handler over the running server context and expose its statistics
 cell. -/
@@ -396,7 +439,7 @@ def newHandler (ctx : Context) : IO (Pump.Handler × StatsCell) := do
   let stats : StatsCell := { cell := cell }
   let handles ← Std.Mutex.new ([] : List HandleInfo)
   let handleRequest : Fuse.Request → Pump.InterruptContext →
-      IO (Except Fuse.Errno Fuse.Reply) := fun request _context => do
+      LeanIn.Task.Async (Except Fuse.Errno Fuse.Reply) := fun request _context => do
     match request.body with
     | .lookup name =>
       if request.header.nodeid == 1 then
@@ -407,8 +450,8 @@ def newHandler (ctx : Context) : IO (Pump.Handler × StatsCell) := do
               String.ofList (decoded.toList.drop Control.lookupPrefix.toList.length)
             match parseNatDigits suffix with
             | some seq => handleControlLookup ctx stats seq
-            | none => do
-              emitControl ctx 0 "error" "invalid-control-name"
+            | none =>
+              LeanIn.Task.Async.ofIO (emitControl ctx 0 "error" "invalid-control-name")
               pure (.error .noent)
           else handleNormal ctx stats handles request
         | none => handleNormal ctx stats handles request
@@ -417,8 +460,9 @@ def newHandler (ctx : Context) : IO (Pump.Handler × StatsCell) := do
   let handler : Pump.Handler :=
     { handle := handleRequest
       forget := fun _ _ =>
-        StatsCell.modify stats fun current =>
-          { current with metadataRequests := current.metadataRequests + 1 } }
+        LeanIn.Task.Async.ofIO <|
+          StatsCell.modify stats fun current =>
+            { current with metadataRequests := current.metadataRequests + 1 } }
   pure (handler, stats)
 
 end MountedProjection

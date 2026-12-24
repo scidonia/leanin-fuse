@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
 # Device-package check runner: deterministic package/shim/pump checks plus the mounted read-only
-# smoke over `Fuse.Mem`. Usable from the worktree root inside the flake dev shell; if `lake` is
-# not on PATH it re-executes itself through `nix develop "path:<worktree>"`.
+# and writable smokes over `Fuse.Mem`. Usable from the worktree root inside the flake dev shell;
+# if `lake` is not on PATH it re-executes itself through `nix develop "path:<worktree>"`.
 #
 # Usage: tests/device/run.sh [--deterministic-only]
-# The default runs the mounted smoke and exits nonzero with the exact blocker if the host cannot
-# mount (after the `unshare -Urm` self-wrap attempt); `--deterministic-only` explicitly runs only
-# the unmounted checks and says so.
+# The default runs the mounted read-only smoke and the writable mounted smoke and exits nonzero
+# with the exact blocker if the host cannot mount (after the `unshare -Urm` self-wrap attempt);
+# `--deterministic-only` explicitly runs only the unmounted checks and says so.
 set -u
 
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -68,6 +68,11 @@ mounted_smoke() {
   LEANIN_FUSE_WORKTREE="$root" bash "$script_dir/mounted-smoke.sh"
 }
 
+writable_mounted_smoke() {
+  (cd "$pkg" && lake build leanin-fuse-mounted-smoke) || return 1
+  LEANIN_FUSE_WORKTREE="$root" bash "$script_dir/mounted-smoke.sh" --writable
+}
+
 run_step "package build" package_build
 run_step "device deterministic check" device_check
 run_step "shim contract check" shim_contract_check
@@ -75,8 +80,10 @@ run_step "pump contract check" pump_contract_check
 
 if [ "$mode" = "--deterministic-only" ]; then
   echo "skip mounted smoke (--deterministic-only)"
+  echo "skip writable mounted smoke (--deterministic-only)"
 else
   run_step "mounted smoke" mounted_smoke
+  run_step "writable mounted smoke" writable_mounted_smoke
 fi
 
 if [ "$failed" -ne 0 ]; then

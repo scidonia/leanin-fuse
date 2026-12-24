@@ -168,7 +168,7 @@ private def modifyState {α : Type} (adapter : Adapter) (f : CoreState → α ×
     set st'
     pure out
 
-/-- Encode a reply frame with the zero-validity staleness policy applied to entry and attribute
+/-- Encode a reply frame with the zero-validity staleness policy applied to entry, create, and attribute
 replies, preserving every other field. -/
 private def encodeReplyFrame (unique : UInt64) (result : Except Fuse.Errno Fuse.Reply) :
     ByteArray :=
@@ -176,6 +176,9 @@ private def encodeReplyFrame (unique : UInt64) (result : Except Fuse.Errno Fuse.
     match result with
     | .ok (.entry entry) =>
       .ok (.entry (Fuse.Session.applyEntryValidity Fuse.Session.zeroValidityPolicy entry))
+    | .ok (.create entry openOut) =>
+      .ok (.create
+        (Fuse.Session.applyEntryValidity Fuse.Session.zeroValidityPolicy entry) openOut)
     | .ok (.attr attr) =>
       .ok (.attr (Fuse.Session.applyAttrValidity Fuse.Session.zeroValidityPolicy attr))
     | other => other

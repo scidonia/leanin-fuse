@@ -4,7 +4,7 @@
 
 `lean-toolchain` pins `leanprover/lean4:v4.35.0`; `flake.nix` provides that exact release in the
 dev shell, with a C compiler, libuv, fuse3 and Linux kernel headers for the adapter and device
-shim work that will need them. Run every command that needs the toolchain through the flake,
+shim work. Run every command that needs the toolchain through the flake,
 never an activated shell or `direnv`:
 
 ```bash
@@ -37,6 +37,21 @@ which of the two ran. The LeanIn-dependent packages and `tests/dynamic` pin rele
   provides mounted host/VM verification; `tests/dynamic/` provides deterministic dynamic
   contracts and a live mounted refresh suite; and `tests/dynamic-example/` provides the dynamic
   example's deterministic check and read-only audit.
+- Status: roadmap items P1–P7 and the follow-on write-support items U1, G1, A1, W1–W5, and D1
+  have landed, and all LeanIn-dependent packages pin LeanIn `v0.34.0` (commit
+  `49e73fd50da0d53ab2f9dbf07b659b24ef84397d`). The pure core has `Fuse.Wire`, `Fuse.Op`, `Fuse.Session`, `Fuse.Projection`,
+  `Fuse.Provider`, and `Fuse.Mem`, with read and core write operation support; `packages/leanin-fuse`
+  provides the transport-neutral adapter and fake device; `packages/leanin-fuse-device` provides
+  the read-only and writable native mount shim, async LeanIn `IoSource` pump, and kernel
+  passthrough backing adapter for read-intent and write-intent backing opens;
+  `examples/cached-projection` and `examples/writable-projection` provide the read-only and
+  writable consumer reference compositions; and `tests/mounted/` and `tests/writable-mounted/`
+  provide mounted host/VM verification.
+- Core write support covers `WRITE`, `SETATTR` (size/truncate and timestamps), `CREATE`, `MKDIR`,
+  `UNLINK`, `RMDIR`, `RENAME`, `RENAME2`, `FLUSH`, `FSYNC`, write-intent `OPEN`, and write-mode
+  kernel passthrough on writable backing entries. Extended POSIX operations (`LINK`, `SYMLINK`,
+  `READLINK`, `MKNOD`, `FALLOCATE`, `COPY_FILE_RANGE`, and xattrs) remain out of scope and are
+  answered `ENOSYS` at session level; writeback cache is not negotiated.
 
 ## Verification and checks
 
@@ -81,6 +96,17 @@ which of the two ran. The LeanIn-dependent packages and `tests/dynamic` pin rele
   patterns (shared handler mutex, `RefreshReport` mapping, layout metadata, the shared busy-flag
   guidance for concurrent sync/async refresh across channels, and per-`UserScope` cache-root
   guidance) are described in `tests/dynamic/README.md`.
+  631 cases) and `lake exe fuse-session-check` (the pure session state machine driven through
+  encoded request bytes and captured actions/replies, 565 cases), plus
+  `tests/FuseProjectionCheck.lean` (674 cases) and `tests/FuseMemCheck.lean` (8103 cases), which
+  cover projection, write-model, and in-memory filesystem behavior. Adapter checks are
+  `packages/leanin-fuse` (`leanin-fuse-check`, 407 cases); device checks are
+  `tests/device/run.sh --deterministic-only` (device check 79 cases, shim contract 101 cases, pump
+  contract 507 cases) and the mounted read-only/writable smokes; passthrough checks are
+  `tests/passthrough/run.sh --deterministic-only` (1058 cases) and the mounted host/VM runs;
+  example composition checks are `tests/example/run.sh` (866 cases plus audit) and
+  `tests/writable-example/run.sh` (384 cases plus audit); and the mounted end-to-end suites are
+  `tests/mounted/run.sh` (read-only) and `tests/writable-mounted/run.sh` (writable).
 
 ## Proofs
 
@@ -110,6 +136,13 @@ which of the two ran. The LeanIn-dependent packages and `tests/dynamic` pin rele
 - `tests/` holds executable checks, kernel ABI fixtures, behavior contracts, example checks,
   the mounted host/VM verification suite, the dynamic deterministic/mounted suite
   (`tests/dynamic/`), and the dynamic example check and audit (`tests/dynamic-example/`).
+- `packages/` holds the LeanIn runtime adapter (`packages/leanin-fuse`) and native device shim
+  (`packages/leanin-fuse-device`).
+- `examples/cached-projection` and `examples/writable-projection` are the read-only and writable
+  consumer reference compositions; both use public library primitives and neither adds
+  cache/download/metadata/permission/write-through APIs to the `Fuse` library.
+- `tests/` holds executable checks, kernel ABI fixtures, behavior contracts, example checks, and
+  the mounted read-only and writable host/VM verification suites.
 - `ROADMAP.md` records the exploration, decisions, delivery history, and sequencing.
 
 ## Commits

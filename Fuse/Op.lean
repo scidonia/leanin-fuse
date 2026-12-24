@@ -4,10 +4,10 @@ import Fuse.Wire
 # `Fuse.Op`
 
 Typed FUSE operations and replies over the raw wire codecs of `Fuse.Wire`. The module defines the
-closed negative-errno set for the read-only protocol subset, the opcode table from
+closed negative-errno set for the read-only and write protocol subsets, the opcode table from
 `<linux/fuse.h>`, the typed request and reply payloads, a total checked request decoder, a
-canonical request encoder, and the reply encoder that fills the out-header length, error, and
-request unique.
+canonical request encoder, the reply encoder that fills the out-header length, error, and request
+unique, and the write-intent classification of open flags.
 
 The module is pure: it imports only `Fuse.Wire`, performs no `IO`, reads no clock, and touches no
 device.
@@ -15,7 +15,7 @@ device.
 
 namespace Fuse
 
-/-- Linux errno values for the read-only protocol subset. -/
+/-- Linux errno values for the read-only and write protocol subsets. -/
 inductive Errno where
   | perm
   | noent
@@ -35,6 +35,11 @@ inductive Errno where
   | notsupp
   | overflow
   | proto
+  | busy
+  | xdev
+  | fbig
+  | nospc
+  | dquot
   deriving Repr, BEq, Inhabited
 
 /-- The negative Linux errno code. -/
@@ -57,8 +62,13 @@ def Errno.toInt32 : Errno → Int32
   | .proto => -71
   | .overflow => -75
   | .notsupp => -95
+  | .busy => -16
+  | .xdev => -18
+  | .fbig => -27
+  | .nospc => -28
+  | .dquot => -122
 
-/-- Opcodes from `<linux/fuse.h>` for the read-only protocol subset. -/
+/-- Opcodes from `<linux/fuse.h>` for the read-only and write protocol subsets. -/
 def opcodeLookup : UInt32 := 1
 def opcodeForget : UInt32 := 2
 def opcodeGetattr : UInt32 := 3
@@ -74,9 +84,19 @@ def opcodeAccess : UInt32 := 34
 def opcodeInterrupt : UInt32 := 36
 def opcodeDestroy : UInt32 := 38
 def opcodeBatchForget : UInt32 := 42
+def opcodeSetattr : UInt32 := 4
+def opcodeMkdir : UInt32 := 9
+def opcodeUnlink : UInt32 := 10
+def opcodeRmdir : UInt32 := 11
+def opcodeRename : UInt32 := 12
+def opcodeWrite : UInt32 := 16
+def opcodeFsync : UInt32 := 20
+def opcodeFlush : UInt32 := 25
+def opcodeCreate : UInt32 := 35
+def opcodeRename2 : UInt32 := 45
 
 /-- The decoded body of a request, keyed by the header opcode. An opcode outside the read-only
-subset is `unknown` and its body is not interpreted. -/
+and write subsets is `unknown` and its body is not interpreted. -/
 inductive RequestBody where
   | init (root : InitIn)
   | lookup (name : ByteArray)
@@ -93,6 +113,16 @@ inductive RequestBody where
   | statfs
   | interrupt (interrupt : InterruptIn)
   | destroy
+  | setattr (setattr : SetattrIn)
+  | write (write : WriteIn) (data : ByteArray)
+  | create (create : CreateIn) (name : ByteArray)
+  | mkdir (mkdir : MkdirIn) (name : ByteArray)
+  | unlink (name : ByteArray)
+  | rmdir (name : ByteArray)
+  | rename (rename : RenameIn) (oldname newname : ByteArray)
+  | rename2 (rename2 : Rename2In) (oldname newname : ByteArray)
+  | flush (flush : FlushIn)
+  | fsync (fsync : FsyncIn)
   | unknown (opcode : UInt32)
   deriving BEq, Inhabited
 
@@ -118,6 +148,20 @@ instance : Repr RequestBody where
     | .statfs => "RequestBody.statfs"
     | .interrupt interrupt => "RequestBody.interrupt " ++ repr interrupt
     | .destroy => "RequestBody.destroy"
+    | .setattr setattr => "RequestBody.setattr " ++ repr setattr
+    | .write write data => "RequestBody.write " ++ repr write ++ " " ++ reprBytes data
+    | .create create name => "RequestBody.create " ++ repr create ++ " " ++ reprBytes name
+    | .mkdir mkdir name => "RequestBody.mkdir " ++ repr mkdir ++ " " ++ reprBytes name
+    | .unlink name => "RequestBody.unlink " ++ reprBytes name
+    | .rmdir name => "RequestBody.rmdir " ++ reprBytes name
+    | .rename rename oldname newname =>
+      "RequestBody.rename " ++ repr rename ++ " " ++ reprBytes oldname ++ " " ++
+        reprBytes newname
+    | .rename2 rename2 oldname newname =>
+      "RequestBody.rename2 " ++ repr rename2 ++ " " ++ reprBytes oldname ++ " " ++
+        reprBytes newname
+    | .flush flush => "RequestBody.flush " ++ repr flush
+    | .fsync fsync => "RequestBody.fsync " ++ repr fsync
     | .unknown opcode => "RequestBody.unknown " ++ repr opcode
 
 /-- A decoded kernel request: its input header and typed body. -/
@@ -135,6 +179,8 @@ inductive Reply where
   | data (data : ByteArray)
   | directory (entries : List Dirent)
   | statfs (statfs : StatfsOut)
+  | write (write : WriteOut)
+  | create (entry : EntryOut) (open' : OpenOut)
   | empty
   deriving BEq, Inhabited
 
@@ -148,9 +194,14 @@ instance : Repr Reply where
     | .data bytes => "Reply.data " ++ reprBytes bytes
     | .directory entries => "Reply.directory " ++ repr entries
     | .statfs out => "Reply.statfs " ++ repr out
+    | .write out => "Reply.write " ++ repr out
+    | .create entry open' => "Reply.create " ++ repr entry ++ " " ++ repr open'
     | .empty => "Reply.empty"
 
 private def emptyBytes : ByteArray := ByteArray.mk #[]
+
+private def nulTerminate (name : ByteArray) : ByteArray :=
+  name.append (ByteArray.mk #[(0 : UInt8)])
 
 private def checkBodySize (bytes : ByteArray) (expected : Nat) : Except DecodeError Unit :=
   let actual := bytes.size - inHeaderSize
@@ -174,17 +225,43 @@ private def findNul (index : Nat) : List UInt8 → Option Nat
   | [] => none
   | x :: xs => if x == 0 then some index else findNul (index + 1) xs
 
-private def decodeLookupName (bytes : ByteArray) : Except DecodeError ByteArray :=
-  let body := bytes.extract inHeaderSize bytes.size
+private def decodeNameAt (bytes : ByteArray) (start : Nat) (what : String) :
+    Except DecodeError (ByteArray × Nat) :=
+  let body := bytes.extract start bytes.size
   match findNul 0 body.toList with
-  | none => .error (.malformed "lookup name is missing its terminating NUL")
+  | none => .error (.malformed s!"{what} name is missing its terminating NUL")
   | some index =>
     if index == 0 then
-      .error (.malformed "lookup name is empty")
-    else if index + 1 != body.size then
-      .error (.malformed "lookup name has bytes after its terminating NUL")
+      .error (.malformed s!"{what} name is empty")
     else
-      .ok (body.extract 0 index)
+      .ok (body.extract 0 index, start + index + 1)
+
+private def decodeNameToEnd (bytes : ByteArray) (start : Nat) (what : String) :
+    Except DecodeError ByteArray := do
+  let (name, next) ← decodeNameAt bytes start what
+  if next != bytes.size then
+    .error (.malformed s!"{what} name has bytes after its terminating NUL")
+  else
+    .ok name
+
+private def decodeRenameNames (bytes : ByteArray) (start : Nat) :
+    Except DecodeError (ByteArray × ByteArray) := do
+  let (oldname, next) ← decodeNameAt bytes start "rename old"
+  let (newname, next) ← decodeNameAt bytes next "rename new"
+  if next != bytes.size then
+    .error (.malformed "rename names have bytes after the final terminating NUL")
+  else
+    .ok (oldname, newname)
+
+private def decodeLookupName (bytes : ByteArray) : Except DecodeError ByteArray :=
+  decodeNameToEnd bytes inHeaderSize "lookup"
+
+private def checkBodyPrefix (bytes : ByteArray) (fixedSize : Nat) : Except DecodeError Unit :=
+  let actual := bytes.size - inHeaderSize
+  if actual < fixedSize then
+    .error (.truncated (inHeaderSize + fixedSize) bytes.size)
+  else
+    .ok ()
 
 private def decodeForgetOnes (bytes : ByteArray) (start count : Nat) :
     Except DecodeError (List ForgetOne) :=
@@ -212,6 +289,26 @@ private def decodeBody (bytes : ByteArray) (opcode : UInt32) :
     let _ ← checkBodySize bytes getattrInSize
     let getattr ← decodeGetattrIn bytes inHeaderSize
     pure (.getattr getattr)
+  | 4 => do
+    let _ ← checkBodySize bytes setattrInSize
+    let setattr ← decodeSetattrIn bytes inHeaderSize
+    pure (.setattr setattr)
+  | 9 => do
+    let _ ← checkBodyPrefix bytes mkdirInSize
+    let mkdir ← decodeMkdirIn bytes inHeaderSize
+    let name ← decodeNameToEnd bytes (inHeaderSize + mkdirInSize) "mkdir"
+    pure (.mkdir mkdir name)
+  | 10 => do
+    let name ← decodeNameToEnd bytes inHeaderSize "unlink"
+    pure (.unlink name)
+  | 11 => do
+    let name ← decodeNameToEnd bytes inHeaderSize "rmdir"
+    pure (.rmdir name)
+  | 12 => do
+    let _ ← checkBodyPrefix bytes renameInSize
+    let rename ← decodeRenameIn bytes inHeaderSize
+    let (oldname, newname) ← decodeRenameNames bytes (inHeaderSize + renameInSize)
+    pure (.rename rename oldname newname)
   | 14 => do
     let _ ← checkBodySize bytes openInSize
     let open' ← decodeOpenIn bytes inHeaderSize
@@ -220,6 +317,18 @@ private def decodeBody (bytes : ByteArray) (opcode : UInt32) :
     let _ ← checkBodySize bytes readInSize
     let read ← decodeReadIn bytes inHeaderSize
     pure (.read read)
+  | 16 => do
+    let actual := bytes.size - inHeaderSize
+    if actual < writeInSize then
+      .error (.truncated (inHeaderSize + writeInSize) bytes.size)
+    else
+      let write ← decodeWriteIn bytes inHeaderSize
+      let expected := writeInSize + write.size.toNat
+      if actual != expected then
+        .error (.malformed s!"write body size {actual} does not match write_in {writeInSize} plus {write.size} data bytes")
+      else
+        let data := bytes.extract (inHeaderSize + writeInSize) bytes.size
+        pure (.write write data)
   | 17 => do
     let _ ← checkBodySize bytes 0
     pure .statfs
@@ -227,6 +336,14 @@ private def decodeBody (bytes : ByteArray) (opcode : UInt32) :
     let _ ← checkBodySize bytes releaseInSize
     let release ← decodeReleaseIn bytes inHeaderSize
     pure (.release release)
+  | 20 => do
+    let _ ← checkBodySize bytes fsyncInSize
+    let fsync ← decodeFsyncIn bytes inHeaderSize
+    pure (.fsync fsync)
+  | 25 => do
+    let _ ← checkBodySize bytes flushInSize
+    let flush ← decodeFlushIn bytes inHeaderSize
+    pure (.flush flush)
   | 26 => do
     let _ ← checkInitBodySize bytes
     let root ← decodeInitIn bytes inHeaderSize
@@ -247,6 +364,11 @@ private def decodeBody (bytes : ByteArray) (opcode : UInt32) :
     let _ ← checkBodySize bytes accessInSize
     let access ← decodeAccessIn bytes inHeaderSize
     pure (.access access)
+  | 35 => do
+    let _ ← checkBodyPrefix bytes createInSize
+    let create ← decodeCreateIn bytes inHeaderSize
+    let name ← decodeNameToEnd bytes (inHeaderSize + createInSize) "create"
+    pure (.create create name)
   | 36 => do
     let _ ← checkBodySize bytes interruptInSize
     let interrupt ← decodeInterruptIn bytes inHeaderSize
@@ -272,6 +394,11 @@ private def decodeBody (bytes : ByteArray) (opcode : UInt32) :
           match decodeForgetOnes bytes (inHeaderSize + batchForgetInSize) count with
           | .error e => .error e
           | .ok items => .ok (.batchForget batch items)
+  | 45 => do
+    let _ ← checkBodyPrefix bytes rename2InSize
+    let rename2 ← decodeRename2In bytes inHeaderSize
+    let (oldname, newname) ← decodeRenameNames bytes (inHeaderSize + rename2InSize)
+    pure (.rename2 rename2 oldname newname)
   | opcode => pure (.unknown opcode)
 
 /-- Decode one kernel request from its raw bytes. The header must declare exactly the buffer size,
@@ -295,7 +422,7 @@ def encodeRequest (request : Request) : ByteArray :=
     match request.body with
     | .init root => (opcodeInit, encodeInitIn root)
     | .lookup name =>
-      (opcodeLookup, name.append (ByteArray.mk #[(0 : UInt8)]))
+      (opcodeLookup, nulTerminate name)
     | .getattr getattr => (opcodeGetattr, encodeGetattrIn getattr)
     | .open open' => (opcodeOpen, encodeOpenIn open')
     | .access access => (opcodeAccess, encodeAccessIn access)
@@ -314,6 +441,26 @@ def encodeRequest (request : Request) : ByteArray :=
     | .statfs => (opcodeStatfs, emptyBytes)
     | .interrupt interrupt => (opcodeInterrupt, encodeInterruptIn interrupt)
     | .destroy => (opcodeDestroy, emptyBytes)
+    | .setattr setattr => (opcodeSetattr, encodeSetattrIn setattr)
+    | .write write data =>
+      (opcodeWrite,
+        (encodeWriteIn { write with size := UInt32.ofNat data.size }).append data)
+    | .create create name =>
+      (opcodeCreate, (encodeCreateIn create).append (nulTerminate name))
+    | .mkdir mkdir name =>
+      (opcodeMkdir, (encodeMkdirIn mkdir).append (nulTerminate name))
+    | .unlink name => (opcodeUnlink, nulTerminate name)
+    | .rmdir name => (opcodeRmdir, nulTerminate name)
+    | .rename rename oldname newname =>
+      (opcodeRename,
+        ((encodeRenameIn rename).append (nulTerminate oldname)).append
+          (nulTerminate newname))
+    | .rename2 rename2 oldname newname =>
+      (opcodeRename2,
+        ((encodeRename2In rename2).append (nulTerminate oldname)).append
+          (nulTerminate newname))
+    | .flush flush => (opcodeFlush, encodeFlushIn flush)
+    | .fsync fsync => (opcodeFsync, encodeFsyncIn fsync)
     | .unknown opcode => (opcode, emptyBytes)
   let header := encodeInHeader
     { request.header with len := UInt32.ofNat (inHeaderSize + body.size), opcode := opcode }
@@ -328,6 +475,8 @@ private def encodeReplyPayload : Reply → ByteArray
   | .directory entries =>
     entries.foldl (fun (acc : ByteArray) entry => acc.append (encodeDirent entry)) emptyBytes
   | .statfs out => encodeStatfsOut out
+  | .write out => encodeWriteOut out
+  | .create entry open' => (encodeEntryOut entry).append (encodeOpenOut open')
   | .empty => emptyBytes
 
 /-- Encode a reply for the requesting `unique`. A successful reply carries its payload with
@@ -490,5 +639,25 @@ def decodeNotification (bytes : ByteArray) : Except DecodeError Invalidation :=
       decodeEntryNotification bytes
     else
       .error (.malformed s!"unknown notify code {header.error}")
+/-- The access mode bits (`O_ACCMODE`) of an open flags word. -/
+def openAccess (flags : UInt32) : UInt32 :=
+  flags &&& 3
+
+/-- Whether an open flags word requests write access: an access mode of `O_WRONLY` or `O_RDWR`, or
+any of `O_CREAT`, `O_TRUNC`, or `O_APPEND` set. Pure `O_RDONLY` without those modifiers is not a
+write intent, and flag bits such as `O_CLOEXEC`, `O_DIRECTORY`, `O_NOFOLLOW`, and `O_DIRECT` do not
+make it one. -/
+def writeIntent (flags : UInt32) : Bool :=
+  let access := openAccess flags
+  access == oWRONLY || access == oRDWR ||
+    (flags &&& oCREAT) != 0 || (flags &&& oTRUNC) != 0 || (flags &&& oAPPEND) != 0
+
+/-- Whether an OPEN request's flags request write access. -/
+def openInWriteIntent (open' : OpenIn) : Bool :=
+  writeIntent open'.flags
+
+/-- Whether a CREATE request's flags request write access. -/
+def createInWriteIntent (create : CreateIn) : Bool :=
+  writeIntent create.flags
 
 end Fuse
