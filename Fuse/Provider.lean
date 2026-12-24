@@ -15,7 +15,12 @@ the stored entry, and the synthetic `.metadata.json` target is always non-writab
 resolved targets also carry an optional symbolic-link target (`symlinkTarget`, absent by default),
 which resolution propagates from the stored entry; a directory listing reports a stored entry with
 a symlink target as `EntryKind.symlink`, while the synthetic `.metadata.json` target has no
-symlink target.
+symlink target. Entries and resolved targets also carry an optional hard-link group identifier
+(`linkGroup`, absent by default): entries in the same link group share node content, attributes,
+policy, and writability updates, and resolution propagates the group identifier from the stored
+entry while the synthetic `.metadata.json` target has no link group. `updateLinkGroup` applies a
+pure entry update to every effective stored entry in one link group across the base and shadow
+lists and drops the cache entries at every affected storage path.
 
 Resolution reports the target node kind, attributes, effective open policy, and writable flag
 together with the cache-miss action the caller must satisfy: fetching a backing file, generating
@@ -160,9 +165,10 @@ private def reprSymlinkTarget (target : Option ByteArray) : String :=
 
 /-- A stored entry at a storage path: its kind, attributes, its default open policy, its
 per-path content version, opt-in writability (default off; only writable entries accept
-write-intent opens or content mutation), and its optional symbolic-link target (absent by
-default; a stored entry whose target is present is reported as `EntryKind.symlink`). The
-content version defaults to `0` so existing entry constructions remain valid. -/
+write-intent opens or content mutation), its optional symbolic-link target (absent by default; a
+stored entry whose target is present is reported as `EntryKind.symlink`), and its optional
+hard-link group identifier (absent by default; entries sharing a group are updated together).
+The content version defaults to `0` so existing entry constructions remain valid. -/
 structure Entry where
   path : Path
   kind : NodeKind
@@ -171,13 +177,15 @@ structure Entry where
   contentVersion : UInt64 := 0
   writable : Bool := false
   symlinkTarget : Option ByteArray := none
+  linkGroup : Option UInt64 := none
   deriving BEq, Inhabited
 
 instance : Repr Entry where
   reprPrec entry _ :=
     "Entry.mk " ++ repr entry.path ++ " " ++ repr entry.kind ++ " " ++ repr entry.attr ++
       " " ++ repr entry.openPolicy ++ " " ++ repr entry.contentVersion ++ " " ++
-      repr entry.writable ++ " " ++ reprSymlinkTarget entry.symlinkTarget
+      repr entry.writable ++ " " ++ reprSymlinkTarget entry.symlinkTarget ++ " " ++
+      repr entry.linkGroup
 
 /-- The effective content version of a stored entry: a virtual entry carrying content reports
 the content's version when its explicit `contentVersion` is the default `0`; every other entry
@@ -211,22 +219,24 @@ inductive CacheMissAction where
   | generateMetadata (scope : UserScope) (dir : Path)
   deriving Repr, BEq, Inhabited
 
-/-- A resolved target: node kind, attributes, effective open policy, writability, and optional
-symbolic-link target propagated from the stored entry (writability is always false and the
-symlink target absent for the synthetic `.metadata.json` target). -/
+/-- A resolved target: node kind, attributes, effective open policy, writability, optional
+symbolic-link target, and optional hard-link group identifier propagated from the stored entry
+(writability is always false, the symlink target absent, and the link group absent for the
+synthetic `.metadata.json` target). -/
 structure ResolvedTarget where
   kind : NodeKind
   attr : NodeAttr
   openPolicy : OpenPolicy
   writable : Bool := false
   symlinkTarget : Option ByteArray := none
+  linkGroup : Option UInt64 := none
   deriving BEq, Inhabited
 
 instance : Repr ResolvedTarget where
   reprPrec target _ :=
     "ResolvedTarget.mk " ++ repr target.kind ++ " " ++ repr target.attr ++ " " ++
       repr target.openPolicy ++ " " ++ repr target.writable ++ " " ++
-      reprSymlinkTarget target.symlinkTarget
+      reprSymlinkTarget target.symlinkTarget ++ " " ++ repr target.linkGroup
 
 /-- The outcome of resolving a logical path for a user scope. -/
 inductive Resolution where
@@ -308,7 +318,8 @@ private def resolveStored (state : State) (scope : UserScope)
         attr := entry.attr
         openPolicy := effectivePolicy
         writable := entry.writable
-        symlinkTarget := entry.symlinkTarget }
+        symlinkTarget := entry.symlinkTarget
+        linkGroup := entry.linkGroup }
     let miss : CacheMissAction :=
       match entry.kind with
       | .backing backingId =>
@@ -468,6 +479,27 @@ def updateEntry (state : State) (entry : Entry) : State :=
     shadowEntries := shadowEntries
     baseEntries := baseEntries
     cache := state.cache.filter (fun cached => cached.path != path) }
+
+/-- Apply `f` to every effective stored entry whose `linkGroup` is `some linkGroup`, preserving
+shadow-over-base precedence: an entry is effective when no shadow entry at the same path hides it.
+Cache entries at every affected storage path are dropped across every scope. -/
+def updateLinkGroup (state : State) (linkGroup : UInt64) (f : Entry → Entry) : State :=
+  let hasGroup (entry : Entry) : Bool := entry.linkGroup == some linkGroup
+  let shadowPaths := state.shadowEntries.map (fun entry => entry.path)
+  let effectiveBase (entry : Entry) : Bool :=
+    hasGroup entry && !shadowPaths.any (fun path => path == entry.path)
+  let affected :=
+    (state.shadowEntries.filter hasGroup).map (fun entry => entry.path) ++
+      (state.baseEntries.filter effectiveBase).map (fun entry => entry.path)
+  let shadowEntries := state.shadowEntries.map (fun entry =>
+    if hasGroup entry then f entry else entry)
+  let baseEntries := state.baseEntries.map (fun entry =>
+    if effectiveBase entry then f entry else entry)
+  { state with
+    shadowEntries := shadowEntries
+    baseEntries := baseEntries
+    cache := state.cache.filter (fun cached =>
+      !affected.any (fun path => path == cached.path)) }
 
 /-- A path is at or below a prefix when the prefix is component-wise a prefix of the path. -/
 private def atOrBelow (pre path : Path) : Bool :=
@@ -854,7 +886,8 @@ private def snapshotResolveStored (snap : Snapshot) (storagePath : Path)
       attr := entry.attr
       openPolicy := effectivePolicy
       writable := entry.writable
-      symlinkTarget := entry.symlinkTarget }
+      symlinkTarget := entry.symlinkTarget
+      linkGroup := entry.linkGroup }
     let miss : CacheMissAction :=
       match entry.kind with
       | .backing backingId =>
