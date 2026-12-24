@@ -1444,6 +1444,505 @@ def s2AbiOpcodeComparisonsGroup (pairs : List (String × String)) : CheckGroup :
           passthroughFlags2.toNat
       ] }
 
+def sampleLinkIn : Fuse.LinkIn := { oldnodeid := 0x0102030405060708 }
+
+def sampleMknodIn : Fuse.MknodIn :=
+  { mode := 0x11223344, rdev := 0x55667788, umask := 0x99aabbcc,
+    padding := 0xddeeff00 }
+
+def sampleSetxattrIn : Fuse.SetxattrIn :=
+  { size := 0x11223344, flags := 0x55667788, setxattrFlags := 0x99aabbcc,
+    padding := 0xddeeff00 }
+
+def sampleGetxattrIn : Fuse.GetxattrIn :=
+  { size := 0x11223344, padding := 0x55667788 }
+
+def sampleGetxattrOut : Fuse.GetxattrOut :=
+  { size := 0x99aabbcc, padding := 0xddeeff00 }
+
+def sampleFallocateIn : Fuse.FallocateIn :=
+  { fh := 0x0102030405060708, offset := 0x1112131415161718,
+    length := 0x2122232425262728, mode := 0x31323334, padding := 0x41424344 }
+
+def sampleLseekIn : Fuse.LseekIn :=
+  { fh := 0x0102030405060708, offset := 0x1112131415161718,
+    whence := 0x21222324, padding := 0x31323334 }
+
+def sampleLseekOut : Fuse.LseekOut := { offset := 0x0102030405060708 }
+
+def sampleCopyFileRangeIn : Fuse.CopyFileRangeIn :=
+  { fhIn := 0x0102030405060708, offIn := 0x1112131415161718,
+    nodeidOut := 0x2122232425262728, fhOut := 0x3132333435363738,
+    offOut := 0x4142434445464748, len := 0x5152535455565758,
+    flags := 0x6162636465666768 }
+
+def sampleSxTime : Fuse.SxTime :=
+  { sec := -2, nsec := 0x11223344, reserved := -3 }
+
+def sampleStatx : Fuse.Statx :=
+  { mask := 0x11223344, blksize := 0x55667788,
+    attributes := 0x0102030405060708, nlink := 0x21222324, uid := 0x31323334,
+    gid := 0x41424344, mode := 0x5152, spare0 := 0x6162,
+    ino := 0x1112131415161718, size := 0x2122232425262728,
+    blocks := 0x3132333435363738, attributesMask := 0x4142434445464748,
+    atime := { sec := -2, nsec := 0x61626364, reserved := -3 },
+    btime := { sec := 0x5152535455565758, nsec := 0x71727374, reserved := 0x8182 },
+    ctime := { sec := 0x6162636465666768, nsec := 0x91929394, reserved := 0xa1a2 },
+    mtime := { sec := 0x7172737475767778, nsec := 0xb1b2b3b4, reserved := 0xc1c2 },
+    rdevMajor := 0xd1d2d3d4, rdevMinor := 0xe1e2e3e4,
+    devMajor := 0xf1f2f3f4, devMinor := 0x01020304 }
+
+def sampleStatxIn : Fuse.StatxIn :=
+  { getattrFlags := 0x11223344, reserved := 0x55667788,
+    fh := 0x0102030405060708, sxFlags := 0x21222324, sxMask := 0x31323334 }
+
+def sampleStatxOut : Fuse.StatxOut :=
+  { attrValid := 0x0102030405060708, attrValidNsec := 0x11223344,
+    flags := 0x55667788, spare := (0, 0), stat := sampleStatx }
+
+def sampleDirentPlus : Fuse.DirentPlus :=
+  { entry := sampleEntryOut, ino := 0x9192939495969798,
+    off := 0xa1a2a3a4a5a6a7a8, direntType := 0xb1b2b3b4,
+    name := "abc".toUTF8 }
+
+def sampleDirentPlus2 : Fuse.DirentPlus :=
+  { sampleDirentPlus with
+    ino := 0x1112131415161718, off := 0x2122232425262728,
+    direntType := 0x31323334, name := "abcdefghij".toUTF8 }
+
+def encodeDirentPlusRecords (records : List Fuse.DirentPlus) : ByteArray :=
+  records.foldl (fun acc r => acc.append (encodeDirentPlus r)) (ByteArray.mk #[])
+
+def overrunDirentPlusBytes : ByteArray := (zeroBytes 160).set! 144 100
+
+def hexByteLengthCheck (pairs : List (String × String)) (key : String)
+    (expected : Nat) : CheckCase :=
+  let label := s!"hex length {key}"
+  match fixtureBytes pairs key with
+  | none => { label, passed := false, detail := s!"fixture {key} missing or malformed" }
+  | some bytes => checkEq label expected bytes.size
+
+def fixedTruncationCases {α : Type} (label : String) (size : Nat)
+    (decode : ByteArray → Nat → Except Fuse.DecodeError α) : List CheckCase :=
+  [ truncatedAtCheck s!"{label} length 0" size 0 (decode (zeroBytes 0) 0)
+  , truncatedAtCheck s!"{label} length {size - 1}" size (size - 1)
+      (decode (zeroBytes (size - 1)) 0)
+  , truncatedAtCheck s!"{label} offset 1" (size + 1) size (decode (zeroBytes size) 1) ]
+
+def xw1Group (pairs : List (String × String)) : CheckGroup :=
+  { name := "XW1 fixed wire structs"
+    cases :=
+      [ sizeCheck pairs "fuse_link_in" linkInSize
+      , natFixtureCheck pairs "offset fuse_link_in oldnodeid"
+          "offset.fuse_link_in.oldnodeid" 0
+      , decodeCheck pairs "hex.fuse_link_in" (decodeLinkIn · 0) sampleLinkIn
+      , encodeCheck pairs "hex.fuse_link_in" encodeLinkIn sampleLinkIn
+      , roundTripCheck "round-trip LinkIn" (decodeLinkIn · 0) encodeLinkIn sampleLinkIn
+      , sizeCheck pairs "fuse_mknod_in" mknodInSize
+      , natFixtureCheck pairs "offset fuse_mknod_in mode" "offset.fuse_mknod_in.mode" 0
+      , natFixtureCheck pairs "offset fuse_mknod_in rdev" "offset.fuse_mknod_in.rdev" 4
+      , natFixtureCheck pairs "offset fuse_mknod_in umask" "offset.fuse_mknod_in.umask" 8
+      , natFixtureCheck pairs "offset fuse_mknod_in padding"
+          "offset.fuse_mknod_in.padding" 12
+      , decodeCheck pairs "hex.fuse_mknod_in" (decodeMknodIn · 0) sampleMknodIn
+      , encodeCheck pairs "hex.fuse_mknod_in" encodeMknodIn sampleMknodIn
+      , roundTripCheck "round-trip MknodIn" (decodeMknodIn · 0) encodeMknodIn sampleMknodIn
+      , sizeCheck pairs "fuse_setxattr_in" setxattrInSize
+      , natFixtureCheck pairs "offset fuse_setxattr_in size"
+          "offset.fuse_setxattr_in.size" 0
+      , natFixtureCheck pairs "offset fuse_setxattr_in flags"
+          "offset.fuse_setxattr_in.flags" 4
+      , natFixtureCheck pairs "offset fuse_setxattr_in setxattr_flags"
+          "offset.fuse_setxattr_in.setxattr_flags" 8
+      , natFixtureCheck pairs "offset fuse_setxattr_in padding"
+          "offset.fuse_setxattr_in.padding" 12
+      , decodeCheck pairs "hex.fuse_setxattr_in" (decodeSetxattrIn · 0) sampleSetxattrIn
+      , encodeCheck pairs "hex.fuse_setxattr_in" encodeSetxattrIn sampleSetxattrIn
+      , roundTripCheck "round-trip SetxattrIn" (decodeSetxattrIn · 0) encodeSetxattrIn
+          sampleSetxattrIn
+      , sizeCheck pairs "fuse_getxattr_in" getxattrInSize
+      , natFixtureCheck pairs "offset fuse_getxattr_in size"
+          "offset.fuse_getxattr_in.size" 0
+      , natFixtureCheck pairs "offset fuse_getxattr_in padding"
+          "offset.fuse_getxattr_in.padding" 4
+      , decodeCheck pairs "hex.fuse_getxattr_in" (decodeGetxattrIn · 0) sampleGetxattrIn
+      , encodeCheck pairs "hex.fuse_getxattr_in" encodeGetxattrIn sampleGetxattrIn
+      , roundTripCheck "round-trip GetxattrIn" (decodeGetxattrIn · 0) encodeGetxattrIn
+          sampleGetxattrIn
+      , sizeCheck pairs "fuse_getxattr_out" getxattrOutSize
+      , natFixtureCheck pairs "offset fuse_getxattr_out size"
+          "offset.fuse_getxattr_out.size" 0
+      , natFixtureCheck pairs "offset fuse_getxattr_out padding"
+          "offset.fuse_getxattr_out.padding" 4
+      , decodeCheck pairs "hex.fuse_getxattr_out" (decodeGetxattrOut · 0) sampleGetxattrOut
+      , encodeCheck pairs "hex.fuse_getxattr_out" encodeGetxattrOut sampleGetxattrOut
+      , roundTripCheck "round-trip GetxattrOut" (decodeGetxattrOut · 0) encodeGetxattrOut
+          sampleGetxattrOut
+      , sizeCheck pairs "fuse_fallocate_in" fallocateInSize
+      , natFixtureCheck pairs "offset fuse_fallocate_in fh"
+          "offset.fuse_fallocate_in.fh" 0
+      , natFixtureCheck pairs "offset fuse_fallocate_in offset"
+          "offset.fuse_fallocate_in.offset" 8
+      , natFixtureCheck pairs "offset fuse_fallocate_in length"
+          "offset.fuse_fallocate_in.length" 16
+      , natFixtureCheck pairs "offset fuse_fallocate_in mode"
+          "offset.fuse_fallocate_in.mode" 24
+      , natFixtureCheck pairs "offset fuse_fallocate_in padding"
+          "offset.fuse_fallocate_in.padding" 28
+      , decodeCheck pairs "hex.fuse_fallocate_in" (decodeFallocateIn · 0)
+          sampleFallocateIn
+      , encodeCheck pairs "hex.fuse_fallocate_in" encodeFallocateIn sampleFallocateIn
+      , roundTripCheck "round-trip FallocateIn" (decodeFallocateIn · 0)
+          encodeFallocateIn sampleFallocateIn
+      , sizeCheck pairs "fuse_lseek_in" lseekInSize
+      , natFixtureCheck pairs "offset fuse_lseek_in fh" "offset.fuse_lseek_in.fh" 0
+      , natFixtureCheck pairs "offset fuse_lseek_in offset"
+          "offset.fuse_lseek_in.offset" 8
+      , natFixtureCheck pairs "offset fuse_lseek_in whence"
+          "offset.fuse_lseek_in.whence" 16
+      , natFixtureCheck pairs "offset fuse_lseek_in padding"
+          "offset.fuse_lseek_in.padding" 20
+      , decodeCheck pairs "hex.fuse_lseek_in" (decodeLseekIn · 0) sampleLseekIn
+      , encodeCheck pairs "hex.fuse_lseek_in" encodeLseekIn sampleLseekIn
+      , roundTripCheck "round-trip LseekIn" (decodeLseekIn · 0) encodeLseekIn
+          sampleLseekIn
+      , sizeCheck pairs "fuse_lseek_out" lseekOutSize
+      , natFixtureCheck pairs "offset fuse_lseek_out offset"
+          "offset.fuse_lseek_out.offset" 0
+      , decodeCheck pairs "hex.fuse_lseek_out" (decodeLseekOut · 0) sampleLseekOut
+      , encodeCheck pairs "hex.fuse_lseek_out" encodeLseekOut sampleLseekOut
+      , roundTripCheck "round-trip LseekOut" (decodeLseekOut · 0) encodeLseekOut
+          sampleLseekOut
+      , sizeCheck pairs "fuse_copy_file_range_in" copyFileRangeInSize
+      , natFixtureCheck pairs "offset fuse_copy_file_range_in fh_in"
+          "offset.fuse_copy_file_range_in.fh_in" 0
+      , natFixtureCheck pairs "offset fuse_copy_file_range_in off_in"
+          "offset.fuse_copy_file_range_in.off_in" 8
+      , natFixtureCheck pairs "offset fuse_copy_file_range_in nodeid_out"
+          "offset.fuse_copy_file_range_in.nodeid_out" 16
+      , natFixtureCheck pairs "offset fuse_copy_file_range_in fh_out"
+          "offset.fuse_copy_file_range_in.fh_out" 24
+      , natFixtureCheck pairs "offset fuse_copy_file_range_in off_out"
+          "offset.fuse_copy_file_range_in.off_out" 32
+      , natFixtureCheck pairs "offset fuse_copy_file_range_in len"
+          "offset.fuse_copy_file_range_in.len" 40
+      , natFixtureCheck pairs "offset fuse_copy_file_range_in flags"
+          "offset.fuse_copy_file_range_in.flags" 48
+      , decodeCheck pairs "hex.fuse_copy_file_range_in" (decodeCopyFileRangeIn · 0)
+          sampleCopyFileRangeIn
+      , encodeCheck pairs "hex.fuse_copy_file_range_in" encodeCopyFileRangeIn
+          sampleCopyFileRangeIn
+      , roundTripCheck "round-trip CopyFileRangeIn" (decodeCopyFileRangeIn · 0)
+          encodeCopyFileRangeIn sampleCopyFileRangeIn
+      , sizeCheck pairs "fuse_sx_time" sxTimeSize
+      , natFixtureCheck pairs "offset fuse_sx_time tv_sec"
+          "offset.fuse_sx_time.tv_sec" 0
+      , natFixtureCheck pairs "offset fuse_sx_time tv_nsec"
+          "offset.fuse_sx_time.tv_nsec" 8
+      , natFixtureCheck pairs "offset fuse_sx_time __reserved"
+          "offset.fuse_sx_time.__reserved" 12
+      , decodeCheck pairs "hex.fuse_sx_time" (decodeSxTime · 0) sampleSxTime
+      , encodeCheck pairs "hex.fuse_sx_time" encodeSxTime sampleSxTime
+      , roundTripCheck "round-trip SxTime" (decodeSxTime · 0) encodeSxTime sampleSxTime
+      , sizeCheck pairs "fuse_statx" statxSize
+      , natFixtureCheck pairs "offset fuse_statx mask" "offset.fuse_statx.mask" 0
+      , natFixtureCheck pairs "offset fuse_statx blksize" "offset.fuse_statx.blksize" 4
+      , natFixtureCheck pairs "offset fuse_statx attributes"
+          "offset.fuse_statx.attributes" 8
+      , natFixtureCheck pairs "offset fuse_statx nlink" "offset.fuse_statx.nlink" 16
+      , natFixtureCheck pairs "offset fuse_statx uid" "offset.fuse_statx.uid" 20
+      , natFixtureCheck pairs "offset fuse_statx gid" "offset.fuse_statx.gid" 24
+      , natFixtureCheck pairs "offset fuse_statx mode" "offset.fuse_statx.mode" 28
+      , natFixtureCheck pairs "offset fuse_statx __spare0"
+          "offset.fuse_statx.__spare0" 30
+      , natFixtureCheck pairs "offset fuse_statx ino" "offset.fuse_statx.ino" 32
+      , natFixtureCheck pairs "offset fuse_statx size" "offset.fuse_statx.size" 40
+      , natFixtureCheck pairs "offset fuse_statx blocks" "offset.fuse_statx.blocks" 48
+      , natFixtureCheck pairs "offset fuse_statx attributes_mask"
+          "offset.fuse_statx.attributes_mask" 56
+      , natFixtureCheck pairs "offset fuse_statx atime" "offset.fuse_statx.atime" 64
+      , natFixtureCheck pairs "offset fuse_statx btime" "offset.fuse_statx.btime" 80
+      , natFixtureCheck pairs "offset fuse_statx ctime" "offset.fuse_statx.ctime" 96
+      , natFixtureCheck pairs "offset fuse_statx mtime" "offset.fuse_statx.mtime" 112
+      , natFixtureCheck pairs "offset fuse_statx rdev_major"
+          "offset.fuse_statx.rdev_major" 128
+      , natFixtureCheck pairs "offset fuse_statx rdev_minor"
+          "offset.fuse_statx.rdev_minor" 132
+      , natFixtureCheck pairs "offset fuse_statx dev_major"
+          "offset.fuse_statx.dev_major" 136
+      , natFixtureCheck pairs "offset fuse_statx dev_minor"
+          "offset.fuse_statx.dev_minor" 140
+      , natFixtureCheck pairs "offset fuse_statx __spare2"
+          "offset.fuse_statx.__spare2" 144
+      , decodeCheck pairs "hex.fuse_statx" (decodeStatx · 0) sampleStatx
+      , encodeCheck pairs "hex.fuse_statx" encodeStatx sampleStatx
+      , roundTripCheck "round-trip Statx" (decodeStatx · 0) encodeStatx sampleStatx
+      , sizeCheck pairs "fuse_statx_in" statxInSize
+      , natFixtureCheck pairs "offset fuse_statx_in getattr_flags"
+          "offset.fuse_statx_in.getattr_flags" 0
+      , natFixtureCheck pairs "offset fuse_statx_in reserved"
+          "offset.fuse_statx_in.reserved" 4
+      , natFixtureCheck pairs "offset fuse_statx_in fh" "offset.fuse_statx_in.fh" 8
+      , natFixtureCheck pairs "offset fuse_statx_in sx_flags"
+          "offset.fuse_statx_in.sx_flags" 16
+      , natFixtureCheck pairs "offset fuse_statx_in sx_mask"
+          "offset.fuse_statx_in.sx_mask" 20
+      , decodeCheck pairs "hex.fuse_statx_in" (decodeStatxIn · 0) sampleStatxIn
+      , encodeCheck pairs "hex.fuse_statx_in" encodeStatxIn sampleStatxIn
+      , roundTripCheck "round-trip StatxIn" (decodeStatxIn · 0) encodeStatxIn
+          sampleStatxIn
+      , sizeCheck pairs "fuse_statx_out" statxOutSize
+      , natFixtureCheck pairs "offset fuse_statx_out attr_valid"
+          "offset.fuse_statx_out.attr_valid" 0
+      , natFixtureCheck pairs "offset fuse_statx_out attr_valid_nsec"
+          "offset.fuse_statx_out.attr_valid_nsec" 8
+      , natFixtureCheck pairs "offset fuse_statx_out flags"
+          "offset.fuse_statx_out.flags" 12
+      , natFixtureCheck pairs "offset fuse_statx_out spare"
+          "offset.fuse_statx_out.spare" 16
+      , natFixtureCheck pairs "offset fuse_statx_out stat"
+          "offset.fuse_statx_out.stat" 32
+      , decodeCheck pairs "hex.fuse_statx_out" (decodeStatxOut · 0) sampleStatxOut
+      , encodeCheck pairs "hex.fuse_statx_out" encodeStatxOut sampleStatxOut
+      , roundTripCheck "round-trip StatxOut" (decodeStatxOut · 0) encodeStatxOut
+          sampleStatxOut
+      , checkEq "setxattrCompatInSize equals 8" 8 setxattrCompatInSize
+      , checkEq "setxattrAclKillSgid equals 1" (1 : UInt32) setxattrAclKillSgid
+      ] }
+
+def xw2Group (pairs : List (String × String)) : CheckGroup :=
+  let encodedSample := encodeDirentPlus sampleDirentPlus
+  let twoRecords :=
+    (encodeDirentPlus sampleDirentPlus).append (encodeDirentPlus sampleDirentPlus2)
+  let listTrailing :=
+    (encodeDirentPlus sampleDirentPlus).append (ByteArray.mk #[(0 : UInt8)])
+  { name := "XW2 direntplus wire"
+    cases :=
+      [ checkEq "direntplusHeaderSize equals 152" 152 direntplusHeaderSize
+      , checkEq "direntPlusAlign 0 equals 0" 0 (direntPlusAlign 0)
+      , checkEq "direntPlusAlign 8 equals 8" 8 (direntPlusAlign 8)
+      , checkEq "direntPlusAlign 9 equals 16" 16 (direntPlusAlign 9)
+      , checkEq "direntPlusSize 0 equals 152" 152 (direntPlusSize 0)
+      , checkEq "direntPlusSize 3 equals 160" 160 (direntPlusSize 3)
+      , checkEq "direntPlusSize 8 equals 160" 160 (direntPlusSize 8)
+      , checkEq "direntPlusSize 10 equals 168" 168 (direntPlusSize 10)
+      , sizeCheck pairs "fuse_direntplus" direntplusHeaderSize
+      , natFixtureCheck pairs "offset fuse_direntplus entry_out"
+          "offset.fuse_direntplus.entry_out" 0
+      , natFixtureCheck pairs "offset fuse_direntplus dirent"
+          "offset.fuse_direntplus.dirent" 128
+      , natFixtureCheck pairs "offset fuse_direntplus dirent.name"
+          "offset.fuse_direntplus.dirent.name" 152
+      , encodeCheck pairs "hex.fuse_direntplus" encodeDirentPlus sampleDirentPlus
+      , checkEq "encoded direntplus length" (direntPlusSize sampleDirentPlus.name.size)
+          encodedSample.size
+      , checkEq "encoded direntplus entry at 0" (encodeEntryOut sampleEntryOut).toList
+          (encodedSample.extract 0 128).toList
+      , checkEq "encoded direntplus namelen at 144" [3, 0, 0, 0]
+          (encodedSample.extract 144 148).toList
+      , checkEq "encoded direntplus type at 148" [0xb4, 0xb3, 0xb2, 0xb1]
+          (encodedSample.extract 148 152).toList
+      , checkEq "encoded direntplus name at 152" "abc".toUTF8.toList
+          (encodedSample.extract 152 155).toList
+      , checkEq "encoded direntplus padding after 155" (List.replicate 5 (0 : UInt8))
+          (encodedSample.extract 155 160).toList
+      , decodeCheck pairs "hex.fuse_direntplus" (decodeDirentPlus · 0)
+          (sampleDirentPlus, direntPlusSize sampleDirentPlus.name.size)
+      , decodeCheck pairs "hex.fuse_direntplus" decodeDirentPlusList
+          [sampleDirentPlus]
+      , checkEq "decode two direntplus records" (Except.ok [sampleDirentPlus, sampleDirentPlus2])
+          (decodeDirentPlusList twoRecords)
+      , checkEq "re-encode two direntplus records" twoRecords.toList
+          (encodeDirentPlusRecords [sampleDirentPlus, sampleDirentPlus2]).toList
+      , truncatedAtCheck "direntplus overrunning namelen" 256 160
+          (decodeDirentPlus overrunDirentPlusBytes 0)
+      , truncatedAtCheck "direntplus list trailing byte" 312 161
+          (decodeDirentPlusList listTrailing)
+      ] }
+
+def xw3Group : CheckGroup :=
+  { name := "XW3 added decoder refusals"
+    cases :=
+      fixedTruncationCases "LinkIn" linkInSize (fun b off => decodeLinkIn b off) ++
+      fixedTruncationCases "MknodIn" mknodInSize (fun b off => decodeMknodIn b off) ++
+      fixedTruncationCases "SetxattrIn" setxattrInSize (fun b off => decodeSetxattrIn b off) ++
+      fixedTruncationCases "GetxattrIn" getxattrInSize (fun b off => decodeGetxattrIn b off) ++
+      fixedTruncationCases "GetxattrOut" getxattrOutSize (fun b off => decodeGetxattrOut b off) ++
+      fixedTruncationCases "FallocateIn" fallocateInSize
+        (fun b off => decodeFallocateIn b off) ++
+      fixedTruncationCases "LseekIn" lseekInSize (fun b off => decodeLseekIn b off) ++
+      fixedTruncationCases "LseekOut" lseekOutSize (fun b off => decodeLseekOut b off) ++
+      fixedTruncationCases "CopyFileRangeIn" copyFileRangeInSize
+        (fun b off => decodeCopyFileRangeIn b off) ++
+      fixedTruncationCases "SxTime" sxTimeSize (fun b off => decodeSxTime b off) ++
+      fixedTruncationCases "StatxIn" statxInSize (fun b off => decodeStatxIn b off) ++
+      fixedTruncationCases "StatxOut" statxOutSize (fun b off => decodeStatxOut b off) ++
+      fixedTruncationCases "Statx" statxSize (fun b off => decodeStatx b off) ++
+      [ truncatedAtCheck "DirentPlus short header" direntplusHeaderSize 151
+          (decodeDirentPlus (zeroBytes 151) 0)
+      , truncatedAtCheck "DirentPlus truncated record" 160 159
+          (decodeDirentPlus ((encodeDirentPlus sampleDirentPlus).extract 0 159) 0)
+      , truncatedAtCheck "DirentPlus overrunning namelen" 256 160
+          (decodeDirentPlus overrunDirentPlusBytes 0)
+      , truncatedAtCheck "DirentPlus list trailing byte" 312 161
+          (decodeDirentPlusList
+            ((encodeDirentPlus sampleDirentPlus).append (ByteArray.mk #[(0 : UInt8)])))
+      ] }
+
+def xw4Group (pairs : List (String × String)) : CheckGroup :=
+  { name := "XW4 added ABI fixture keys"
+    cases :=
+      [ sizeCheck pairs "fuse_link_in" 8
+      , sizeCheck pairs "fuse_mknod_in" 16
+      , sizeCheck pairs "fuse_setxattr_in" 16
+      , sizeCheck pairs "fuse_getxattr_in" 8
+      , sizeCheck pairs "fuse_getxattr_out" 8
+      , sizeCheck pairs "fuse_fallocate_in" 32
+      , sizeCheck pairs "fuse_lseek_in" 24
+      , sizeCheck pairs "fuse_lseek_out" 8
+      , sizeCheck pairs "fuse_copy_file_range_in" 56
+      , sizeCheck pairs "fuse_sx_time" 16
+      , sizeCheck pairs "fuse_statx" 256
+      , sizeCheck pairs "fuse_statx_in" 24
+      , sizeCheck pairs "fuse_statx_out" 288
+      , sizeCheck pairs "fuse_direntplus" 152
+      , natFixtureCheck pairs "offset fuse_link_in oldnodeid"
+          "offset.fuse_link_in.oldnodeid" 0
+      , natFixtureCheck pairs "offset fuse_mknod_in mode" "offset.fuse_mknod_in.mode" 0
+      , natFixtureCheck pairs "offset fuse_mknod_in rdev" "offset.fuse_mknod_in.rdev" 4
+      , natFixtureCheck pairs "offset fuse_mknod_in umask" "offset.fuse_mknod_in.umask" 8
+      , natFixtureCheck pairs "offset fuse_mknod_in padding"
+          "offset.fuse_mknod_in.padding" 12
+      , natFixtureCheck pairs "offset fuse_setxattr_in size"
+          "offset.fuse_setxattr_in.size" 0
+      , natFixtureCheck pairs "offset fuse_setxattr_in flags"
+          "offset.fuse_setxattr_in.flags" 4
+      , natFixtureCheck pairs "offset fuse_setxattr_in setxattr_flags"
+          "offset.fuse_setxattr_in.setxattr_flags" 8
+      , natFixtureCheck pairs "offset fuse_setxattr_in padding"
+          "offset.fuse_setxattr_in.padding" 12
+      , natFixtureCheck pairs "offset fuse_getxattr_in size"
+          "offset.fuse_getxattr_in.size" 0
+      , natFixtureCheck pairs "offset fuse_getxattr_in padding"
+          "offset.fuse_getxattr_in.padding" 4
+      , natFixtureCheck pairs "offset fuse_getxattr_out size"
+          "offset.fuse_getxattr_out.size" 0
+      , natFixtureCheck pairs "offset fuse_getxattr_out padding"
+          "offset.fuse_getxattr_out.padding" 4
+      , natFixtureCheck pairs "offset fuse_fallocate_in fh"
+          "offset.fuse_fallocate_in.fh" 0
+      , natFixtureCheck pairs "offset fuse_fallocate_in offset"
+          "offset.fuse_fallocate_in.offset" 8
+      , natFixtureCheck pairs "offset fuse_fallocate_in length"
+          "offset.fuse_fallocate_in.length" 16
+      , natFixtureCheck pairs "offset fuse_fallocate_in mode"
+          "offset.fuse_fallocate_in.mode" 24
+      , natFixtureCheck pairs "offset fuse_fallocate_in padding"
+          "offset.fuse_fallocate_in.padding" 28
+      , natFixtureCheck pairs "offset fuse_lseek_in fh" "offset.fuse_lseek_in.fh" 0
+      , natFixtureCheck pairs "offset fuse_lseek_in offset"
+          "offset.fuse_lseek_in.offset" 8
+      , natFixtureCheck pairs "offset fuse_lseek_in whence"
+          "offset.fuse_lseek_in.whence" 16
+      , natFixtureCheck pairs "offset fuse_lseek_in padding"
+          "offset.fuse_lseek_in.padding" 20
+      , natFixtureCheck pairs "offset fuse_lseek_out offset"
+          "offset.fuse_lseek_out.offset" 0
+      , natFixtureCheck pairs "offset fuse_copy_file_range_in fh_in"
+          "offset.fuse_copy_file_range_in.fh_in" 0
+      , natFixtureCheck pairs "offset fuse_copy_file_range_in off_in"
+          "offset.fuse_copy_file_range_in.off_in" 8
+      , natFixtureCheck pairs "offset fuse_copy_file_range_in nodeid_out"
+          "offset.fuse_copy_file_range_in.nodeid_out" 16
+      , natFixtureCheck pairs "offset fuse_copy_file_range_in fh_out"
+          "offset.fuse_copy_file_range_in.fh_out" 24
+      , natFixtureCheck pairs "offset fuse_copy_file_range_in off_out"
+          "offset.fuse_copy_file_range_in.off_out" 32
+      , natFixtureCheck pairs "offset fuse_copy_file_range_in len"
+          "offset.fuse_copy_file_range_in.len" 40
+      , natFixtureCheck pairs "offset fuse_copy_file_range_in flags"
+          "offset.fuse_copy_file_range_in.flags" 48
+      , natFixtureCheck pairs "offset fuse_sx_time tv_sec"
+          "offset.fuse_sx_time.tv_sec" 0
+      , natFixtureCheck pairs "offset fuse_sx_time tv_nsec"
+          "offset.fuse_sx_time.tv_nsec" 8
+      , natFixtureCheck pairs "offset fuse_sx_time __reserved"
+          "offset.fuse_sx_time.__reserved" 12
+      , natFixtureCheck pairs "offset fuse_statx mask" "offset.fuse_statx.mask" 0
+      , natFixtureCheck pairs "offset fuse_statx blksize" "offset.fuse_statx.blksize" 4
+      , natFixtureCheck pairs "offset fuse_statx attributes"
+          "offset.fuse_statx.attributes" 8
+      , natFixtureCheck pairs "offset fuse_statx nlink" "offset.fuse_statx.nlink" 16
+      , natFixtureCheck pairs "offset fuse_statx uid" "offset.fuse_statx.uid" 20
+      , natFixtureCheck pairs "offset fuse_statx gid" "offset.fuse_statx.gid" 24
+      , natFixtureCheck pairs "offset fuse_statx mode" "offset.fuse_statx.mode" 28
+      , natFixtureCheck pairs "offset fuse_statx __spare0"
+          "offset.fuse_statx.__spare0" 30
+      , natFixtureCheck pairs "offset fuse_statx ino" "offset.fuse_statx.ino" 32
+      , natFixtureCheck pairs "offset fuse_statx size" "offset.fuse_statx.size" 40
+      , natFixtureCheck pairs "offset fuse_statx blocks" "offset.fuse_statx.blocks" 48
+      , natFixtureCheck pairs "offset fuse_statx attributes_mask"
+          "offset.fuse_statx.attributes_mask" 56
+      , natFixtureCheck pairs "offset fuse_statx atime" "offset.fuse_statx.atime" 64
+      , natFixtureCheck pairs "offset fuse_statx btime" "offset.fuse_statx.btime" 80
+      , natFixtureCheck pairs "offset fuse_statx ctime" "offset.fuse_statx.ctime" 96
+      , natFixtureCheck pairs "offset fuse_statx mtime" "offset.fuse_statx.mtime" 112
+      , natFixtureCheck pairs "offset fuse_statx rdev_major"
+          "offset.fuse_statx.rdev_major" 128
+      , natFixtureCheck pairs "offset fuse_statx rdev_minor"
+          "offset.fuse_statx.rdev_minor" 132
+      , natFixtureCheck pairs "offset fuse_statx dev_major"
+          "offset.fuse_statx.dev_major" 136
+      , natFixtureCheck pairs "offset fuse_statx dev_minor"
+          "offset.fuse_statx.dev_minor" 140
+      , natFixtureCheck pairs "offset fuse_statx __spare2"
+          "offset.fuse_statx.__spare2" 144
+      , natFixtureCheck pairs "offset fuse_statx_in getattr_flags"
+          "offset.fuse_statx_in.getattr_flags" 0
+      , natFixtureCheck pairs "offset fuse_statx_in reserved"
+          "offset.fuse_statx_in.reserved" 4
+      , natFixtureCheck pairs "offset fuse_statx_in fh" "offset.fuse_statx_in.fh" 8
+      , natFixtureCheck pairs "offset fuse_statx_in sx_flags"
+          "offset.fuse_statx_in.sx_flags" 16
+      , natFixtureCheck pairs "offset fuse_statx_in sx_mask"
+          "offset.fuse_statx_in.sx_mask" 20
+      , natFixtureCheck pairs "offset fuse_statx_out attr_valid"
+          "offset.fuse_statx_out.attr_valid" 0
+      , natFixtureCheck pairs "offset fuse_statx_out attr_valid_nsec"
+          "offset.fuse_statx_out.attr_valid_nsec" 8
+      , natFixtureCheck pairs "offset fuse_statx_out flags"
+          "offset.fuse_statx_out.flags" 12
+      , natFixtureCheck pairs "offset fuse_statx_out spare"
+          "offset.fuse_statx_out.spare" 16
+      , natFixtureCheck pairs "offset fuse_statx_out stat"
+          "offset.fuse_statx_out.stat" 32
+      , natFixtureCheck pairs "offset fuse_direntplus entry_out"
+          "offset.fuse_direntplus.entry_out" 0
+      , natFixtureCheck pairs "offset fuse_direntplus dirent"
+          "offset.fuse_direntplus.dirent" 128
+      , natFixtureCheck pairs "offset fuse_direntplus dirent.name"
+          "offset.fuse_direntplus.dirent.name" 152
+      , hexFixtureSizeCheck pairs "hex.fuse_link_in" "size.fuse_link_in"
+      , hexFixtureSizeCheck pairs "hex.fuse_mknod_in" "size.fuse_mknod_in"
+      , hexFixtureSizeCheck pairs "hex.fuse_setxattr_in" "size.fuse_setxattr_in"
+      , hexFixtureSizeCheck pairs "hex.fuse_getxattr_in" "size.fuse_getxattr_in"
+      , hexFixtureSizeCheck pairs "hex.fuse_getxattr_out" "size.fuse_getxattr_out"
+      , hexFixtureSizeCheck pairs "hex.fuse_fallocate_in" "size.fuse_fallocate_in"
+      , hexFixtureSizeCheck pairs "hex.fuse_lseek_in" "size.fuse_lseek_in"
+      , hexFixtureSizeCheck pairs "hex.fuse_lseek_out" "size.fuse_lseek_out"
+      , hexFixtureSizeCheck pairs "hex.fuse_copy_file_range_in"
+          "size.fuse_copy_file_range_in"
+      , hexFixtureSizeCheck pairs "hex.fuse_sx_time" "size.fuse_sx_time"
+      , hexFixtureSizeCheck pairs "hex.fuse_statx" "size.fuse_statx"
+      , hexFixtureSizeCheck pairs "hex.fuse_statx_in" "size.fuse_statx_in"
+      , hexFixtureSizeCheck pairs "hex.fuse_statx_out" "size.fuse_statx_out"
+      , hexByteLengthCheck pairs "hex.fuse_direntplus" 160
+      , natFixtureCheck pairs "const.FUSE_COMPAT_SETXATTR_IN_SIZE"
+          "const.FUSE_COMPAT_SETXATTR_IN_SIZE" 8
+      , natFixtureCheck pairs "const.FUSE_SETXATTR_ACL_KILL_SGID"
+          "const.FUSE_SETXATTR_ACL_KILL_SGID" 1
+      ] }
+
 def main : IO Unit := do
   let pairs ← runAbiFixture
   let groups :=
@@ -1471,6 +1970,10 @@ def main : IO Unit := do
     , s2WriteIntentGroup
     , s2OutOfScopeGroup
     , s2AbiOpcodeComparisonsGroup pairs
+    , xw1Group pairs
+    , xw2Group pairs
+    , xw3Group
+    , xw4Group pairs
     ]
   let ok ← runGroups groups
   if !ok then IO.Process.exit 1
