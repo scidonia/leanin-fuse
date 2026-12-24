@@ -4392,6 +4392,873 @@ private def pass10To16Groups : LeanIn.Task.Async (List CheckGroup) := do
       let g15 ← pass15Group ctx a
       pure [g10, g11, g12, g13, g14, g15, g16]
 
+-- PASS25: passthrough statistics and mixed-tree behavior for extended operations --------------
+
+private def pass25Entry (path : List String) (kind : Fuse.Projection.NodeKind)
+    (mode : UInt32) (size : UInt64) (openPolicy : Fuse.Projection.OpenPolicy)
+    (writable : Bool := false) (uid : UInt32 := 1000) (gid : UInt32 := 1000)
+    (symlinkTarget : Option ByteArray := none)
+    (xattrs : List (ByteArray × ByteArray) := []) : Fuse.Provider.Entry :=
+  { path := path
+    kind := kind
+    attr :=
+      { ino := 0
+        size := size
+        mode := mode
+        nlink := 1
+        uid := uid
+        gid := gid
+        mtime := 0
+        mtimeNsec := 0 }
+    openPolicy := openPolicy
+    writable := writable
+    symlinkTarget := symlinkTarget
+    xattrs := xattrs }
+
+private def pass25State : Fuse.Mem.State :=
+  let empty := ByteArray.empty
+  let s := Fuse.Mem.empty
+  let s := Fuse.Mem.putBaseEntry s
+    (pass25Entry ["backing-w"] (.backing 5) 0o644 0 .allow (writable := true))
+  let s := Fuse.Mem.putBaseEntry s
+    (pass25Entry ["backing-ro"] (.backing 6) 0o644 0 .allow (writable := false))
+  let s := Fuse.Mem.putBaseEntry s
+    (pass25Entry ["wfile-a"] (.virtual { version := 1, data := "hello".toUTF8 })
+      0o644 5 .allow (writable := true))
+  let s := Fuse.Mem.putBaseEntry s
+    (pass25Entry ["wfile-b"] (.virtual { version := 1, data := "world".toUTF8 })
+      0o644 5 .allow (writable := true))
+  let s := Fuse.Mem.putBaseEntry s
+    (pass25Entry ["wdir"] .directory 0o755 0 .mode (writable := true))
+  let s := Fuse.Mem.putBaseEntry s
+    (pass25Entry ["xattr-file"] (.virtual { version := 1, data := empty })
+      0o644 0 .allow (writable := true)
+      (xattrs := [("user.beta".toUTF8, "two".toUTF8),
+                  ("user.alpha".toUTF8, "one".toUTF8)]))
+  let s := Fuse.Mem.putBaseEntry s
+    (pass25Entry ["symlink-file"] (.virtual { version := 1, data := empty })
+      0o777 7 .mode (writable := false)
+      (symlinkTarget := some "wfile-a".toUTF8))
+  let s := Fuse.Mem.putBaseEntry s
+    (pass25Entry ["listdir"] .directory 0o755 0 .mode (writable := true))
+  let s := Fuse.Mem.putBaseEntry s
+    (pass25Entry ["listdir", "alpha.txt"] (.virtual { version := 1, data := empty })
+      0o644 0 .mode (writable := true))
+  let s := Fuse.Mem.putBaseEntry s
+    (pass25Entry ["listdir", "subdir"] .directory 0o755 0 .mode (writable := true))
+  let s := Fuse.Mem.putBaseEntry s
+    (pass25Entry ["listdir", "zlink"] (.virtual { version := 1, data := empty })
+      0o777 9 .mode (writable := false)
+      (symlinkTarget := some "alpha.txt".toUTF8))
+  s
+
+private def pass25ZeroBytes (n : Nat) : ByteArray :=
+  ByteArray.mk (Array.replicate n (0 : UInt8))
+
+private def pass25NulList (names : List String) : ByteArray :=
+  names.foldl (fun acc name =>
+    acc.append (name.toUTF8.append (ByteArray.mk #[(0 : UInt8)]))) ByteArray.empty
+
+private def pass25FallocKeepSize : UInt32 := 1
+private def pass25FallocPunchHole : UInt32 := 2
+
+private def pass25DefaultStats : Passthrough.Stats :=
+  Passthrough.Stats.mk 0 0 0 0 0 0 0 0 0 0 0 0 0 (none : Option String)
+
+private def pass25WriteDeltaCases (label : String) (before after : Passthrough.Stats) :
+    List CheckCase :=
+  [ checkEq s!"{label}: writeRequests delta 1"
+      (before.writeRequests + 1) after.writeRequests
+  , checkEq s!"{label}: metadataRequests delta 0"
+      before.metadataRequests after.metadataRequests
+  , checkEq s!"{label}: userspaceWrites delta 0"
+      before.userspaceWrites after.userspaceWrites
+  , checkEq s!"{label}: only writeRequests changes"
+      ({ before with writeRequests := before.writeRequests + 1 }) after ]
+
+private def pass25ReadDeltaCases (label : String) (before after : Passthrough.Stats) :
+    List CheckCase :=
+  [ checkEq s!"{label}: metadataRequests delta 1"
+      (before.metadataRequests + 1) after.metadataRequests
+  , checkEq s!"{label}: writeRequests delta 0"
+      before.writeRequests after.writeRequests
+  , checkEq s!"{label}: userspaceWrites delta 0"
+      before.userspaceWrites after.userspaceWrites
+  , checkEq s!"{label}: only metadataRequests changes"
+      ({ before with metadataRequests := before.metadataRequests + 1 }) after ]
+
+private def pass25NoContactCases (label : String) (observedBefore observedAfter : FakeObs)
+    (adapterBefore adapterAfter : Backing.Snapshot) : List CheckCase :=
+  [ checkEq s!"{label}: platform openCalls unchanged"
+      observedBefore.openCalls observedAfter.openCalls
+  , checkEq s!"{label}: platform closeCalls unchanged"
+      observedBefore.closeCalls observedAfter.closeCalls
+  , checkEq s!"{label}: platform ioctlCalls unchanged"
+      observedBefore.ioctlCalls observedAfter.ioctlCalls
+  , checkEq s!"{label}: platform openKeys unchanged"
+      observedBefore.openKeys observedAfter.openKeys
+  , checkEq s!"{label}: platform closedFds unchanged"
+      observedBefore.closedFds observedAfter.closedFds
+  , checkEq s!"{label}: platform openIoctls count unchanged"
+      observedBefore.openIoctls.length observedAfter.openIoctls.length
+  , checkEq s!"{label}: platform closeIoctls count unchanged"
+      observedBefore.closeIoctls.length observedAfter.closeIoctls.length
+  , checkEq s!"{label}: adapter entries unchanged"
+      adapterBefore.entries adapterAfter.entries
+  , checkEq s!"{label}: adapter handles unchanged"
+      adapterBefore.handles adapterAfter.handles
+  , checkEq s!"{label}: adapter kernelOpens unchanged"
+      adapterBefore.kernelOpens adapterAfter.kernelOpens
+  , checkEq s!"{label}: adapter kernelCloses unchanged"
+      adapterBefore.kernelCloses adapterAfter.kernelCloses
+  , checkEq s!"{label}: adapter registerFailures unchanged"
+      adapterBefore.registerFailures adapterAfter.registerFailures
+  , checkEq s!"{label}: adapter releases unchanged"
+      adapterBefore.releases adapterAfter.releases
+  , checkEq s!"{label}: adapter activeEntries unchanged"
+      adapterBefore.activeEntries adapterAfter.activeEntries
+  , checkEq s!"{label}: adapter activeHandles unchanged"
+      adapterBefore.activeHandles adapterAfter.activeHandles ]
+
+private structure Pass25RequestObs where
+  reply : Except Fuse.Errno Fuse.Reply
+  beforeStats : Passthrough.Stats
+  afterStats : Passthrough.Stats
+  beforeObs : FakeObs
+  afterObs : FakeObs
+  beforeAdapter : Backing.Snapshot
+  afterAdapter : Backing.Snapshot
+
+private def pass25Bracket (rig : Sp4Rig) (ctx : Pump.InterruptContext)
+    (unique nodeid : UInt64) (body : Fuse.RequestBody) :
+    LeanIn.Task.Async Pass25RequestObs := do
+  let beforeObs ← LeanIn.Task.Async.ofIO (rig.platform.snapshot)
+  let beforeAdapter ← LeanIn.Task.Async.ofIO (Backing.Adapter.snapshot rig.adapter)
+  let beforeStats ← LeanIn.Task.Async.ofIO (Passthrough.StatsCell.snapshot rig.stats)
+  let reply ← rig.handler.handle (mkRequest unique nodeid body) ctx
+  let afterStats ← LeanIn.Task.Async.ofIO (Passthrough.StatsCell.snapshot rig.stats)
+  let afterObs ← LeanIn.Task.Async.ofIO (rig.platform.snapshot)
+  let afterAdapter ← LeanIn.Task.Async.ofIO (Backing.Adapter.snapshot rig.adapter)
+  pure
+    { reply := reply
+      beforeStats := beforeStats
+      afterStats := afterStats
+      beforeObs := beforeObs
+      afterObs := afterObs
+      beforeAdapter := beforeAdapter
+      afterAdapter := afterAdapter }
+
+private def pass25Controls (ctx : Pump.InterruptContext) (abi : Shim.Abi) :
+    LeanIn.Task.Async (List CheckCase) := do
+  let mut cases : List CheckCase := []
+  -- Read-intent OPEN on the read-only backing entry keeps passthrough rewrite.
+  let rigR ← LeanIn.Task.Async.ofIO
+    (sp4Rig abi pass25State
+      (openScript := [.ok 102])
+      (closeScript := [.ok ()])
+      (openIoctlScript := [.ok 22])
+      (closeIoctlScript := [.ok 0]))
+  let lookupR ← sp4Lookup rigR ctx 0x7501 1 "backing-ro"
+  let (csR0, nR) := sp4Take "PASS25 read-intent backing lookup" cases lookupR
+  cases := csR0
+  let obsR ← pass25Bracket rigR ctx 0x7502 nR (.open { flags := 0, openFlags := 0 })
+  let (csR1, outR) := sp4Take "PASS25 read-intent backing OPEN reply" cases
+    (parseOpenReply obsR.reply)
+  cases := csR1
+  cases := cases ++
+    [ checkEq "PASS25 read-intent backing OPEN openFlags equals FOPEN_PASSTHROUGH"
+        abi.fopenPassthrough outR.openFlags
+    , checkCond "PASS25 read-intent backing OPEN openFlags carries FOPEN_PASSTHROUGH"
+        ((outR.openFlags &&& abi.fopenPassthrough) != 0) s!"openFlags {outR.openFlags}"
+    , checkEq "PASS25 read-intent backing OPEN backingId equals kernel id 22"
+        (Int32.ofUInt32 22) outR.backingId
+    , checkEq "PASS25 read-intent backing OPEN Stats delta"
+        ({ obsR.beforeStats with opensBacking := obsR.beforeStats.opensBacking + 1 })
+        obsR.afterStats
+    , checkEq "PASS25 read-intent backing OPEN opensBackingWritable delta 0"
+        obsR.beforeStats.opensBackingWritable obsR.afterStats.opensBackingWritable
+    , checkEq "PASS25 read-intent backing OPEN platform openCalls = 1"
+        (1 : Nat) obsR.afterObs.openCalls
+    , checkEq "PASS25 read-intent backing OPEN platform openKeys = [6]"
+        [6] obsR.afterObs.openKeys
+    , checkEq "PASS25 read-intent backing OPEN platform openIoctls length 1"
+        (1 : Nat) obsR.afterObs.openIoctls.length
+    , checkEq "PASS25 read-intent backing OPEN platform closeCalls = 1"
+        (1 : Nat) obsR.afterObs.closeCalls
+    , checkEq "PASS25 read-intent backing OPEN platform closedFds = [102]"
+        [102] obsR.afterObs.closedFds
+    , checkEq "PASS25 read-intent backing OPEN platform closeIoctls empty"
+        (0 : Nat) obsR.afterObs.closeIoctls.length
+    , checkEq "PASS25 read-intent backing OPEN platform ioctlCalls = 1"
+        (1 : Nat) obsR.afterObs.ioctlCalls
+    , checkEq "PASS25 read-intent backing OPEN adapter entry"
+        ([{ nodeId := nR, logicalId := 6, kernelBackingId := 22, refs := 1 }] :
+          List Backing.Entry) obsR.afterAdapter.entries
+    , checkEq "PASS25 read-intent backing OPEN adapter handle"
+        ([{ fh := outR.fh, nodeId := nR, logicalId := 6, kernelBackingId := 22 }] :
+          List Backing.HandleBinding) obsR.afterAdapter.handles
+    , checkEq "PASS25 read-intent backing OPEN adapter kernelOpens = 1"
+        (1 : Nat) obsR.afterAdapter.kernelOpens
+    , checkEq "PASS25 read-intent backing OPEN adapter kernelCloses = 0"
+        (0 : Nat) obsR.afterAdapter.kernelCloses ] ++
+    checkOpenObsAt "PASS25 read-intent backing OPEN" abi obsR.afterObs 0 102
+  -- Write-intent OPEN on the writable backing entry keeps passthrough rewrite.
+  let rigW ← LeanIn.Task.Async.ofIO
+    (sp4Rig abi pass25State
+      (openScript := [.ok 101])
+      (closeScript := [.ok ()])
+      (openIoctlScript := [.ok 21])
+      (closeIoctlScript := [.ok 0]))
+  let lookupW ← sp4Lookup rigW ctx 0x7503 1 "backing-w"
+  let (csW0, nW) := sp4Take "PASS25 write-intent backing lookup" cases lookupW
+  cases := csW0
+  let obsW ← pass25Bracket rigW ctx 0x7504 nW
+    (.open { flags := Fuse.oRDWR, openFlags := 0 })
+  let (csW1, outW) := sp4Take "PASS25 write-intent backing OPEN reply" cases
+    (parseOpenReply obsW.reply)
+  cases := csW1
+  let handlesW ← LeanIn.Task.Async.ofIO (sp4MemHandles rigW.state)
+  cases := cases ++
+    [ checkEq "PASS25 write-intent backing OPEN openFlags equals FOPEN_PASSTHROUGH"
+        abi.fopenPassthrough outW.openFlags
+    , checkCond "PASS25 write-intent backing OPEN openFlags carries FOPEN_PASSTHROUGH"
+        ((outW.openFlags &&& abi.fopenPassthrough) != 0) s!"openFlags {outW.openFlags}"
+    , checkEq "PASS25 write-intent backing OPEN backingId equals kernel id 21"
+        (Int32.ofUInt32 21) outW.backingId
+    , checkEq "PASS25 write-intent backing OPEN Mem handle"
+        ([{ fh := outW.fh, nodeId := nW, payload := .passthrough 5 }] :
+          List Fuse.Projection.Handle) handlesW
+    , checkEq "PASS25 write-intent backing OPEN Stats delta"
+        ({ obsW.beforeStats with
+            opensBacking := obsW.beforeStats.opensBacking + 1
+            opensBackingWritable := obsW.beforeStats.opensBackingWritable + 1 })
+        obsW.afterStats
+    , checkEq "PASS25 write-intent backing OPEN platform openCalls = 1"
+        (1 : Nat) obsW.afterObs.openCalls
+    , checkEq "PASS25 write-intent backing OPEN platform openKeys = [5]"
+        [5] obsW.afterObs.openKeys
+    , checkEq "PASS25 write-intent backing OPEN platform openIoctls length 1"
+        (1 : Nat) obsW.afterObs.openIoctls.length
+    , checkEq "PASS25 write-intent backing OPEN platform closeCalls = 1"
+        (1 : Nat) obsW.afterObs.closeCalls
+    , checkEq "PASS25 write-intent backing OPEN platform closedFds = [101]"
+        [101] obsW.afterObs.closedFds
+    , checkEq "PASS25 write-intent backing OPEN platform closeIoctls empty"
+        (0 : Nat) obsW.afterObs.closeIoctls.length
+    , checkEq "PASS25 write-intent backing OPEN platform ioctlCalls = 1"
+        (1 : Nat) obsW.afterObs.ioctlCalls
+    , checkEq "PASS25 write-intent backing OPEN adapter entry"
+        ([{ nodeId := nW, logicalId := 5, kernelBackingId := 21, refs := 1 }] :
+          List Backing.Entry) obsW.afterAdapter.entries
+    , checkEq "PASS25 write-intent backing OPEN adapter handle"
+        ([{ fh := outW.fh, nodeId := nW, logicalId := 5, kernelBackingId := 21 }] :
+          List Backing.HandleBinding) obsW.afterAdapter.handles
+    , checkEq "PASS25 write-intent backing OPEN adapter kernelOpens = 1"
+        (1 : Nat) obsW.afterAdapter.kernelOpens
+    , checkEq "PASS25 write-intent backing OPEN adapter kernelCloses = 0"
+        (0 : Nat) obsW.afterAdapter.kernelCloses ] ++
+    checkOpenObsAt "PASS25 write-intent backing OPEN" abi obsW.afterObs 0 101
+  -- Backing READ stays ENOSYS and counted; RELEASE closes the kernel backing id.
+  let obsRead ← pass25Bracket rigW ctx 0x7505 nW
+    (.read { fh := outW.fh, offset := 0, size := 16, readFlags := 0,
+             lockOwner := 0, flags := 0, padding := 0 })
+  cases := cases ++
+    [ checkEq "PASS25 backing READ reply ENOSYS"
+        (Except.error Fuse.Errno.nosys : Except Fuse.Errno Fuse.Reply) obsRead.reply
+    , checkEq "PASS25 backing READ readsBacking delta 1"
+        (obsRead.beforeStats.readsBacking + 1) obsRead.afterStats.readsBacking
+    , checkEq "PASS25 backing READ writeRequests delta 0"
+        obsRead.beforeStats.writeRequests obsRead.afterStats.writeRequests
+    , checkEq "PASS25 backing READ metadataRequests delta 0"
+        obsRead.beforeStats.metadataRequests obsRead.afterStats.metadataRequests
+    , checkEq "PASS25 backing READ userspaceWrites delta 0"
+        obsRead.beforeStats.userspaceWrites obsRead.afterStats.userspaceWrites
+    , checkEq "PASS25 backing READ only readsBacking changes"
+        ({ obsRead.beforeStats with readsBacking := obsRead.beforeStats.readsBacking + 1 })
+        obsRead.afterStats ] ++
+    pass25NoContactCases "PASS25 backing READ" obsRead.beforeObs obsRead.afterObs
+      obsRead.beforeAdapter obsRead.afterAdapter
+  let obsRel ← pass25Bracket rigW ctx 0x7506 nW
+    (.release { fh := outW.fh, flags := 0, releaseFlags := 0, lockOwner := 0 })
+  let handlesAfterRel ← LeanIn.Task.Async.ofIO (sp4MemHandles rigW.state)
+  cases := cases ++
+    [ checkEq "PASS25 RELEASE reply empty"
+        (Except.ok Fuse.Reply.empty : Except Fuse.Errno Fuse.Reply) obsRel.reply
+    , checkEq "PASS25 RELEASE releases delta 1"
+        (obsRel.beforeStats.releases + 1) obsRel.afterStats.releases
+    , checkEq "PASS25 RELEASE writeRequests delta 0"
+        obsRel.beforeStats.writeRequests obsRel.afterStats.writeRequests
+    , checkEq "PASS25 RELEASE metadataRequests delta 0"
+        obsRel.beforeStats.metadataRequests obsRel.afterStats.metadataRequests
+    , checkEq "PASS25 RELEASE only releases changes"
+        ({ obsRel.beforeStats with releases := obsRel.beforeStats.releases + 1 })
+        obsRel.afterStats
+    , checkEq "PASS25 RELEASE clears Mem handles"
+        ([] : List Fuse.Projection.Handle) handlesAfterRel
+    , checkEq "PASS25 RELEASE clears adapter entries"
+        ([] : List Backing.Entry) obsRel.afterAdapter.entries
+    , checkEq "PASS25 RELEASE clears adapter handles"
+        ([] : List Backing.HandleBinding) obsRel.afterAdapter.handles
+    , checkEq "PASS25 RELEASE adapter kernelCloses = 1"
+        (1 : Nat) obsRel.afterAdapter.kernelCloses
+    , checkEq "PASS25 RELEASE adapter releases = 1"
+        (1 : Nat) obsRel.afterAdapter.releases
+    , checkEq "PASS25 RELEASE platform closeCalls = 1"
+        (1 : Nat) obsRel.afterObs.closeCalls
+    , checkEq "PASS25 RELEASE platform closedFds = [101]"
+        [101] obsRel.afterObs.closedFds
+    , checkEq "PASS25 RELEASE platform closeIoctls length 1"
+        (1 : Nat) obsRel.afterObs.closeIoctls.length
+    , checkEq "PASS25 RELEASE platform ioctlCalls = 2"
+        (2 : Nat) obsRel.afterObs.ioctlCalls ] ++
+    checkCloseObsAt "PASS25 RELEASE" abi obsRel.afterObs 0 21
+  -- Virtual WRITE keeps its write/userspace counters.
+  let rigV ← LeanIn.Task.Async.ofIO (sp4Rig abi pass25State)
+  let lookupV ← sp4Lookup rigV ctx 0x7521 1 "wfile-a"
+  let (csV0, nV) := sp4Take "PASS25 virtual WRITE lookup" cases lookupV
+  cases := csV0
+  let openVReply ← sp10OpenRaw rigV ctx 0x7522 nV Fuse.oRDWR
+  let (csV1, outV) := sp4Take "PASS25 virtual WRITE open" cases
+    (parseOpenReply openVReply)
+  cases := csV1
+  let obsWrite ← pass25Bracket rigV ctx 0x7523 nV
+    (.write { fh := outV.fh, offset := 0, size := 5, writeFlags := 0,
+              lockOwner := 0, flags := 0, padding := 0 } "HELLO".toUTF8)
+  cases := cases ++
+    [ checkEq "PASS25 virtual WRITE reply size 5"
+        (Except.ok (Fuse.Reply.write { size := 5, padding := 0 }) :
+          Except Fuse.Errno Fuse.Reply) obsWrite.reply
+    , checkEq "PASS25 virtual WRITE writeRequests delta 1"
+        (obsWrite.beforeStats.writeRequests + 1) obsWrite.afterStats.writeRequests
+    , checkEq "PASS25 virtual WRITE userspaceWrites delta 1"
+        (obsWrite.beforeStats.userspaceWrites + 1) obsWrite.afterStats.userspaceWrites
+    , checkEq "PASS25 virtual WRITE metadataRequests delta 0"
+        obsWrite.beforeStats.metadataRequests obsWrite.afterStats.metadataRequests
+    , checkEq "PASS25 virtual WRITE only write counters change"
+        ({ obsWrite.beforeStats with
+            writeRequests := obsWrite.beforeStats.writeRequests + 1
+            userspaceWrites := obsWrite.beforeStats.userspaceWrites + 1 })
+        obsWrite.afterStats ] ++
+    pass25NoContactCases "PASS25 virtual WRITE" obsWrite.beforeObs obsWrite.afterObs
+      obsWrite.beforeAdapter obsWrite.afterAdapter
+  pure cases
+
+private def pass25Mutations (ctx : Pump.InterruptContext) (abi : Shim.Abi) :
+    LeanIn.Task.Async (List CheckCase) := do
+  let mut cases : List CheckCase := []
+  -- SYMLINK
+  let rigSym ← LeanIn.Task.Async.ofIO (sp4Rig abi pass25State)
+  let lookupSymDir ← sp4Lookup rigSym ctx 0x7601 1 "wdir"
+  let (csSym0, nSymDir) := sp4Take "PASS25 SYMLINK lookup wdir" cases lookupSymDir
+  cases := csSym0
+  let symTarget := "wfile-a".toUTF8
+  let obsSym ← pass25Bracket rigSym ctx 0x7602 nSymDir
+    (.symlink "sym-created".toUTF8 symTarget)
+  cases := cases ++
+    (match obsSym.reply with
+     | .ok (.entry out) =>
+       [ checkCond "PASS25 SYMLINK entry nodeid nonzero" (out.nodeid != 0)
+           s!"nodeid {out.nodeid}"
+       , checkEq "PASS25 SYMLINK entry size equals target length"
+           (UInt64.ofNat symTarget.size) out.attr.size
+       , checkEq "PASS25 SYMLINK entry mode is symlink 0o777"
+           ((0xA000 : UInt32) ||| 0o777) out.attr.mode ]
+     | other =>
+       [ failCase "PASS25 SYMLINK reply is entry" s!"observed {repr other}" ]) ++
+    pass25WriteDeltaCases "PASS25 SYMLINK" obsSym.beforeStats obsSym.afterStats ++
+    pass25NoContactCases "PASS25 SYMLINK" obsSym.beforeObs obsSym.afterObs
+      obsSym.beforeAdapter obsSym.afterAdapter
+  -- LINK
+  let rigLnk ← LeanIn.Task.Async.ofIO (sp4Rig abi pass25State)
+  let lookupLnkDir ← sp4Lookup rigLnk ctx 0x7611 1 "wdir"
+  let (csLnk0, nLnkDir) := sp4Take "PASS25 LINK lookup wdir" cases lookupLnkDir
+  cases := csLnk0
+  let lookupLnkSrc ← sp4Lookup rigLnk ctx 0x7612 1 "wfile-a"
+  let (csLnk1, nLnkSrc) := sp4Take "PASS25 LINK lookup source" cases lookupLnkSrc
+  cases := csLnk1
+  let obsLnk ← pass25Bracket rigLnk ctx 0x7613 nLnkDir
+    (.link { oldnodeid := nLnkSrc } "linked-created".toUTF8)
+  cases := cases ++
+    (match obsLnk.reply with
+     | .ok (.entry out) =>
+       [ checkEq "PASS25 LINK entry nodeid equals source node" nLnkSrc out.nodeid
+       , checkEq "PASS25 LINK entry nlink = 2" (2 : UInt32) out.attr.nlink ]
+     | other =>
+       [ failCase "PASS25 LINK reply is entry" s!"observed {repr other}" ]) ++
+    pass25WriteDeltaCases "PASS25 LINK" obsLnk.beforeStats obsLnk.afterStats ++
+    pass25NoContactCases "PASS25 LINK" obsLnk.beforeObs obsLnk.afterObs
+      obsLnk.beforeAdapter obsLnk.afterAdapter
+  -- MKNOD
+  let rigMkn ← LeanIn.Task.Async.ofIO (sp4Rig abi pass25State)
+  let lookupMknDir ← sp4Lookup rigMkn ctx 0x7621 1 "wdir"
+  let (csMkn0, nMknDir) := sp4Take "PASS25 MKNOD lookup wdir" cases lookupMknDir
+  cases := csMkn0
+  let obsMkn ← pass25Bracket rigMkn ctx 0x7622 nMknDir
+    (.mknod { mode := (0x8000 : UInt32) ||| 0o600, rdev := 0, umask := 0, padding := 0 }
+      "made.txt".toUTF8)
+  cases := cases ++
+    (match obsMkn.reply with
+     | .ok (.entry out) =>
+       [ checkCond "PASS25 MKNOD entry nodeid nonzero" (out.nodeid != 0)
+           s!"nodeid {out.nodeid}"
+       , checkEq "PASS25 MKNOD entry permission bits 0o600"
+           (0o600 : UInt32) (out.attr.mode &&& 0o7777)
+       , checkEq "PASS25 MKNOD entry size 0" (0 : UInt64) out.attr.size ]
+     | other =>
+       [ failCase "PASS25 MKNOD reply is entry" s!"observed {repr other}" ]) ++
+    pass25WriteDeltaCases "PASS25 MKNOD" obsMkn.beforeStats obsMkn.afterStats ++
+    pass25NoContactCases "PASS25 MKNOD" obsMkn.beforeObs obsMkn.afterObs
+      obsMkn.beforeAdapter obsMkn.afterAdapter
+  -- SETXATTR
+  let rigSet ← LeanIn.Task.Async.ofIO (sp4Rig abi pass25State)
+  let lookupSet ← sp4Lookup rigSet ctx 0x7631 1 "xattr-file"
+  let (csSet0, nSet) := sp4Take "PASS25 SETXATTR lookup xattr-file" cases lookupSet
+  cases := csSet0
+  let setVal := "three".toUTF8
+  let obsSet ← pass25Bracket rigSet ctx 0x7632 nSet
+    (.setxattr
+      { size := UInt32.ofNat setVal.size, flags := 0, setxattrFlags := 0, padding := 0 }
+      "user.gamma".toUTF8 setVal)
+  cases := cases ++
+    [ checkEq "PASS25 SETXATTR reply empty"
+        (Except.ok Fuse.Reply.empty : Except Fuse.Errno Fuse.Reply) obsSet.reply ] ++
+    pass25WriteDeltaCases "PASS25 SETXATTR" obsSet.beforeStats obsSet.afterStats ++
+    pass25NoContactCases "PASS25 SETXATTR" obsSet.beforeObs obsSet.afterObs
+      obsSet.beforeAdapter obsSet.afterAdapter
+  -- REMOVEXATTR
+  let rigRem ← LeanIn.Task.Async.ofIO (sp4Rig abi pass25State)
+  let lookupRem ← sp4Lookup rigRem ctx 0x7641 1 "xattr-file"
+  let (csRem0, nRem) := sp4Take "PASS25 REMOVEXATTR lookup xattr-file" cases lookupRem
+  cases := csRem0
+  let obsRem ← pass25Bracket rigRem ctx 0x7642 nRem
+    (.removexattr "user.beta".toUTF8)
+  cases := cases ++
+    [ checkEq "PASS25 REMOVEXATTR reply empty"
+        (Except.ok Fuse.Reply.empty : Except Fuse.Errno Fuse.Reply) obsRem.reply ] ++
+    pass25WriteDeltaCases "PASS25 REMOVEXATTR" obsRem.beforeStats obsRem.afterStats ++
+    pass25NoContactCases "PASS25 REMOVEXATTR" obsRem.beforeObs obsRem.afterObs
+      obsRem.beforeAdapter obsRem.afterAdapter
+  -- FSYNCDIR on an open directory handle.
+  let rigFsd ← LeanIn.Task.Async.ofIO (sp4Rig abi pass25State)
+  let lookupFsd ← sp4Lookup rigFsd ctx 0x7651 1 "wdir"
+  let (csFsd0, nFsd) := sp4Take "PASS25 FSYNCDIR lookup wdir" cases lookupFsd
+  cases := csFsd0
+  let openDirReply ← rigFsd.handler.handle
+    (mkRequest 0x7652 nFsd (.opendir { flags := 0, openFlags := 0 })) ctx
+  let (csFsd1, dirOut) := sp4Take "PASS25 FSYNCDIR opendir wdir" cases
+    (parseOpenReply openDirReply)
+  cases := csFsd1
+  let obsFsd ← pass25Bracket rigFsd ctx 0x7653 nFsd
+    (.fsyncdir { fh := dirOut.fh, fsyncFlags := 0, padding := 0 })
+  cases := cases ++
+    [ checkEq "PASS25 FSYNCDIR reply empty"
+        (Except.ok Fuse.Reply.empty : Except Fuse.Errno Fuse.Reply) obsFsd.reply ] ++
+    pass25WriteDeltaCases "PASS25 FSYNCDIR" obsFsd.beforeStats obsFsd.afterStats ++
+    pass25NoContactCases "PASS25 FSYNCDIR" obsFsd.beforeObs obsFsd.afterObs
+      obsFsd.beforeAdapter obsFsd.afterAdapter
+  -- FALLOCATE allocate then punch-hole on a writable virtual handle.
+  let rigFall ← LeanIn.Task.Async.ofIO (sp4Rig abi pass25State)
+  let lookupFall ← sp4Lookup rigFall ctx 0x7661 1 "wfile-a"
+  let (csFall0, nFall) := sp4Take "PASS25 FALLOCATE lookup wfile-a" cases lookupFall
+  cases := csFall0
+  let openFallReply ← sp10OpenRaw rigFall ctx 0x7662 nFall Fuse.oRDWR
+  let (csFall1, outFall) := sp4Take "PASS25 FALLOCATE open wfile-a" cases
+    (parseOpenReply openFallReply)
+  cases := csFall1
+  let obsAlloc ← pass25Bracket rigFall ctx 0x7663 nFall
+    (.fallocate { fh := outFall.fh, offset := 5, length := 5, mode := 0, padding := 0 })
+  cases := cases ++
+    [ checkEq "PASS25 FALLOCATE allocate reply empty"
+        (Except.ok Fuse.Reply.empty : Except Fuse.Errno Fuse.Reply) obsAlloc.reply ] ++
+    pass25WriteDeltaCases "PASS25 FALLOCATE allocate" obsAlloc.beforeStats
+      obsAlloc.afterStats ++
+    pass25NoContactCases "PASS25 FALLOCATE allocate" obsAlloc.beforeObs
+      obsAlloc.afterObs obsAlloc.beforeAdapter obsAlloc.afterAdapter
+  let readAlloc ← sp4ReadAt rigFall ctx 0x7664 nFall outFall.fh 0 16
+  let (csAlloc, bytesAlloc) := sp4Take "PASS25 FALLOCATE read allocated" cases readAlloc
+  cases := csAlloc
+  cases := cases ++
+    [ checkByteEq "PASS25 FALLOCATE allocate zero-fills extension"
+        ("hello".toUTF8.append (pass25ZeroBytes 5)) bytesAlloc ]
+  let obsPunch ← pass25Bracket rigFall ctx 0x7665 nFall
+    (.fallocate { fh := outFall.fh, offset := 0, length := 2,
+                  mode := pass25FallocKeepSize ||| pass25FallocPunchHole, padding := 0 })
+  cases := cases ++
+    [ checkEq "PASS25 FALLOCATE punch reply empty"
+        (Except.ok Fuse.Reply.empty : Except Fuse.Errno Fuse.Reply) obsPunch.reply ] ++
+    pass25WriteDeltaCases "PASS25 FALLOCATE punch" obsPunch.beforeStats
+      obsPunch.afterStats ++
+    pass25NoContactCases "PASS25 FALLOCATE punch" obsPunch.beforeObs
+      obsPunch.afterObs obsPunch.beforeAdapter obsPunch.afterAdapter
+  let readPunch ← sp4ReadAt rigFall ctx 0x7666 nFall outFall.fh 0 16
+  let (csPunch, bytesPunch) := sp4Take "PASS25 FALLOCATE read punched" cases readPunch
+  cases := csPunch
+  cases := cases ++
+    [ checkByteEq "PASS25 FALLOCATE punch clears range"
+        ((pass25ZeroBytes 2).append ("llo".toUTF8.append (pass25ZeroBytes 5)))
+        bytesPunch ]
+  -- COPY_FILE_RANGE between two open virtual handles.
+  let rigCopy ← LeanIn.Task.Async.ofIO (sp4Rig abi pass25State)
+  let lookupCopyDst ← sp4Lookup rigCopy ctx 0x7671 1 "wfile-a"
+  let (csCopy0, nCopyDst) := sp4Take "PASS25 COPY_FILE_RANGE lookup dest" cases lookupCopyDst
+  cases := csCopy0
+  let lookupCopySrc ← sp4Lookup rigCopy ctx 0x7672 1 "wfile-b"
+  let (csCopy1, nCopySrc) := sp4Take "PASS25 COPY_FILE_RANGE lookup source" cases lookupCopySrc
+  cases := csCopy1
+  let openCopySrcReply ← sp10OpenRaw rigCopy ctx 0x7673 nCopySrc Fuse.oRDWR
+  let (csCopy2, outCopySrc) := sp4Take "PASS25 COPY_FILE_RANGE open source" cases
+    (parseOpenReply openCopySrcReply)
+  cases := csCopy2
+  let openCopyDstReply ← sp10OpenRaw rigCopy ctx 0x7674 nCopyDst Fuse.oRDWR
+  let (csCopy3, outCopyDst) := sp4Take "PASS25 COPY_FILE_RANGE open dest" cases
+    (parseOpenReply openCopyDstReply)
+  cases := csCopy3
+  let obsCopy ← pass25Bracket rigCopy ctx 0x7675 nCopyDst
+    (.copyFileRange { fhIn := outCopySrc.fh, offIn := 0, nodeidOut := nCopyDst,
+                      fhOut := outCopyDst.fh, offOut := 0, len := 5, flags := 0 })
+  cases := cases ++
+    [ checkEq "PASS25 COPY_FILE_RANGE reply write 5"
+        (Except.ok (Fuse.Reply.write { size := 5, padding := 0 }) :
+          Except Fuse.Errno Fuse.Reply) obsCopy.reply ] ++
+    pass25WriteDeltaCases "PASS25 COPY_FILE_RANGE" obsCopy.beforeStats
+      obsCopy.afterStats ++
+    pass25NoContactCases "PASS25 COPY_FILE_RANGE" obsCopy.beforeObs
+      obsCopy.afterObs obsCopy.beforeAdapter obsCopy.afterAdapter
+  let readCopy ← sp4ReadAt rigCopy ctx 0x7676 nCopyDst outCopyDst.fh 0 8
+  let (csCopy4, bytesCopy) := sp4Take "PASS25 COPY_FILE_RANGE read dest" cases readCopy
+  cases := csCopy4
+  cases := cases ++
+    [ checkByteEq "PASS25 COPY_FILE_RANGE copies source bytes to dest"
+        "world".toUTF8 bytesCopy ]
+  pure cases
+
+private def pass25ReadSide (ctx : Pump.InterruptContext) (abi : Shim.Abi) :
+    LeanIn.Task.Async (List CheckCase) := do
+  let mut cases : List CheckCase := []
+  -- READLINK
+  let rigRl ← LeanIn.Task.Async.ofIO (sp4Rig abi pass25State)
+  let lookupRl ← sp4Lookup rigRl ctx 0x7701 1 "symlink-file"
+  let (csRl0, nRl) := sp4Take "PASS25 READLINK lookup symlink-file" cases lookupRl
+  cases := csRl0
+  let obsRl ← pass25Bracket rigRl ctx 0x7702 nRl .readlink
+  cases := cases ++
+    (match obsRl.reply with
+     | .ok (.data bytes) =>
+       [ checkByteEq "PASS25 READLINK returns target bytes" "wfile-a".toUTF8 bytes ]
+     | other =>
+       [ failCase "PASS25 READLINK reply is data" s!"observed {repr other}" ]) ++
+    pass25ReadDeltaCases "PASS25 READLINK" obsRl.beforeStats obsRl.afterStats ++
+    pass25NoContactCases "PASS25 READLINK" obsRl.beforeObs obsRl.afterObs
+      obsRl.beforeAdapter obsRl.afterAdapter
+  -- GETXATTR
+  let rigGet ← LeanIn.Task.Async.ofIO (sp4Rig abi pass25State)
+  let lookupGet ← sp4Lookup rigGet ctx 0x7711 1 "xattr-file"
+  let (csGet0, nGet) := sp4Take "PASS25 GETXATTR lookup xattr-file" cases lookupGet
+  cases := csGet0
+  let obsGet ← pass25Bracket rigGet ctx 0x7712 nGet
+    (.getxattr { size := 16, padding := 0 } "user.alpha".toUTF8)
+  cases := cases ++
+    (match obsGet.reply with
+     | .ok (.data bytes) =>
+       [ checkByteEq "PASS25 GETXATTR returns stored value" "one".toUTF8 bytes ]
+     | other =>
+       [ failCase "PASS25 GETXATTR reply is data" s!"observed {repr other}" ]) ++
+    pass25ReadDeltaCases "PASS25 GETXATTR" obsGet.beforeStats obsGet.afterStats ++
+    pass25NoContactCases "PASS25 GETXATTR" obsGet.beforeObs obsGet.afterObs
+      obsGet.beforeAdapter obsGet.afterAdapter
+  -- LISTXATTR
+  let rigList ← LeanIn.Task.Async.ofIO (sp4Rig abi pass25State)
+  let lookupList ← sp4Lookup rigList ctx 0x7721 1 "xattr-file"
+  let (csList0, nListX) := sp4Take "PASS25 LISTXATTR lookup xattr-file" cases lookupList
+  cases := csList0
+  let obsList ← pass25Bracket rigList ctx 0x7722 nListX
+    (.listxattr { size := 64, padding := 0 })
+  cases := cases ++
+    (match obsList.reply with
+     | .ok (.data bytes) =>
+       [ checkByteEq "PASS25 LISTXATTR returns sorted NUL-terminated names"
+           (pass25NulList ["user.alpha", "user.beta"]) bytes ]
+     | other =>
+       [ failCase "PASS25 LISTXATTR reply is data" s!"observed {repr other}" ]) ++
+    pass25ReadDeltaCases "PASS25 LISTXATTR" obsList.beforeStats obsList.afterStats ++
+    pass25NoContactCases "PASS25 LISTXATTR" obsList.beforeObs obsList.afterObs
+      obsList.beforeAdapter obsList.afterAdapter
+  -- READDIRPLUS
+  let rigRd ← LeanIn.Task.Async.ofIO (sp4Rig abi pass25State)
+  let lookupRd ← sp4Lookup rigRd ctx 0x7731 1 "listdir"
+  let (csRd0, nRd) := sp4Take "PASS25 READDIRPLUS lookup listdir" cases lookupRd
+  cases := csRd0
+  let openRdReply ← rigRd.handler.handle
+    (mkRequest 0x7732 nRd (.opendir { flags := 0, openFlags := 0 })) ctx
+  let (csRd1, rdDirOut) := sp4Take "PASS25 READDIRPLUS opendir listdir" cases
+    (parseOpenReply openRdReply)
+  cases := csRd1
+  let obsRd ← pass25Bracket rigRd ctx 0x7733 nRd
+    (.readdirplus { fh := rdDirOut.fh, offset := 0, size := 4096, readFlags := 0,
+                    lockOwner := 0, flags := 0, padding := 0 })
+  cases := cases ++
+    (match obsRd.reply with
+     | .ok (.readdirplus entries) =>
+       [ checkEq "PASS25 READDIRPLUS name list"
+           [some ".metadata.json", some "alpha.txt", some "subdir", some "zlink"]
+           (entries.map (fun e => String.fromUTF8? e.name))
+       , checkEq "PASS25 READDIRPLUS dirent types"
+           ([8, 8, 4, 10] : List Nat) (entries.map (fun e => e.direntType.toNat))
+       , checkEq "PASS25 READDIRPLUS offsets"
+           ([1, 2, 3, 4] : List Nat) (entries.map (fun e => e.off.toNat))
+       , checkCond "PASS25 READDIRPLUS entries bind nodeid = ino and zero validity"
+           (entries.all (fun e =>
+             e.entry.nodeid == e.ino && e.entry.entryValid == 0 &&
+               e.entry.attrValid == 0))
+           s!"entries {repr entries}" ]
+     | other =>
+       [ failCase "PASS25 READDIRPLUS reply is readdirplus" s!"observed {repr other}" ]) ++
+    pass25ReadDeltaCases "PASS25 READDIRPLUS" obsRd.beforeStats obsRd.afterStats ++
+    pass25NoContactCases "PASS25 READDIRPLUS" obsRd.beforeObs obsRd.afterObs
+      obsRd.beforeAdapter obsRd.afterAdapter
+  -- LSEEK on a virtual handle.
+  let rigLs ← LeanIn.Task.Async.ofIO (sp4Rig abi pass25State)
+  let lookupLs ← sp4Lookup rigLs ctx 0x7741 1 "wfile-a"
+  let (csLs0, nLs) := sp4Take "PASS25 LSEEK lookup wfile-a" cases lookupLs
+  cases := csLs0
+  let openLsReply ← sp10OpenRaw rigLs ctx 0x7742 nLs 0
+  let (csLs1, outLs) := sp4Take "PASS25 LSEEK open wfile-a" cases
+    (parseOpenReply openLsReply)
+  cases := csLs1
+  let obsLs ← pass25Bracket rigLs ctx 0x7743 nLs
+    (.lseek { fh := outLs.fh, offset := 0, whence := 2, padding := 0 })
+  cases := cases ++
+    [ checkEq "PASS25 LSEEK SEEK_END offset equals virtual size"
+        (Except.ok (Fuse.Reply.lseek { offset := 5 }) :
+          Except Fuse.Errno Fuse.Reply) obsLs.reply ] ++
+    pass25ReadDeltaCases "PASS25 LSEEK" obsLs.beforeStats obsLs.afterStats ++
+    pass25NoContactCases "PASS25 LSEEK" obsLs.beforeObs obsLs.afterObs
+      obsLs.beforeAdapter obsLs.afterAdapter
+  -- STATX on a virtual node.
+  let rigSt ← LeanIn.Task.Async.ofIO (sp4Rig abi pass25State)
+  let lookupSt ← sp4Lookup rigSt ctx 0x7751 1 "wfile-a"
+  let (csSt0, nSt) := sp4Take "PASS25 STATX lookup wfile-a" cases lookupSt
+  cases := csSt0
+  let obsSt ← pass25Bracket rigSt ctx 0x7752 nSt
+    (.statx { getattrFlags := 0, reserved := 0, fh := 0, sxFlags := 0, sxMask := 0x7ff })
+  cases := cases ++
+    (match obsSt.reply with
+     | .ok (.statx out) =>
+       [ checkEq "PASS25 STATX attrValid 0" (0 : UInt64) out.attrValid
+       , checkEq "PASS25 STATX attrValidNsec 0" (0 : UInt32) out.attrValidNsec
+       , checkEq "PASS25 STATX flags 0" (0 : UInt32) out.flags
+       , checkEq "PASS25 STATX mask 0x7ff" (0x7ff : UInt32) out.stat.mask
+       , checkEq "PASS25 STATX blksize 4096" (4096 : UInt32) out.stat.blksize
+       , checkEq "PASS25 STATX ino equals node id" nSt out.stat.ino
+       , checkEq "PASS25 STATX size 5" (5 : UInt64) out.stat.size
+       , checkEq "PASS25 STATX nlink 1" (1 : UInt32) out.stat.nlink
+       , checkEq "PASS25 STATX uid 1000" (1000 : UInt32) out.stat.uid
+       , checkEq "PASS25 STATX gid 1000" (1000 : UInt32) out.stat.gid
+       , checkEq "PASS25 STATX mode regular 0o644" (0x81A4 : UInt16) out.stat.mode ]
+     | other =>
+       [ failCase "PASS25 STATX reply is statx" s!"observed {repr other}" ]) ++
+    pass25ReadDeltaCases "PASS25 STATX" obsSt.beforeStats obsSt.afterStats ++
+    pass25NoContactCases "PASS25 STATX" obsSt.beforeObs obsSt.afterObs
+      obsSt.beforeAdapter obsSt.afterAdapter
+  pure cases
+
+private def pass25Backing (ctx : Pump.InterruptContext) (abi : Shim.Abi) :
+    LeanIn.Task.Async (List CheckCase) := do
+  let mut cases : List CheckCase := []
+  let rigB ← LeanIn.Task.Async.ofIO
+    (sp4Rig abi pass25State
+      (openScript := [.ok 101])
+      (closeScript := [.ok ()])
+      (openIoctlScript := [.ok 21])
+      (closeIoctlScript := [.ok 0]))
+  let lookupB ← sp4Lookup rigB ctx 0x7901 1 "backing-w"
+  let (csB0, nB) := sp4Take "PASS25 backing extended lookup" cases lookupB
+  cases := csB0
+  let openBReply ← sp10OpenRaw rigB ctx 0x7902 nB Fuse.oRDWR
+  let (csB1, outB) := sp4Take "PASS25 backing extended open" cases
+    (parseOpenReply openBReply)
+  cases := csB1
+  let snapOpen ← LeanIn.Task.Async.ofIO (Backing.Adapter.snapshot rigB.adapter)
+  cases := cases ++
+    [ checkEq "PASS25 backing extended open openFlags"
+        abi.fopenPassthrough outB.openFlags
+    , checkEq "PASS25 backing extended open backingId"
+        (Int32.ofUInt32 21) outB.backingId ]
+  -- STATX on the backing node is served by Mem.
+  let obsBStatx ← pass25Bracket rigB ctx 0x7903 nB
+    (.statx { getattrFlags := 0, reserved := 0, fh := 0, sxFlags := 0, sxMask := 0x7ff })
+  cases := cases ++
+    (match obsBStatx.reply with
+     | .ok (.statx out) =>
+       [ checkEq "PASS25 backing STATX ino equals node id" nB out.stat.ino
+       , checkEq "PASS25 backing STATX size 0" (0 : UInt64) out.stat.size
+       , checkEq "PASS25 backing STATX mode regular 0o644" (0x81A4 : UInt16) out.stat.mode
+       , checkEq "PASS25 backing STATX attrValid 0" (0 : UInt64) out.attrValid
+       , checkEq "PASS25 backing STATX attrValidNsec 0" (0 : UInt32) out.attrValidNsec ]
+     | other =>
+       [ failCase "PASS25 backing STATX reply is statx" s!"observed {repr other}" ]) ++
+    pass25ReadDeltaCases "PASS25 backing STATX" obsBStatx.beforeStats obsBStatx.afterStats ++
+    pass25NoContactCases "PASS25 backing STATX" obsBStatx.beforeObs obsBStatx.afterObs
+      obsBStatx.beforeAdapter obsBStatx.afterAdapter
+  -- GETXATTR on the backing node yields Mem's ENODATA.
+  let obsBGet ← pass25Bracket rigB ctx 0x7911 nB
+    (.getxattr { size := 16, padding := 0 } "user.alpha".toUTF8)
+  cases := cases ++
+    [ checkEq "PASS25 backing GETXATTR reply ENODATA"
+        (Except.error Fuse.Errno.nodata : Except Fuse.Errno Fuse.Reply) obsBGet.reply ] ++
+    pass25ReadDeltaCases "PASS25 backing GETXATTR" obsBGet.beforeStats obsBGet.afterStats ++
+    pass25NoContactCases "PASS25 backing GETXATTR" obsBGet.beforeObs obsBGet.afterObs
+      obsBGet.beforeAdapter obsBGet.afterAdapter
+  -- LISTXATTR on the backing node yields Mem's empty name list.
+  let obsBList ← pass25Bracket rigB ctx 0x7912 nB
+    (.listxattr { size := 64, padding := 0 })
+  cases := cases ++
+    (match obsBList.reply with
+     | .ok (.data bytes) =>
+       [ checkByteEq "PASS25 backing LISTXATTR empty name list" ByteArray.empty bytes ]
+     | other =>
+       [ failCase "PASS25 backing LISTXATTR reply is data" s!"observed {repr other}" ]) ++
+    pass25ReadDeltaCases "PASS25 backing LISTXATTR" obsBList.beforeStats obsBList.afterStats ++
+    pass25NoContactCases "PASS25 backing LISTXATTR" obsBList.beforeObs obsBList.afterObs
+      obsBList.beforeAdapter obsBList.afterAdapter
+  -- READLINK on the backing node yields Mem's EINVAL.
+  let obsBRl ← pass25Bracket rigB ctx 0x7913 nB .readlink
+  cases := cases ++
+    [ checkEq "PASS25 backing READLINK reply EINVAL"
+        (Except.error Fuse.Errno.inval : Except Fuse.Errno Fuse.Reply) obsBRl.reply ] ++
+    pass25ReadDeltaCases "PASS25 backing READLINK" obsBRl.beforeStats obsBRl.afterStats ++
+    pass25NoContactCases "PASS25 backing READLINK" obsBRl.beforeObs obsBRl.afterObs
+      obsBRl.beforeAdapter obsBRl.afterAdapter
+  -- LSEEK on the passthrough handle yields Mem's ENOSYS as a read-side request.
+  let obsBLs ← pass25Bracket rigB ctx 0x7914 nB
+    (.lseek { fh := outB.fh, offset := 0, whence := 2, padding := 0 })
+  cases := cases ++
+    [ checkEq "PASS25 backing LSEEK reply ENOSYS"
+        (Except.error Fuse.Errno.nosys : Except Fuse.Errno Fuse.Reply) obsBLs.reply ] ++
+    pass25ReadDeltaCases "PASS25 backing LSEEK" obsBLs.beforeStats obsBLs.afterStats ++
+    pass25NoContactCases "PASS25 backing LSEEK" obsBLs.beforeObs obsBLs.afterObs
+      obsBLs.beforeAdapter obsBLs.afterAdapter
+  let snapMeta ← LeanIn.Task.Async.ofIO (Backing.Adapter.snapshot rigB.adapter)
+  let obsMeta ← LeanIn.Task.Async.ofIO (rigB.platform.snapshot)
+  cases := cases ++
+    [ checkEq "PASS25 backing metadata ops preserve adapter entries"
+        snapOpen.entries snapMeta.entries
+    , checkEq "PASS25 backing metadata ops preserve adapter handles"
+        snapOpen.handles snapMeta.handles
+    , checkEq "PASS25 backing metadata ops keep platform openCalls = 1"
+        (1 : Nat) obsMeta.openCalls
+    , checkEq "PASS25 backing metadata ops keep platform ioctlCalls = 1"
+        (1 : Nat) obsMeta.ioctlCalls
+    , checkEq "PASS25 backing metadata ops keep platform closeCalls = 1"
+        (1 : Nat) obsMeta.closeCalls ]
+  -- FALLOCATE on the passthrough handle replies ENOSYS as a write-category request.
+  let obsBFall ← pass25Bracket rigB ctx 0x7921 nB
+    (.fallocate { fh := outB.fh, offset := 0, length := 4, mode := 0, padding := 0 })
+  cases := cases ++
+    [ checkEq "PASS25 backing FALLOCATE reply ENOSYS"
+        (Except.error Fuse.Errno.nosys : Except Fuse.Errno Fuse.Reply) obsBFall.reply ] ++
+    pass25WriteDeltaCases "PASS25 backing FALLOCATE" obsBFall.beforeStats
+      obsBFall.afterStats ++
+    pass25NoContactCases "PASS25 backing FALLOCATE" obsBFall.beforeObs
+      obsBFall.afterObs obsBFall.beforeAdapter obsBFall.afterAdapter
+  -- COPY_FILE_RANGE on the passthrough handle replies ENOSYS as a write-category request.
+  let obsBCopy ← pass25Bracket rigB ctx 0x7922 nB
+    (.copyFileRange { fhIn := outB.fh, offIn := 0, nodeidOut := nB,
+                      fhOut := outB.fh, offOut := 0, len := 4, flags := 0 })
+  cases := cases ++
+    [ checkEq "PASS25 backing COPY_FILE_RANGE reply ENOSYS"
+        (Except.error Fuse.Errno.nosys : Except Fuse.Errno Fuse.Reply) obsBCopy.reply ] ++
+    pass25WriteDeltaCases "PASS25 backing COPY_FILE_RANGE" obsBCopy.beforeStats
+      obsBCopy.afterStats ++
+    pass25NoContactCases "PASS25 backing COPY_FILE_RANGE" obsBCopy.beforeObs
+      obsBCopy.afterObs obsBCopy.beforeAdapter obsBCopy.afterAdapter
+  pure cases
+
+private def pass25Consistency (ctx : Pump.InterruptContext) (abi : Shim.Abi) :
+    LeanIn.Task.Async (List CheckCase) := do
+  let mut cases : List CheckCase := []
+  let rigD ← LeanIn.Task.Async.ofIO (sp4Rig abi pass25State)
+  let initialStats ← LeanIn.Task.Async.ofIO (Passthrough.StatsCell.snapshot rigD.stats)
+  cases := cases ++
+    [ checkEq "PASS25 Stats zero defaults and declared field order"
+        pass25DefaultStats ({} : Passthrough.Stats)
+    , checkEq "PASS25 fresh StatsCell snapshot equals zero defaults"
+        pass25DefaultStats initialStats ]
+  -- forget keeps its metadata increment.
+  let rigF ← LeanIn.Task.Async.ofIO (sp4Rig abi pass25State)
+  let beforeFStats ← LeanIn.Task.Async.ofIO (Passthrough.StatsCell.snapshot rigF.stats)
+  let beforeFObs ← LeanIn.Task.Async.ofIO (rigF.platform.snapshot)
+  let beforeFAdapter ← LeanIn.Task.Async.ofIO (Backing.Adapter.snapshot rigF.adapter)
+  rigF.handler.forget 1 1
+  let afterFStats ← LeanIn.Task.Async.ofIO (Passthrough.StatsCell.snapshot rigF.stats)
+  let afterFObs ← LeanIn.Task.Async.ofIO (rigF.platform.snapshot)
+  let afterFAdapter ← LeanIn.Task.Async.ofIO (Backing.Adapter.snapshot rigF.adapter)
+  cases := cases ++
+    pass25ReadDeltaCases "PASS25 forget" beforeFStats afterFStats ++
+    pass25NoContactCases "PASS25 forget" beforeFObs afterFObs beforeFAdapter afterFAdapter
+  -- handler (without stats) returns the same reply as handlerWithStats.
+  let rigH ← LeanIn.Task.Async.ofIO (sp4Rig abi pass25State)
+  let lookupHRes ← rigH.handler.handle
+    (mkRequest 0x7F01 1 (.lookup "wfile-a".toUTF8)) ctx
+  let (csH0, nH) := sp4Take "PASS25 handler equivalence lookup" cases
+    (parseLookupReply lookupHRes)
+  cases := csH0
+  let statxBody := Fuse.RequestBody.statx
+    { getattrFlags := 0, reserved := 0, fh := 0, sxFlags := 0, sxMask := 0x7ff }
+  let statsReply ← rigH.handler.handle (mkRequest 0x7F02 nH statxBody) ctx
+  let (platformPlain, fpPlain) ← LeanIn.Task.Async.ofIO (mkFakePlatform abi)
+  let (adapterPlain, _errorsPlain) ←
+    LeanIn.Task.Async.ofIO (newCapturingAdapter platformPlain (negotiated := false))
+  LeanIn.Task.Async.ofIO
+    (Backing.Adapter.setProtocol adapterPlain abi.fuseInitExt abi.fusePassthroughFlags2 1)
+  let statePlain ← LeanIn.Task.Async.ofIO (Std.Mutex.new pass25State)
+  let plainHandler ← LeanIn.Task.Async.ofIO (Passthrough.handler statePlain adapterPlain abi)
+  let lookupPlainRes ← plainHandler.handle
+    (mkRequest 0x7F11 1 (.lookup "wfile-a".toUTF8)) ctx
+  let (csP0, nPlain) := sp4Take "PASS25 handler equivalence lookup plain" cases
+    (parseLookupReply lookupPlainRes)
+  cases := csP0
+  let plainReply ← plainHandler.handle (mkRequest 0x7F12 nPlain statxBody) ctx
+  let plainObs ← LeanIn.Task.Async.ofIO (fpPlain.snapshot)
+  let plainSnap ← LeanIn.Task.Async.ofIO (Backing.Adapter.snapshot adapterPlain)
+  cases := cases ++
+    [ checkEq "PASS25 handler and handlerWithStats return identical STATX reply"
+        plainReply statsReply
+    , checkCond "PASS25 handler STATX reply is statx"
+        (match plainReply with | .ok (.statx _) => true | _ => false)
+        s!"observed {repr plainReply}"
+    , checkEq "PASS25 handler STATX zero platform calls"
+        (0 : Nat) (plainObs.openCalls + plainObs.ioctlCalls + plainObs.closeCalls)
+    , checkEq "PASS25 handler STATX adapter entries empty"
+        ([] : List Backing.Entry) plainSnap.entries
+    , checkEq "PASS25 handler STATX adapter handles empty"
+        ([] : List Backing.HandleBinding) plainSnap.handles ]
+  pure cases
+
+private def pass25Group (ctx : Pump.InterruptContext) (abi : Shim.Abi) :
+    LeanIn.Task.Async CheckGroup := do
+  let name :=
+    "PASS25 passthrough statistics and mixed-tree behavior for extended operations"
+  let mut cases : List CheckCase := []
+  cases := cases ++ (← pass25Controls ctx abi)
+  cases := cases ++ (← pass25Mutations ctx abi)
+  cases := cases ++ (← pass25ReadSide ctx abi)
+  cases := cases ++ (← pass25Backing ctx abi)
+  cases := cases ++ (← pass25Consistency ctx abi)
+  pure { name := name, cases := cases }
+
+private def pass25GroupMain : LeanIn.Task.Async CheckGroup := do
+  let abi ← LeanIn.Task.Async.ofIO Shim.abi
+  let ctx? ← captureInterruptContext
+  match ctx? with
+  | none =>
+      pure
+        { name := "PASS25 passthrough statistics and mixed-tree behavior for extended operations"
+          cases :=
+            [failCase "PASS25 obtain handler context"
+              "no request reached the capturing handler"] }
+  | some ctx => pass25Group ctx abi
+
 -- Main ----------------------------------------------------------------------------------------
 
 private def allGroups (sharedRoute : LeanIn.Task.Item → BaseIO Unit) :
@@ -4405,7 +5272,8 @@ private def allGroups (sharedRoute : LeanIn.Task.Item → BaseIO Unit) :
   let pass23 ← pass23Group sharedRoute
   let pass24 ← pass24Group sharedRoute
   let c4 ← pass10To16Groups
-  pure ([pass3, pass8, pass1, pass2, pass4, pass9] ++ c4 ++ [pass23, pass24])
+  let pass25 ← pass25GroupMain
+  pure ([pass3, pass8, pass1, pass2, pass4, pass9] ++ c4 ++ [pass23, pass24, pass25])
 
 def main : IO UInt32 := do
   let e ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 3
