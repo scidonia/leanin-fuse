@@ -2764,6 +2764,878 @@ private def wp11Group (root : System.FilePath)
   let cases ← wp11Cases root
   pure { name := "WP11", cases := cases }
 
+-- WP10/WP12 request and assertion helpers --------------------------------------------------
+
+private def linkReq (scope : UserScope) (parent : UInt64) (name : String)
+    (oldnodeid : UInt64) : Request :=
+  req scope parent (.link { oldnodeid := oldnodeid } (utf8Bytes name))
+
+private def setxattrReq (scope : UserScope) (nodeid : UInt64) (name : String)
+    (value : ByteArray) (flags : UInt32 := 0) (setxattrFlags : UInt32 := 0) : Request :=
+  req scope nodeid
+    (.setxattr
+      { size := UInt32.ofNat value.size, flags := flags,
+        setxattrFlags := setxattrFlags, padding := 0 }
+      (utf8Bytes name) value)
+
+private def getxattrReq (scope : UserScope) (nodeid : UInt64) (size : UInt32)
+    (name : String) : Request :=
+  req scope nodeid (.getxattr { size := size, padding := 0 } (utf8Bytes name))
+
+private def listxattrReq (scope : UserScope) (nodeid : UInt64) (size : UInt32) : Request :=
+  req scope nodeid (.listxattr { size := size, padding := 0 })
+
+private def removexattrReq (scope : UserScope) (nodeid : UInt64) (name : String) : Request :=
+  req scope nodeid (.removexattr (utf8Bytes name))
+
+private def setattrTimesIn (atime mtime : UInt64) : SetattrIn :=
+  { valid := fattrAtime ||| fattrMtime, padding := 0, fh := 0, size := 0, lockOwner := 0,
+    atime := atime, mtime := mtime, ctime := 0, atimensec := 0, mtimensec := 0, ctimensec := 0,
+    mode := 0, unused4 := 0, uid := 0, gid := 0, unused5 := 0 }
+
+private def xattrSizeOut? : Except Fuse.Errno Fuse.Reply → Option GetxattrOut
+  | .ok (.xattrSize out) => some out
+  | _ => none
+
+private def checkXattrSize (label : String) (expected : UInt32)
+    (res : Except Fuse.Errno Fuse.Reply) : CheckCase :=
+  match xattrSizeOut? res with
+  | some out =>
+    checkBool label (out.size == expected && out.padding == 0) (describeResult res)
+  | none => failCase label s!"expected xattrSize {expected}, observed {describeResult res}"
+
+private def putCount (scope : UserScope) (path : Provider.Path) (data : ByteArray)
+    (calls : List PutCall) : Nat :=
+  (calls.filter (fun c => c.scope == scope && c.path == path && c.data == data)).length
+
+private def openGranted (res : Except Fuse.Errno Fuse.Reply) : Bool :=
+  match openOut? res with
+  | some o => o.fh != 0 && o.backingId == 0
+  | none => false
+
+-- WP10 -------------------------------------------------------------------------------------
+
+private def wp10Cases (root : System.FilePath) : LeanIn.Task.Async (List CheckCase) := do
+  let grpRoot := root / "WP10"
+  LeanIn.Task.Async.ofIO (ensureDir grpRoot)
+  let remote ← LeanIn.Task.Async.ofIO newFakeRemote
+  let metaSrc ← LeanIn.Task.Async.ofIO newFakeMetadata
+  let config : Config := { cacheRoot := grpRoot, blockingWorkers := 2 }
+  let svc ← newService grpRoot remote metaSrc 2
+  let _ ← putEntry svc (dirEntry ["hard"] 0x1ed 1000 1000 true .mode)
+  let bytesA := ByteArray.mk #[10, 20, 30]
+  let _ ← putEntry svc (virtualEntry ["hard", "a"] bytesA 0x1b6 1000 1000 true 1 .mode)
+  let pBytes := ByteArray.mk #[7, 8, 9]
+  let _ ← putEntry svc (virtualEntry ["hard", "p"] pBytes 0x1b6 1000 1000 true 1 .mode)
+  let hardNode ← lookupNode svc scopeA 1 "hard"
+  let aNode ← lookupNode svc scopeA hardNode "a"
+  let aCache := (cachePath? config scopeA ["hard", "a"]).getD ""
+  let bCache := (cachePath? config scopeA ["hard", "b"]).getD ""
+  let stBase ← statsOf svc
+  let putBase ← LeanIn.Task.Async.ofIO remote.putCalls
+  let metaBase ← LeanIn.Task.Async.ofIO metaSrc.calls
+  let aCacheAbsent ← LeanIn.Task.Async.ofIO (pathAbsent aCache)
+  let cases0 : List CheckCase :=
+    [ checkEq "WP10 setup performs no remote put" ([] : List PutCall) putBase
+    , checkEq "WP10 setup leaves writeThroughs 0" (0 : Nat) stBase.writeThroughs
+    , checkEq "WP10 setup performs no metadata source call" ([] : List MetaCall) metaBase
+    , checkBool "WP10 setup leaves a cache absent" aCacheAbsent s!"{aCache}" ]
+
+  -- LINK b shares the source node, writes through only the new link path, and skips a
+  let rLink ← sendReq svc (linkReq scopeA hardNode "b" aNode)
+  let bNode := nodeIdOrZero rLink
+  let putLink ← LeanIn.Task.Async.ofIO remote.putCalls
+  let recBLink ← LeanIn.Task.Async.ofIO (remote.record? scopeA ["hard", "b"])
+  let bCacheRegular ← LeanIn.Task.Async.ofIO (isRegularFile bCache)
+  let bCacheBytes ← LeanIn.Task.Async.ofIO (fileHasBytes bCache bytesA)
+  let aCacheAfterLink ← LeanIn.Task.Async.ofIO (pathAbsent aCache)
+  let noTmpLink ← LeanIn.Task.Async.ofIO (noTmpUnder grpRoot)
+  let stLink ← statsOf svc
+  let metaLink ← LeanIn.Task.Async.ofIO metaSrc.calls
+  let linkNlink := match entryOut? rLink with | some e => e.attr.nlink | none => 0
+  let cases := cases0 ++
+    [ checkBool "LINK b returns entry with shared node id and nlink 2"
+        (bNode == aNode && bNode != 0 && linkNlink == 2) (describeResult rLink)
+    , checkEq "LINK b performs exactly one put of the new link path bytes"
+        ([{ scope := scopeA, path := ["hard", "b"], data := bytesA }] : List PutCall)
+        (List.drop putBase.length putLink)
+    , checkOptBytesEq "LINK b remote record holds bytesA"
+        (some bytesA) recBLink
+    , checkBool "LINK b cache file is regular with bytesA"
+        (bCacheRegular && bCacheBytes) s!"{bCache}"
+    , checkBool "LINK b leaves no temporary cache file" noTmpLink s!"{grpRoot}"
+    , checkEq "LINK b increments writeThroughs by exactly 1"
+        (stBase.writeThroughs + 1) stLink.writeThroughs
+    , checkEq "LINK b records no put for source path a"
+        (0 : Nat) (putCount scopeA ["hard", "a"] bytesA (List.drop putBase.length putLink))
+    , checkBool "LINK b creates no cache file for source path a"
+        aCacheAfterLink s!"{aCache}"
+    , checkEq "LINK b performs no metadata source call" metaBase metaLink ]
+
+  -- Writes through one hard-linked path update both content paths and preserve pinned reads
+  let newBytes := ByteArray.mk #[99, 20, 30]
+  let rOpenOld ← sendReq svc (openReq scopeA aNode 0)
+  let oldFh := match openOut? rOpenOld with | some o => o.fh | none => 0
+  let rOpenWrite ← sendReq svc (openReq scopeA bNode 1)
+  let writeFh := match openOut? rOpenWrite with | some o => o.fh | none => 0
+  let putBeforeWrite ← LeanIn.Task.Async.ofIO remote.putCalls
+  let stBeforeWrite ← statsOf svc
+  let rWrite ← sendReq svc (writeReq scopeA bNode writeFh 0 newBytes)
+  let putAfterWrite ← LeanIn.Task.Async.ofIO remote.putCalls
+  let newPuts := List.drop putBeforeWrite.length putAfterWrite
+  let recAWrite ← LeanIn.Task.Async.ofIO (remote.record? scopeA ["hard", "a"])
+  let recBWrite ← LeanIn.Task.Async.ofIO (remote.record? scopeA ["hard", "b"])
+  let cacheAWrite ← LeanIn.Task.Async.ofIO (fileHasBytes aCache newBytes)
+  let cacheBWrite ← LeanIn.Task.Async.ofIO (fileHasBytes bCache newBytes)
+  let noTmpWrite ← LeanIn.Task.Async.ofIO (noTmpUnder grpRoot)
+  let stWrite ← statsOf svc
+  let rReadOld ← sendReq svc (readReq scopeA aNode oldFh 0 3)
+  let rReadLive ← sendReq svc (readReq scopeA bNode writeFh 0 3)
+  let cases := cases ++
+    [ checkBool "write-intent OPEN b grants a writable handle"
+        (openGranted rOpenWrite) (describeResult rOpenWrite)
+    , checkEq "WRITE through b reports size 3"
+        (some ({ size := 3, padding := 0 } : WriteOut)) (writeOut? rWrite)
+    , checkEq "WRITE through b performs two puts"
+        (2 : Nat) newPuts.length
+    , checkBool "WRITE through b puts updated bytes once for a and once for b"
+        (putCount scopeA ["hard", "a"] newBytes newPuts == 1 &&
+          putCount scopeA ["hard", "b"] newBytes newPuts == 1)
+        s!"{repr newPuts}"
+    , checkOptBytesEq "WRITE remote record a holds updated bytes"
+        (some newBytes) recAWrite
+    , checkOptBytesEq "WRITE remote record b holds updated bytes"
+        (some newBytes) recBWrite
+    , checkBool "WRITE cache files a and b hold updated bytes"
+        (cacheAWrite && cacheBWrite) s!"{aCache} {bCache}"
+    , checkBool "WRITE leaves no temporary cache file" noTmpWrite s!"{grpRoot}"
+    , checkEq "WRITE through b increments writeThroughs by 2"
+        (stBeforeWrite.writeThroughs + 2) stWrite.writeThroughs
+    , checkEq "pinned read handle on a keeps old bytes"
+        (some bytesA) (dataOut? rReadOld)
+    , checkEq "live write handle on b reads updated bytes"
+        (some newBytes) (dataOut? rReadLive) ]
+
+  -- Xattr-only changes across the link group perform no byte put or cache work
+  let xattrVal := utf8Bytes "v"
+  let putBeforeXattr ← LeanIn.Task.Async.ofIO remote.putCalls
+  let recABeforeXattr ← LeanIn.Task.Async.ofIO (remote.record? scopeA ["hard", "a"])
+  let recBBeforeXattr ← LeanIn.Task.Async.ofIO (remote.record? scopeA ["hard", "b"])
+  let cacheABeforeXattr ← LeanIn.Task.Async.ofIO (readFileBytes? aCache)
+  let cacheBBeforeXattr ← LeanIn.Task.Async.ofIO (readFileBytes? bCache)
+  let stBeforeXattr ← statsOf svc
+  let metaBeforeXattr ← LeanIn.Task.Async.ofIO metaSrc.calls
+  let rSetXattr ← sendReq svc (setxattrReq scopeA aNode "user.k" xattrVal)
+  let rGetXattrB ← sendReq svc (getxattrReq scopeA bNode 1 "user.k")
+  let rRemoveXattrB ← sendReq svc (removexattrReq scopeA bNode "user.k")
+  let rGetXattrA ← sendReq svc (getxattrReq scopeA aNode 1 "user.k")
+  let putAfterXattr ← LeanIn.Task.Async.ofIO remote.putCalls
+  let recAAfterXattr ← LeanIn.Task.Async.ofIO (remote.record? scopeA ["hard", "a"])
+  let recBAfterXattr ← LeanIn.Task.Async.ofIO (remote.record? scopeA ["hard", "b"])
+  let cacheAAfterXattr ← LeanIn.Task.Async.ofIO (readFileBytes? aCache)
+  let cacheBAfterXattr ← LeanIn.Task.Async.ofIO (readFileBytes? bCache)
+  let noTmpXattr ← LeanIn.Task.Async.ofIO (noTmpUnder grpRoot)
+  let stAfterXattr ← statsOf svc
+  let metaAfterXattr ← LeanIn.Task.Async.ofIO metaSrc.calls
+  let cases := cases ++
+    [ checkOkEmpty "SETXATTR on a returns ok empty" rSetXattr
+    , checkEq "GETXATTR through b returns the shared xattr value"
+        (some xattrVal) (dataOut? rGetXattrB)
+    , checkOkEmpty "REMOVEXATTR through b returns ok empty" rRemoveXattrB
+    , checkErr "GETXATTR after shared removal returns nodata" .nodata rGetXattrA
+    , checkEq "shared xattr-only change performs no remote put"
+        putBeforeXattr putAfterXattr
+    , checkOptBytesEq "shared xattr-only change leaves remote record a unchanged"
+        recABeforeXattr recAAfterXattr
+    , checkOptBytesEq "shared xattr-only change leaves remote record b unchanged"
+        recBBeforeXattr recBAfterXattr
+    , checkOptBytesEq "shared xattr-only change leaves cache a bytes unchanged"
+        cacheABeforeXattr cacheAAfterXattr
+    , checkOptBytesEq "shared xattr-only change leaves cache b bytes unchanged"
+        cacheBBeforeXattr cacheBAfterXattr
+    , checkBool "shared xattr-only change leaves no temporary cache file"
+        noTmpXattr s!"{grpRoot}"
+    , checkEq "shared xattr-only change leaves writeThroughs unchanged"
+        stBeforeXattr.writeThroughs stAfterXattr.writeThroughs
+    , checkEq "shared xattr-only change performs no metadata source call"
+        metaBeforeXattr metaAfterXattr ]
+
+  -- UNLINK b deletes only the removed link path and leaves a's content untouched
+  let putBeforeUnlink ← LeanIn.Task.Async.ofIO remote.putCalls
+  let delBeforeUnlink ← LeanIn.Task.Async.ofIO remote.deleteCalls
+  let recABeforeUnlink ← LeanIn.Task.Async.ofIO (remote.record? scopeA ["hard", "a"])
+  let cacheABeforeUnlink ← LeanIn.Task.Async.ofIO (readFileBytes? aCache)
+  let stBeforeUnlink ← statsOf svc
+  let rUnlinkB ← sendReq svc (unlinkReq scopeA hardNode "b")
+  let delAfterUnlink ← LeanIn.Task.Async.ofIO remote.deleteCalls
+  let putAfterUnlink ← LeanIn.Task.Async.ofIO remote.putCalls
+  let recBAfterUnlink ← LeanIn.Task.Async.ofIO (remote.record? scopeA ["hard", "b"])
+  let recAAfterUnlink ← LeanIn.Task.Async.ofIO (remote.record? scopeA ["hard", "a"])
+  let cacheAAfterUnlink ← LeanIn.Task.Async.ofIO (readFileBytes? aCache)
+  let bCacheAbsent ← LeanIn.Task.Async.ofIO (pathAbsent bCache)
+  let stAfterUnlink ← statsOf svc
+  let rLookupB ← sendReq svc (lookupReq scopeA hardNode "b")
+  let rGetattrAUnlink ← sendReq svc (getattrReq scopeA aNode)
+  let rOpenAUnlink ← sendReq svc (openReq scopeA aNode 0)
+  let aUnlinkAttrOk :=
+    match attrOut? rGetattrAUnlink with
+    | some a => a.attr.nlink == 1 && (a.attr.mode &&& 0xF000) == 0x8000
+    | none => false
+  let cases := cases ++
+    [ checkOkEmpty "UNLINK b returns ok empty" rUnlinkB
+    , checkEq "UNLINK b records one delete call for b"
+        ([{ scope := scopeA, path := ["hard", "b"] }] : List DeleteCall)
+        (List.drop delBeforeUnlink.length delAfterUnlink)
+    , checkEq "UNLINK b removes b remote record" (none : Option ByteArray) recBAfterUnlink
+    , checkBool "UNLINK b removes b cache file" bCacheAbsent s!"{bCache}"
+    , checkEq "UNLINK b performs no remote put for a nlink decrement"
+        putBeforeUnlink putAfterUnlink
+    , checkOptBytesEq "UNLINK b leaves a remote record bytes unchanged"
+        recABeforeUnlink recAAfterUnlink
+    , checkOptBytesEq "UNLINK b leaves a cache bytes unchanged"
+        cacheABeforeUnlink cacheAAfterUnlink
+    , checkEq "UNLINK b increments writeThroughs by 1"
+        (stBeforeUnlink.writeThroughs + 1) stAfterUnlink.writeThroughs
+    , checkErr "LOOKUP removed link b returns noent" .noent rLookupB
+    , checkBool "surviving a remains regular with nlink 1" aUnlinkAttrOk
+        (describeResult rGetattrAUnlink)
+    , checkBool "surviving a remains openable" (openOut? rOpenAUnlink).isSome
+        (describeResult rOpenAUnlink) ]
+
+  -- RENAME of a link path moves its remote/cache entry without touching a
+  let putBeforeLinkC ← LeanIn.Task.Async.ofIO remote.putCalls
+  let rLinkC ← sendReq svc (linkReq scopeA hardNode "c" aNode)
+  let cNode := nodeIdOrZero rLinkC
+  let cCache := (cachePath? config scopeA ["hard", "c"]).getD ""
+  let dCache := (cachePath? config scopeA ["hard", "d"]).getD ""
+  let putLinkC ← LeanIn.Task.Async.ofIO remote.putCalls
+  let recCLink ← LeanIn.Task.Async.ofIO (remote.record? scopeA ["hard", "c"])
+  let cCacheBytes ← LeanIn.Task.Async.ofIO (fileHasBytes cCache newBytes)
+  let stLinkC ← statsOf svc
+  let linkCNlink := match entryOut? rLinkC with | some e => e.attr.nlink | none => 0
+  let cases := cases ++
+    [ checkBool "LINK c returns shared node id with nlink 2"
+        (cNode == aNode && cNode != 0 && linkCNlink == 2) (describeResult rLinkC)
+    , checkEq "LINK c writes through only c with shared bytes"
+        ([{ scope := scopeA, path := ["hard", "c"], data := newBytes }] : List PutCall)
+        (List.drop putBeforeLinkC.length putLinkC)
+    , checkOptBytesEq "LINK c remote record holds shared bytes"
+        (some newBytes) recCLink
+    , checkBool "LINK c cache file holds shared bytes" cCacheBytes s!"{cCache}"
+    , checkEq "LINK c increments writeThroughs by 1"
+        (stAfterUnlink.writeThroughs + 1) stLinkC.writeThroughs ]
+  let putBeforeRename ← LeanIn.Task.Async.ofIO remote.putCalls
+  let moveBeforeRename ← LeanIn.Task.Async.ofIO remote.moveCalls
+  let recABeforeRename ← LeanIn.Task.Async.ofIO (remote.record? scopeA ["hard", "a"])
+  let cacheABeforeRename ← LeanIn.Task.Async.ofIO (readFileBytes? aCache)
+  let stBeforeRename ← statsOf svc
+  let rRenameCD ← sendReq svc (renameReq scopeA hardNode hardNode "c" "d")
+  let moveAfterRename ← LeanIn.Task.Async.ofIO remote.moveCalls
+  let putAfterRename ← LeanIn.Task.Async.ofIO remote.putCalls
+  let recCAfterRename ← LeanIn.Task.Async.ofIO (remote.record? scopeA ["hard", "c"])
+  let recDAfterRename ← LeanIn.Task.Async.ofIO (remote.record? scopeA ["hard", "d"])
+  let cacheCAbsent ← LeanIn.Task.Async.ofIO (pathAbsent cCache)
+  let dCacheBytes ← LeanIn.Task.Async.ofIO (fileHasBytes dCache newBytes)
+  let recAAfterRename ← LeanIn.Task.Async.ofIO (remote.record? scopeA ["hard", "a"])
+  let cacheAAfterRename ← LeanIn.Task.Async.ofIO (readFileBytes? aCache)
+  let noTmpRename ← LeanIn.Task.Async.ofIO (noTmpUnder grpRoot)
+  let stAfterRename ← statsOf svc
+  let cases := cases ++
+    [ checkOkEmpty "RENAME c to d returns ok empty" rRenameCD
+    , checkEq "RENAME c to d records one move call"
+        ([{ scope := scopeA, fromPath := ["hard", "c"], toPath := ["hard", "d"] }] :
+          List MoveCall)
+        (List.drop moveBeforeRename.length moveAfterRename)
+    , checkEq "RENAME c to d removes old remote record"
+        (none : Option ByteArray) recCAfterRename
+    , checkOptBytesEq "RENAME c to d writes new remote record with shared bytes"
+        (some newBytes) recDAfterRename
+    , checkBool "RENAME c to d removes old cache file" cacheCAbsent s!"{cCache}"
+    , checkBool "RENAME c to d writes new cache file with shared bytes"
+        dCacheBytes s!"{dCache}"
+    , checkEq "RENAME c to d performs no remote put" putBeforeRename putAfterRename
+    , checkOptBytesEq "RENAME c to d leaves a remote record untouched"
+        recABeforeRename recAAfterRename
+    , checkOptBytesEq "RENAME c to d leaves a cache untouched"
+        cacheABeforeRename cacheAAfterRename
+    , checkBool "RENAME c to d leaves no temporary cache file" noTmpRename s!"{grpRoot}"
+    , checkEq "RENAME c to d increments writeThroughs by 1"
+        (stBeforeRename.writeThroughs + 1) stAfterRename.writeThroughs ]
+
+  -- A fresh link path with a single node binding observes per-path policy overrides
+  let pNode ← lookupNode svc scopeA hardNode "p"
+  let rLinkQ ← sendReq svc (linkReq scopeA hardNode "q" pNode)
+  let qNode := nodeIdOrZero rLinkQ
+  let qCache := (cachePath? config scopeA ["hard", "q"]).getD ""
+  let rUnlinkP ← sendReq svc (unlinkReq scopeA hardNode "p")
+  let cases := cases ++
+    [ checkBool "LINK q from p binds shared node" (qNode == pNode && qNode != 0)
+        (describeResult rLinkQ)
+    , checkOkEmpty "UNLINK p leaves q as the remaining link path" rUnlinkP ]
+  let _ ← putPolicyCall svc ["hard", "q"] (.deny .perm)
+  let stBeforeDenyQ ← statsOf svc
+  let putBeforeDenyQ ← LeanIn.Task.Async.ofIO remote.putCalls
+  let delBeforeDenyQ ← LeanIn.Task.Async.ofIO remote.deleteCalls
+  let moveBeforeDenyQ ← LeanIn.Task.Async.ofIO remote.moveCalls
+  let recQBeforeDeny ← LeanIn.Task.Async.ofIO (remote.record? scopeA ["hard", "q"])
+  let cacheQBeforeDeny ← LeanIn.Task.Async.ofIO (readFileBytes? qCache)
+  let recABeforeDenyQ ← LeanIn.Task.Async.ofIO (remote.record? scopeA ["hard", "a"])
+  let cacheABeforeDenyQ ← LeanIn.Task.Async.ofIO (readFileBytes? aCache)
+  let rOpenQDenied ← sendReq svc (openReq scopeA qNode 1)
+  let stAfterDenyQ ← statsOf svc
+  let rOpenAAllowed ← sendReq svc (openReq scopeA aNode 1)
+  let stAfterDenyOps ← statsOf svc
+  let putAfterDenyOps ← LeanIn.Task.Async.ofIO remote.putCalls
+  let delAfterDenyOps ← LeanIn.Task.Async.ofIO remote.deleteCalls
+  let moveAfterDenyOps ← LeanIn.Task.Async.ofIO remote.moveCalls
+  let recQAfterDenyOps ← LeanIn.Task.Async.ofIO (remote.record? scopeA ["hard", "q"])
+  let cacheQAfterDenyOps ← LeanIn.Task.Async.ofIO (readFileBytes? qCache)
+  let recAAfterDenyOps ← LeanIn.Task.Async.ofIO (remote.record? scopeA ["hard", "a"])
+  let cacheAAfterDenyOps ← LeanIn.Task.Async.ofIO (readFileBytes? aCache)
+  let _ ← putPolicyCall svc ["hard", "q"] .mode
+  let rOpenQAllowed ← sendReq svc (openReq scopeA qNode 1)
+  let stAfterPolicy ← statsOf svc
+  let cases := cases ++
+    [ checkErr "denied write-intent OPEN on link path q returns perm" .perm rOpenQDenied
+    , checkEq "denied OPEN on q increments permissionRefusals"
+        (stBeforeDenyQ.permissionRefusals + 1) stAfterDenyQ.permissionRefusals
+    , checkBool "OPEN on a under its own policy still succeeds"
+        (openGranted rOpenAAllowed) (describeResult rOpenAAllowed)
+    , checkBool "OPEN on q succeeds after restoring its policy"
+        (openGranted rOpenQAllowed) (describeResult rOpenQAllowed)
+    , checkEq "per-path policy refusals perform no remote put"
+        putBeforeDenyQ putAfterDenyOps
+    , checkEq "per-path policy refusals perform no remote delete"
+        delBeforeDenyQ delAfterDenyOps
+    , checkEq "per-path policy refusals perform no remote move"
+        moveBeforeDenyQ moveAfterDenyOps
+    , checkOptBytesEq "per-path policy refusals leave q remote record intact"
+        recQBeforeDeny recQAfterDenyOps
+    , checkOptBytesEq "per-path policy refusals leave q cache bytes intact"
+        cacheQBeforeDeny cacheQAfterDenyOps
+    , checkOptBytesEq "per-path policy refusals leave a remote record intact"
+        recABeforeDenyQ recAAfterDenyOps
+    , checkOptBytesEq "per-path policy refusals leave a cache bytes intact"
+        cacheABeforeDenyQ cacheAAfterDenyOps
+    , checkEq "per-path policy refusals leave writeThroughs unchanged"
+        stBeforeDenyQ.writeThroughs stAfterDenyOps.writeThroughs
+    , checkEq "successful OPEN requests leave permissionRefusals at +1"
+        (stBeforeDenyQ.permissionRefusals + 1) stAfterPolicy.permissionRefusals ]
+
+  -- LINK refusals leave remote, cache, metadata, and counters untouched
+  let metaBeforeRefusals ← LeanIn.Task.Async.ofIO metaSrc.calls
+  let putBeforeParentDeny ← LeanIn.Task.Async.ofIO remote.putCalls
+  let delBeforeParentDeny ← LeanIn.Task.Async.ofIO remote.deleteCalls
+  let moveBeforeParentDeny ← LeanIn.Task.Async.ofIO remote.moveCalls
+  let _ ← putPolicyCall svc ["hard"] (.deny .perm)
+  let stBeforeParentDeny ← statsOf svc
+  let rParentDeny ← sendReq svc (linkReq scopeA hardNode "denied" aNode)
+  let stAfterParentDeny ← statsOf svc
+  let putAfterParentDeny ← LeanIn.Task.Async.ofIO remote.putCalls
+  let delAfterParentDeny ← LeanIn.Task.Async.ofIO remote.deleteCalls
+  let moveAfterParentDeny ← LeanIn.Task.Async.ofIO remote.moveCalls
+  let metaAfterParentDeny ← LeanIn.Task.Async.ofIO metaSrc.calls
+  let deniedCacheAbsent ← LeanIn.Task.Async.ofIO (pathAbsent
+    ((cachePath? config scopeA ["hard", "denied"]).getD ""))
+  let _ ← putPolicyCall svc ["hard"] .mode
+  let cases := cases ++
+    [ checkErr "denied parent LINK returns perm" .perm rParentDeny
+    , checkEq "denied parent LINK increments permissionRefusals"
+        (stBeforeParentDeny.permissionRefusals + 1) stAfterParentDeny.permissionRefusals
+    , checkEq "denied parent LINK performs no remote put"
+        putBeforeParentDeny putAfterParentDeny
+    , checkEq "denied parent LINK performs no remote delete"
+        delBeforeParentDeny delAfterParentDeny
+    , checkEq "denied parent LINK performs no remote move"
+        moveBeforeParentDeny moveAfterParentDeny
+    , checkBool "denied parent LINK leaves no cache file"
+        deniedCacheAbsent "cache file present"
+    , checkEq "denied parent LINK performs no metadata source call"
+        metaBeforeRefusals metaAfterParentDeny
+    , checkEq "denied parent LINK leaves writeThroughs unchanged"
+        stBeforeParentDeny.writeThroughs stAfterParentDeny.writeThroughs ]
+
+  let stBeforeMetaLink ← statsOf svc
+  let putBeforeMetaLink ← LeanIn.Task.Async.ofIO remote.putCalls
+  let metaBeforeMetaLink ← LeanIn.Task.Async.ofIO metaSrc.calls
+  let metaCacheHard := (cachePath? config scopeA (metadataStoragePath ["hard"])).getD ""
+  let metaChildCache := (cachePath? config scopeA ["hard", ".metadata.json"]).getD ""
+  let rMetaNameLink ← sendReq svc (linkReq scopeA hardNode ".metadata.json" aNode)
+  let stAfterMetaLink ← statsOf svc
+  let putAfterMetaLink ← LeanIn.Task.Async.ofIO remote.putCalls
+  let metaAfterMetaLink ← LeanIn.Task.Async.ofIO metaSrc.calls
+  let metaCacheHardAbsent ← LeanIn.Task.Async.ofIO (pathAbsent metaCacheHard)
+  let metaChildCacheAbsent ← LeanIn.Task.Async.ofIO (pathAbsent metaChildCache)
+  let cases := cases ++
+    [ checkErr "LINK .metadata.json returns exist" .exist rMetaNameLink
+    , checkEq "LINK .metadata.json performs no remote put"
+        putBeforeMetaLink putAfterMetaLink
+    , checkEq "LINK .metadata.json performs no metadata source call"
+        metaBeforeMetaLink metaAfterMetaLink
+    , checkBool "LINK .metadata.json writes no metadata cache file"
+        metaCacheHardAbsent s!"{metaCacheHard}"
+    , checkBool "LINK .metadata.json leaves no child cache file"
+        metaChildCacheAbsent s!"{metaChildCache}"
+    , checkEq "LINK .metadata.json leaves stats unchanged"
+        stBeforeMetaLink stAfterMetaLink ]
+
+  let stBeforeDirSrc ← statsOf svc
+  let putBeforeDirSrc ← LeanIn.Task.Async.ofIO remote.putCalls
+  let delBeforeDirSrc ← LeanIn.Task.Async.ofIO remote.deleteCalls
+  let moveBeforeDirSrc ← LeanIn.Task.Async.ofIO remote.moveCalls
+  let metaBeforeDirSrc ← LeanIn.Task.Async.ofIO metaSrc.calls
+  let rDirSrc ← sendReq svc (linkReq scopeA hardNode "dirsrc" hardNode)
+  let stAfterDirSrc ← statsOf svc
+  let putAfterDirSrc ← LeanIn.Task.Async.ofIO remote.putCalls
+  let delAfterDirSrc ← LeanIn.Task.Async.ofIO remote.deleteCalls
+  let moveAfterDirSrc ← LeanIn.Task.Async.ofIO remote.moveCalls
+  let metaAfterDirSrc ← LeanIn.Task.Async.ofIO metaSrc.calls
+  let dirSrcCacheAbsent ← LeanIn.Task.Async.ofIO (pathAbsent
+    ((cachePath? config scopeA ["hard", "dirsrc"]).getD ""))
+  let cases := cases ++
+    [ checkErr "LINK from a directory source returns perm" .perm rDirSrc
+    , checkEq "LINK from a directory source increments permissionRefusals"
+        (stBeforeDirSrc.permissionRefusals + 1) stAfterDirSrc.permissionRefusals
+    , checkEq "LINK from a directory source performs no remote put"
+        putBeforeDirSrc putAfterDirSrc
+    , checkEq "LINK from a directory source performs no remote delete"
+        delBeforeDirSrc delAfterDirSrc
+    , checkEq "LINK from a directory source performs no remote move"
+        moveBeforeDirSrc moveAfterDirSrc
+    , checkBool "LINK from a directory source leaves no cache file"
+        dirSrcCacheAbsent "cache file present"
+    , checkEq "LINK from a directory source performs no metadata source call"
+        metaBeforeDirSrc metaAfterDirSrc
+    , checkEq "LINK from a directory source leaves writeThroughs unchanged"
+        stBeforeDirSrc.writeThroughs stAfterDirSrc.writeThroughs ]
+
+  let stBeforeDupLink ← statsOf svc
+  let putBeforeDupLink ← LeanIn.Task.Async.ofIO remote.putCalls
+  let delBeforeDupLink ← LeanIn.Task.Async.ofIO remote.deleteCalls
+  let moveBeforeDupLink ← LeanIn.Task.Async.ofIO remote.moveCalls
+  let metaBeforeDupLink ← LeanIn.Task.Async.ofIO metaSrc.calls
+  let rDupLink ← sendReq svc (linkReq scopeA hardNode "a" aNode)
+  let stAfterDupLink ← statsOf svc
+  let putAfterDupLink ← LeanIn.Task.Async.ofIO remote.putCalls
+  let delAfterDupLink ← LeanIn.Task.Async.ofIO remote.deleteCalls
+  let moveAfterDupLink ← LeanIn.Task.Async.ofIO remote.moveCalls
+  let metaAfterDupLink ← LeanIn.Task.Async.ofIO metaSrc.calls
+  let cases := cases ++
+    [ checkErr "duplicate LINK name returns exist" .exist rDupLink
+    , checkEq "duplicate LINK name leaves stats unchanged"
+        stBeforeDupLink stAfterDupLink
+    , checkEq "duplicate LINK name performs no remote put"
+        putBeforeDupLink putAfterDupLink
+    , checkEq "duplicate LINK name performs no remote delete"
+        delBeforeDupLink delAfterDupLink
+    , checkEq "duplicate LINK name performs no remote move"
+        moveBeforeDupLink moveAfterDupLink
+    , checkEq "duplicate LINK name performs no metadata source call"
+        metaBeforeDupLink metaAfterDupLink
+    , checkEq "LINK refusals perform no metadata source call"
+        metaBeforeRefusals metaAfterDupLink ]
+  pure cases
+
+private def wp10Group (root : System.FilePath)
+    (_push : LeanIn.Task.Item → BaseIO Unit) : LeanIn.Task.Async CheckGroup := do
+  let cases ← wp10Cases root
+  pure { name := "WP10", cases := cases }
+
+-- WP12 -------------------------------------------------------------------------------------
+
+private def wp12Cases (root : System.FilePath) : LeanIn.Task.Async (List CheckCase) := do
+  let grpRoot := root / "WP12"
+  LeanIn.Task.Async.ofIO (ensureDir grpRoot)
+  let remote ← LeanIn.Task.Async.ofIO newFakeRemote
+  let metaSrc ← LeanIn.Task.Async.ofIO newFakeMetadata
+  let config : Config := { cacheRoot := grpRoot, blockingWorkers := 2 }
+  let svc ← newService grpRoot remote metaSrc 2
+  let _ ← putEntry svc (dirEntry ["xattr"] 0x1ed 1000 1000 true .mode)
+  let _ ← putEntry svc (dirEntry ["xattr", "meta"] 0x1ed 1000 1000 true .mode)
+  let initialBytes := ByteArray.mk #[0, 0, 0]
+  let _ ← putEntry svc
+    (virtualEntry ["xattr", "f"] initialBytes 0x1a4 1000 1000 true 1 .mode)
+  let roBase := virtualEntry ["xattr", "ro"] (utf8Bytes "ro") 0x180 1000 1000 true 1 .mode
+  let roEntry : Provider.Entry :=
+    { roBase with xattrs := [(utf8Bytes "user.k", utf8Bytes "v")] }
+  let _ ← putEntry svc roEntry
+  let meta1 : Provider.Metadata := { version := 1, entries := [("k", "m")] }
+  let rendered1 := Provider.Metadata.renderJson meta1
+  LeanIn.Task.Async.ofIO (metaSrc.putResponse scopeA ["xattr", "meta"] meta1)
+  let _ ← putMetadataCall svc scopeA ["xattr", "meta"] meta1
+  let xattrNode ← lookupNode svc scopeA 1 "xattr"
+  let fNode ← lookupNode svc scopeA xattrNode "f"
+  let roNode ← lookupNode svc scopeA xattrNode "ro"
+  let fCache := (cachePath? config scopeA ["xattr", "f"]).getD ""
+  let bytes123 := ByteArray.mk #[1, 2, 3]
+  let cases0 : List CheckCase := []
+
+  -- Baseline content write-through for f
+  let rOpenF ← sendReq svc (openReq scopeA fNode 1)
+  let writeFh := match openOut? rOpenF with | some o => o.fh | none => 0
+  let rWriteF ← sendReq svc (writeReq scopeA fNode writeFh 0 bytes123)
+  let putBase ← LeanIn.Task.Async.ofIO remote.putCalls
+  let recFBase ← LeanIn.Task.Async.ofIO (remote.record? scopeA ["xattr", "f"])
+  let fCacheRegular ← LeanIn.Task.Async.ofIO (isRegularFile fCache)
+  let fCacheBase ← LeanIn.Task.Async.ofIO (fileHasBytes fCache bytes123)
+  let noTmpBase ← LeanIn.Task.Async.ofIO (noTmpUnder grpRoot)
+  let stBase ← statsOf svc
+  let cases := cases0 ++
+    [ checkBool "write-intent OPEN f grants a writable handle"
+        (openGranted rOpenF) (describeResult rOpenF)
+    , checkEq "baseline WRITE f reports size 3"
+        (some ({ size := 3, padding := 0 } : WriteOut)) (writeOut? rWriteF)
+    , checkEq "baseline WRITE f performs one put of bytes123"
+        ([{ scope := scopeA, path := ["xattr", "f"], data := bytes123 }] : List PutCall)
+        putBase
+    , checkOptBytesEq "baseline WRITE f remote record holds bytes123"
+        (some bytes123) recFBase
+    , checkBool "baseline WRITE f cache file is regular with bytes123"
+        (fCacheRegular && fCacheBase) s!"{fCache}"
+    , checkBool "baseline WRITE f leaves no temporary cache file" noTmpBase s!"{grpRoot}"
+    , checkBool "baseline WRITE f counters"
+        (stBase.writeThroughs == 1 && stBase.writeThroughFailures == 0 &&
+          stBase.permissionRefusals == 0 && stBase.metadataLoads == 0 &&
+          stBase.metadataPersists == 0)
+        s!"{repr stBase}" ]
+
+  -- Xattr operations on writable virtual f
+  let vBytes := utf8Bytes "v"
+  let wBytes := utf8Bytes "w"
+  let kPayload := (utf8Bytes "user.k").append (ByteArray.mk #[(0 : UInt8)])
+  let rSetK ← sendReq svc (setxattrReq scopeA fNode "user.k" vBytes 0 0)
+  let rGetSize ← sendReq svc (getxattrReq scopeA fNode 0 "user.k")
+  let rGetVal ← sendReq svc (getxattrReq scopeA fNode 1 "user.k")
+  let rSetTmp ← sendReq svc (setxattrReq scopeA fNode "user.tmp" (utf8Bytes "xy") 0 0)
+  let rGetTmpRange ← sendReq svc (getxattrReq scopeA fNode 1 "user.tmp")
+  let rRemTmp ← sendReq svc (removexattrReq scopeA fNode "user.tmp")
+  let rGetAbsent ← sendReq svc (getxattrReq scopeA fNode 8 "user.none")
+  let rListSize ← sendReq svc (listxattrReq scopeA fNode 0)
+  let rListSmall ← sendReq svc (listxattrReq scopeA fNode 6)
+  let rListOk ← sendReq svc (listxattrReq scopeA fNode 7)
+  let rCreateExisting ← sendReq svc (setxattrReq scopeA fNode "user.k" wBytes 1 0)
+  let rReplaceAbsent ← sendReq svc (setxattrReq scopeA fNode "user.none" wBytes 2 0)
+  let rBadSetFlags ← sendReq svc (setxattrReq scopeA fNode "user.k" wBytes 0 1)
+  let rBadFlags ← sendReq svc (setxattrReq scopeA fNode "user.k" wBytes 3 0)
+  let rEmptyName ← sendReq svc (setxattrReq scopeA fNode "" wBytes 0 0)
+  let longName := String.ofList (List.replicate 256 'a')
+  let rLongName ← sendReq svc (setxattrReq scopeA fNode longName wBytes 0 0)
+  let rRemoveK ← sendReq svc (removexattrReq scopeA fNode "user.k")
+  let rGetAfterRemove ← sendReq svc (getxattrReq scopeA fNode 8 "user.k")
+  let rRemoveAbsent ← sendReq svc (removexattrReq scopeA fNode "user.k")
+  let putAfterXattr ← LeanIn.Task.Async.ofIO remote.putCalls
+  let delAfterXattr ← LeanIn.Task.Async.ofIO remote.deleteCalls
+  let moveAfterXattr ← LeanIn.Task.Async.ofIO remote.moveCalls
+  let recFAfterXattr ← LeanIn.Task.Async.ofIO (remote.record? scopeA ["xattr", "f"])
+  let fCacheAfterXattr ← LeanIn.Task.Async.ofIO (readFileBytes? fCache)
+  let noTmpXattr ← LeanIn.Task.Async.ofIO (noTmpUnder grpRoot)
+  let stAfterXattr ← statsOf svc
+  let metaCallsXattr ← LeanIn.Task.Async.ofIO metaSrc.calls
+  let cases := cases ++
+    [ checkOkEmpty "SETXATTR user.k returns ok empty" rSetK
+    , checkXattrSize "GETXATTR user.k size 0 reports 1" 1 rGetSize
+    , checkEq "GETXATTR user.k returns value v" (some vBytes) (dataOut? rGetVal)
+    , checkOkEmpty "SETXATTR user.tmp returns ok empty" rSetTmp
+    , checkErr "GETXATTR user.tmp with short buffer returns range" .range rGetTmpRange
+    , checkOkEmpty "REMOVEXATTR user.tmp returns ok empty" rRemTmp
+    , checkErr "GETXATTR absent name returns nodata" .nodata rGetAbsent
+    , checkXattrSize "LISTXATTR size 0 reports user.k NUL length 7" 7 rListSize
+    , checkErr "LISTXATTR with short buffer returns range" .range rListSmall
+    , checkEq "LISTXATTR returns sorted NUL-terminated names"
+        (some kPayload) (dataOut? rListOk)
+    , checkErr "SETXATTR XATTR_CREATE on existing returns exist" .exist rCreateExisting
+    , checkErr "SETXATTR XATTR_REPLACE on absent returns nodata" .nodata rReplaceAbsent
+    , checkErr "SETXATTR non-zero setxattrFlags returns notsupp" .notsupp rBadSetFlags
+    , checkErr "SETXATTR invalid flags returns inval" .inval rBadFlags
+    , checkErr "SETXATTR empty name returns inval" .inval rEmptyName
+    , checkErr "SETXATTR overlong name returns nametoolong" .nametoolong rLongName
+    , checkOkEmpty "REMOVEXATTR user.k returns ok empty" rRemoveK
+    , checkErr "GETXATTR removed name returns nodata" .nodata rGetAfterRemove
+    , checkErr "REMOVEXATTR absent name returns nodata" .nodata rRemoveAbsent
+    , checkEq "xattr-only operations perform no remote put" putBase putAfterXattr
+    , checkEq "xattr-only operations perform no remote delete" ([] : List DeleteCall)
+        delAfterXattr
+    , checkEq "xattr-only operations perform no remote move" ([] : List MoveCall)
+        moveAfterXattr
+    , checkOptBytesEq "xattr-only operations leave remote record bytes unchanged"
+        (some bytes123) recFAfterXattr
+    , checkOptBytesEq "xattr-only operations leave cache bytes unchanged"
+        (some bytes123) fCacheAfterXattr
+    , checkBool "xattr-only operations leave no temporary cache file"
+        noTmpXattr s!"{grpRoot}"
+    , checkEq "xattr-only operations leave writeThroughs at 1"
+        (1 : Nat) stAfterXattr.writeThroughs
+    , checkEq "xattr-only operations leave permissionRefusals at 0"
+        (0 : Nat) stAfterXattr.permissionRefusals
+    , checkEq "xattr-only operations perform no metadata source call"
+        ([] : List MetaCall) metaCallsXattr ]
+
+  -- Composition red: xattr plus timestamp-only SETATTR must not rewrite content bytes
+  let rSetRed ← sendReq svc (setxattrReq scopeA fNode "user.k" vBytes 0 0)
+  let putBeforeTime ← LeanIn.Task.Async.ofIO remote.putCalls
+  let recFBeforeTime ← LeanIn.Task.Async.ofIO (remote.record? scopeA ["xattr", "f"])
+  let fCacheBeforeTime ← LeanIn.Task.Async.ofIO (readFileBytes? fCache)
+  let stBeforeTime ← statsOf svc
+  let metaBeforeTime ← LeanIn.Task.Async.ofIO metaSrc.calls
+  let atimeVal : UInt64 := 123456
+  let mtimeVal : UInt64 := 234567
+  let rTime ← sendReq svc
+    (setattrReq scopeA fNode (setattrTimesIn atimeVal mtimeVal))
+  let putAfterTime ← LeanIn.Task.Async.ofIO remote.putCalls
+  let recFAfterTime ← LeanIn.Task.Async.ofIO (remote.record? scopeA ["xattr", "f"])
+  let fCacheAfterTime ← LeanIn.Task.Async.ofIO (readFileBytes? fCache)
+  let noTmpTime ← LeanIn.Task.Async.ofIO (noTmpUnder grpRoot)
+  let stAfterTime ← statsOf svc
+  let metaAfterTime ← LeanIn.Task.Async.ofIO metaSrc.calls
+  let timeAttrOk :=
+    match attrOut? rTime with
+    | some a => a.attr.atime == atimeVal && a.attr.mtime == mtimeVal
+    | none => false
+  let cases := cases ++
+    [ checkOkEmpty "SETXATTR user.k before timestamp SETATTR returns ok empty" rSetRed
+    , checkBool "timestamp-only SETATTR returns updated attr times"
+        timeAttrOk (describeResult rTime)
+    , checkEq "timestamp-only SETATTR after xattr performs no remote put"
+        putBeforeTime putAfterTime
+    , checkOptBytesEq "timestamp-only SETATTR leaves remote record bytes unchanged"
+        recFBeforeTime recFAfterTime
+    , checkOptBytesEq "timestamp-only SETATTR leaves cache bytes unchanged"
+        fCacheBeforeTime fCacheAfterTime
+    , checkEq "timestamp-only SETATTR leaves writeThroughs unchanged"
+        stBeforeTime.writeThroughs stAfterTime.writeThroughs
+    , checkBool "timestamp-only SETATTR leaves no temporary cache file"
+        noTmpTime s!"{grpRoot}"
+    , checkEq "timestamp-only SETATTR performs no metadata source call"
+        metaBeforeTime metaAfterTime ]
+
+  -- Hard-link xattr sharing: LINK g, then shared xattr operations without byte writes
+  let rLinkG ← sendReq svc (linkReq scopeA xattrNode "g" fNode)
+  let gNode := nodeIdOrZero rLinkG
+  let gCache := (cachePath? config scopeA ["xattr", "g"]).getD ""
+  let linkNlink := match entryOut? rLinkG with | some e => e.attr.nlink | none => 0
+  let rLookupG ← sendReq svc (lookupReq scopeA xattrNode "g")
+  let gLookupNode := nodeIdOrZero rLookupG
+  let putAfterLink ← LeanIn.Task.Async.ofIO remote.putCalls
+  let recFAfterLink ← LeanIn.Task.Async.ofIO (remote.record? scopeA ["xattr", "f"])
+  let recGAfterLink ← LeanIn.Task.Async.ofIO (remote.record? scopeA ["xattr", "g"])
+  let fCacheAfterLink ← LeanIn.Task.Async.ofIO (readFileBytes? fCache)
+  let gCacheAfterLink ← LeanIn.Task.Async.ofIO (readFileBytes? gCache)
+  let stAfterLink ← statsOf svc
+  let cases := cases ++
+    [ checkBool "LINK g returns shared node id and nlink 2"
+        (gNode == fNode && gNode != 0 && linkNlink == 2) (describeResult rLinkG)
+    , checkBool "LOOKUP g resolves to the shared f node id"
+        (gLookupNode == fNode && gLookupNode != 0) (describeResult rLookupG) ]
+  let hvBytes := utf8Bytes "hv"
+  let hPayload :=
+    ((utf8Bytes "user.h").append (ByteArray.mk #[(0 : UInt8)])).append
+      ((utf8Bytes "user.k").append (ByteArray.mk #[(0 : UInt8)]))
+  let delBeforeShare ← LeanIn.Task.Async.ofIO remote.deleteCalls
+  let moveBeforeShare ← LeanIn.Task.Async.ofIO remote.moveCalls
+  let rLinkSet ← sendReq svc (setxattrReq scopeA fNode "user.h" hvBytes 0 0)
+  let rLinkGetG ← sendReq svc (getxattrReq scopeA gNode 8 "user.h")
+  let rLinkListG ← sendReq svc (listxattrReq scopeA gNode 32)
+  let rLinkRemG ← sendReq svc (removexattrReq scopeA gNode "user.h")
+  let rLinkGetF ← sendReq svc (getxattrReq scopeA fNode 8 "user.h")
+  let putAfterShare ← LeanIn.Task.Async.ofIO remote.putCalls
+  let delAfterShare ← LeanIn.Task.Async.ofIO remote.deleteCalls
+  let moveAfterShare ← LeanIn.Task.Async.ofIO remote.moveCalls
+  let recFAfterShare ← LeanIn.Task.Async.ofIO (remote.record? scopeA ["xattr", "f"])
+  let recGAfterShare ← LeanIn.Task.Async.ofIO (remote.record? scopeA ["xattr", "g"])
+  let fCacheAfterShare ← LeanIn.Task.Async.ofIO (readFileBytes? fCache)
+  let gCacheAfterShare ← LeanIn.Task.Async.ofIO (readFileBytes? gCache)
+  let noTmpShare ← LeanIn.Task.Async.ofIO (noTmpUnder grpRoot)
+  let stAfterShare ← statsOf svc
+  let cases := cases ++
+    [ checkOkEmpty "setxattr on f returns ok empty" rLinkSet
+    , checkEq "GETXATTR via g returns shared value" (some hvBytes) (dataOut? rLinkGetG)
+    , checkEq "LISTXATTR via g lists shared name" (some hPayload) (dataOut? rLinkListG)
+    , checkOkEmpty "REMOVEXATTR via g returns ok empty" rLinkRemG
+    , checkErr "GETXATTR via f after shared removal returns nodata" .nodata rLinkGetF
+    , checkEq "shared xattr operations perform no remote put"
+        putAfterLink putAfterShare
+    , checkEq "shared xattr operations perform no remote delete"
+        delBeforeShare delAfterShare
+    , checkEq "shared xattr operations perform no remote move"
+        moveBeforeShare moveAfterShare
+    , checkOptBytesEq "shared xattr operations leave remote record f unchanged"
+        recFAfterLink recFAfterShare
+    , checkOptBytesEq "shared xattr operations leave remote record g unchanged"
+        recGAfterLink recGAfterShare
+    , checkOptBytesEq "shared xattr operations leave cache f bytes unchanged"
+        fCacheAfterLink fCacheAfterShare
+    , checkOptBytesEq "shared xattr operations leave cache g bytes unchanged"
+        gCacheAfterLink gCacheAfterShare
+    , checkBool "shared xattr operations leave no temporary cache file"
+        noTmpShare s!"{grpRoot}"
+    , checkEq "shared xattr operations leave writeThroughs unchanged"
+        stAfterLink.writeThroughs stAfterShare.writeThroughs ]
+
+  -- Permission policy composition: deny at f then mode/read-side checks
+  let keepBytes := utf8Bytes "kv"
+  let rSetKeep ← sendReq svc (setxattrReq scopeA fNode "user.keep" keepBytes 0 0)
+  let putBeforeDeny ← LeanIn.Task.Async.ofIO remote.putCalls
+  let recFBeforeDeny ← LeanIn.Task.Async.ofIO (remote.record? scopeA ["xattr", "f"])
+  let fCacheBeforeDeny ← LeanIn.Task.Async.ofIO (readFileBytes? fCache)
+  let stBeforeDeny ← statsOf svc
+  let _ ← putPolicyCall svc ["xattr", "f"] (.deny .perm)
+  let rDenySet ← sendReq svc (setxattrReq scopeA fNode "user.k" (utf8Bytes "changed") 0 0)
+  let rDenyRemove ← sendReq svc (removexattrReq scopeA fNode "user.keep")
+  let rDenyGet ← sendReq svc (getxattrReq scopeA fNode 8 "user.keep")
+  let rDenyList ← sendReq svc (listxattrReq scopeA fNode 32)
+  let stAfterDeny ← statsOf svc
+  let putAfterDeny ← LeanIn.Task.Async.ofIO remote.putCalls
+  let recFAfterDeny ← LeanIn.Task.Async.ofIO (remote.record? scopeA ["xattr", "f"])
+  let fCacheAfterDeny ← LeanIn.Task.Async.ofIO (readFileBytes? fCache)
+  let _ ← putPolicyCall svc ["xattr", "f"] .mode
+  let rKeepAfterDeny ← sendReq svc (getxattrReq scopeA fNode 8 "user.keep")
+  let rKAfterDeny ← sendReq svc (getxattrReq scopeA fNode 8 "user.k")
+  let cases := cases ++
+    [ checkOkEmpty "SETXATTR user.keep before deny returns ok empty" rSetKeep
+    , checkErr "denied SETXATTR returns perm" .perm rDenySet
+    , checkErr "denied REMOVEXATTR returns perm" .perm rDenyRemove
+    , checkErr "denied GETXATTR returns perm" .perm rDenyGet
+    , checkErr "denied LISTXATTR returns perm" .perm rDenyList
+    , checkEq "denied xattr operations increment permissionRefusals by 4"
+        (stBeforeDeny.permissionRefusals + 4) stAfterDeny.permissionRefusals
+    , checkEq "denied xattr operations perform no remote put"
+        putBeforeDeny putAfterDeny
+    , checkOptBytesEq "denied xattr operations leave remote record unchanged"
+        recFBeforeDeny recFAfterDeny
+    , checkOptBytesEq "denied xattr operations leave cache bytes unchanged"
+        fCacheBeforeDeny fCacheAfterDeny
+    , checkEq "denied xattr operations leave writeThroughs unchanged"
+        stBeforeDeny.writeThroughs stAfterDeny.writeThroughs
+    , checkEq "denied REMOVEXATTR leaves user.keep intact"
+        (some keepBytes) (dataOut? rKeepAfterDeny)
+    , checkEq "denied SETXATTR leaves user.k intact"
+        (some vBytes) (dataOut? rKAfterDeny) ]
+
+  let stBeforeModeDeny ← statsOf svc
+  let putBeforeModeDeny ← LeanIn.Task.Async.ofIO remote.putCalls
+  let recFBeforeModeDeny ← LeanIn.Task.Async.ofIO (remote.record? scopeA ["xattr", "f"])
+  let fCacheBeforeModeDeny ← LeanIn.Task.Async.ofIO (readFileBytes? fCache)
+  let rModeDeny ← sendReq svc (setxattrReq scopeOther fNode "user.n" (utf8Bytes "x") 0 0)
+  let stAfterModeDeny ← statsOf svc
+  let rKeepModeDeny ← sendReq svc (getxattrReq scopeA fNode 8 "user.keep")
+  let rNAfterModeDeny ← sendReq svc (getxattrReq scopeA fNode 8 "user.n")
+  let putAfterModeDeny ← LeanIn.Task.Async.ofIO remote.putCalls
+  let recFAfterModeDeny ← LeanIn.Task.Async.ofIO (remote.record? scopeA ["xattr", "f"])
+  let fCacheAfterModeDeny ← LeanIn.Task.Async.ofIO (readFileBytes? fCache)
+  let cases := cases ++
+    [ checkErr "mode-denied SETXATTR by other scope returns acces" .acces rModeDeny
+    , checkEq "mode-denied SETXATTR increments permissionRefusals"
+        (stBeforeModeDeny.permissionRefusals + 1) stAfterModeDeny.permissionRefusals
+    , checkEq "mode-denied SETXATTR leaves existing xattrs intact"
+        (some keepBytes) (dataOut? rKeepModeDeny)
+    , checkErr "mode-denied SETXATTR adds no new xattr" .nodata rNAfterModeDeny
+    , checkEq "mode-denied SETXATTR performs no remote put"
+        putBeforeModeDeny putAfterModeDeny
+    , checkOptBytesEq "mode-denied SETXATTR leaves remote record unchanged"
+        recFBeforeModeDeny recFAfterModeDeny
+    , checkOptBytesEq "mode-denied SETXATTR leaves cache bytes unchanged"
+        fCacheBeforeModeDeny fCacheAfterModeDeny
+    , checkEq "mode-denied SETXATTR leaves writeThroughs unchanged"
+        stBeforeModeDeny.writeThroughs stAfterModeDeny.writeThroughs ]
+
+  let stBeforeReadSide ← statsOf svc
+  let putBeforeReadSide ← LeanIn.Task.Async.ofIO remote.putCalls
+  let rOtherReadF ← sendReq svc (getxattrReq scopeOther fNode 8 "user.keep")
+  let rRoOwner ← sendReq svc (getxattrReq scopeA roNode 4 "user.k")
+  let rRoOther ← sendReq svc (getxattrReq scopeOther roNode 4 "user.k")
+  let stAfterReadSide ← statsOf svc
+  let putAfterReadSide ← LeanIn.Task.Async.ofIO remote.putCalls
+  let roCacheAbsent ← LeanIn.Task.Async.ofIO (pathAbsent
+    ((cachePath? config scopeA ["xattr", "ro"]).getD ""))
+  let cases := cases ++
+    [ checkEq "read-side GETXATTR allows other read when other bit set"
+        (some keepBytes) (dataOut? rOtherReadF)
+    , checkEq "read-side GETXATTR allows owner read on 0400 entry"
+        (some vBytes) (dataOut? rRoOwner)
+    , checkErr "read-side GETXATTR denies other read on 0400 entry" .acces rRoOther
+    , checkEq "read-side permission checks increment permissionRefusals once"
+        (stBeforeReadSide.permissionRefusals + 1) stAfterReadSide.permissionRefusals
+    , checkEq "read-side xattr checks perform no remote put"
+        putBeforeReadSide putAfterReadSide
+    , checkBool "read-side xattr checks write no ro cache file"
+        roCacheAbsent "cache file present"
+    , checkEq "read-side xattr checks leave writeThroughs unchanged"
+        stBeforeReadSide.writeThroughs stAfterReadSide.writeThroughs ]
+
+  -- Metadata virtual-file xattrs: empty list, no attributes, and rofs refusals
+  let metaNode ← lookupNode svc scopeA xattrNode "meta"
+  let metaPath := metadataStoragePath ["xattr", "meta"]
+  let metaCachePath := (cachePath? config scopeA metaPath).getD ""
+  let rMdLookup ← sendReq svc (lookupReq scopeA metaNode ".metadata.json")
+  let mdNode := nodeIdOrZero rMdLookup
+  let metaCallsBase ← LeanIn.Task.Async.ofIO metaSrc.calls
+  let metaCacheBytes ← LeanIn.Task.Async.ofIO (readFileBytes? metaCachePath)
+  let stMetaBase ← statsOf svc
+  let cases := cases ++
+    [ checkBool "LOOKUP .metadata.json binds metadata node"
+        (mdNode != 0) (describeResult rMdLookup)
+    , checkEq "metadata lookup calls source once"
+        ([{ scope := scopeA, dir := ["xattr", "meta"] }] : List MetaCall) metaCallsBase
+    , checkOptBytesEq "metadata lookup persists rendered metadata bytes"
+        (some rendered1) metaCacheBytes
+    , checkBool "metadata lookup counters"
+        (stMetaBase.metadataLoads == 1 && stMetaBase.metadataPersists == 1)
+        s!"loads {stMetaBase.metadataLoads} persists {stMetaBase.metadataPersists}" ]
+  let emptyBytes : ByteArray := ByteArray.mk #[]
+  let putBeforeMeta ← LeanIn.Task.Async.ofIO remote.putCalls
+  let delBeforeMeta ← LeanIn.Task.Async.ofIO remote.deleteCalls
+  let moveBeforeMeta ← LeanIn.Task.Async.ofIO remote.moveCalls
+  let fCacheBeforeMeta ← LeanIn.Task.Async.ofIO (readFileBytes? fCache)
+  let rMdGet0 ← sendReq svc (getxattrReq scopeA mdNode 0 "user.k")
+  let rMdGet1 ← sendReq svc (getxattrReq scopeA mdNode 8 "user.k")
+  let rMdList0 ← sendReq svc (listxattrReq scopeA mdNode 0)
+  let rMdList1 ← sendReq svc (listxattrReq scopeA mdNode 32)
+  let rMdSet ← sendReq svc (setxattrReq scopeA mdNode "user.k" vBytes 0 0)
+  let rMdRem ← sendReq svc (removexattrReq scopeA mdNode "user.k")
+  let putAfterMeta ← LeanIn.Task.Async.ofIO remote.putCalls
+  let delAfterMeta ← LeanIn.Task.Async.ofIO remote.deleteCalls
+  let moveAfterMeta ← LeanIn.Task.Async.ofIO remote.moveCalls
+  let metaCallsAfter ← LeanIn.Task.Async.ofIO metaSrc.calls
+  let metaCacheAfter ← LeanIn.Task.Async.ofIO (readFileBytes? metaCachePath)
+  let fCacheAfterMeta ← LeanIn.Task.Async.ofIO (readFileBytes? fCache)
+  let noTmpMeta ← LeanIn.Task.Async.ofIO (noTmpUnder grpRoot)
+  let stAfterMeta ← statsOf svc
+  let cases := cases ++
+    [ checkErr "GETXATTR metadata node returns nodata" .nodata rMdGet0
+    , checkErr "GETXATTR metadata node nonzero returns nodata" .nodata rMdGet1
+    , checkXattrSize "LISTXATTR metadata node size 0 reports xattrSize 0" 0 rMdList0
+    , checkEq "LISTXATTR metadata node returns empty data"
+        (some emptyBytes) (dataOut? rMdList1)
+    , checkErr "SETXATTR metadata node returns rofs" .rofs rMdSet
+    , checkErr "REMOVEXATTR metadata node returns rofs" .rofs rMdRem
+    , checkEq "metadata xattr checks perform no additional metadata source call"
+        metaCallsBase metaCallsAfter
+    , checkEq "metadata xattr checks leave metadataLoads unchanged"
+        stMetaBase.metadataLoads stAfterMeta.metadataLoads
+    , checkEq "metadata xattr checks leave metadataPersists unchanged"
+        stMetaBase.metadataPersists stAfterMeta.metadataPersists
+    , checkOptBytesEq "metadata xattr checks leave metadata cache bytes unchanged"
+        metaCacheBytes metaCacheAfter
+    , checkEq "metadata xattr checks perform no remote put" putBeforeMeta putAfterMeta
+    , checkEq "metadata xattr checks perform no remote delete" delBeforeMeta delAfterMeta
+    , checkEq "metadata xattr checks perform no remote move" moveBeforeMeta moveAfterMeta
+    , checkOptBytesEq "metadata xattr checks leave f cache bytes unchanged"
+        fCacheBeforeMeta fCacheAfterMeta
+    , checkEq "metadata xattr checks leave writeThroughs unchanged"
+        stMetaBase.writeThroughs stAfterMeta.writeThroughs
+    , checkEq "rofs xattr refusals increment permissionRefusals by 2"
+        (stMetaBase.permissionRefusals + 2) stAfterMeta.permissionRefusals
+    , checkEq "metadata xattr checks leave metadataRefusals unchanged"
+        stMetaBase.metadataRefusals stAfterMeta.metadataRefusals
+    , checkBool "metadata xattr checks leave no temporary cache file"
+        noTmpMeta s!"{grpRoot}" ]
+  pure cases
+
+private def wp12Group (root : System.FilePath)
+    (_push : LeanIn.Task.Item → BaseIO Unit) : LeanIn.Task.Async CheckGroup := do
+  let cases ← wp12Cases root
+  pure { name := "WP12", cases := cases }
+
 -- Main -------------------------------------------------------------------------------------
 
 private def groupBuilders :
@@ -2771,7 +3643,7 @@ private def groupBuilders :
       LeanIn.Task.Async CheckGroup)) :=
   [ ("WP1", wp1Group), ("WP2", wp2Group), ("WP3", wp3Group), ("WP4", wp4Group),
     ("WP5", wp5Group), ("WP6", wp6Group), ("WP7", wp7Group), ("WP8", wp8Group),
-    ("WP9", wp9Group), ("WP11", wp11Group) ]
+    ("WP9", wp9Group), ("WP10", wp10Group), ("WP11", wp11Group), ("WP12", wp12Group) ]
 
 def main : IO UInt32 := do
   let root? ← IO.getEnv "WRITABLE_PROJECTION_CACHE_ROOT"

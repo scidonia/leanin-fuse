@@ -1151,7 +1151,10 @@ private def isMutatingBody : RequestBody → Bool
   | .rename _ _ _ => true
   | .rename2 _ _ _ => true
   | .symlink _ _ => true
+  | .link _ _ => true
   | .mknod _ _ => true
+  | .setxattr _ _ _ => true
+  | .removexattr _ => true
   | _ => false
 
 private def reconcileRequest (service : Service) (request : Fuse.Request)

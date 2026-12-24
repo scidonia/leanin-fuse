@@ -462,3 +462,141 @@ the outcome that must hold, and the requirement intent. Check groups use the sam
 - **Why:** node creation must compose with persistent write-through, special-type refusal,
   metadata-name refusal, and fresh parent policy without changing existing cache or remote
   rules.
+
+### WP10
+
+- **Actor:** a fake kernel driving `Service.handleRequestAsync` as scope A (`{ uid := 1000,
+  gid := 1000 }`), with a writable directory `["hard"]` (mode `0x1ed`, uid/gid `1000`, policy
+  `.mode`), a writable virtual file `["hard","a"]` seeded with bytes `[10,20,30]` (mode
+  `0x1b6`, uid/gid `1000`, policy `.mode`), a second seeded file `["hard","p"]` with bytes
+  `[7,8,9]`, the in-memory fake remote and metadata sources, and the temporary cache root
+  supplied by `WRITABLE_PROJECTION_CACHE_ROOT/WP10`.
+- **Boundary:** `Service.handleRequestAsync`; `Fuse.RequestBody.link` (`LinkIn.oldnodeid`),
+  `unlink`, `rename`, `open`, `write`, `read`, `lookup`, and `getattr`;
+  `RemoteStorage.put`/`delete`/`move` call ledgers and records; persistent cache files under
+  `cachePath?`; `Stats.writeThroughs`, `writeThroughFailures`, and `permissionRefusals`; and
+  the `MetadataSource` call ledger and metadata cache paths.
+- **Given:** a fresh Service over `WRITABLE_PROJECTION_CACHE_ROOT/WP10` with the writable
+  directory `["hard"]`, the seeded files `["hard","a"]` and `["hard","p"]`, resolved node ids
+  for `["hard"]` and `["hard","a"]`, no remote puts, no cache file for `["hard","a"]`,
+  `writeThroughs = 0`, and scope A `{ uid := 1000, gid := 1000 }`.
+- **When:** LINK `"b"` under `["hard"]` to the source node of `["hard","a"]`; read-open
+  `["hard","a"]`, write-intent open `["hard","b"]`, and WRITE `[99,20,30]` at offset `0`
+  through `b`; SETXATTR `user.k` = `"v"` on `a`, GETXATTR through `b`, REMOVEXATTR through
+  `b`, and GETXATTR on `a`; UNLINK `"b"`, then LOOKUP `"b"`, GETATTR and OPEN `a`; LINK `"c"`
+  to `a`, RENAME `"c"` to `"d"`; LINK `"q"` to `["hard","p"]`, UNLINK `"p"`, install
+  `.deny .perm` on `["hard","q"]`, write-intent OPEN `q`, write-intent OPEN `a`, restore
+  `.mode` and write-intent OPEN `q`; install `.deny .perm` on `["hard"]` and LINK `"denied"`,
+  restore, LINK `".metadata.json"`, LINK `"dirsrc"` from the directory node `["hard"]`, and
+  LINK duplicate name `"a"`.
+- **Then:** the first LINK returns `.ok (.entry ...)` with `nodeid` equal to the source node
+  id and `attr.nlink = 2`, records exactly one new `put` call `(A, ["hard","b"], bytesA)`,
+  leaves the remote record for `["hard","b"]` equal to bytesA, writes a regular cache file at
+  `cachePath? config A ["hard","b"]` with bytesA, leaves no temporary cache file, and
+  increments `writeThroughs` by exactly `1`; the put ledger contains no entry for
+  `["hard","a"]`, no cache file is created for `a`, and no metadata source call occurs.
+  Write-intent OPEN `b` grants a writable handle and WRITE reports size `3`; exactly two new
+  puts carry the updated bytes `[99,20,30]`, one for `["hard","a"]` and one for
+  `["hard","b"]`, both cache files hold `[99,20,30]`, `writeThroughs` increases by `2`, the
+  previously pinned read handle on `a` still reads `[10,20,30]`, and the live write handle
+  reads `[99,20,30]`. The shared xattr operations return `.empty` for SETXATTR and
+  REMOVEXATTR, GETXATTR through `b` returns `"v"`, and GETXATTR on `a` after removal returns
+  `.nodata`, with no put, remote-record, cache-byte, `writeThroughs`, or metadata-source
+  change. UNLINK `"b"` returns `.ok .empty`, records `delete (A, ["hard","b"])`, removes `b`'s
+  remote record and cache file, increments `writeThroughs` by `1`, performs no put for `a`,
+  leaves `a`'s remote record and cache bytes unchanged, makes LOOKUP `"b"` return `.noent`,
+  and leaves `a` resolvable as a regular file with `nlink = 1` and openable. LINK `"c"`
+  returns the shared node id with `nlink = 2`, puts only `["hard","c"]` with the shared bytes,
+  writes its cache file, and increments `writeThroughs` by `1`; RENAME `"c"` to `"d"` returns
+  `.ok .empty`, records `move (A, ["hard","c"], ["hard","d"])`, removes `c`'s old remote
+  record and cache file, writes `d`'s remote record and cache file with the shared bytes,
+  performs no put, leaves `a`'s record and cache untouched, and increments `writeThroughs` by
+  `1`. After UNLINK `"p"`, the link path `q` returns `.error .perm` for write-intent OPEN
+  under `.deny .perm`, increments `permissionRefusals` by `1`, performs no put/delete/move or
+  cache change, and leaves `q` and `a` bytes intact; OPEN on `a` under `.mode` still succeeds,
+  and OPEN on `q` succeeds after restoring `.mode`, with `permissionRefusals` still at `+1`.
+  The denied-parent LINK returns `.error .perm`, increments `permissionRefusals`, performs no
+  put/delete/move, cache write, or metadata source call, and leaves `writeThroughs` unchanged;
+  LINK `".metadata.json"` returns `.error .exist` with no metadata source call, metadata
+  cache file, child cache file, put, or stats change; LINK from the directory node returns
+  `.error .perm` with `permissionRefusals` incremented by `1` and no put/delete/move, cache
+  file, metadata call, or `writeThroughs` change; duplicate LINK `"a"` returns `.error .exist`
+  with unchanged stats and no put/delete/move; the metadata source call ledger is unchanged
+  across all refusals.
+- **Why:** hard links must compose shared content and xattr state with per-path write-through,
+  nlink lifecycle reconciliation, metadata-name refusal, and fresh per-path policy without
+  changing existing cache or remote rules.
+
+### WP12
+
+- **Actor:** a fake kernel driving `Service.handleRequestAsync` as scope A (`{ uid := 1000,
+  gid := 1000 }`), with a writable directory `["xattr"]` (mode `0x1ed`, uid/gid `1000`,
+  policy `.mode`), a writable virtual file `["xattr","f"]` seeded with bytes `[0,0,0]` (mode
+  `0x1a4`, uid/gid `1000`, policy `.mode`), a writable `["xattr","ro"]` file with mode `0x180`
+  and seeded xattr `user.k` = `"v"`, a metadata directory `["xattr","meta"]` with a fake
+  metadata source response, the in-memory fake remote and metadata sources, and the temporary
+  cache root supplied by `WRITABLE_PROJECTION_CACHE_ROOT/WP12`.
+- **Boundary:** `Service.handleRequestAsync`; `Fuse.RequestBody.setxattr`, `getxattr`,
+  `listxattr`, `removexattr`, `setattr`, `link`, `write`, `open`, and `lookup`;
+  `Fuse.GetxattrOut`/data replies; `RemoteStorage.put`/`delete`/`move` ledgers and records;
+  persistent cache files under `cachePath?`; `Stats.writeThroughs`, `writeThroughFailures`,
+  `permissionRefusals`, `metadataRefusals`, `metadataLoads`, and `metadataPersists`; and the
+  `MetadataSource` call ledger and metadata cache file.
+- **Given:** a fresh Service over `WRITABLE_PROJECTION_CACHE_ROOT/WP12` with the directory and
+  seeded files above, resolved node ids for `["xattr"]`, `["xattr","f"]`, and `["xattr","ro"]`,
+  a metadata response for `(A, ["xattr","meta"])`, and scope A `{ uid := 1000, gid := 1000 }`.
+- **When:** write-intent OPEN `["xattr","f"]` and WRITE `[1,2,3]` at offset `0`; SETXATTR
+  `user.k` = `"v"`, GETXATTR size `0`/`1`, SETXATTR/GETXATTR/REMOVEXATTR on `user.tmp` with a
+  short GETXATTR buffer, GETXATTR absent name, LISTXATTR size `0`/`6`/`7`, SETXATTR with
+  `XATTR_CREATE` on an existing name and `XATTR_REPLACE` on an absent name, SETXATTR with
+  non-zero `setxattrFlags`, invalid flags, empty name, overlong name, REMOVEXATTR existing and
+  then absent, GETXATTR after removal; then SETXATTR `user.k` = `"v"` and a timestamp-only
+  SETATTR with explicit `FATTR_ATIME`/`FATTR_MTIME`; LINK `"g"` to `f`, LOOKUP `"g"`,
+  SETXATTR `user.h` = `"hv"` on `f`, GETXATTR and LISTXATTR through `g`, REMOVEXATTR through
+  `g`, GETXATTR through `f`; SETXATTR `user.keep` = `"kv"`, install `.deny .perm` on
+  `["xattr","f"]`, SETXATTR/REMOVEXATTR/GETXATTR/LISTXATTR, restore `.mode` and re-read;
+  SETXATTR as scope `{ uid := 2000, gid := 3000 }`, GETXATTR as that scope on `f` and on `ro`,
+  and GETXATTR as scope A on `ro`; LOOKUP `".metadata.json"` under `["xattr","meta"]`, then
+  GETXATTR size `0` and nonzero, LISTXATTR size `0` and nonzero, SETXATTR, and REMOVEXATTR on
+  the metadata node.
+- **Then:** the baseline WRITE records exactly one put
+  `(A, ["xattr","f"], [1,2,3])`, writes the remote record and a regular cache file with
+  `[1,2,3]`, leaves no temporary cache file, and reports `writeThroughs = 1`,
+  `writeThroughFailures = 0`, `permissionRefusals = 0`, `metadataLoads = 0`, and
+  `metadataPersists = 0`. The xattr-only operations return `.empty` for SETXATTR/REMOVEXATTR,
+  `.xattrSize { size := 1 }` for the size-`0` GETXATTR, `"v"` for the sized GETXATTR,
+  `.error .range` for the short GETXATTR and short LISTXATTR, `.error .nodata` for absent and
+  removed names, `.xattrSize { size := 7 }` and `"user.k\0"` for LISTXATTR size `0` and `7`,
+  `.error .exist` for `XATTR_CREATE` on the existing name, `.error .nodata` for
+  `XATTR_REPLACE` on the absent name, `.error .notsupp` for non-zero `setxattrFlags`,
+  `.error .inval` for invalid flags and empty name, and `.error .nametoolong` for the
+  256-byte name; their remote put/delete/move ledgers, remote record and cache bytes for `f`,
+  `writeThroughs = 1`, `permissionRefusals = 0`, and metadata source calls remain unchanged.
+  The coupled xattr plus timestamp-only SETATTR returns `.attr` with the requested times and
+  leaves the remote `put` ledger exactly at its baseline list, the remote record and cache-f
+  bytes unchanged, `writeThroughs` unchanged, no temporary cache file, and no metadata source
+  call; a spurious content put, cache rewrite, or `writeThroughs` increment fails this
+  expectation. LINK `"g"` returns the shared node id with `nlink = 2`, LOOKUP `"g"` returns
+  that node id, and the shared xattr operations return `.empty`, `"hv"`, `"user.h\0user.k\0"`,
+  and `.nodata` with no new remote put/delete/move, remote-record, cache-byte, or
+  `writeThroughs` change. Denied SETXATTR/REMOVEXATTR/GETXATTR/LISTXATTR under `.deny .perm`
+  each return `.error .perm`, increment `permissionRefusals` by `4` total, freeze
+  remote/cache/write-through state, and leave `user.keep` = `"kv"` and `user.k` = `"v"`
+  intact after restoring `.mode`. The mode-denied SETXATTR by the other scope returns
+  `.error .acces`, increments `permissionRefusals` by `1`, adds no xattr, and freezes
+  remote/cache/write-through state; other-scope GETXATTR on `f` returns `"kv"`, owner GETXATTR
+  on `ro` returns `"v"`, and other-scope GETXATTR on `ro` returns `.error .acces` with
+  `permissionRefusals` incremented by `1`, no remote put, no `ro` cache file, and unchanged
+  `writeThroughs`. LOOKUP `".metadata.json"` binds a node, calls the metadata source once,
+  persists the rendered metadata cache bytes, and reports `metadataLoads = 1` and
+  `metadataPersists = 1`; GETXATTR on the metadata node at size `0` and nonzero returns
+  `.error .nodata`, LISTXATTR size `0` returns `.xattrSize { size := 0 }`, LISTXATTR nonzero
+  returns `.ok (.data ...)` with empty bytes, and SETXATTR/REMOVEXATTR
+  return `.error .rofs`; those metadata xattr requests make no additional metadata source
+  call, leave `metadataLoads`/`metadataPersists`/`metadataRefusals` unchanged, leave the
+  metadata cache bytes and `f` cache bytes unchanged, perform no remote put/delete/move, leave
+  `writeThroughs` unchanged, increment `permissionRefusals` by `2`, and leave no temporary
+  cache file.
+- **Why:** per-node xattrs must compose with content-only write-through, hard-link sharing,
+  metadata virtual-file refusals, and fresh permission policy without changing existing cache
+  or remote rules.
