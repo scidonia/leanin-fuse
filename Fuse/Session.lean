@@ -170,7 +170,10 @@ private def onInitializedMessage (state : State) (bytes : ByteArray) (header : I
       | .lookup _ | .getattr _ | .open _ | .access _ | .read _ | .release _
       | .opendir _ | .readdir _ | .releasedir _ | .statfs
       | .setattr _ | .write _ _ | .create _ _ | .mkdir _ _ | .unlink _ | .rmdir _
-      | .rename _ _ _ | .rename2 _ _ _ | .flush _ | .fsync _ =>
+      | .rename _ _ _ | .rename2 _ _ _ | .flush _ | .fsync _
+      | .readlink | .symlink _ _ | .link _ _ | .mknod _ _ | .setxattr _ _ _
+      | .getxattr _ _ | .listxattr _ | .removexattr _ | .fsyncdir _
+      | .fallocate _ | .readdirplus _ | .lseek _ | .copyFileRange _ | .statx _ =>
         if containsUnique state.pending request.header.unique then
           step state [.reply request.header.unique (.error .inval)]
         else

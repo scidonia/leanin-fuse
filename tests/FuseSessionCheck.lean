@@ -1627,6 +1627,54 @@ def ws6Group : CheckGroup :=
     cases := preInitCases ++ dispatchCases ++ interruptCases ++ forgetCases ++
       secondInitCases ++ destroyCases ++ postCases }
 
+-- XS helpers ------------------------------------------------------------------------------------
+
+def xsZeroBytes (n : Nat) : ByteArray :=
+  ByteArray.mk (Array.replicate n (0 : UInt8))
+
+def xsReadlinkBody : ByteArray := ByteArray.mk #[]
+
+def xsSymlinkBody : ByteArray :=
+  bytesOf [97, 0, 98, 0]
+
+def xsMknodBody : ByteArray :=
+  (xsZeroBytes 16).append (bytesOf [110, 0])
+
+def xsLinkBody : ByteArray :=
+  (xsZeroBytes 8).append (bytesOf [108, 0])
+
+def xsSetxattrBody : ByteArray :=
+  ((bytesOf [1, 0, 0, 0]).append (xsZeroBytes 12)).append (bytesOf [97, 0, 85])
+
+def xsGetxattrBody : ByteArray :=
+  (xsZeroBytes 8).append (bytesOf [97, 0])
+
+def xsListxattrBody : ByteArray := xsZeroBytes 8
+def xsRemovexattrBody : ByteArray := bytesOf [97, 0]
+def xsFsyncdirBody : ByteArray := xsZeroBytes 16
+def xsFallocateBody : ByteArray := xsZeroBytes 32
+def xsReaddirplusBody : ByteArray := xsZeroBytes 40
+def xsLseekBody : ByteArray := xsZeroBytes 24
+def xsCopyFileRangeBody : ByteArray := xsZeroBytes 56
+def xsStatxBody : ByteArray := xsZeroBytes 24
+
+def xsExtendedOps : List (String × UInt32 × ByteArray) :=
+  [ ("READLINK", 5, xsReadlinkBody)
+  , ("SYMLINK", 6, xsSymlinkBody)
+  , ("MKNOD", 8, xsMknodBody)
+  , ("LINK", 13, xsLinkBody)
+  , ("SETXATTR", 21, xsSetxattrBody)
+  , ("GETXATTR", 22, xsGetxattrBody)
+  , ("LISTXATTR", 23, xsListxattrBody)
+  , ("REMOVEXATTR", 24, xsRemovexattrBody)
+  , ("FSYNCDIR", 30, xsFsyncdirBody)
+  , ("FALLOCATE", 43, xsFallocateBody)
+  , ("READDIRPLUS", 44, xsReaddirplusBody)
+  , ("LSEEK", 46, xsLseekBody)
+  , ("COPY_FILE_RANGE", 47, xsCopyFileRangeBody)
+  , ("STATX", 52, xsStatxBody)
+  ]
+
 -- WS7 -------------------------------------------------------------------------------------------
 
 def ws7GuardCases (st : State)
@@ -1653,44 +1701,191 @@ def ws7GuardCases (st : State)
 def ws7Group : CheckGroup :=
   let st0 := initializedState {}
   let guards : List (String × UInt32 × UInt64 × UInt64) :=
-    [ ("READLINK", 5, 3701, 901)
-    , ("SYMLINK", 6, 3702, 902)
-    , ("MKNOD", 8, 3703, 903)
-    , ("LINK", 13, 3704, 904)
-    , ("FALLOCATE", 43, 3705, 905)
-    , ("COPY_FILE_RANGE", 47, 3706, 906)
-    , ("SETXATTR", 21, 3707, 907)
-    , ("GETXATTR", 22, 3708, 908)
-    , ("LISTXATTR", 23, 3709, 909)
-    , ("REMOVEXATTR", 24, 3710, 910)
+    [ ("opcode 31", 31, 3701, 901)
+    , ("opcode 32", 32, 3702, 902)
+    , ("opcode 33", 33, 3703, 903)
+    , ("opcode 37", 37, 3704, 904)
+    , ("opcode 39", 39, 3705, 905)
+    , ("opcode 40", 40, 3706, 906)
+    , ("opcode 48", 48, 3707, 907)
+    , ("opcode 49", 49, 3708, 908)
+    , ("opcode 50", 50, 3709, 909)
+    , ("opcode 51", 51, 3710, 910)
     ]
   let guardCases := ws7GuardCases st0 guards []
-  let writeFrame := wsFrame 3711 911
-    (RequestBody.write wsWriteInWithData wsWriteData)
-  let decodedWrite := wsDecoded writeFrame
+  let linkFrame := wsRawFrame 13 3711 911 xsLinkBody
+  let decodedLink := wsDecoded linkFrame
   let pairedDecodeCase : CheckCase :=
-    match decodeRequest writeFrame with
+    match decodeRequest linkFrame with
     | .ok request =>
-      checkEq "paired WRITE typed body"
-        (RequestBody.write wsWriteInWithData wsWriteData) request.body
-    | .error err => failCase "paired WRITE typed body" s!"decode error {repr err}"
-  let pairedKnownCase : CheckCase :=
-    match decodeRequest writeFrame with
-    | .ok request =>
-      checkBool "paired WRITE body not unknown" (wsBodyKnown request.body)
-    | .error _ => failCase "paired WRITE body not unknown" "decode error"
-  let writeStep := Session.onMessage st0 writeFrame
+      if wsBodyKnown request.body then
+        { label := "paired LINK body not unknown", passed := true, detail := "" }
+      else
+        { label := "paired LINK body not unknown", passed := false,
+          detail := s!"observed body {repr request.body}" }
+    | .error err =>
+      { label := "paired LINK body not unknown", passed := false,
+        detail := s!"decode error {repr err}" }
+  let linkStep := Session.onMessage st0 linkFrame
   let pairedCases : List CheckCase :=
     [ pairedDecodeCase
-    , pairedKnownCase
-    , checkEq "paired WRITE dispatch" ([Action.dispatch decodedWrite] : List Action)
-        writeStep.actions
-    , checkBool "paired WRITE no reply" (!hasReply writeStep.actions)
-    , checkEq "paired WRITE pending" [3711] (Session.pendingUniques writeStep.state)
-    , checkEq "paired WRITE phase initialized" Phase.initialized
-        (Session.phase writeStep.state)
+    , checkEq "paired LINK decoded header unique" 3711 decodedLink.header.unique
+    , checkEq "paired LINK decoded header opcode" (13 : UInt32) decodedLink.header.opcode
+    , checkEq "paired LINK dispatch" ([Action.dispatch decodedLink] : List Action)
+        linkStep.actions
+    , checkBool "paired LINK no reply" (!hasReply linkStep.actions)
+    , checkEq "paired LINK pending" [3711] (Session.pendingUniques linkStep.state)
+    , checkEq "paired LINK phase initialized" Phase.initialized
+        (Session.phase linkStep.state)
     ]
   { name := "WS7", cases := guardCases ++ pairedCases }
+
+def xs1DispatchSteps (st : State) (pending : List UInt64)
+    (ops : List (String × UInt32 × ByteArray)) (nextUnique nextNodeid : UInt64)
+    (acc : List CheckCase) : State × List CheckCase :=
+  match ops with
+  | [] => (st, acc)
+  | (label, opcode, body) :: rest =>
+    let unique := nextUnique
+    let nodeid := nextNodeid
+    let frame := wsRawFrame opcode unique nodeid body
+    let result := Session.onMessage st frame
+    let dispatched : Request :=
+      match result.actions with
+      | [Action.dispatch request] => request
+      | _ => wsRequest 0 0 (RequestBody.unknown 0)
+    let newPending := pending ++ [unique]
+    let actionCase : CheckCase :=
+      match result.actions with
+      | [Action.dispatch _] =>
+        { label := s!"{label} single dispatch", passed := true, detail := "" }
+      | other =>
+        { label := s!"{label} single dispatch", passed := false,
+          detail := s!"expected one dispatch, observed {repr other}" }
+    let uniqueCase := checkEq s!"{label} dispatched header unique" unique
+      dispatched.header.unique
+    let opcodeCase := checkEq s!"{label} dispatched header opcode" opcode
+      dispatched.header.opcode
+    let nodeidCase := checkEq s!"{label} dispatched header nodeid" nodeid
+      dispatched.header.nodeid
+    let bodyCase := checkBool s!"{label} dispatched body not unknown"
+      (wsBodyKnown dispatched.body)
+    let pendingCase := checkEq s!"{label} pending after dispatch" newPending
+      (Session.pendingUniques result.state)
+    let phaseCase := checkEq s!"{label} phase initialized" Phase.initialized
+      (Session.phase result.state)
+    xs1DispatchSteps result.state newPending rest (nextUnique + (1 : UInt64))
+      (nextNodeid + (1 : UInt64))
+      (acc ++ [actionCase, uniqueCase, opcodeCase, nodeidCase, bodyCase, pendingCase,
+        phaseCase])
+
+def xs1Group : CheckGroup :=
+  let pending : List UInt64 :=
+    [5101, 5102, 5103, 5104, 5105, 5106, 5107, 5108, 5109, 5110, 5111, 5112, 5113, 5114]
+  let (dispatchedState, stepCases) :=
+    xs1DispatchSteps (initializedState {}) [] xsExtendedOps 5101 601 []
+  let pendingBeforeReplyCase := checkEq "pending before onReply" pending
+    (Session.pendingUniques dispatchedState)
+  let settleUnique : UInt64 := 5107
+  let settleResult : Except Errno Reply := okReply Reply.empty
+  let replyStep := Session.onReply dispatchedState settleUnique settleResult
+  let pendingAfterReply : List UInt64 :=
+    [5101, 5102, 5103, 5104, 5105, 5106, 5108, 5109, 5110, 5111, 5112, 5113, 5114]
+  let replyCases : List CheckCase :=
+    [ checkEq "onReply emits reply for settled unique"
+        ([Action.reply settleUnique settleResult] : List Action) replyStep.actions
+    , checkEq "onReply removes only settled unique" pendingAfterReply
+        (Session.pendingUniques replyStep.state)
+    , checkEq "onReply phase initialized" Phase.initialized
+        (Session.phase replyStep.state)
+    ]
+  let unknownUnique : UInt64 := 5199
+  let unknownFrame := wsRawFrame 99 unknownUnique 699 (bytesOf [0x78, 0x00])
+  let unknownStep := Session.onMessage replyStep.state unknownFrame
+  let unknownCases : List CheckCase :=
+    [ checkEq "unknown opcode reply ENOSYS"
+        ([Action.reply unknownUnique (errReply .nosys)] : List Action)
+        unknownStep.actions
+    , checkBool "unknown opcode no dispatch" (!hasDispatch unknownStep.actions)
+    , checkEq "unknown opcode pending unchanged" pendingAfterReply
+        (Session.pendingUniques unknownStep.state)
+    , checkEq "unknown opcode phase initialized" Phase.initialized
+        (Session.phase unknownStep.state)
+    ]
+  { name := "XS1"
+    cases := stepCases ++ [pendingBeforeReplyCase] ++ replyCases ++ unknownCases }
+
+def xs2Specs : List (String × UInt32 × ByteArray × Option (Nat × Nat)) :=
+  [ ("short LINK fixed struct", 13, xsZeroBytes 7, some (48, 47))
+  , ("short LSEEK fixed struct", 46, xsZeroBytes 23, some (64, 63))
+  , ("short COPY_FILE_RANGE fixed struct", 47, xsZeroBytes 55, some (96, 95))
+  , ("short FALLOCATE fixed struct", 43, xsZeroBytes 31, some (72, 71))
+  , ("short FSYNCDIR fixed struct", 30, xsZeroBytes 15, some (56, 55))
+  , ("short READDIRPLUS fixed struct", 44, xsZeroBytes 39, some (80, 79))
+  , ("short GETXATTR fixed struct", 22, xsZeroBytes 7, some (48, 47))
+  , ("short MKNOD fixed struct", 8, xsZeroBytes 15, some (56, 55))
+  , ("short LISTXATTR fixed struct", 23, xsZeroBytes 7, some (48, 47))
+  , ("short STATX fixed struct", 52, xsZeroBytes 23, some (64, 63))
+  , ("short SETXATTR fixed struct", 21, xsZeroBytes 7, some (48, 47))
+  , ("READLINK non-empty body", 5, bytesOf [1], none)
+  , ("SYMLINK missing name terminator", 6, bytesOf [97], none)
+  , ("SYMLINK empty name", 6, bytesOf [0], none)
+  , ("SYMLINK missing target terminator", 6, bytesOf [97, 0, 98], none)
+  , ("SYMLINK empty target", 6, bytesOf [97, 0, 0], none)
+  , ("SYMLINK trailing bytes after target", 6, bytesOf [97, 0, 98, 0, 120], none)
+  , ("MKNOD missing name", 8, xsZeroBytes 16, none)
+  , ("MKNOD empty name", 8, (xsZeroBytes 16).append (bytesOf [0]), none)
+  , ("MKNOD trailing name bytes", 8,
+      (xsZeroBytes 16).append (bytesOf [97, 0, 120]), none)
+  , ("LINK missing name", 13, xsZeroBytes 8, none)
+  , ("LINK empty name", 13, (xsZeroBytes 8).append (bytesOf [0]), none)
+  , ("LINK trailing name bytes", 13,
+      (xsZeroBytes 8).append (bytesOf [97, 0, 120]), none)
+  , ("GETXATTR missing name", 22, xsZeroBytes 8, none)
+  , ("GETXATTR empty name", 22, (xsZeroBytes 8).append (bytesOf [0]), none)
+  , ("GETXATTR trailing name bytes", 22,
+      (xsZeroBytes 8).append (bytesOf [97, 0, 120]), none)
+  , ("SETXATTR missing name", 21, xsZeroBytes 16, none)
+  , ("SETXATTR empty name", 21, (xsZeroBytes 16).append (bytesOf [0]), none)
+  , ("SETXATTR declared size mismatch", 21,
+      ((bytesOf [5, 0, 0, 0]).append (xsZeroBytes 12)).append
+        (bytesOf [97, 0, 17, 34]), none)
+  , ("SETXATTR trailing bytes after value", 21,
+      (((bytesOf [1, 0, 0, 0]).append (xsZeroBytes 12)).append
+        (bytesOf [97, 0, 85, 102])), none)
+  , ("REMOVEXATTR missing name terminator", 24, bytesOf [97], none)
+  , ("REMOVEXATTR empty name", 24, bytesOf [0], none)
+  , ("REMOVEXATTR empty body", 24, ByteArray.mk #[], none)
+  , ("overlong LISTXATTR body", 23, xsZeroBytes 9, none)
+  , ("overlong FSYNCDIR body", 30, xsZeroBytes 17, none)
+  , ("overlong FALLOCATE body", 43, xsZeroBytes 33, none)
+  , ("overlong READDIRPLUS body", 44, xsZeroBytes 41, none)
+  , ("overlong LSEEK body", 46, xsZeroBytes 25, none)
+  , ("overlong COPY_FILE_RANGE body", 47, xsZeroBytes 57, none)
+  , ("overlong STATX body", 52, xsZeroBytes 25, none)
+  ]
+
+def xs2MalformedCases (st : State) (nextUnique nextNodeid : UInt64)
+    (specs : List (String × UInt32 × ByteArray × Option (Nat × Nat)))
+    (acc : List CheckCase) : List CheckCase :=
+  match specs with
+  | [] => acc
+  | (label, opcode, body, trunc) :: rest =>
+    let unique := nextUnique
+    let frame := wsRawFrame opcode unique nextNodeid body
+    let decodeCase : CheckCase :=
+      match trunc with
+      | some (needed, available) =>
+        checkTruncatedAt s!"{label} decode truncated" needed available (decodeRequest frame)
+      | none =>
+        checkMalformed s!"{label} decode malformed" (decodeRequest frame)
+    let sessionCases := ws3MalformedCases label frame unique st
+    xs2MalformedCases st (nextUnique + (1 : UInt64)) (nextNodeid + (1 : UInt64))
+      rest (acc ++ [decodeCase] ++ sessionCases)
+
+def xs2Group : CheckGroup :=
+  let st0 := initializedState {}
+  { name := "XS2", cases := xs2MalformedCases st0 5201 701 xs2Specs [] }
 
 def main : IO Unit := do
   let groups :=
@@ -1699,6 +1894,7 @@ def main : IO Unit := do
     , fs15Group, fs16Group, fs17Group, fs18Group, fs19Group
     , fs20Group, fs21Group, fs22Group, notificationGroup
     , ws1Group, ws2Group, ws3Group, ws4Group, ws5Group, ws6Group, ws7Group
+    , xs1Group, xs2Group
     ]
   let ok ← runGroups groups
   if !ok then IO.Process.exit 1

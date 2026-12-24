@@ -1,7 +1,7 @@
 /-!
 # `Fuse.Wire`
 
-Pure, FFI-free Linux FUSE kernel wire codecs for the read-only and core write protocol subsets.
+Pure, FFI-free Linux FUSE kernel wire codecs for the supported protocol surface.
 Every structure is encoded little-endian at the fixed offsets defined by `<linux/fuse.h>`; every
 decoder checks
 the input length before reading a field and returns a typed `DecodeError` on a short buffer.
@@ -69,6 +69,20 @@ def renameInSize : Nat := 8
 def rename2InSize : Nat := 16
 def flushInSize : Nat := 24
 def fsyncInSize : Nat := 16
+def linkInSize : Nat := 8
+def mknodInSize : Nat := 16
+def setxattrInSize : Nat := 16
+def setxattrCompatInSize : Nat := 8
+def getxattrInSize : Nat := 8
+def getxattrOutSize : Nat := 8
+def fallocateInSize : Nat := 32
+def lseekInSize : Nat := 24
+def lseekOutSize : Nat := 8
+def copyFileRangeInSize : Nat := 56
+def sxTimeSize : Nat := 16
+def statxSize : Nat := 256
+def statxInSize : Nat := 24
+def statxOutSize : Nat := 288
 
 /-- Open flags from `<fcntl.h>` as carried in `fuse_open_in.flags` and `fuse_create_in.flags`. -/
 def oRDONLY : UInt32 := 0
@@ -112,10 +126,24 @@ def renameNoreplace : UInt32 := 1
 def renameExchange : UInt32 := 2
 def renameWhiteout : UInt32 := 4
 
+/-- `FUSE_SETXATTR_ACL_KILL_SGID` as carried in `fuse_setxattr_in.setxattr_flags`. -/
+def setxattrAclKillSgid : UInt32 := 1
+
 private def align8 (n : Nat) : Nat := ((n + 7) / 8) * 8
 
 /-- Size of one aligned `fuse_dirent` record for a name of `nameLen` bytes. -/
 def direntSize (nameLen : Nat) : Nat := align8 (direntHeaderSize + nameLen)
+
+/-- Align a `fuse_direntplus` record length to the 8-byte record boundary. -/
+def direntPlusAlign (n : Nat) : Nat := align8 n
+
+/-- Offset of the name within a `fuse_direntplus` record: `fuse_entry_out` plus the
+`fuse_dirent` header. -/
+def direntplusHeaderSize : Nat := entryOutSize + direntHeaderSize
+
+/-- Size of one aligned `fuse_direntplus` record for a name of `nameLen` bytes. -/
+def direntPlusSize (nameLen : Nat) : Nat :=
+  direntPlusAlign (direntplusHeaderSize + nameLen)
 
 private def getU8 (b : ByteArray) (off : Nat) : Except DecodeError UInt8 :=
   if h : off < b.size then .ok (b.get off h) else .error (.truncated (off + 1) b.size)
@@ -968,5 +996,404 @@ def encodeFsyncIn (f : FsyncIn) : ByteArray :=
   let b := putU64 b 0 f.fh
   let b := putU32 b 8 f.fsyncFlags
   putU32 b 12 f.padding
+
+/-- `struct fuse_link_in`. -/
+structure LinkIn where
+  oldnodeid : UInt64
+  deriving Repr, BEq, Inhabited
+
+def encodeLinkIn (l : LinkIn) : ByteArray :=
+  putU64 (emptyBytes linkInSize) 0 l.oldnodeid
+
+def decodeLinkIn (b : ByteArray) (off : Nat := 0) : Except DecodeError LinkIn := do
+  requireSize b off linkInSize
+  let oldnodeid ← getU64 b off
+  pure { oldnodeid }
+
+/-- `struct fuse_mknod_in`. -/
+structure MknodIn where
+  mode : UInt32
+  rdev : UInt32
+  umask : UInt32
+  padding : UInt32
+  deriving Repr, BEq, Inhabited
+
+def encodeMknodIn (m : MknodIn) : ByteArray :=
+  let b := emptyBytes mknodInSize
+  let b := putU32 b 0 m.mode
+  let b := putU32 b 4 m.rdev
+  let b := putU32 b 8 m.umask
+  putU32 b 12 m.padding
+
+def decodeMknodIn (b : ByteArray) (off : Nat := 0) : Except DecodeError MknodIn := do
+  requireSize b off mknodInSize
+  let mode ← getU32 b off
+  let rdev ← getU32 b (off + 4)
+  let umask ← getU32 b (off + 8)
+  let padding ← getU32 b (off + 12)
+  pure { mode, rdev, umask, padding }
+
+/-- `struct fuse_setxattr_in`. -/
+structure SetxattrIn where
+  size : UInt32
+  flags : UInt32
+  setxattrFlags : UInt32
+  padding : UInt32
+  deriving Repr, BEq, Inhabited
+
+def encodeSetxattrIn (s : SetxattrIn) : ByteArray :=
+  let b := emptyBytes setxattrInSize
+  let b := putU32 b 0 s.size
+  let b := putU32 b 4 s.flags
+  let b := putU32 b 8 s.setxattrFlags
+  putU32 b 12 s.padding
+
+def decodeSetxattrIn (b : ByteArray) (off : Nat := 0) : Except DecodeError SetxattrIn := do
+  requireSize b off setxattrInSize
+  let size ← getU32 b off
+  let flags ← getU32 b (off + 4)
+  let setxattrFlags ← getU32 b (off + 8)
+  let padding ← getU32 b (off + 12)
+  pure { size, flags, setxattrFlags, padding }
+
+/-- `struct fuse_getxattr_in`. -/
+structure GetxattrIn where
+  size : UInt32
+  padding : UInt32
+  deriving Repr, BEq, Inhabited
+
+def encodeGetxattrIn (g : GetxattrIn) : ByteArray :=
+  let b := emptyBytes getxattrInSize
+  let b := putU32 b 0 g.size
+  putU32 b 4 g.padding
+
+def decodeGetxattrIn (b : ByteArray) (off : Nat := 0) : Except DecodeError GetxattrIn := do
+  requireSize b off getxattrInSize
+  let size ← getU32 b off
+  let padding ← getU32 b (off + 4)
+  pure { size, padding }
+
+/-- `struct fuse_getxattr_out`: the reply to a size query, or the count of returned bytes. -/
+structure GetxattrOut where
+  size : UInt32
+  padding : UInt32
+  deriving Repr, BEq, Inhabited
+
+def encodeGetxattrOut (g : GetxattrOut) : ByteArray :=
+  let b := emptyBytes getxattrOutSize
+  let b := putU32 b 0 g.size
+  putU32 b 4 g.padding
+
+def decodeGetxattrOut (b : ByteArray) (off : Nat := 0) : Except DecodeError GetxattrOut := do
+  requireSize b off getxattrOutSize
+  let size ← getU32 b off
+  let padding ← getU32 b (off + 4)
+  pure { size, padding }
+
+/-- `struct fuse_fallocate_in`. -/
+structure FallocateIn where
+  fh : UInt64
+  offset : UInt64
+  length : UInt64
+  mode : UInt32
+  padding : UInt32
+  deriving Repr, BEq, Inhabited
+
+def encodeFallocateIn (f : FallocateIn) : ByteArray :=
+  let b := emptyBytes fallocateInSize
+  let b := putU64 b 0 f.fh
+  let b := putU64 b 8 f.offset
+  let b := putU64 b 16 f.length
+  let b := putU32 b 24 f.mode
+  putU32 b 28 f.padding
+
+def decodeFallocateIn (b : ByteArray) (off : Nat := 0) :
+    Except DecodeError FallocateIn := do
+  requireSize b off fallocateInSize
+  let fh ← getU64 b off
+  let offset ← getU64 b (off + 8)
+  let length ← getU64 b (off + 16)
+  let mode ← getU32 b (off + 24)
+  let padding ← getU32 b (off + 28)
+  pure { fh, offset, length, mode, padding }
+
+/-- `struct fuse_lseek_in`. -/
+structure LseekIn where
+  fh : UInt64
+  offset : UInt64
+  whence : UInt32
+  padding : UInt32
+  deriving Repr, BEq, Inhabited
+
+def encodeLseekIn (l : LseekIn) : ByteArray :=
+  let b := emptyBytes lseekInSize
+  let b := putU64 b 0 l.fh
+  let b := putU64 b 8 l.offset
+  let b := putU32 b 16 l.whence
+  putU32 b 20 l.padding
+
+def decodeLseekIn (b : ByteArray) (off : Nat := 0) : Except DecodeError LseekIn := do
+  requireSize b off lseekInSize
+  let fh ← getU64 b off
+  let offset ← getU64 b (off + 8)
+  let whence ← getU32 b (off + 16)
+  let padding ← getU32 b (off + 20)
+  pure { fh, offset, whence, padding }
+
+/-- `struct fuse_lseek_out`. -/
+structure LseekOut where
+  offset : UInt64
+  deriving Repr, BEq, Inhabited
+
+def encodeLseekOut (l : LseekOut) : ByteArray :=
+  putU64 (emptyBytes lseekOutSize) 0 l.offset
+
+def decodeLseekOut (b : ByteArray) (off : Nat := 0) : Except DecodeError LseekOut := do
+  requireSize b off lseekOutSize
+  let offset ← getU64 b off
+  pure { offset }
+
+/-- `struct fuse_copy_file_range_in`. -/
+structure CopyFileRangeIn where
+  fhIn : UInt64
+  offIn : UInt64
+  nodeidOut : UInt64
+  fhOut : UInt64
+  offOut : UInt64
+  len : UInt64
+  flags : UInt64
+  deriving Repr, BEq, Inhabited
+
+def encodeCopyFileRangeIn (c : CopyFileRangeIn) : ByteArray :=
+  let b := emptyBytes copyFileRangeInSize
+  let b := putU64 b 0 c.fhIn
+  let b := putU64 b 8 c.offIn
+  let b := putU64 b 16 c.nodeidOut
+  let b := putU64 b 24 c.fhOut
+  let b := putU64 b 32 c.offOut
+  let b := putU64 b 40 c.len
+  putU64 b 48 c.flags
+
+def decodeCopyFileRangeIn (b : ByteArray) (off : Nat := 0) :
+    Except DecodeError CopyFileRangeIn := do
+  requireSize b off copyFileRangeInSize
+  let fhIn ← getU64 b off
+  let offIn ← getU64 b (off + 8)
+  let nodeidOut ← getU64 b (off + 16)
+  let fhOut ← getU64 b (off + 24)
+  let offOut ← getU64 b (off + 32)
+  let len ← getU64 b (off + 40)
+  let flags ← getU64 b (off + 48)
+  pure { fhIn, offIn, nodeidOut, fhOut, offOut, len, flags }
+
+/-- `struct fuse_sx_time`: a statx timestamp with signed seconds and reserved word. -/
+structure SxTime where
+  sec : Int64
+  nsec : UInt32
+  reserved : Int32
+  deriving Repr, BEq, Inhabited
+
+def encodeSxTime (s : SxTime) : ByteArray :=
+  let b := emptyBytes sxTimeSize
+  let b := putU64 b 0 s.sec.toUInt64
+  let b := putU32 b 8 s.nsec
+  putU32 b 12 s.reserved.toUInt32
+
+def decodeSxTime (b : ByteArray) (off : Nat := 0) : Except DecodeError SxTime := do
+  requireSize b off sxTimeSize
+  let sec ← getU64 b off
+  let nsec ← getU32 b (off + 8)
+  let reserved ← getU32 b (off + 12)
+  pure { sec := Int64.ofUInt64 sec, nsec, reserved := Int32.ofUInt32 reserved }
+
+/-- `struct fuse_statx`. The `__spare2[14]` tail is encoded as zero and ignored on decode. -/
+structure Statx where
+  mask : UInt32
+  blksize : UInt32
+  attributes : UInt64
+  nlink : UInt32
+  uid : UInt32
+  gid : UInt32
+  mode : UInt16
+  spare0 : UInt16
+  ino : UInt64
+  size : UInt64
+  blocks : UInt64
+  attributesMask : UInt64
+  atime : SxTime
+  btime : SxTime
+  ctime : SxTime
+  mtime : SxTime
+  rdevMajor : UInt32
+  rdevMinor : UInt32
+  devMajor : UInt32
+  devMinor : UInt32
+  deriving Repr, BEq, Inhabited
+
+def encodeStatx (s : Statx) : ByteArray :=
+  let head := emptyBytes 64
+  let head := putU32 head 0 s.mask
+  let head := putU32 head 4 s.blksize
+  let head := putU64 head 8 s.attributes
+  let head := putU32 head 16 s.nlink
+  let head := putU32 head 20 s.uid
+  let head := putU32 head 24 s.gid
+  let head := putU16 head 28 s.mode
+  let head := putU16 head 30 s.spare0
+  let head := putU64 head 32 s.ino
+  let head := putU64 head 40 s.size
+  let head := putU64 head 48 s.blocks
+  let head := putU64 head 56 s.attributesMask
+  let tail := emptyBytes (statxSize - 128)
+  let tail := putU32 tail 0 s.rdevMajor
+  let tail := putU32 tail 4 s.rdevMinor
+  let tail := putU32 tail 8 s.devMajor
+  let tail := putU32 tail 12 s.devMinor
+  head.append (encodeSxTime s.atime) |>.append (encodeSxTime s.btime)
+    |>.append (encodeSxTime s.ctime) |>.append (encodeSxTime s.mtime)
+    |>.append tail
+
+def decodeStatx (b : ByteArray) (off : Nat := 0) : Except DecodeError Statx := do
+  requireSize b off statxSize
+  let mask ← getU32 b off
+  let blksize ← getU32 b (off + 4)
+  let attributes ← getU64 b (off + 8)
+  let nlink ← getU32 b (off + 16)
+  let uid ← getU32 b (off + 20)
+  let gid ← getU32 b (off + 24)
+  let mode ← getU16 b (off + 28)
+  let spare0 ← getU16 b (off + 30)
+  let ino ← getU64 b (off + 32)
+  let size ← getU64 b (off + 40)
+  let blocks ← getU64 b (off + 48)
+  let attributesMask ← getU64 b (off + 56)
+  let atime ← decodeSxTime b (off + 64)
+  let btime ← decodeSxTime b (off + 80)
+  let ctime ← decodeSxTime b (off + 96)
+  let mtime ← decodeSxTime b (off + 112)
+  let rdevMajor ← getU32 b (off + 128)
+  let rdevMinor ← getU32 b (off + 132)
+  let devMajor ← getU32 b (off + 136)
+  let devMinor ← getU32 b (off + 140)
+  pure { mask, blksize, attributes, nlink, uid, gid, mode, spare0, ino, size,
+         blocks, attributesMask, atime, btime, ctime, mtime, rdevMajor, rdevMinor,
+         devMajor, devMinor }
+
+/-- `struct fuse_statx_in`. -/
+structure StatxIn where
+  getattrFlags : UInt32
+  reserved : UInt32
+  fh : UInt64
+  sxFlags : UInt32
+  sxMask : UInt32
+  deriving Repr, BEq, Inhabited
+
+def encodeStatxIn (s : StatxIn) : ByteArray :=
+  let b := emptyBytes statxInSize
+  let b := putU32 b 0 s.getattrFlags
+  let b := putU32 b 4 s.reserved
+  let b := putU64 b 8 s.fh
+  let b := putU32 b 16 s.sxFlags
+  putU32 b 20 s.sxMask
+
+def decodeStatxIn (b : ByteArray) (off : Nat := 0) : Except DecodeError StatxIn := do
+  requireSize b off statxInSize
+  let getattrFlags ← getU32 b off
+  let reserved ← getU32 b (off + 4)
+  let fh ← getU64 b (off + 8)
+  let sxFlags ← getU32 b (off + 16)
+  let sxMask ← getU32 b (off + 20)
+  pure { getattrFlags, reserved, fh, sxFlags, sxMask }
+
+/-- `struct fuse_statx_out`. The `spare[2]` words are encoded as zero and ignored on
+decode, following the `KStatfs` spare convention. -/
+structure StatxOut where
+  attrValid : UInt64
+  attrValidNsec : UInt32
+  flags : UInt32
+  spare : UInt64 × UInt64
+  stat : Statx
+  deriving Repr, BEq, Inhabited
+
+def encodeStatxOut (s : StatxOut) : ByteArray :=
+  let head := emptyBytes 32
+  let head := putU64 head 0 s.attrValid
+  let head := putU32 head 8 s.attrValidNsec
+  let head := putU32 head 12 s.flags
+  head.append (encodeStatx s.stat)
+
+def decodeStatxOut (b : ByteArray) (off : Nat := 0) :
+    Except DecodeError StatxOut := do
+  requireSize b off statxOutSize
+  let attrValid ← getU64 b off
+  let attrValidNsec ← getU32 b (off + 8)
+  let flags ← getU32 b (off + 12)
+  let stat ← decodeStatx b (off + 32)
+  pure { attrValid, attrValidNsec, flags, spare := (0, 0), stat }
+
+/-- One `struct fuse_direntplus`: a `fuse_entry_out` and a `fuse_dirent` plus its name.
+The wire `namelen` is `name.size`. -/
+structure DirentPlus where
+  entry : EntryOut
+  ino : UInt64
+  off : UInt64
+  direntType : UInt32
+  name : ByteArray
+  deriving BEq, Inhabited
+
+instance : Repr DirentPlus where
+  reprPrec d _ :=
+    "{" ++ " entry := " ++ repr d.entry ++ ", ino := " ++ repr d.ino ++
+      ", off := " ++ repr d.off ++ ", direntType := " ++ repr d.direntType ++
+      ", name := " ++ reprBytes d.name ++ " }"
+
+def encodeDirentPlus (d : DirentPlus) : ByteArray :=
+  let entry := encodeEntryOut d.entry
+  let header := emptyBytes direntHeaderSize
+  let header := putU64 header 0 d.ino
+  let header := putU64 header 8 d.off
+  let header := putU32 header 16 (UInt32.ofNat d.name.size)
+  let header := putU32 header 20 d.direntType
+  let paddingLen := direntPlusSize d.name.size - direntplusHeaderSize - d.name.size
+  entry.append header |>.append d.name |>.append (emptyBytes paddingLen)
+
+def decodeDirentPlus (b : ByteArray) (off : Nat := 0) :
+    Except DecodeError (DirentPlus × Nat) := do
+  requireSize b off direntplusHeaderSize
+  let entry ← decodeEntryOut b off
+  let direntOff := off + entryOutSize
+  let ino ← getU64 b direntOff
+  let doff ← getU64 b (direntOff + 8)
+  let namelen32 ← getU32 b (direntOff + 16)
+  let direntType ← getU32 b (direntOff + 20)
+  let namelen := namelen32.toNat
+  let consumed := direntPlusSize namelen
+  requireSize b off consumed
+  let name := b.extract (off + direntplusHeaderSize) (off + direntplusHeaderSize + namelen)
+  pure ({ entry, ino, off := doff, direntType, name }, consumed)
+
+private def decodeDirentPlusListGo (b : ByteArray) (pos : Nat) (acc : List DirentPlus) :
+    Nat → Except DecodeError (List DirentPlus)
+  | 0 => .error (.malformed "direntplus records do not fill the payload")
+  | fuel + 1 =>
+    if pos = b.size then
+      pure acc.reverse
+    else if pos > b.size then
+      .error (.malformed s!"direntplus record offset {pos} exceeds payload size {b.size}")
+    else
+      match decodeDirentPlus b pos with
+      | .error e => .error e
+      | .ok (record, consumed) =>
+        if consumed = 0 then
+          .error (.malformed "empty direntplus record")
+        else
+          decodeDirentPlusListGo b (pos + consumed) (record :: acc) fuel
+
+/-- Decode concatenated `fuse_direntplus` records. Every record must fit the payload and
+the records must exactly cover it; the padding between `namelen` and the next record is
+excluded from `name`. -/
+def decodeDirentPlusList (b : ByteArray) (off : Nat := 0) :
+    Except DecodeError (List DirentPlus) :=
+  decodeDirentPlusListGo b off [] (b.size + 1)
 
 end Fuse

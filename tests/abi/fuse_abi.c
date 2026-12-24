@@ -535,5 +535,229 @@ int main(void) {
     memcpy(entry_frame + sizeof(frame_entry_header) + sizeof(frame_entry_payload), "abc\0", 4);
     print_hex("fuse_notify_inval_entry_frame", entry_frame, sizeof(entry_frame));
 
+    S(fuse_link_in);
+    O(fuse_link_in, oldnodeid);
+    S(fuse_mknod_in);
+    O(fuse_mknod_in, mode);
+    O(fuse_mknod_in, rdev);
+    O(fuse_mknod_in, umask);
+    O(fuse_mknod_in, padding);
+    S(fuse_setxattr_in);
+    O(fuse_setxattr_in, size);
+    O(fuse_setxattr_in, flags);
+    O(fuse_setxattr_in, setxattr_flags);
+    O(fuse_setxattr_in, padding);
+    S(fuse_getxattr_in);
+    O(fuse_getxattr_in, size);
+    O(fuse_getxattr_in, padding);
+    S(fuse_getxattr_out);
+    O(fuse_getxattr_out, size);
+    O(fuse_getxattr_out, padding);
+    S(fuse_fallocate_in);
+    O(fuse_fallocate_in, fh);
+    O(fuse_fallocate_in, offset);
+    O(fuse_fallocate_in, length);
+    O(fuse_fallocate_in, mode);
+    O(fuse_fallocate_in, padding);
+    S(fuse_lseek_in);
+    O(fuse_lseek_in, fh);
+    O(fuse_lseek_in, offset);
+    O(fuse_lseek_in, whence);
+    O(fuse_lseek_in, padding);
+    S(fuse_lseek_out);
+    O(fuse_lseek_out, offset);
+    S(fuse_copy_file_range_in);
+    O(fuse_copy_file_range_in, fh_in);
+    O(fuse_copy_file_range_in, off_in);
+    O(fuse_copy_file_range_in, nodeid_out);
+    O(fuse_copy_file_range_in, fh_out);
+    O(fuse_copy_file_range_in, off_out);
+    O(fuse_copy_file_range_in, len);
+    O(fuse_copy_file_range_in, flags);
+    S(fuse_sx_time);
+    O(fuse_sx_time, tv_sec);
+    O(fuse_sx_time, tv_nsec);
+    O(fuse_sx_time, __reserved);
+    S(fuse_statx);
+    O(fuse_statx, mask);
+    O(fuse_statx, blksize);
+    O(fuse_statx, attributes);
+    O(fuse_statx, nlink);
+    O(fuse_statx, uid);
+    O(fuse_statx, gid);
+    O(fuse_statx, mode);
+    O(fuse_statx, __spare0);
+    O(fuse_statx, ino);
+    O(fuse_statx, size);
+    O(fuse_statx, blocks);
+    O(fuse_statx, attributes_mask);
+    O(fuse_statx, atime);
+    O(fuse_statx, btime);
+    O(fuse_statx, ctime);
+    O(fuse_statx, mtime);
+    O(fuse_statx, rdev_major);
+    O(fuse_statx, rdev_minor);
+    O(fuse_statx, dev_major);
+    O(fuse_statx, dev_minor);
+    O(fuse_statx, __spare2);
+    S(fuse_statx_in);
+    O(fuse_statx_in, getattr_flags);
+    O(fuse_statx_in, reserved);
+    O(fuse_statx_in, fh);
+    O(fuse_statx_in, sx_flags);
+    O(fuse_statx_in, sx_mask);
+    S(fuse_statx_out);
+    O(fuse_statx_out, attr_valid);
+    O(fuse_statx_out, attr_valid_nsec);
+    O(fuse_statx_out, flags);
+    O(fuse_statx_out, spare);
+    O(fuse_statx_out, stat);
+    S(fuse_direntplus);
+    O(fuse_direntplus, entry_out);
+    O(fuse_direntplus, dirent);
+    O(fuse_direntplus, dirent.name);
+
+    struct fuse_link_in link_in = { .oldnodeid = UINT64_C(0x0102030405060708) };
+    print_hex("fuse_link_in", &link_in, sizeof(link_in));
+    struct fuse_mknod_in mknod_in = {
+        .mode = 0x11223344u,
+        .rdev = 0x55667788u,
+        .umask = 0x99aabbccu,
+        .padding = 0xddeeff00u,
+    };
+    print_hex("fuse_mknod_in", &mknod_in, sizeof(mknod_in));
+    struct fuse_setxattr_in setxattr_in = {
+        .size = 0x11223344u,
+        .flags = 0x55667788u,
+        .setxattr_flags = 0x99aabbccu,
+        .padding = 0xddeeff00u,
+    };
+    print_hex("fuse_setxattr_in", &setxattr_in, sizeof(setxattr_in));
+    struct fuse_getxattr_in getxattr_in = {
+        .size = 0x11223344u,
+        .padding = 0x55667788u,
+    };
+    print_hex("fuse_getxattr_in", &getxattr_in, sizeof(getxattr_in));
+    struct fuse_getxattr_out getxattr_out = {
+        .size = 0x99aabbccu,
+        .padding = 0xddeeff00u,
+    };
+    print_hex("fuse_getxattr_out", &getxattr_out, sizeof(getxattr_out));
+    struct fuse_fallocate_in fallocate_in = {
+        .fh = UINT64_C(0x0102030405060708),
+        .offset = UINT64_C(0x1112131415161718),
+        .length = UINT64_C(0x2122232425262728),
+        .mode = 0x31323334u,
+        .padding = 0x41424344u,
+    };
+    print_hex("fuse_fallocate_in", &fallocate_in, sizeof(fallocate_in));
+    struct fuse_lseek_in lseek_in = {
+        .fh = UINT64_C(0x0102030405060708),
+        .offset = UINT64_C(0x1112131415161718),
+        .whence = 0x21222324u,
+        .padding = 0x31323334u,
+    };
+    print_hex("fuse_lseek_in", &lseek_in, sizeof(lseek_in));
+    struct fuse_lseek_out lseek_out = { .offset = UINT64_C(0x0102030405060708) };
+    print_hex("fuse_lseek_out", &lseek_out, sizeof(lseek_out));
+    struct fuse_copy_file_range_in copy_file_range_in = {
+        .fh_in = UINT64_C(0x0102030405060708),
+        .off_in = UINT64_C(0x1112131415161718),
+        .nodeid_out = UINT64_C(0x2122232425262728),
+        .fh_out = UINT64_C(0x3132333435363738),
+        .off_out = UINT64_C(0x4142434445464748),
+        .len = UINT64_C(0x5152535455565758),
+        .flags = UINT64_C(0x6162636465666768),
+    };
+    print_hex("fuse_copy_file_range_in", &copy_file_range_in, sizeof(copy_file_range_in));
+    struct fuse_sx_time sx_time = {
+        .tv_sec = INT64_C(-2),
+        .tv_nsec = 0x11223344u,
+        .__reserved = -3,
+    };
+    print_hex("fuse_sx_time", &sx_time, sizeof(sx_time));
+    struct fuse_statx statx = {
+        .mask = 0x11223344u,
+        .blksize = 0x55667788u,
+        .attributes = UINT64_C(0x0102030405060708),
+        .nlink = 0x21222324u,
+        .uid = 0x31323334u,
+        .gid = 0x41424344u,
+        .mode = 0x5152u,
+        .__spare0 = { 0x6162u },
+        .ino = UINT64_C(0x1112131415161718),
+        .size = UINT64_C(0x2122232425262728),
+        .blocks = UINT64_C(0x3132333435363738),
+        .attributes_mask = UINT64_C(0x4142434445464748),
+        .atime = {
+            .tv_sec = INT64_C(-2),
+            .tv_nsec = 0x61626364u,
+            .__reserved = -3,
+        },
+        .btime = {
+            .tv_sec = UINT64_C(0x5152535455565758),
+            .tv_nsec = 0x71727374u,
+            .__reserved = 0x8182,
+        },
+        .ctime = {
+            .tv_sec = UINT64_C(0x6162636465666768),
+            .tv_nsec = 0x91929394u,
+            .__reserved = 0xa1a2,
+        },
+        .mtime = {
+            .tv_sec = UINT64_C(0x7172737475767778),
+            .tv_nsec = 0xb1b2b3b4u,
+            .__reserved = 0xc1c2,
+        },
+        .rdev_major = 0xd1d2d3d4u,
+        .rdev_minor = 0xe1e2e3e4u,
+        .dev_major = 0xf1f2f3f4u,
+        .dev_minor = 0x01020304u,
+    };
+    print_hex("fuse_statx", &statx, sizeof(statx));
+    struct fuse_statx_in statx_in = {
+        .getattr_flags = 0x11223344u,
+        .reserved = 0x55667788u,
+        .fh = UINT64_C(0x0102030405060708),
+        .sx_flags = 0x21222324u,
+        .sx_mask = 0x31323334u,
+    };
+    print_hex("fuse_statx_in", &statx_in, sizeof(statx_in));
+    struct fuse_statx_out statx_out = {
+        .attr_valid = UINT64_C(0x0102030405060708),
+        .attr_valid_nsec = 0x11223344u,
+        .flags = 0x55667788u,
+        .stat = statx,
+    };
+    print_hex("fuse_statx_out", &statx_out, sizeof(statx_out));
+    unsigned char direntplus[160] = {0};
+    struct fuse_direntplus *fdp = (struct fuse_direntplus *)direntplus;
+    fdp->entry_out = entry_out;
+    fdp->dirent.ino = UINT64_C(0x9192939495969798);
+    fdp->dirent.off = UINT64_C(0xa1a2a3a4a5a6a7a8);
+    fdp->dirent.namelen = 3;
+    fdp->dirent.type = 0xb1b2b3b4u;
+    memcpy(fdp->dirent.name, "abc", 3);
+    print_hex("fuse_direntplus", direntplus, sizeof(direntplus));
+
+    printf("const.FUSE_COMPAT_SETXATTR_IN_SIZE=%" PRIu32 "\n",
+           (uint32_t)FUSE_COMPAT_SETXATTR_IN_SIZE);
+    printf("const.FUSE_SETXATTR_ACL_KILL_SGID=%" PRIu32 "\n",
+           (uint32_t)FUSE_SETXATTR_ACL_KILL_SGID);
+    printf("const.FUSE_READLINK=%" PRIu32 "\n", (uint32_t)FUSE_READLINK);
+    printf("const.FUSE_SYMLINK=%" PRIu32 "\n", (uint32_t)FUSE_SYMLINK);
+    printf("const.FUSE_MKNOD=%" PRIu32 "\n", (uint32_t)FUSE_MKNOD);
+    printf("const.FUSE_LINK=%" PRIu32 "\n", (uint32_t)FUSE_LINK);
+    printf("const.FUSE_SETXATTR=%" PRIu32 "\n", (uint32_t)FUSE_SETXATTR);
+    printf("const.FUSE_GETXATTR=%" PRIu32 "\n", (uint32_t)FUSE_GETXATTR);
+    printf("const.FUSE_LISTXATTR=%" PRIu32 "\n", (uint32_t)FUSE_LISTXATTR);
+    printf("const.FUSE_REMOVEXATTR=%" PRIu32 "\n", (uint32_t)FUSE_REMOVEXATTR);
+    printf("const.FUSE_FSYNCDIR=%" PRIu32 "\n", (uint32_t)FUSE_FSYNCDIR);
+    printf("const.FUSE_FALLOCATE=%" PRIu32 "\n", (uint32_t)FUSE_FALLOCATE);
+    printf("const.FUSE_READDIRPLUS=%" PRIu32 "\n", (uint32_t)FUSE_READDIRPLUS);
+    printf("const.FUSE_LSEEK=%" PRIu32 "\n", (uint32_t)FUSE_LSEEK);
+    printf("const.FUSE_COPY_FILE_RANGE=%" PRIu32 "\n", (uint32_t)FUSE_COPY_FILE_RANGE);
+    printf("const.FUSE_STATX=%" PRIu32 "\n", (uint32_t)FUSE_STATX);
+
     return 0;
 }
