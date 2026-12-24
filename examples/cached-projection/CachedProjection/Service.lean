@@ -665,6 +665,11 @@ private def handleOpen (service : Service) (request : Fuse.Request)
         let fh := result.fh.getD 0
         pure (.ok (Fuse.Reply.open
           { fh := fh, openFlags := 0, backingId := 0 }))
+    | .writable _content _append =>
+      match result.fh with
+      | some fh => releaseOpenHandle service fh
+      | none => pure ()
+      pure (.error .rofs)
 
 /-- Handle one decoded request asynchronously on LeanIn tasks. The order is closed gate,
 read-only flag gate, metadata resolution for `.metadata.json` targets, fresh authorization and miss
