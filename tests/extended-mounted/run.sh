@@ -9,7 +9,9 @@
 #   1. build prerequisites and the mounted server (`examples/writable-projection`,
 #      `packages/leanin-fuse-device`, `tests/extended-mounted`);
 #   2. host projection evidence: run `host_suite.sh` (which wraps itself in `unshare -Urm` when
-#      unprivileged and requires the projection suite evidence lines).
+#      unprivileged and requires the projection suite evidence lines);
+#   3. host passthrough evidence: check the relayed passthrough suite evidence lines and report
+#      from the same host run.
 # Any missing tool, build failure, host failure, or missing evidence is an explicit FAIL, never a
 # skip. Temporary trees live outside the repository and are removed by the cleanup trap.
 set -u
@@ -19,6 +21,8 @@ script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 root="$(cd "$script_dir/../.." && pwd)"
 
 run_tmp=""
+host_log=""
+host_reports=""
 
 cleanup() {
   local rc=$?
@@ -85,31 +89,32 @@ build_extended_mounted_package() {
   (cd "$root/tests/extended-mounted" && lake build)
 }
 
-host_evidence() {
+host_projection_evidence() {
   local log rc report pattern
   run_tmp="$(mktemp -d "${TMPDIR:-/tmp}/leanin-fuse-extended-mounted-gate.XXXXXX")" ||
     {
-      echo "FAIL host evidence: mktemp failed" >&2
+      echo "FAIL host projection evidence: mktemp failed" >&2
       return 1
     }
-  log="$run_tmp/host.log"
-  reports="$run_tmp/host-reports"
-  mkdir -p "$reports" ||
+  host_log="$run_tmp/host.log"
+  host_reports="$run_tmp/host-reports"
+  mkdir -p "$host_reports" ||
     {
-      echo "FAIL host evidence: cannot create $reports" >&2
+      echo "FAIL host projection evidence: cannot create $host_reports" >&2
       return 1
     }
-  LEANIN_FUSE_EXTENDED_MOUNTED_EVIDENCE_DIR="$reports" \
-    bash "$script_dir/host_suite.sh" > "$log" 2>&1
+  LEANIN_FUSE_EXTENDED_MOUNTED_EVIDENCE_DIR="$host_reports" \
+    bash "$script_dir/host_suite.sh" > "$host_log" 2>&1
   rc=$?
-  cat "$log"
+  cat "$host_log"
   if [ "$rc" -ne 0 ]; then
-    echo "FAIL host evidence: host_suite.sh exited $rc" >&2
+    echo "FAIL host projection evidence: host_suite.sh exited $rc" >&2
     return 1
   fi
-  report="$reports/report.projection"
+  log="$host_log"
+  report="$host_reports/report.projection"
   if [ ! -f "$report" ]; then
-    echo "FAIL host evidence: projection server report is missing at $report" >&2
+    echo "FAIL host projection evidence: projection server report is missing at $report" >&2
     return 1
   fi
   for pattern in \
@@ -139,21 +144,80 @@ host_evidence() {
     '^ok extended-mounted-host-projection: clean-unmount mountpoint=.+ gone=1$' \
     '^ok extended-mounted-host-projection: suite complete$'; do
     if ! grep -Eq -- "$pattern" "$log"; then
-      echo "FAIL host evidence: missing required evidence matching ${pattern}" >&2
+      echo "FAIL host projection evidence: missing required evidence matching ${pattern}" >&2
       return 1
     fi
   done
   if grep -Eq '^FAIL ' "$log"; then
-    echo "FAIL host evidence: host log contains a FAIL line" >&2
+    echo "FAIL host projection evidence: host log contains a FAIL line" >&2
     return 1
   fi
   if grep -Eq '^(BLOCKED|ERROR) ' "$log"; then
-    echo "FAIL host evidence: host log contains a raw BLOCKED or ERROR line" >&2
+    echo "FAIL host projection evidence: host log contains a raw BLOCKED or ERROR line" >&2
     return 1
   fi
   if ! grep -Eq '^READY ' "$report" || ! grep -Eq '^STATS ' "$report" ||
      ! grep -Eq '^DONE pid=[0-9]+ status=ok cleanUnmount=ok ' "$report"; then
-    echo "FAIL host evidence: report $report lacks READY/STATS/DONE(status=ok cleanUnmount=ok)" >&2
+    echo "FAIL host projection evidence: report $report lacks READY/STATS/DONE(status=ok cleanUnmount=ok)" >&2
+    return 1
+  fi
+  return 0
+}
+
+host_passthrough_evidence() {
+  local log report pattern
+  log="$host_log"
+  if [ -z "$log" ] || [ ! -f "$log" ]; then
+    echo "FAIL host passthrough evidence: host log is missing from the projection step" >&2
+    return 1
+  fi
+  report="$host_reports/report.passthrough"
+  if [ ! -f "$report" ]; then
+    echo "FAIL host passthrough evidence: passthrough server report is missing at $report" >&2
+    return 1
+  fi
+  for pattern in \
+    '^ok extended-mounted-host: passthrough evidence verified$' \
+    '^ok extended-mounted-host-passthrough: READY mountTool=fusermount3 mountToolVersion=[0-9]+(\.[0-9]+)+ protocol=7\.[0-9]+ flags=[0-9]+ flags2=[0-9]+ maxStackDepth=1 passthrough=negotiated mode=writable pump=leanin-iosource mountpoint=.+$' \
+    '^ok extended-mounted-host-passthrough: readdirplus path=/ext exact=1 attrs=exact$' \
+    '^ok extended-mounted-host-passthrough: fixture path=backing\.txt size=262144 mode=438$' \
+    '^ok extended-mounted-host-passthrough: statx path=ext/mutable\.txt mask=0x7ff blksize=4096 type=S_IFREG attrs=exact$' \
+    '^ok extended-mounted-host-passthrough: backing-write-open path=backing\.txt mode=(blocked|privileged) ' \
+    '^ok extended-mounted-host-passthrough: perm-readonly path=ext/readonly\.txt ' \
+    '^ok extended-mounted-host-passthrough: perm-mode path=ext/perm-0444\.txt ' \
+    '^ok extended-mounted-host-passthrough: perm-policy path=ext/deny\.txt ' \
+    '^ok extended-mounted-host-passthrough: perm-dir path=ext/dir-0555 ' \
+    '^ok extended-mounted-host-passthrough: refusal-state ' \
+    '^ok extended-mounted-host-passthrough: symlink path=ext/xe-link ' \
+    '^ok extended-mounted-host-passthrough: hardlink path=ext/xe-hard ' \
+    '^ok extended-mounted-host-passthrough: mknod path=ext/xe-mknod ' \
+    '^ok extended-mounted-host-passthrough: fsyncdir paths=root,ext ok=1$' \
+    '^ok extended-mounted-host-passthrough: xattr path=ext/xt-xattr ' \
+    '^ok extended-mounted-host-passthrough: xattr-link path=ext/xt-xshare ' \
+    '^ok extended-mounted-host-passthrough: fallocate path=ext/xt-falloc\.bin ' \
+    '^ok extended-mounted-host-passthrough: copy-file-range ' \
+    '^ok extended-mounted-host-passthrough: lseek path=ext/xt-lseek\.bin ' \
+    '^ok extended-mounted-host-passthrough: STATS .*readdirplus=[1-9][0-9]* .*readlink=[1-9][0-9]* .*getxattr=[1-9][0-9]* .*listxattr=[1-9][0-9]* .*statx=[1-9][0-9]* .*lseek=[1-9][0-9]* .*fsyncdir=[1-9][0-9]* .*symlink=[1-9][0-9]* .*link=[1-9][0-9]* .*mknod=[1-9][0-9]* .*setxattr=[1-9][0-9]* .*removexattr=[1-9][0-9]* .*fallocate=[1-9][0-9]* .*copy_file_range=[1-9][0-9]* ' \
+    '^ok extended-mounted-host-passthrough: STATS .*activeEntries=0 activeHandles=0 ' \
+    '^ok extended-mounted-host-passthrough: DONE status=ok cleanUnmount=ok mountTool=fusermount3 mountToolVersion=[0-9]+(\.[0-9]+)+ protocol=7\.[0-9]+ mountpoint=.+$' \
+    '^ok extended-mounted-host-passthrough: clean-unmount mountpoint=.+ gone=1$' \
+    '^ok extended-mounted-host-passthrough: suite complete$'; do
+    if ! grep -Eq -- "$pattern" "$log"; then
+      echo "FAIL host passthrough evidence: missing required evidence matching ${pattern}" >&2
+      return 1
+    fi
+  done
+  if grep -Eq '^FAIL ' "$log"; then
+    echo "FAIL host passthrough evidence: host log contains a FAIL line" >&2
+    return 1
+  fi
+  if grep -Eq '^(BLOCKED|ERROR) ' "$log"; then
+    echo "FAIL host passthrough evidence: host log contains a raw BLOCKED or ERROR line" >&2
+    return 1
+  fi
+  if ! grep -Eq '^READY ' "$report" || ! grep -Eq '^STATS ' "$report" ||
+     ! grep -Eq '^DONE pid=[0-9]+ status=ok cleanUnmount=ok ' "$report"; then
+    echo "FAIL host passthrough evidence: report $report lacks READY/STATS/DONE(status=ok cleanUnmount=ok)" >&2
     return 1
   fi
   return 0
@@ -162,7 +226,8 @@ host_evidence() {
 run_step "build writable-projection example" build_writable_projection
 run_step "build leanin-fuse-device package" build_device_package
 run_step "build extended-mounted package" build_extended_mounted_package
-run_step "host projection evidence" host_evidence
+run_step "host projection evidence" host_projection_evidence
+run_step "host passthrough evidence" host_passthrough_evidence
 
 if [ "$failed" -ne 0 ]; then
   echo "FAIL tests/extended-mounted/run.sh"

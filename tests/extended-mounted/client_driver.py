@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Client-side mounted extended-operation driver for the projection server.
+"""Client-side mounted extended-operation driver for the projection and passthrough servers.
 
 Projection mode starts the built server over a temporary work directory, waits for the
 machine-readable READY report, checks the deterministic extended-operation fixture tree,
@@ -8,9 +8,13 @@ name/refusal behavior, fallocate, copy_file_range, fsyncdir, readdirplus, lseek,
 through the mounted path, then checks the backing read-open registration branch (the exact
 nonterminal unprivileged ``EPERM`` ``BLOCKED phase=backing-open`` refusal bound to READY, or the
 privileged kernel backing read path), host permission/policy refusals, and continued extended
-operations after the blocker. It stops the server with SIGTERM and verifies STATS, DONE, clean
-unmount, and mountpoint absence from /proc/self/mountinfo. Every mismatch prints a loud FAIL line
-and exits nonzero; a bounded wait that expires is a failure, never a skip.
+operations after the blocker. Passthrough mode mounts the mixed ``Fuse.Mem`` tree with a host
+backing file, checks the writable backing open branch (the exact ``EPERM`` refusal on an
+unprivileged host while the host backing bytes stay unchanged, or the privileged kernel write
+path), and drives the same extended-operation matrix over the virtual tree. It stops the server
+with SIGTERM and verifies STATS, DONE, clean unmount, and mountpoint absence from
+/proc/self/mountinfo. Every mismatch prints a loud FAIL line and exits nonzero; a bounded wait
+that expires is a failure, never a skip.
 """
 
 import argparse
@@ -34,6 +38,7 @@ EXT_DENY_BYTES = b"extended policy deny entry\n"
 CRED_OWNED_BYTES = b"extended credential owner\n"
 CRED_POLICY_BYTES = b"extended credential policy\n"
 BACKING_SIZE = 262144
+BACKING_WRITE_PATCH = b"KERNEL-PATCH"
 BACKING_COMPONENTS = ["data", "backing.bin"]
 ROOT_LISTING = [".metadata.json", "cred", "data", "ext"]
 EXT_LISTING = [
@@ -48,6 +53,14 @@ DATA_LISTING = [".metadata.json", "backing.bin"]
 CRED_LISTING = [".metadata.json", "dir", "owned.txt", "policy.txt"]
 CRED_DIR_LISTING = [".metadata.json"]
 DIR0555_LISTING = [".metadata.json"]
+PASSTHROUGH_ROOT_LISTING = [".metadata.json", "backing.txt", "cred", "ext", "sub"]
+PASSTHROUGH_ROOT_ENTRY_TYPES = {
+    "backing.txt": stat.S_IFREG,
+    "cred": stat.S_IFDIR,
+    "ext": stat.S_IFDIR,
+    "sub": stat.S_IFDIR,
+}
+SUB_LISTING = [".metadata.json"]
 EXT_ENTRY_TYPES = {
     "deny.txt": stat.S_IFREG,
     "dir-0555": stat.S_IFDIR,
@@ -112,6 +125,13 @@ STATS_PRINT_KEYS = SPECIAL_COUNTERS + [
     "adapterReleases", "fetches", "cacheHits", "fetchFailures", "writeThroughs",
     "writeThroughFailures", "metadataLoads", "metadataPersists", "invalidations",
     "permissionRefusals", "metadataRefusals",
+]
+PASSTHROUGH_STATS_KEYS = SPECIAL_COUNTERS + [
+    "opensBacking", "opensBackingWritable", "opensVirtual", "readsBacking", "readsVirtual",
+    "writeRequests", "userspaceWrites", "backingWriteRefusals", "metadataRequests",
+    "releases", "deniedOpens", "registerFailures", "releaseFailures", "kernelOpens",
+    "reuses", "kernelCloses", "closeFailures", "activeEntries", "activeHandles",
+    "adapterRegisterFailures", "adapterReleases",
 ]
 READY_TIMEOUT = 30.0
 STOP_TIMEOUT = 30.0
@@ -593,16 +613,18 @@ def validate_stats(stats_line, branch):
 
 
 class MountedServer:
-    def __init__(self, args, label, workdir, report_out):
+    def __init__(self, args, label, workdir, report_out, mode="projection"):
         self.args = args
         self.label = label
         self.workdir = os.path.abspath(workdir)
         self.report_out = report_out
+        self.mode = mode
         self.uid = os.getuid()
         self.gid = os.getgid()
         self.mountpoint = os.path.join(self.workdir, "mnt")
         self.state_root = os.path.join(self.workdir, "state")
         self.cache_root = os.path.join(self.state_root, "cache")
+        self.backing_path = os.path.join(self.workdir, "backing.txt")
         self.report_path = os.path.join(self.workdir, "report")
         self.server_log = os.path.join(self.workdir, "server.log")
         self.proc = None
@@ -610,16 +632,23 @@ class MountedServer:
         self.ready_fields = None
 
     def prepare(self):
+        os.makedirs(self.workdir, exist_ok=True)
         os.makedirs(self.mountpoint, exist_ok=True)
-        os.makedirs(self.cache_root, exist_ok=True)
-        remote_scope = os.path.join(self.state_root, "remote", str(self.uid), str(self.gid))
-        os.makedirs(remote_scope, exist_ok=True)
-        os.makedirs(os.path.join(self.state_root, "metadata", str(self.uid), str(self.gid)),
-                    exist_ok=True)
+        if self.mode == "projection":
+            os.makedirs(self.cache_root, exist_ok=True)
+            remote_scope = os.path.join(self.state_root, "remote", str(self.uid), str(self.gid))
+            os.makedirs(remote_scope, exist_ok=True)
+            os.makedirs(
+                os.path.join(self.state_root, "metadata", str(self.uid), str(self.gid)),
+                exist_ok=True)
+        else:
+            with open(self.backing_path, "wb") as handle:
+                handle.write(backing_payload())
         for stale in [self.report_path, self.server_log]:
             if os.path.exists(stale):
                 os.unlink(stale)
-        self.seed_backing()
+        if self.mode == "projection":
+            self.seed_backing()
 
     def seed_backing(self):
         target = remote_path(self.state_root, self.uid, self.gid, BACKING_COMPONENTS)
@@ -649,9 +678,16 @@ class MountedServer:
         if self.args.lib_dir:
             existing = env.get("LD_LIBRARY_PATH", "")
             env["LD_LIBRARY_PATH"] = self.args.lib_dir + (":" + existing if existing else "")
-        server_args = [
-            self.args.server, "projection", self.mountpoint, self.state_root, self.report_path,
-        ]
+        if self.mode == "passthrough":
+            server_args = [
+                self.args.server, "passthrough", self.mountpoint, self.backing_path,
+                self.report_path,
+            ]
+        else:
+            server_args = [
+                self.args.server, "projection", self.mountpoint, self.state_root,
+                self.report_path,
+            ]
         if self.args.loader:
             command = [self.args.loader, "--library-path", self.args.lib_dir] + server_args
         else:
@@ -737,6 +773,72 @@ def check_fixture(mnt):
     check_readdirplus_listing(os.path.join(mnt, "cred", "dir"), CRED_DIR_LISTING, {}, "cred/dir")
     check_readdirplus_listing(
         os.path.join(mnt, "ext", "dir-0555"), DIR0555_LISTING, {}, "ext/dir-0555")
+
+
+def check_passthrough_fixture(mnt):
+    check_readdirplus_listing(
+        mnt, PASSTHROUGH_ROOT_LISTING, PASSTHROUGH_ROOT_ENTRY_TYPES, "root")
+    check_readdirplus_listing(os.path.join(mnt, "ext"), EXT_LISTING, EXT_ENTRY_TYPES, "ext")
+    check_readdirplus_listing(os.path.join(mnt, "cred"), CRED_LISTING, CRED_ENTRY_TYPES, "cred")
+    check_readdirplus_listing(os.path.join(mnt, "cred", "dir"), CRED_DIR_LISTING, {}, "cred/dir")
+    check_readdirplus_listing(
+        os.path.join(mnt, "ext", "dir-0555"), DIR0555_LISTING, {}, "ext/dir-0555")
+    check_readdirplus_listing(os.path.join(mnt, "sub"), SUB_LISTING, {}, "sub")
+
+
+def read_passthrough_fixture_checks(mnt, label):
+    check_passthrough_fixture(mnt)
+    for path in ["/", "/ext", "/cred", "/sub"]:
+        print(f"ok {label}: readdirplus path={path} exact=1 attrs=exact")
+    mutable = os.path.join(mnt, "ext", "mutable.txt")
+    readonly = os.path.join(mnt, "ext", "readonly.txt")
+    perm = os.path.join(mnt, "ext", "perm-0444.txt")
+    deny = os.path.join(mnt, "ext", "deny.txt")
+    backing = os.path.join(mnt, "backing.txt")
+    owned = os.path.join(mnt, "cred", "owned.txt")
+    policy = os.path.join(mnt, "cred", "policy.txt")
+    require(read_path(mutable) == EXT_MUTABLE_INITIAL,
+            f"ext/mutable.txt bytes differ from {EXT_MUTABLE_INITIAL!r}")
+    print(f"ok {label}: fixture path=ext/mutable.txt bytes={len(EXT_MUTABLE_INITIAL)} exact=1")
+    require(read_path(readonly) == EXT_READONLY_BYTES,
+            f"ext/readonly.txt bytes differ from {EXT_READONLY_BYTES!r}")
+    print(f"ok {label}: fixture path=ext/readonly.txt bytes={len(EXT_READONLY_BYTES)} exact=1")
+    require(read_path(perm) == EXT_PERM0444_BYTES,
+            f"ext/perm-0444.txt bytes differ from {EXT_PERM0444_BYTES!r}")
+    print(f"ok {label}: fixture path=ext/perm-0444.txt bytes={len(EXT_PERM0444_BYTES)} exact=1")
+    deny_stat = os.lstat(deny)
+    require(deny_stat.st_size == len(EXT_DENY_BYTES) and
+            stat.S_IMODE(deny_stat.st_mode) == 0o666 and
+            stat.S_IFMT(deny_stat.st_mode) == stat.S_IFREG,
+            f"ext/deny.txt metadata mismatch: size={deny_stat.st_size} "
+            f"mode={oct(deny_stat.st_mode)}")
+    print(f"ok {label}: fixture path=ext/deny.txt size={len(EXT_DENY_BYTES)} mode=438 "
+          "policy=deny-perm")
+    backing_stat = os.lstat(backing)
+    require(backing_stat.st_size == BACKING_SIZE and
+            stat.S_IMODE(backing_stat.st_mode) == 0o666 and
+            stat.S_IFMT(backing_stat.st_mode) == stat.S_IFREG,
+            f"backing.txt metadata mismatch: size={backing_stat.st_size} "
+            f"mode={oct(backing_stat.st_mode)}")
+    print(f"ok {label}: fixture path=backing.txt size={BACKING_SIZE} mode=438")
+    require(read_path(owned) == CRED_OWNED_BYTES,
+            f"cred/owned.txt bytes differ from {CRED_OWNED_BYTES!r}")
+    owned_stat = os.lstat(owned)
+    require(stat.S_IMODE(owned_stat.st_mode) == 0o644,
+            f"cred/owned.txt mode mismatch: {oct(owned_stat.st_mode)}")
+    print(f"ok {label}: fixture path=cred/owned.txt bytes={len(CRED_OWNED_BYTES)} mode=420")
+    policy_stat = os.lstat(policy)
+    require(policy_stat.st_size == len(CRED_POLICY_BYTES) and
+            stat.S_IMODE(policy_stat.st_mode) == 0o666,
+            f"cred/policy.txt metadata mismatch: size={policy_stat.st_size} "
+            f"mode={oct(policy_stat.st_mode)}")
+    print(f"ok {label}: fixture path=cred/policy.txt size={len(CRED_POLICY_BYTES)} mode=438 "
+          "policy=deny-perm")
+    cred_dir_stat = os.lstat(os.path.join(mnt, "cred"))
+    cred_sub_stat = os.lstat(os.path.join(mnt, "cred", "dir"))
+    require(stat.S_IMODE(cred_dir_stat.st_mode) == 0o755 and
+            stat.S_IMODE(cred_sub_stat.st_mode) == 0o755,
+            "cred directory mode mismatch")
 
 
 def read_fixture_checks(mnt, label):
@@ -891,6 +993,70 @@ def check_backing_open(session, label):
     print(f"ok {label}: backing-read-open path=data/backing.bin mode=privileged "
           f"bytes={len(payload)} exact=1 blocked-lines=0 cache=exact remote=exact")
     return "privileged"
+
+
+def check_backing_write_open(session, label):
+    mnt = session.mountpoint
+    host_backing = session.backing_path
+    initial = backing_payload()
+    require(read_bytes(host_backing) == initial,
+            "seeded host backing file bytes differ from deterministic payload")
+    backing_mount = os.path.join(mnt, "backing.txt")
+    mode = "blocked"
+    try:
+        fd = os.open(backing_mount, os.O_RDWR)
+    except OSError as error:
+        if error.errno != errno.EPERM:
+            raise SuiteFailure(
+                f"backing write-open failed with unexpected errno {error.errno}: {error}")
+    else:
+        mode = "privileged"
+        try:
+            require(os.lseek(fd, 0, os.SEEK_SET) == 0,
+                    "privileged backing write-open lseek to 0 failed")
+            write_fd_all(fd, BACKING_WRITE_PATCH)
+            os.fsync(fd)
+            expected = BACKING_WRITE_PATCH + initial[len(BACKING_WRITE_PATCH):]
+            require(read_bytes(host_backing) == expected,
+                    "host backing bytes after kernel passthrough write differ from expected")
+            require(read_bytes(backing_mount) == expected,
+                    "mounted backing.txt bytes differ from kernel-written host backing file")
+            lines = read_lines(session.report_path)
+            blocked = [line for line in lines if line.startswith("BLOCKED ")]
+            require(not blocked,
+                    "privileged passthrough session emitted a BLOCKED line")
+            print(f"ok {label}: backing-write-open path=backing.txt mode=privileged "
+                  f"patch={len(BACKING_WRITE_PATCH)} host-exact=1 mounted-exact=1")
+        finally:
+            os.close(fd)
+    if mode == "blocked":
+        require(read_bytes(host_backing) == initial,
+                "host backing file bytes changed during blocked backing write-open")
+        lines = read_lines(session.report_path)
+        blocked = [line for line in lines if line.startswith("BLOCKED ")]
+        require(len(blocked) == 1,
+                f"blocked backing write-open report has {len(blocked)} BLOCKED lines "
+                "(expected 1)")
+        match = BLOCKED_BACKING_RE.fullmatch(blocked[0])
+        require(match is not None,
+                f"blocker line does not match exact expected shape: {blocked[0]!r}")
+        ready = session.ready_fields
+        require(match.group(1) == ready["protocol"],
+                f"backing-open BLOCKED protocol {match.group(1)!r} != READY "
+                f"{ready['protocol']!r}")
+        require(match.group(2) == mnt,
+                f"backing-open BLOCKED mountpoint {match.group(2)!r} != READY {mnt!r}")
+        error_lines = [line for line in lines if line.startswith("ERROR ")]
+        detail_lines = [line for line in lines if line.startswith("ERROR-DETAIL ")]
+        require(not error_lines and not detail_lines,
+                "blocked backing write-open report contains ERROR or ERROR-DETAIL lines")
+        print(f"ok {label}: backing-write-open path=backing.txt mode=blocked errno=1 "
+              "blocked-lines=1 backing=unchanged")
+        print(f"ok {label}: blocker phase=backing-open errno=1 "
+              "detail=registering backing file for logical id 1 failed: errno 1 "
+              f"mountTool=fusermount3 protocol={ready['protocol']} mountpoint={mnt} "
+              "blocked-lines=1")
+    return mode
 
 
 def snapshot_refusal_state(mnt):
@@ -1343,6 +1509,88 @@ def cleanup_dynamic(mnt):
         pass
 
 
+def validate_passthrough_stats(stats_line, branch):
+    fields = parse_kv(stats_line)
+    for key in PASSTHROUGH_STATS_KEYS:
+        value = fields.get(key, "")
+        require(re.fullmatch(r"[0-9]+", value) is not None,
+                f"STATS {key}={value!r} is not numeric")
+    for key in SPECIAL_COUNTERS:
+        require(int(fields[key]) >= 1,
+                f"STATS {key}={fields[key]} (expected >= 1)")
+    for key in ("activeEntries", "activeHandles", "releaseFailures", "closeFailures",
+                "readsBacking", "backingWriteRefusals"):
+        require(fields[key] == "0",
+                f"STATS {key}={fields[key]} (expected 0)")
+    for key in ("opensVirtual", "readsVirtual", "releases", "metadataRequests",
+                "writeRequests", "userspaceWrites", "deniedOpens"):
+        require(int(fields[key]) >= 1,
+                f"STATS {key}={fields[key]} (expected >= 1)")
+    if branch == "blocked":
+        require(int(fields["registerFailures"]) >= 1,
+                f"STATS registerFailures={fields['registerFailures']} (expected >= 1)")
+        require(int(fields["adapterRegisterFailures"]) >= 1,
+                f"STATS adapterRegisterFailures={fields['adapterRegisterFailures']} "
+                "(expected >= 1)")
+        require(fields["opensBacking"] == "0",
+                f"STATS opensBacking={fields['opensBacking']} (expected 0 on blocked host)")
+        require(fields["opensBackingWritable"] == "0",
+                f"STATS opensBackingWritable={fields['opensBackingWritable']} "
+                "(expected 0 on blocked host)")
+        require(fields["kernelOpens"] == "0",
+                f"STATS kernelOpens={fields['kernelOpens']} (expected 0 on blocked host)")
+        require(fields["kernelCloses"] == "0",
+                f"STATS kernelCloses={fields['kernelCloses']} (expected 0 on blocked host)")
+    elif branch == "privileged":
+        require(fields["registerFailures"] == "0",
+                f"STATS registerFailures={fields['registerFailures']} (expected 0)")
+        require(fields["adapterRegisterFailures"] == "0",
+                f"STATS adapterRegisterFailures={fields['adapterRegisterFailures']} "
+                "(expected 0)")
+        require(int(fields["opensBacking"]) >= 1,
+                f"STATS opensBacking={fields['opensBacking']} (expected >= 1)")
+        require(int(fields["opensBackingWritable"]) >= 1,
+                f"STATS opensBackingWritable={fields['opensBackingWritable']} "
+                "(expected >= 1)")
+        require(int(fields["kernelOpens"]) >= 1,
+                f"STATS kernelOpens={fields['kernelOpens']} (expected >= 1)")
+        require(fields["kernelCloses"] == fields["kernelOpens"],
+                f"STATS kernelCloses={fields['kernelCloses']} != kernelOpens="
+                f"{fields['kernelOpens']}")
+    else:
+        raise SuiteFailure(f"unknown passthrough branch {branch!r}")
+    return fields
+
+
+def run_passthrough_suite(args, label, workdir, report_out):
+    with MountedServer(args, label, workdir, report_out, mode="passthrough") as session:
+        mnt = session.mountpoint
+        branch = None
+        try:
+            branch = check_backing_write_open(session, label)
+            read_passthrough_fixture_checks(mnt, label)
+            check_statx_normal(mnt, label)
+            check_refusals(mnt, label)
+            check_namespace(mnt, label)
+            check_xattrs(mnt, label)
+            check_fallocate(mnt, label)
+            check_copy_file_range(mnt, label)
+            check_lseek(mnt, label)
+            fsync_dir(mnt)
+            fsync_dir(os.path.join(mnt, "ext"))
+            require(read_path(os.path.join(mnt, "ext", "mutable.txt")) == EXT_MUTABLE_INITIAL,
+                    "ext/mutable.txt bytes differ after extended-operation checks")
+            check_passthrough_fixture(mnt)
+            cleanup_dynamic(mnt)
+            check_passthrough_fixture(mnt)
+        finally:
+            cleanup_dynamic(mnt)
+        require(branch is not None, "backing branch was not established")
+        session.stop_and_report(
+            branch, validate_passthrough_stats, PASSTHROUGH_STATS_KEYS)
+        print(f"ok {label}: suite complete")
+
+
 def run_projection_suite(args, label, workdir, report_out):
     with MountedServer(args, label, workdir, report_out) as session:
         mnt = session.mountpoint
@@ -1374,7 +1622,7 @@ def run_projection_suite(args, label, workdir, report_out):
 def main():
     parser = argparse.ArgumentParser(
         description="Mounted extended-operation client verification driver")
-    parser.add_argument("--mode", default="projection", choices=["projection"],
+    parser.add_argument("--mode", default="projection", choices=["projection", "passthrough"],
                         help="mounted suite mode")
     parser.add_argument("--server", required=True, help="built extended-mounted server")
     parser.add_argument("--lib-dir", default="", help="directory holding server shared libraries")
@@ -1384,13 +1632,16 @@ def main():
     parser.add_argument("--label", default="extended-mounted-host-projection",
                         help="ok-line evidence label")
     args = parser.parse_args()
-    if args.mode != "projection":
+    if args.mode not in ("projection", "passthrough"):
         print(f"FAIL {args.label}: unsupported mode {args.mode!r}", file=sys.stderr)
         return 1
     os.umask(0)
     label = args.label
     try:
-        run_projection_suite(args, label, args.workdir, args.report_out)
+        if args.mode == "passthrough":
+            run_passthrough_suite(args, label, args.workdir, args.report_out)
+        else:
+            run_projection_suite(args, label, args.workdir, args.report_out)
         return 0
     except SuiteFailure as failure:
         print(f"FAIL {label}: {failure}", file=sys.stderr)

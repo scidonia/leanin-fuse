@@ -282,3 +282,167 @@ actions, the relation that must hold, and the requirement intent.
 - **Why:** the unprivileged host reports the exact backing-registration `EPERM` blocker bound to
   the negotiated protocol and mountpoint without masking or fabricating kernel success, while the
   same mount continues serving userspace extended operations and unmounts cleanly.
+
+### XM6
+
+- **Actor:** an unprivileged host user (uid 1000, no initial-namespace `CAP_SYS_ADMIN`, running
+  inside the suite's `unshare -Urm` wrapper) invoking the host suite from the worktree root inside
+  the flake dev shell.
+- **Boundary:** `LEANIN_FUSE_EXTENDED_MOUNTED_EVIDENCE_DIR="$tmp/evidence" bash
+  tests/extended-mounted/host_suite.sh` — its stdout, stderr, and exit status, the relayed
+  `ok extended-mounted-host-passthrough:` evidence lines (`READY`, `backing-write-open`,
+  `blocker`, fixture/readdirplus/statx/extended-operation/permission lines, `STATS`, `DONE`,
+  `clean-unmount`, `suite complete`), the copied passthrough report
+  `$tmp/evidence/report.passthrough`, the passthrough mountpoint fixture paths (`/`,
+  `/backing.txt`, `/ext`, `/cred`, `/sub`), the host backing file
+  `<host temp>/run-passthrough/backing.txt`, `/proc/self/mountinfo`, and repository status.
+- **Given:** the built extended-mounted server executable and LeanIn shared libraries;
+  `/dev/fuse`, `fusermount3`, `python3`, and `unshare`; temporary host trees under
+  `${TMPDIR:-/tmp}/leanin-fuse-extended-mounted-host.XXXXXX` with projection and passthrough
+  workdirs (`run`, `run-passthrough`); deterministic passthrough fixture bytes
+  (`ext/mutable.txt` 25 bytes, `ext/readonly.txt` 26 bytes, `ext/perm-0444.txt` 25 bytes,
+  `ext/deny.txt` 27 bytes, `cred/owned.txt` 26 bytes, `cred/policy.txt` 27 bytes), a
+  262144-byte deterministic host backing file created before server start, and the synthetic
+  `.metadata.json` entry present in every directory listing from `Fuse.Provider.list` (including
+  passthrough; the client skips its stat/content).
+- **When:** from the worktree root the scenario runs
+  `LEANIN_FUSE_EXTENDED_MOUNTED_EVIDENCE_DIR="$tmp/evidence" timeout 180 bash tests/extended-mounted/host_suite.sh`,
+  capturing stdout, stderr, and exit status; it captures `git status --porcelain=v1 -uall`
+  before and after the run and checks for `__pycache__` or `*.pyc` under
+  `tests/extended-mounted/` afterwards.
+- **Then:**
+  1. **completion and compatibility:** `host_suite.sh` exits `0`; stdout's final line is exactly
+     `ok extended-mounted-host: projection evidence verified` and stdout contains exactly one
+     `ok extended-mounted-host: passthrough evidence verified` line; no line beginning `FAIL `
+     appears in stdout or stderr; no skip marker appears; no raw `BLOCKED ` or `ERROR ` line
+     appears in the captured output;
+  2. **passthrough READY bindings:** stdout contains exactly one
+     `ok extended-mounted-host-passthrough: READY ...` line with `mountTool=fusermount3`, dotted
+     `mountToolVersion`, `protocol` matching `7\.[0-9]+`, numeric `flags` with
+     `(flags & 8192) != 0`, numeric `flags2` with `(flags2 & 32) != 0`, `maxStackDepth=1`,
+     `passthrough=negotiated`, `mode=writable`, `pump=leanin-iosource`, and `mountpoint` equal to
+     `<host temp>/run-passthrough/mnt` outside the repository;
+  3. **DONE/STATS/clean-unmount bindings:** exactly one passthrough `DONE` line has `status=ok`,
+     `cleanUnmount=ok`, `mountTool=fusermount3`, and `mountToolVersion`, `protocol`, and
+     `mountpoint` equal to the parsed READY fields; the single passthrough `STATS` line has
+     numeric extended-op counters `readdirplus`, `readlink`, `getxattr`, `listxattr`, `statx`,
+     `lseek`, `fsyncdir`, `symlink`, `link`, `mknod`, `setxattr`, `removexattr`, `fallocate`,
+     and `copy_file_range` all `>= 1`; `activeEntries=0`, `activeHandles=0`,
+     `releaseFailures=0`, `closeFailures=0`, `readsBacking=0`, `backingWriteRefusals=0`;
+     `opensVirtual>=1`, `readsVirtual>=1`, `releases>=1`, `metadataRequests>=1`,
+     `writeRequests>=1`, `userspaceWrites>=1`, `deniedOpens>=1`; exactly one
+     `ok extended-mounted-host-passthrough: clean-unmount mountpoint=<READY mountpoint> gone=1`
+     line and one `ok extended-mounted-host-passthrough: suite complete` line;
+  4. **fixture/listings/readdirplus evidence:** stdout contains exactly one each of
+     `ok extended-mounted-host-passthrough: readdirplus path=/ exact=1 attrs=exact`,
+     `ok extended-mounted-host-passthrough: readdirplus path=/ext exact=1 attrs=exact`,
+     `ok extended-mounted-host-passthrough: readdirplus path=/cred exact=1 attrs=exact`,
+     `ok extended-mounted-host-passthrough: readdirplus path=/sub exact=1 attrs=exact`,
+     `ok extended-mounted-host-passthrough: fixture path=ext/mutable.txt bytes=25 exact=1`,
+     `ok extended-mounted-host-passthrough: fixture path=ext/readonly.txt bytes=26 exact=1`,
+     `ok extended-mounted-host-passthrough: fixture path=ext/perm-0444.txt bytes=25 exact=1`,
+     `ok extended-mounted-host-passthrough: fixture path=ext/deny.txt size=27 mode=438 policy=deny-perm`,
+     `ok extended-mounted-host-passthrough: fixture path=backing.txt size=262144 mode=438`,
+     `ok extended-mounted-host-passthrough: fixture path=cred/owned.txt bytes=26 mode=420`,
+     `ok extended-mounted-host-passthrough: fixture path=cred/policy.txt size=27 mode=438 policy=deny-perm`,
+     `ok extended-mounted-host-passthrough: statx path=ext/mutable.txt mask=0x7ff blksize=4096 type=S_IFREG attrs=exact`,
+     `ok extended-mounted-host-passthrough: statx path=cred/owned.txt attrs=exact`, and
+     `ok extended-mounted-host-passthrough: statx path=ext/xe-missing errno=2`;
+  5. **extended-operation and permission/refusal evidence:** stdout contains exactly one each of
+     the passthrough session lines
+     `ok extended-mounted-host-passthrough: symlink path=ext/xe-link target=mutable.txt readlink=exact lstat=lnk read=exact einval=1 eloop=1 empty-target-errno=2 kernel-filtered=1 nofollow-statx=lnk`,
+     `ok extended-mounted-host-passthrough: hardlink path=ext/xe-hard source=ext/mutable.txt ino=shared nlink=2 bytes=exact write-shared=1 unlink-nlink=1 missing-enoent=1 dir-eperm=1 dir0555-eacces=1`,
+     `ok extended-mounted-host-passthrough: mknod path=ext/xe-mknod kind=reg size=0 mode=384 readwrite=1 fifo-eopnotsupp=1 dir0555-eacces=1`,
+     `ok extended-mounted-host-passthrough: fsyncdir paths=root,ext ok=1`,
+     `ok extended-mounted-host-passthrough: xattr path=ext/xt-xattr set=1 get=1 replace=1 list=1 create-eexist=1 replace-enodata=1 get-missing-enodata=1 size0=1 erange-get=1 erange-list=1 empty-name-errno=34 long-name-errno=34 long255=ok remove=1 remove-missing-enodata=1`,
+     `ok extended-mounted-host-passthrough: xattr-link path=ext/xt-xshare shared=1 replace=1 remove=1`,
+     `ok extended-mounted-host-passthrough: fallocate path=ext/xt-falloc.bin allocate=1 keep-size=1 punch-hole=1 zero-length-errno=22 kernel-filtered=1 unsupported-errno=95 size=4096 exact=1`,
+     `ok extended-mounted-host-passthrough: copy-file-range exact=8 offset=6 zero=0 flags-errno=22 dest-readonly=30 dest-mode=13 src-unchanged=1 dest-bytes=exact`,
+     `ok extended-mounted-host-passthrough: lseek path=ext/xt-lseek.bin data=0 hole=10 set=3 cur=5 end=6 end-neg=6 data-at-end=61 exact=1`,
+     `ok extended-mounted-host-passthrough: perm-readonly path=ext/readonly.txt open-write=30 setxattr=30 removexattr=30 bytes=unchanged xattrs=unchanged`,
+     `ok extended-mounted-host-passthrough: perm-mode path=ext/perm-0444.txt open-write=13 setxattr=13 removexattr=13 bytes=unchanged xattrs=unchanged`,
+     `ok extended-mounted-host-passthrough: perm-policy path=ext/deny.txt open=1 getxattr=1 listxattr=1 setxattr=1 removexattr=1 size=unchanged listing=unchanged`,
+     `ok extended-mounted-host-passthrough: perm-dir path=ext/dir-0555 symlink=13 mknod=13 link=13 listing=unchanged`, and
+     `ok extended-mounted-host-passthrough: refusal-state ext-listing=unchanged dir0555-listing=unchanged bytes=unchanged xattrs=unchanged`;
+  6. **exact EPERM writable-backing blocker and no masking:** stdout contains exactly one
+     `ok extended-mounted-host-passthrough: backing-write-open path=backing.txt mode=blocked errno=1 blocked-lines=1 backing=unchanged`
+     line (must be `mode=blocked` on this unprivileged host); exactly one structured
+     `ok extended-mounted-host-passthrough: blocker phase=backing-open errno=1 detail=registering backing file for logical id 1 failed: errno 1 mountTool=fusermount3 protocol=<READY protocol> mountpoint=<READY passthrough mountpoint> blocked-lines=1`
+     line; `$tmp/evidence/report.passthrough` contains exactly one line matching
+     `^BLOCKED phase=backing-open errno=1 detail=registering backing file for logical id 1 failed: errno 1 mountTool=fusermount3 protocol=([0-9]+\.[0-9]+) mountpoint=(.+)$`
+     whose groups equal the parsed READY `protocol` and `mountpoint`; the report has no `ERROR `
+     or `ERROR-DETAIL ` line; the single passthrough `STATS` line has `registerFailures>=1`,
+     `adapterRegisterFailures>=1`, `opensBacking=0`, `opensBackingWritable=0`, `kernelOpens=0`,
+     `kernelCloses=0`, `readsBacking=0`; the blocked `backing-write-open` line records
+     `backing=unchanged`, proving the host backing file bytes still equal the initial deterministic
+     262144-byte payload;
+  7. **continued operations after the blocker:** in the captured passthrough output the
+     `backing-write-open` and `blocker` lines precede the passthrough extended-operation lines
+     (`perm-readonly`, `symlink`, `hardlink`, `mknod`, `fsyncdir`, `xattr`, `xattr-link`,
+     `fallocate`, `copy-file-range`, `lseek`, and `statx`); all those checks run in the same mount
+     after the EPERM refusal;
+  8. **no repository writes and cleanup:** `git status --porcelain=v1 -uall` after the run equals
+     the snapshot before it; no `__pycache__` or `*.pyc` exists under `tests/extended-mounted/`;
+     `/proc/self/mountinfo` has no entry under `leanin-fuse-extended-mounted-host.`; no new
+     temporary host tree remains; no leftover server process remains; both the projection and
+     passthrough mountpoints are gone.
+- **Why:** the unprivileged host passthrough mount serves the full extended-operation surface
+  through `Fuse.Mem`/`Passthrough`/`Backing`/`Device.runMounted`, reports the exact EPERM
+  backing-registration refusal bound to READY without masking, continues serving virtual extended
+  operations and leaves the host backing file unchanged, and unmounts cleanly.
+
+### XM7
+
+- **Actor:** an unprivileged host user (uid 1000, no initial-namespace `CAP_SYS_ADMIN`) invoking
+  the built `leanin-fuse-extended-mounted` executable from the worktree root inside the flake dev
+  shell.
+- **Boundary:** the built executable
+  `tests/extended-mounted/.lake/build/bin/leanin-fuse-extended-mounted` invoked with invalid
+  passthrough argument lists, the pinned invalid projection/general argument classes, a projection
+  invocation whose mountpoint directory does not exist, and a passthrough invocation whose
+  backing file does not exist; each server invocation's stdout, stderr, exit status, and report
+  file under a temporary directory outside the repository; `/proc/self/mountinfo`.
+- **Given:** the built extended-mounted server executable and LeanIn libraries; a temporary
+  directory outside the repository containing an existing empty mountpoint path for the
+  passthrough missing-backing case, a nonexistent mountpoint path for the projection
+  mount-failure case, a nonexistent backing path for the passthrough failure case, report paths
+  that do not yet exist, and an isolated `TMPDIR` for invalid-invocation temp checks; an
+  unprivileged caller lacking initial-namespace `CAP_SYS_ADMIN` (so mount attempts fail); and
+  `PYTHONDONTWRITEBYTECODE=1` in the environment.
+- **When:** the scenario invokes the built server directly under bounded watchdogs with the
+  invalid passthrough arities `passthrough` alone, `passthrough <mnt>`, `passthrough <mnt>
+  <backing>`, and `passthrough <mnt> <backing> <report> extra`; the pinned invalid projection and
+  general classes (no args, unknown mode `bogus-mode`, incomplete and over-arity `projection`);
+  `projection <nonexistent-mountpoint> <temp-state-root> <report>`; and `passthrough
+  <temp-mountpoint> <nonexistent-backing-file> <report>`. It then inspects report files,
+  `/proc/self/mountinfo`, and temporary directories.
+- **Then:**
+  1. **invalid passthrough usage:** each invalid passthrough invocation exits exactly `2`, writes
+     to stderr exactly `usage: leanin-fuse-extended-mounted passthrough <mountpoint>
+     <backing-path> <report-path>`, writes nothing to stdout, emits no `READY ` line, creates no
+     report file at the passed report path, and creates no entries under the invocation's
+     isolated `TMPDIR`;
+  2. **pinned projection/general usage preserved:** no-args, unknown-mode, and incomplete/over-arity
+     projection invocations still exit `2` with stderr exactly
+     `usage: leanin-fuse-extended-mounted projection <mountpoint> <state-root> <report-path>`,
+     no stdout `READY` line, no report file at any passed report path, and no temporary entries;
+  3. **projection mount failure:** `projection <nonexistent-mountpoint> <temp-state-root>
+     <report>` exits `1` (not timeout or `0`); its report contains exactly one
+     `BLOCKED phase=mount mountTool=fusermount3 mountToolVersion=<dotted-version>
+     mountpoint=<nonexistent-mountpoint> detail=<non-empty>` line, contains no `READY ` line and
+     no `DONE ` line, and `/proc/self/mountinfo` has no entry for `<nonexistent-mountpoint>` or
+     any temporary path;
+  4. **passthrough missing backing file:** `passthrough <temp-mountpoint> <nonexistent-backing>
+     <report>` exits `1` (not timeout or `0`); its report contains exactly one
+     `ERROR phase=backing-file mountTool=fusermount3 mountpoint=<temp-mountpoint>
+     detail=<non-empty>` line, contains no `READY ` line and no `BLOCKED ` line, and
+     `/proc/self/mountinfo` has no entry for `<temp-mountpoint>` or any temporary path;
+  5. **cleanup and no repository writes:** the scenario leaves no mount under any temporary path,
+     no leftover server process, and no temporary tree created under the repository; `git status
+     --porcelain=v1 -uall` after the scenario equals the snapshot before it; no `__pycache__` or
+     `*.pyc` exists under `tests/extended-mounted/`; and the scenario removes its own temporary
+     directory on every exit path.
+- **Why:** the multi-mode CLI keeps its pinned projection/general usage contract while printing
+  the mode-specific passthrough usage line for invalid passthrough invocations, both startup
+  failure paths report their exact blocker or error and exit nonzero without mounting or leaking
+  temporary state, and startup failures stay loud rather than skipped.

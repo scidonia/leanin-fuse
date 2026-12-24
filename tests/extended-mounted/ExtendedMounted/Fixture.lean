@@ -8,10 +8,10 @@ import WritableProjection
 /-!
 # `ExtendedMounted.Fixture`
 
-Deterministic extended-operation fixture tree, file-backed `RemoteStorage`, and file-backed
-`MetadataSource` for the mounted projection server. Everything is registered through the public
-`WritableProjection.Service.putBaseEntry` setup operation and public pure `Fuse` types; no network
-or clock is read.
+Deterministic extended-operation fixture trees, file-backed `RemoteStorage`, and file-backed
+`MetadataSource` for the mounted servers. Everything is registered through the public
+`WritableProjection.Service.putBaseEntry` setup operation, `Fuse.Mem.putBaseEntry`, and public
+pure `Fuse` types; no network or clock is read.
 
 Projection fixture entries:
 
@@ -24,6 +24,14 @@ Projection fixture entries:
   mode `0o666`, owner root;
 * `cred/` directory, mode `0o755`, owner `1000:100`, with `cred/owned.txt` (`0o644`),
   `cred/policy.txt` (`0o666`, `.deny .perm`), and `cred/dir/` (`0o755`), all owned `1000:100`.
+
+Passthrough fixture entries:
+
+* writable root `/`, mode `0o755`, owner root;
+* `backing.txt`, writable backing entry, logical backing id `1`, declared size equal to the host
+  backing file size, mode `0o666`, owner root;
+* the same `ext/` and `cred/` entries as projection mode, plus `sub/` (writable directory, mode
+  `0o755`, owner root).
 
 File-backed storage layout under the server's state root:
 
@@ -193,6 +201,44 @@ def baseEntries : List Provider.Entry :=
   , credOwnedEntry
   , credPolicyEntry
   , credDirEntry ]
+
+/-- Path of the passthrough backing fixture `backing.txt`. -/
+def backingPassthroughPath : Provider.Path := ["backing.txt"]
+
+/-- Writable directory entry for `sub`, mode `0o755`, owner root. -/
+def subEntry : Provider.Entry :=
+  directoryEntry ["sub"] 493 0 0 true
+
+/-- Writable backing entry for `backing.txt`, logical id `1`, declared size `size`, mode `0o666`,
+owner root. -/
+def passthroughBackingEntry (size : UInt64) : Provider.Entry :=
+  { path := backingPassthroughPath
+    kind := .backing backingLogicalId
+    attr := fileAttr size 438 0 0
+    openPolicy := .mode
+    writable := true }
+
+/-- The passthrough fixture tree in registration order: the writable root, the writable backing
+entry `backing.txt` with the supplied declared size, the extended-operation `ext/` entries, the
+`cred/` entries, and `sub/`. -/
+def passthroughEntries (backingSize : UInt64) : List Provider.Entry :=
+  [ rootEntry
+  , passthroughBackingEntry backingSize
+  , extEntry
+  , mutableEntry
+  , readonlyEntry
+  , perm0444Entry
+  , dir0555Entry
+  , denyEntry
+  , credEntry
+  , credOwnedEntry
+  , credPolicyEntry
+  , credDirEntry
+  , subEntry ]
+
+/-- Build the in-memory `Fuse.Mem` state for the passthrough mixed tree. -/
+def passthroughState (backingSize : UInt64) : Fuse.Mem.State :=
+  (passthroughEntries backingSize).foldl Fuse.Mem.putBaseEntry Fuse.Mem.empty
 
 /-- A stable human-readable label for a storage directory in metadata content. -/
 def pathLabel (path : Provider.Path) : String :=
