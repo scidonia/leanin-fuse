@@ -742,6 +742,8 @@ int main(void) {
 
     printf("const.FUSE_COMPAT_SETXATTR_IN_SIZE=%" PRIu32 "\n",
            (uint32_t)FUSE_COMPAT_SETXATTR_IN_SIZE);
+    printf("const.FUSE_SETXATTR_EXT=%" PRIu32 "\n",
+           (uint32_t)FUSE_SETXATTR_EXT);
     printf("const.FUSE_SETXATTR_ACL_KILL_SGID=%" PRIu32 "\n",
            (uint32_t)FUSE_SETXATTR_ACL_KILL_SGID);
     printf("const.FUSE_READLINK=%" PRIu32 "\n", (uint32_t)FUSE_READLINK);

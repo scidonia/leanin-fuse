@@ -361,17 +361,20 @@ private def decodeSetxattrCompat (bytes : ByteArray) :
   let (name, value) ← decodeSetxattrTail bytes setxattrCompatInSize header
   pure (header, name, value)
 
-private def decodeSetxattrBody (bytes : ByteArray) : Except DecodeError RequestBody :=
-  match decodeSetxattrFull bytes with
+/-- Decode a SETXATTR request body under the negotiated init flags. When `FUSE_SETXATTR_EXT` was
+negotiated the body must use the 16-byte extended `fuse_setxattr_in` layout; otherwise it must use
+the 8-byte legacy compatibility layout, decoded with `setxattrFlags := 0` and `padding := 0`. No
+fallback or guessing between the two layouts is performed. -/
+private def decodeSetxattrBody (bytes : ByteArray) (negotiatedFlags : UInt32) :
+    Except DecodeError RequestBody :=
+  let decoded :=
+    if (negotiatedFlags &&& setxattrExt) != 0 then
+      decodeSetxattrFull bytes
+    else
+      decodeSetxattrCompat bytes
+  match decoded with
   | .ok (header, name, value) => .ok (.setxattr header name value)
-  | .error fullErr =>
-    match decodeSetxattrCompat bytes with
-    | .ok (header, name, value) => .ok (.setxattr header name value)
-    | .error compatErr =>
-      if bytes.size < inHeaderSize + setxattrInSize then
-        .error compatErr
-      else
-        .error fullErr
+  | .error err => .error err
 
 private def decodeForgetOnes (bytes : ByteArray) (start count : Nat) :
     Except DecodeError (List ForgetOne) :=
@@ -385,7 +388,7 @@ private def decodeForgetOnes (bytes : ByteArray) (start count : Nat) :
       | .ok item => go r (off + 16) (item :: acc)
   go count start []
 
-private def decodeBody (bytes : ByteArray) (opcode : UInt32) :
+private def decodeBody (bytes : ByteArray) (opcode : UInt32) (negotiatedFlags : UInt32) :
     Except DecodeError RequestBody :=
   match opcode with
   | 1 => do
@@ -525,7 +528,7 @@ private def decodeBody (bytes : ByteArray) (opcode : UInt32) :
     let linkIn ← decodeLinkIn bytes inHeaderSize
     let name ← decodeNameToEnd bytes (inHeaderSize + linkInSize) "link"
     pure (.link linkIn name)
-  | 21 => decodeSetxattrBody bytes
+  | 21 => decodeSetxattrBody bytes negotiatedFlags
   | 22 => do
     let _ ← checkBodyPrefix bytes getxattrInSize
     let getxattr ← decodeGetxattrIn bytes inHeaderSize
@@ -565,16 +568,21 @@ private def decodeBody (bytes : ByteArray) (opcode : UInt32) :
   | opcode => pure (.unknown opcode)
 
 /-- Decode one kernel request from its raw bytes. The header must declare exactly the buffer size,
-and each fixed-size opcode requires exactly its body length. Unknown opcodes decode after a valid
-header to `.unknown opcode` so the session can answer `ENOSYS`. -/
-def decodeRequest (bytes : ByteArray) : Except DecodeError Request :=
+and each fixed-size opcode requires exactly its body length. `negotiatedFlags` carries the init
+flags negotiated with the kernel for the session (`fuse_init_out.flags`): SETXATTR uses the
+16-byte extended `fuse_setxattr_in` layout when `FUSE_SETXATTR_EXT` is set and the 8-byte legacy
+compatibility layout otherwise, with no fallback between the layouts. The default `0` decodes the
+legacy layout. Unknown opcodes decode after a valid header to `.unknown opcode` so the session can
+answer `ENOSYS`. -/
+def decodeRequest (bytes : ByteArray) (negotiatedFlags : UInt32 := 0) :
+    Except DecodeError Request :=
   match decodeInHeader bytes with
   | .error e => .error e
   | .ok header =>
     if header.len.toNat != bytes.size then
       .error (.malformed s!"header len {header.len} does not match buffer size {bytes.size}")
     else
-      match decodeBody bytes header.opcode with
+      match decodeBody bytes header.opcode negotiatedFlags with
       | .error e => .error e
       | .ok body => .ok { header, body }
 

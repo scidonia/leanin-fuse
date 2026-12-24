@@ -1675,6 +1675,14 @@ def xsExtendedOps : List (String × UInt32 × ByteArray) :=
   , ("STATX", 52, xsStatxBody)
   ]
 
+def xsSetxattrNegotiatedInitBytes : ByteArray :=
+  encodeRequest (mkRequest 1 0
+    (.init { major := 7, minor := 50, maxReadahead := 262144, flags := Fuse.setxattrExt, flags2 := 0 }))
+
+def xsSetxattrNegotiatedState : State :=
+  (Session.onMessage (Session.init { supportedFlags := Fuse.setxattrExt })
+    xsSetxattrNegotiatedInitBytes).state
+
 -- WS7 -------------------------------------------------------------------------------------------
 
 def ws7GuardCases (st : State)
@@ -1783,7 +1791,7 @@ def xs1Group : CheckGroup :=
   let pending : List UInt64 :=
     [5101, 5102, 5103, 5104, 5105, 5106, 5107, 5108, 5109, 5110, 5111, 5112, 5113, 5114]
   let (dispatchedState, stepCases) :=
-    xs1DispatchSteps (initializedState {}) [] xsExtendedOps 5101 601 []
+    xs1DispatchSteps xsSetxattrNegotiatedState [] xsExtendedOps 5101 601 []
   let pendingBeforeReplyCase := checkEq "pending before onReply" pending
     (Session.pendingUniques dispatchedState)
   let settleUnique : UInt64 := 5107
@@ -1887,6 +1895,222 @@ def xs2Group : CheckGroup :=
   let st0 := initializedState {}
   { name := "XS2", cases := xs2MalformedCases st0 5201 701 xs2Specs [] }
 
+-- XS3 / XS4 SETXATTR negotiation helpers and scenarios -------------------------------------------
+
+def setxattrExtFlag : UInt32 := 536870912
+
+def setxattrExtInitBytes (unique : UInt64) (flags : UInt32) : ByteArray :=
+  encodeRequest (mkRequest unique 0
+    (.init { major := 7, minor := 50, maxReadahead := 262144, flags := flags, flags2 := 0 }))
+
+def setxattrNegotiatedState (supportedFlags initFlags : UInt32) : State :=
+  (Session.onMessage (Session.init { supportedFlags := supportedFlags })
+    (setxattrExtInitBytes 1 initFlags)).state
+
+def setxattrInitFlagsOf (step : StepResult) : Option UInt32 :=
+  match step.actions with
+  | [Action.reply _ (.ok (.init out))] => some out.flags
+  | _ => none
+
+def setxattrCompatBody (flags : UInt32) (name value : ByteArray) : ByteArray :=
+  ((encodeGetxattrIn { size := UInt32.ofNat value.size, padding := flags }).append
+    (name.append (bytesOf [0]))).append value
+
+def setxattrExtendedBody (flags : UInt32) (name value : ByteArray) : ByteArray :=
+  ((encodeSetxattrIn { size := UInt32.ofNat value.size, flags := flags, setxattrFlags := 0, padding := 0 }).append
+    (name.append (bytesOf [0]))).append value
+
+def checkByteOptionEq (label : String) (expected observed : Option ByteArray) : CheckCase :=
+  if expected == observed then
+    { label, passed := true, detail := "" }
+  else
+    { label, passed := false
+      detail := s!"expected {repr (expected.map (fun bytes => bytes.toList))}, observed {repr (observed.map (fun bytes => bytes.toList))}" }
+
+def setxattrDispatchedBody? (actions : List Action) : Option RequestBody :=
+  match actions with
+  | [Action.dispatch request] => some request.body
+  | _ => none
+
+def setxattrParts? (body? : Option RequestBody) :
+    Option (SetxattrIn × ByteArray × ByteArray) :=
+  match body? with
+  | some (.setxattr s name value) => some (s, name, value)
+  | _ => none
+
+def setxattrDispatchCases (label : String) (step : StepResult)
+    (expectedHeader : SetxattrIn) (expectedName expectedValue : ByteArray)
+    (unique nodeid : UInt64) : List CheckCase :=
+  let parts? := setxattrParts? (setxattrDispatchedBody? step.actions)
+  let request? :=
+    match step.actions with
+    | [Action.dispatch request] => some request
+    | _ => none
+  let expectedBody : RequestBody :=
+    .setxattr expectedHeader expectedName expectedValue
+  [ (match setxattrDispatchedBody? step.actions with
+      | some body =>
+        checkEq s!"{label} dispatched body" (some expectedBody) (some body)
+      | none =>
+        failCase s!"{label} single dispatch"
+          s!"expected one dispatch, observed {repr step.actions}")
+  , checkEq s!"{label} dispatched SetxattrIn fields" (some expectedHeader)
+      (parts?.map (fun p => p.1))
+  , checkByteOptionEq s!"{label} dispatched name" (some expectedName)
+      (parts?.map (fun p => p.2.1))
+  , checkByteOptionEq s!"{label} dispatched value" (some expectedValue)
+      (parts?.map (fun p => p.2.2))
+  , checkEq s!"{label} dispatched header unique" (some unique)
+      (request?.map (fun r => r.header.unique))
+  , checkEq s!"{label} dispatched header opcode" (some (21 : UInt32))
+      (request?.map (fun r => r.header.opcode))
+  , checkEq s!"{label} dispatched header nodeid" (some nodeid)
+      (request?.map (fun r => r.header.nodeid))
+  , checkBool s!"{label} emits no reply" (!hasReply step.actions)
+  , checkEq s!"{label} pending records unique" [unique]
+      (Session.pendingUniques step.state)
+  , checkEq s!"{label} phase initialized" Phase.initialized
+      (Session.phase step.state)
+  ]
+
+def setxattrRefusalCases (label : String) (step : StepResult) (unique : UInt64) :
+    List CheckCase :=
+  [ checkEq s!"{label} reply EINVAL"
+      ([Action.reply unique (errReply .inval)] : List Action) step.actions
+  , checkBool s!"{label} emits no dispatch" (!hasDispatch step.actions)
+  , checkEq s!"{label} pending unchanged" ([] : List UInt64)
+      (Session.pendingUniques step.state)
+  , checkEq s!"{label} phase initialized" Phase.initialized
+      (Session.phase step.state)
+  ]
+
+def xs3Group : CheckGroup :=
+  let xattrName : ByteArray := "user.smoke".toUTF8
+  let xattrValue : ByteArray := bytesOf [0x76, 0x61, 0x6c]
+  let compatHeader : SetxattrIn :=
+    { size := 3, flags := 0, setxattrFlags := 0, padding := 0 }
+  let legacyStep := Session.onMessage (setxattrNegotiatedState 0 0)
+    (wsRawFrame 21 6001 1 (setxattrCompatBody 0 xattrName xattrValue))
+  let legacyCases := setxattrDispatchCases "legacy compat SETXATTR >=8 name"
+    legacyStep compatHeader xattrName xattrValue 6001 1
+  let dispatched? :=
+    match legacyStep.actions with
+    | [Action.dispatch request] => some request
+    | _ => none
+  let rootAttr : Fuse.Projection.NodeAttr :=
+    { ino := 1, size := 0, mode := 0o777, nlink := 2, uid := 1000, gid := 1001,
+      mtime := 0, mtimeNsec := 0 }
+  let mem0 : Fuse.Mem.State :=
+    Fuse.Mem.putBaseEntry Fuse.Mem.empty
+      { path := [], kind := .directory, attr := rootAttr,
+        openPolicy := .allow, writable := true }
+  let (memApplied, setResult) :=
+    match dispatched? with
+    | some request => Fuse.Mem.handleRequest mem0 request
+    | none => (mem0, (Except.error Errno.inval : Except Errno Reply))
+  let getRequest := wsRequest 6002 1
+    (RequestBody.getxattr { size := 3, padding := 0 } xattrName)
+  let (_, getResult) := Fuse.Mem.handleRequest memApplied getRequest
+  let memCases : List CheckCase :=
+    [ checkEq "legacy SETXATTR applied to Mem succeeds"
+        (Except.ok Reply.empty) setResult
+    , checkEq "legacy GETXATTR returns exact value"
+        (Except.ok (.data xattrValue)) getResult
+    ]
+  let extendedStep := Session.onMessage
+    (setxattrNegotiatedState setxattrExtFlag setxattrExtFlag)
+    (wsRawFrame 21 6003 1 (setxattrExtendedBody 0 xattrName xattrValue))
+  let extendedCases := setxattrDispatchCases "negotiated extended SETXATTR"
+    extendedStep compatHeader xattrName xattrValue 6003 1
+  let shortName : ByteArray := "u".toUTF8
+  let shortStep := Session.onMessage (setxattrNegotiatedState 0 0)
+    (wsRawFrame 21 6004 1 (setxattrCompatBody 0 shortName xattrValue))
+  let shortCases := setxattrDispatchCases "short-name compat SETXATTR"
+    shortStep compatHeader shortName xattrValue 6004 1
+  { name := "XS3"
+    cases := legacyCases ++ memCases ++ extendedCases ++ shortCases }
+
+def xs4Group : CheckGroup :=
+  let xattrName : ByteArray := "user.smoke".toUTF8
+  let legacyMismatchName : ByteArray := "user.smo".toUTF8
+  let xattrValue : ByteArray := bytesOf [0x76, 0x61, 0x6c]
+  let shortName : ByteArray := "u".toUTF8
+  let compatHeader : SetxattrIn :=
+    { size := 3, flags := 0, setxattrFlags := 0, padding := 0 }
+  let noOffer := Session.onMessage
+    (Session.init { supportedFlags := setxattrExtFlag })
+    (setxattrExtInitBytes 6101 0)
+  let offer := Session.onMessage
+    (Session.init { supportedFlags := setxattrExtFlag })
+    (setxattrExtInitBytes 6102 setxattrExtFlag)
+  let unsupported := Session.onMessage
+    (Session.init { supportedFlags := 0 })
+    (setxattrExtInitBytes 6103 setxattrExtFlag)
+  let initControl : List CheckCase :=
+    [ checkEq "INIT reply flags omit unoffered extension" (some (0 : UInt32))
+        (setxattrInitFlagsOf noOffer)
+    , checkEq "INIT reply flags carry negotiated extension"
+        (some setxattrExtFlag) (setxattrInitFlagsOf offer)
+    , checkEq "INIT reply flags omit unsupported extension" (some (0 : UInt32))
+        (setxattrInitFlagsOf unsupported)
+    ]
+  let negotiatedState := setxattrNegotiatedState setxattrExtFlag setxattrExtFlag
+  let plainState := setxattrNegotiatedState 0 0
+  let extendedControlStep := Session.onMessage negotiatedState
+    (wsRawFrame 21 6111 1 (setxattrExtendedBody 0 xattrName xattrValue))
+  let extendedControlCases := setxattrDispatchCases
+    "negotiated extended layout control" extendedControlStep compatHeader xattrName
+    xattrValue 6111 1
+  let mismatchNegotiatedLegacyStep := Session.onMessage negotiatedState
+    (wsRawFrame 21 6112 1 (setxattrCompatBody 0 legacyMismatchName xattrValue))
+  let mismatchNegotiatedLegacyCases := setxattrRefusalCases
+    "negotiated extension with legacy frame" mismatchNegotiatedLegacyStep 6112
+  let mismatchPlainExtendedStep := Session.onMessage plainState
+    (wsRawFrame 21 6113 1 (setxattrExtendedBody 0 xattrName xattrValue))
+  let mismatchPlainExtendedCases := setxattrRefusalCases
+    "unnegotiated session with extended frame" mismatchPlainExtendedStep 6113
+  let shortCompatStep := Session.onMessage plainState
+    (wsRawFrame 21 6114 1 (setxattrCompatBody 0 shortName xattrValue))
+  let shortCompatCases := setxattrDispatchCases
+    "short-name legacy compat control" shortCompatStep compatHeader shortName
+    xattrValue 6114 1
+  { name := "XS4"
+    cases := initControl ++ extendedControlCases ++ mismatchNegotiatedLegacyCases ++
+      mismatchPlainExtendedCases ++ shortCompatCases }
+
+-- XS5 ------------------------------------------------------------------------------------------
+
+def xs5Group : CheckGroup :=
+  let fresh := Session.init {}
+  let initState (supported initFlags : UInt32) : State :=
+    (Session.onMessage (Session.init { supportedFlags := supported })
+      (encodeRequest (mkRequest 1 0
+        (.init { major := 7, minor := 50, maxReadahead := 262144, flags := initFlags, flags2 := 0 })))).state
+  let noOffer := initState Fuse.setxattrExt 0
+  let offeredStep := Session.onMessage
+    (Session.init { supportedFlags := Fuse.setxattrExt })
+    (encodeRequest (mkRequest 1 0
+      (.init { major := 7, minor := 50, maxReadahead := 262144, flags := Fuse.setxattrExt, flags2 := 0 })))
+  let offered := offeredStep.state
+  let unsupported := initState 0 Fuse.setxattrExt
+  let offeredReplyFlags : Option UInt32 :=
+    match offeredStep.actions with
+    | [Action.reply _ (.ok (.init out))] => some out.flags
+    | _ => none
+  { name := "XS5"
+    cases :=
+      [ checkEq "State.negotiatedFlags is 0 before INIT" (0 : UInt32)
+          fresh.negotiatedFlags
+      , checkEq "State.negotiatedFlags omits unoffered extension" (0 : UInt32)
+          noOffer.negotiatedFlags
+      , checkEq "State.negotiatedFlags carries negotiated extension"
+          Fuse.setxattrExt offered.negotiatedFlags
+      , checkEq "State.negotiatedFlags omits unsupported extension" (0 : UInt32)
+          unsupported.negotiatedFlags
+      , checkEq "INIT reply flags carry negotiated extension"
+          (some Fuse.setxattrExt) offeredReplyFlags
+      ] }
+
 def main : IO Unit := do
   let groups :=
     [ fs1Group, fs2Group, fs3Group, fs4Group, fs5Group, fs6Group, fs7Group
@@ -1894,7 +2118,7 @@ def main : IO Unit := do
     , fs15Group, fs16Group, fs17Group, fs18Group, fs19Group
     , fs20Group, fs21Group, fs22Group, notificationGroup
     , ws1Group, ws2Group, ws3Group, ws4Group, ws5Group, ws6Group, ws7Group
-    , xs1Group, xs2Group
+    , xs1Group, xs2Group, xs3Group, xs4Group, xs5Group
     ]
   let ok ← runGroups groups
   if !ok then IO.Process.exit 1

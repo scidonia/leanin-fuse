@@ -5,9 +5,11 @@ import Fuse.Op
 
 The pure FUSE protocol session state machine: `INIT` negotiation, phase gating, request dispatch,
 reply correlation, no-reply `FORGET`/`BATCH_FORGET` handling, unknown-opcode `ENOSYS` replies,
-`INTERRUPT`, and terminal `DESTROY`. A step consumes a `State` and input bytes and returns the
-next `State` plus the typed actions the adapter should perform; nothing here performs `IO`, reads a
-clock, opens a device, or imports `LeanIn` or `Std.Async`.
+`INTERRUPT`, and terminal `DESTROY`. Successful `INIT` records the negotiated reply flags, and
+initialized sessions decode requests with those flags so negotiated layouts are selected strictly.
+A step consumes a `State` and input bytes and returns the next `State` plus the typed actions the
+adapter should perform; nothing here performs `IO`, reads a clock, opens a device, or imports
+`LeanIn` or `Std.Async`.
 -/
 
 namespace Fuse
@@ -34,13 +36,17 @@ inductive Phase where
   | destroyed
   deriving Repr, BEq, Inhabited
 
-/-- A pure session value: configuration, phase, pending request uniques, and the protocol minor
-negotiated by `INIT` (`none` until a successful `INIT` replies). -/
+/-- A pure session value: configuration, phase, pending request uniques, the protocol minor
+negotiated by `INIT` (`none` until a successful `INIT` replies), and the init flags negotiated with
+the kernel (`fuse_init_out.flags`; zero before `INIT`) used to select negotiated request layouts. -/
 structure State where
   config : Config
   phase : Phase
   pending : List UInt64
   negotiatedMinor : Option UInt32 := none
+  /-- The init flags negotiated by the kernel `INIT` exchange (`fuse_init_out.flags`), recorded on
+  a successful `INIT`; zero before `INIT`. -/
+  negotiatedFlags : UInt32 := 0
   deriving Repr, BEq, Inhabited
 
 /-- The oldest protocol minor whose header defines kernel invalidation notifications. -/
@@ -136,7 +142,10 @@ private def onInitMessage (state : State) (bytes : ByteArray) (header : InHeader
         step state [.reply header.unique (.error .proto)]
       else
         let negotiated := negotiate state.config root
-        step { state with phase := .initialized, negotiatedMinor := some negotiated.minor }
+        step { state with
+            phase := .initialized
+            negotiatedMinor := some negotiated.minor
+            negotiatedFlags := negotiated.flags }
           [.reply header.unique (.ok (.init negotiated))]
     | _ =>
       step state [.reply header.unique (.error .inval)]
@@ -146,7 +155,7 @@ private def onInitializedMessage (state : State) (bytes : ByteArray) (header : I
   if header.opcode == opcodeInit then
     step state [.reply header.unique (.error .io)]
   else
-    match decodeRequest bytes with
+    match decodeRequest bytes state.negotiatedFlags with
     | .error _ =>
       step state [.reply header.unique (.error .inval)]
     | .ok request =>

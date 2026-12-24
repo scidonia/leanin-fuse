@@ -38,12 +38,16 @@ namespace LeanInFuse
 namespace Adapter
 
 /-- Adapter configuration. Both bounds default to 16; an invalid configuration (either bound zero)
-is refused with a typed `Error.invalidConfig` before any device contact. -/
+is refused with a typed `Error.invalidConfig` before any device contact. `sessionConfig` is the
+pure `Fuse.Session.Config` handed to `Fuse.Session.init`; its defaults negotiate no optional init
+flags. -/
 structure Config where
   /-- Maximum admitted-but-unsettled requests. Must be positive. -/
   maxInFlight : Nat := 16
   /-- Maximum complete reply frames buffered awaiting `device.writeReply`. Must be positive. -/
   maxQueuedReplies : Nat := 16
+  /-- The session negotiation and limit configuration. -/
+  sessionConfig : Fuse.Session.Config := {}
   deriving Repr, BEq, Inhabited
 
 /-- A typed adapter failure. -/
@@ -133,11 +137,11 @@ structure Adapter where
 
 namespace Adapter
 
-/-- Create an adapter over a device and injected handler. The session starts uninitialized and the
-pending table is empty. -/
+/-- Create an adapter over a device and injected handler. The session starts uninitialized with
+`config.sessionConfig` and the pending table is empty. -/
 def new (config : Config) (device : Device) (handler : Handler) : IO Adapter := do
   let state ← Std.Mutex.new
-    { session := Fuse.Session.init {}
+    { session := Fuse.Session.init config.sessionConfig
       pending := []
       replies := []
       writerStop := false

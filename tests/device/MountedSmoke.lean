@@ -50,10 +50,6 @@ private def fuseAtomicOTrunc : UInt32 := 8
 `READDIR` for directory listings once this init flag is negotiated. -/
 private def fuseDoReaddirplus : UInt32 := 8192
 
-/-- `FUSE_SETXATTR_EXT` from `<linux/fuse.h>`: the kernel sends the extended `fuse_setxattr_in`
-with a zero `setxattr_flags` field instead of the 8-byte compatibility layout. -/
-private def fuseSetxattrExt : UInt32 := 536870912
-
 private def fileEntry (path : List String) (content : ByteArray)
     (mode : UInt32 := 292) (writable : Bool := false)
     (xattrs : List (ByteArray × ByteArray) := []) : Fuse.Provider.Entry :=
@@ -321,7 +317,7 @@ private def run (mountpoint reportPath : String) (writable : Bool) : IO UInt32 :
         sessionConfig :=
           if writable then
             ({ supportedFlags :=
-                fuseAtomicOTrunc ||| fuseDoReaddirplus ||| fuseSetxattrExt } :
+                fuseAtomicOTrunc ||| fuseDoReaddirplus ||| Fuse.setxattrExt } :
                 Fuse.Session.Config)
           else
             ({ supportedFlags := fuseDoReaddirplus } : Fuse.Session.Config) }

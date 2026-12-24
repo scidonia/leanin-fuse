@@ -1042,6 +1042,31 @@ def requestTruncatedCheck (label : String) (needed : Nat) (opcode : UInt32)
   let bytes := rawRequestBytes opcode body
   truncatedAtCheck label needed bytes.size (decodeRequest bytes)
 
+def requestCheckFlags (label : String) (opcode : UInt32) (body : ByteArray)
+    (negotiatedFlags : UInt32) (expectedBody : Fuse.RequestBody) : CheckCase :=
+  let expected : Fuse.Request :=
+    { header := rawRequestHeader opcode body.size, body := expectedBody }
+  checkEq label (Except.ok expected)
+    (decodeRequest (rawRequestBytes opcode body) negotiatedFlags)
+
+def requestRoundTripCheckFlags (label : String) (opcode : UInt32) (body : ByteArray)
+    (negotiatedFlags : UInt32) (requestBody : Fuse.RequestBody) : CheckCase :=
+  let request : Fuse.Request :=
+    { header := rawRequestHeader opcode body.size, body := requestBody }
+  checkEq label (Except.ok request)
+    (decodeRequest (encodeRequest request) negotiatedFlags)
+
+def requestMalformedCheckFlags (label : String) (opcode : UInt32) (body : ByteArray)
+    (negotiatedFlags : UInt32) : CheckCase :=
+  match decodeRequest (rawRequestBytes opcode body) negotiatedFlags with
+  | .error (.malformed _) => { label, passed := true, detail := "" }
+  | .error (.truncated needed available) =>
+    { label, passed := false
+      detail := s!"expected malformed, observed truncated {needed} {available}" }
+  | .ok req =>
+    { label, passed := false
+      detail := s!"expected malformed, observed ok {repr req.body}" }
+
 def sampleWriteData : ByteArray :=
   ByteArray.mk
     #[(0x10 : UInt8), (0x20 : UInt8), (0x30 : UInt8), (0x40 : UInt8), (0x55 : UInt8)]
@@ -1429,9 +1454,9 @@ def s2ExtendedFrameBodies : List (UInt32 × ByteArray) :=
   , (52, zeroBytes 24)
   ]
 
-def s2RecognizedExtendedCase (label : String) (opcode : UInt32) (body : ByteArray) :
-    CheckCase :=
-  match decodeRequest (rawRequestBytes opcode body) with
+def s2RecognizedExtendedCase (label : String) (opcode : UInt32) (body : ByteArray)
+    (negotiatedFlags : UInt32 := 0) : CheckCase :=
+  match decodeRequest (rawRequestBytes opcode body) negotiatedFlags with
   | .ok request =>
     match request.body with
     | .unknown observed =>
@@ -1444,7 +1469,8 @@ def s2RecognizedExtendedCase (label : String) (opcode : UInt32) (body : ByteArra
 
 def s2OutOfScopeGuardCases : List CheckCase :=
   s2ExtendedFrameBodies.map (fun (op, body) =>
-      s2RecognizedExtendedCase s!"extended opcode {op} decodes typed" op body) ++
+      s2RecognizedExtendedCase s!"extended opcode {op} decodes typed" op body
+        (if op == opcodeSetxattr then setxattrExt else 0)) ++
     ([31, 32, 33, 37, 39, 40, 48, 49, 50, 51] : List UInt32).map
       (fun op =>
         requestCheck s!"out-of-scope opcode {op} decodes as unknown" op s2OutOfScopeBody
@@ -2041,6 +2067,13 @@ def xw5CodecCases (label : String) (opcode : UInt32) (body : ByteArray)
   , requestRoundTripCheck s!"round-trip {label}" opcode body typed
   ]
 
+def xw5CodecCasesFlags (label : String) (opcode : UInt32) (body : ByteArray)
+    (negotiatedFlags : UInt32) (typed : Fuse.RequestBody) : List CheckCase :=
+  [ requestCheckFlags s!"decode {label}" opcode body negotiatedFlags typed
+  , requestEncodeCheck s!"encode {label}" opcode body typed
+  , requestRoundTripCheckFlags s!"round-trip {label}" opcode body negotiatedFlags typed
+  ]
+
 def xw5Group (pairs : List (String × String)) : CheckGroup :=
   let symlinkTrailing := xw5SymlinkBody.append trailingByte
   let mknodMissing := encodeMknodIn sampleMknodIn
@@ -2067,15 +2100,15 @@ def xw5Group (pairs : List (String × String)) : CheckGroup :=
         (.mknod sampleMknodIn sampleMknodName) ++
       xw5CodecCases "LINK" opcodeLink xw5LinkBody
         (.link sampleLinkIn sampleLinkName) ++
-      xw5CodecCases "SETXATTR full" opcodeSetxattr xw5SetxattrBody
+      xw5CodecCasesFlags "SETXATTR full" opcodeSetxattr xw5SetxattrBody setxattrExt
         (.setxattr sampleSetxattrFull sampleXattrName sampleSetxattrValue) ++
       [ requestCheck "decode SETXATTR compat" opcodeSetxattr xw5SetxattrCompatBody
           (.setxattr sampleSetxattrCompatDecoded sampleNameA sampleSetxattrCompatValue)
       , requestEncodeCheck "encode SETXATTR compat emits full struct" opcodeSetxattr
           xw5SetxattrCompatCanonicalBody
           (.setxattr sampleSetxattrCompatDecoded sampleNameA sampleSetxattrCompatValue)
-      , requestRoundTripCheck "round-trip SETXATTR compat canonical" opcodeSetxattr
-          xw5SetxattrCompatCanonicalBody
+      , requestRoundTripCheckFlags "round-trip SETXATTR compat canonical" opcodeSetxattr
+          xw5SetxattrCompatCanonicalBody setxattrExt
           (.setxattr sampleSetxattrCompatDecoded sampleNameA sampleSetxattrCompatValue)
       ] ++
       xw5CodecCases "GETXATTR" opcodeGetxattr xw5GetxattrBody
@@ -2138,13 +2171,14 @@ def xw5Group (pairs : List (String × String)) : CheckGroup :=
       , requestMalformedCheck "GETXATTR empty name" opcodeGetxattr getxattrEmpty
       , requestMalformedCheck "GETXATTR trailing name bytes" opcodeGetxattr
           getxattrTrailing
-      , requestMalformedCheck "SETXATTR missing name" opcodeSetxattr (zeroBytes 16)
-      , requestMalformedCheck "SETXATTR empty name" opcodeSetxattr
-          ((zeroBytes 16).append nulByte)
-      , requestMalformedCheck "SETXATTR declared size mismatch" opcodeSetxattr
-          setxattrSizeMismatch
-      , requestMalformedCheck "SETXATTR trailing bytes after value" opcodeSetxattr
-          setxattrTrailing
+      , requestMalformedCheckFlags "SETXATTR missing name" opcodeSetxattr (zeroBytes 16)
+          setxattrExt
+      , requestMalformedCheckFlags "SETXATTR empty name" opcodeSetxattr
+          ((zeroBytes 16).append nulByte) setxattrExt
+      , requestMalformedCheckFlags "SETXATTR declared size mismatch" opcodeSetxattr
+          setxattrSizeMismatch setxattrExt
+      , requestMalformedCheckFlags "SETXATTR trailing bytes after value" opcodeSetxattr
+          setxattrTrailing setxattrExt
       , requestMalformedCheck "REMOVEXATTR missing name terminator" opcodeRemovexattr
           removexattrMissing
       , requestMalformedCheck "REMOVEXATTR empty name" opcodeRemovexattr nulByte
@@ -2366,6 +2400,66 @@ def xw7Group : CheckGroup :=
       xw6ErrorReplyCases "loop error reply" .loop ++
       xw6ErrorReplyCases "notsupp error reply" .notsupp
   }
+
+def xw8Group (pairs : List (String × String)) : CheckGroup :=
+  { name := "XW8 SETXATTR extension constant"
+    cases :=
+      [ checkEq "setxattrExt equals 536870912" (536870912 : UInt32) setxattrExt
+      , checkEq "setxattrExt carries bit 29" (536870912 : UInt32)
+          (setxattrExt &&& 536870912)
+      , checkBool "setxattrExt differs from passthroughFlags2"
+          (setxattrExt != passthroughFlags2)
+      , checkBool "setxattrExt differs from setxattrAclKillSgid"
+          (setxattrExt != setxattrAclKillSgid)
+      , checkEq "setxattrExt differs from setxattrCompatInSize" false
+          (setxattrCompatInSize == setxattrExt.toNat)
+      , constCheck pairs "const.FUSE_SETXATTR_EXT" "setxattrExt.toNat"
+          setxattrExt.toNat
+      , natFixtureCheck pairs "const.FUSE_SETXATTR_EXT equals 536870912"
+          "const.FUSE_SETXATTR_EXT" 536870912
+      , natFixtureCheck pairs "const.FUSE_PASSTHROUGH_FLAGS2 control"
+          "const.FUSE_PASSTHROUGH_FLAGS2" 32
+      ] }
+
+def xw9Value : ByteArray :=
+  ByteArray.mk #[(0x11 : UInt8), (0x22 : UInt8), (0x33 : UInt8)]
+
+def xw9CompatName : ByteArray := "user.foo".toUTF8
+
+def xw9ExtendedName : ByteArray := "user.smoke".toUTF8
+
+def xw9Header : Fuse.SetxattrIn :=
+  { size := 3, flags := 0, setxattrFlags := 0, padding := 0 }
+
+def xw9CompatBody : ByteArray :=
+  ((encodeGetxattrIn { size := 3, padding := 0 }).append
+    (xw9CompatName.append nulByte)).append xw9Value
+
+def xw9ExtendedBody : ByteArray :=
+  ((encodeSetxattrIn xw9Header).append
+    (xw9ExtendedName.append nulByte)).append xw9Value
+
+def xw9Group : CheckGroup :=
+  { name := "XW9 SETXATTR negotiated layout selection"
+    cases :=
+      [ requestCheckFlags "decode compat SETXATTR with flags 0" opcodeSetxattr
+          xw9CompatBody 0 (.setxattr xw9Header xw9CompatName xw9Value)
+      , requestCheck "single-arg decodeRequest defaults compat SETXATTR"
+          opcodeSetxattr xw9CompatBody (.setxattr xw9Header xw9CompatName xw9Value)
+      , requestCheckFlags "decode extended SETXATTR with setxattrExt" opcodeSetxattr
+          xw9ExtendedBody setxattrExt
+          (.setxattr xw9Header xw9ExtendedName xw9Value)
+      , requestMalformedCheckFlags "compat SETXATTR with setxattrExt is refused"
+          opcodeSetxattr xw9CompatBody setxattrExt
+      , requestMalformedCheckFlags "extended SETXATTR with flags 0 is refused"
+          opcodeSetxattr xw9ExtendedBody 0
+      , requestRoundTripCheckFlags "canonical extended SETXATTR round-trip negotiated"
+          opcodeSetxattr xw9ExtendedBody setxattrExt
+          (.setxattr xw9Header xw9ExtendedName xw9Value)
+      , requestEncodeCheck "canonical SETXATTR encoding emits extended body"
+          opcodeSetxattr xw9ExtendedBody
+          (.setxattr xw9Header xw9ExtendedName xw9Value)
+      ] }
 
 def pure1IsWordChar (c : Char) : Bool :=
   let n := c.toNat
@@ -2594,6 +2688,8 @@ def main : IO Unit := do
     , xw5Group pairs
     , xw6Group
     , xw7Group
+    , xw8Group pairs
+    , xw9Group
     , pure1
     ]
   let ok ← runGroups groups

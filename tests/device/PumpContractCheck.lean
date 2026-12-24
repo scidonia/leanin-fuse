@@ -155,6 +155,10 @@ private def initRequestFrame (unique : UInt64) : ByteArray :=
   Fuse.encodeRequest (mkRequest unique 0
     (.init { major := 7, minor := 50, maxReadahead := 262144, flags := 7, flags2 := 28 }))
 
+private def setxattrInitRequestFrame (unique : UInt64) : ByteArray :=
+  Fuse.encodeRequest (mkRequest unique 0
+    (.init { major := 7, minor := 50, maxReadahead := 262144, flags := 7 ||| Fuse.setxattrExt, flags2 := 28 }))
+
 private def getattrRequestFrame (unique nodeid fh : UInt64) : ByteArray :=
   Fuse.encodeRequest (mkRequest unique nodeid
     (.getattr { getattrFlags := 1, dummy := 2, fh := fh }))
@@ -4341,7 +4345,7 @@ private def pump26DispatchCases (sharedRoute : LeanIn.Task.Item → BaseIO Unit)
         else
           pure (.error .inval) }
   let inputs : List ByteArray :=
-    [ initRequestFrame u0,
+    [ setxattrInitRequestFrame u0,
       Fuse.encodeRequest (mkRequest u1 n1 (.link linkIn linkName)),
       Fuse.encodeRequest (mkRequest u2 n2 (.symlink symlinkName symlinkTarget)),
       Fuse.encodeRequest (mkRequest u3 n3 .readlink),
@@ -4356,7 +4360,9 @@ private def pump26DispatchCases (sharedRoute : LeanIn.Task.Item → BaseIO Unit)
       Fuse.encodeRequest (mkRequest u12 n12 (.lseek lseekIn)),
       Fuse.encodeRequest (mkRequest u13 n13 (.copyFileRange copyIn)),
       Fuse.encodeRequest (mkRequest u14 n14 (.statx statxIn)) ]
-  let cases ← withFreshPump sharedRoute { maxInFlight := 16, maxQueuedReplies := 16 } handler {} false
+  let cases ← withFreshPump sharedRoute
+      { maxInFlight := 16, maxQueuedReplies := 16
+        sessionConfig := { supportedFlags := Fuse.setxattrExt } } handler {} false
     fun fuseS stopS probe pump task => do
       signalFuseReady fuseS stopS
       let _ ← inputs.forM fun input => do
@@ -4746,7 +4752,7 @@ private def pump26MemCases (sharedRoute : LeanIn.Task.Item → BaseIO Unit) :
     bytesOf [0x2e, 0x6d, 0x65, 0x74, 0x61, 0x64, 0x61, 0x74, 0x61, 0x2e,
       0x6a, 0x73, 0x6f, 0x6e]
   let inputs : List ByteArray :=
-    [ initRequestFrame u0,
+    [ setxattrInitRequestFrame u0,
       Fuse.encodeRequest (mkRequest u1 1 (.lookup dataName)),
       Fuse.encodeRequest (mkRequest u2 2 (.symlink symName target)),
       Fuse.encodeRequest (mkRequest u3 3 .readlink),
@@ -4763,7 +4769,9 @@ private def pump26MemCases (sharedRoute : LeanIn.Task.Item → BaseIO Unit) :
       Fuse.encodeRequest (mkRequest u10 2 (.opendir { flags := 0, openFlags := 0 })),
       Fuse.encodeRequest (mkRequest u11 2
         (.readdirplus { fh := 1, offset := 0, size := 4096, readFlags := 0, lockOwner := 0, flags := 0, padding := 0 })) ]
-  let cases ← withFreshPump sharedRoute { maxInFlight := 1, maxQueuedReplies := 16 }
+  let cases ← withFreshPump sharedRoute
+      { maxInFlight := 1, maxQueuedReplies := 16
+        sessionConfig := { supportedFlags := Fuse.setxattrExt } }
       memHandler {} false fun fuseS stopS probe pump task => do
     signalFuseReady fuseS stopS
     let _ ← inputs.forM fun input => do

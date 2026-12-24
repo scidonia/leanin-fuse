@@ -855,7 +855,7 @@ def memHeader (unique nodeid : UInt64) (uid gid : UInt32) : InHeader :=
 
 def initRequest (unique : UInt64) : Request :=
   { header := memHeader unique 0 0 0,
-    body := .init { major := 7, minor := 50, maxReadahead := 0, flags := 0, flags2 := 0 } }
+    body := .init { major := 7, minor := 50, maxReadahead := 0, flags := Fuse.setxattrExt, flags2 := 0 } }
 
 def lookupRequest (unique nodeid : UInt64) (uid gid : UInt32) (name : String) : Request :=
   { header := memHeader unique nodeid uid gid, body := .lookup name.toUTF8 }
@@ -916,7 +916,8 @@ structure InitRun where
   checks : List CheckCase
 
 def driveInit (request : Request) : InitRun :=
-  let step := Fuse.Session.onMessage (Fuse.Session.init {})
+  let step := Fuse.Session.onMessage
+    (Fuse.Session.init { supportedFlags := Fuse.setxattrExt })
     (Fuse.encodeRequest request)
   match step.actions with
   | [Fuse.Session.Action.reply unique result] =>
@@ -957,7 +958,7 @@ structure KernelRun where
   checks : List CheckCase
 
 def decodedRequestOf (request : Request) : Request :=
-  match Fuse.decodeRequest (Fuse.encodeRequest request) with
+  match Fuse.decodeRequest (Fuse.encodeRequest request) Fuse.setxattrExt with
   | .ok parsed => parsed
   | .error _ => request
 

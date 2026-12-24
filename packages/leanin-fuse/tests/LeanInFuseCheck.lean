@@ -452,6 +452,10 @@ private def initRequestFrame (unique : UInt64) : ByteArray :=
   Fuse.encodeRequest (mkRequest unique 0
     (.init { major := 7, minor := 50, maxReadahead := 262144, flags := 7, flags2 := 28 }))
 
+private def setxattrInitRequestFrame (unique : UInt64) : ByteArray :=
+  Fuse.encodeRequest (mkRequest unique 0
+    (.init { major := 7, minor := 50, maxReadahead := 262144, flags := 7 ||| Fuse.setxattrExt, flags2 := 28 }))
+
 private def getattrRequestFrame (unique nodeid fh : UInt64) : ByteArray :=
   Fuse.encodeRequest (mkRequest unique nodeid
     (.getattr { getattrFlags := 1, dummy := 2, fh := fh }))
@@ -2446,7 +2450,7 @@ private def adp20DispatchCases (sharedRoute : LeanIn.Task.Item → BaseIO Unit) 
           pure (.error .inval)
       forget := fun _ _ => pure () }
   let fake ← LeanIn.Task.Async.ofIO (FakeDevice.new
-    [initRequestFrame u0,
+    [setxattrInitRequestFrame u0,
       Fuse.encodeRequest (mkRequest u1 n1 (.link linkIn linkName)),
       Fuse.encodeRequest (mkRequest u2 n2 (.symlink symlinkName symlinkTarget)),
       Fuse.encodeRequest (mkRequest u3 n3 .readlink),
@@ -2462,7 +2466,8 @@ private def adp20DispatchCases (sharedRoute : LeanIn.Task.Item → BaseIO Unit) 
       Fuse.encodeRequest (mkRequest u13 n13 (.copyFileRange copyIn)),
       Fuse.encodeRequest (mkRequest u14 n14 (.statx statxIn))])
   let adapter ← LeanIn.Task.Async.ofIO (Adapter.new
-    { maxInFlight := 16, maxQueuedReplies := 16 } fake.toDevice handler)
+    { maxInFlight := 16, maxQueuedReplies := 16
+      sessionConfig := { supportedFlags := Fuse.setxattrExt } } fake.toDevice handler)
   let result ← sharedSpawnRoute sharedRoute adapter.runAsync
   let recorded ← LeanIn.Task.Async.ofIO (observations.atomically do return (← get))
   let finalSnapshot ← LeanIn.Task.Async.ofIO adapter.snapshot
