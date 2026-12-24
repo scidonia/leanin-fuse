@@ -79,20 +79,35 @@ num_eq() {
   fail "STATS ${name}='${value}' (expected ${expected})"
 }
 
+check_metric_line() {
+  local file="$1" label="$2" scope="$3" op="$4" phase="$5" expected_count="$6"
+  local expected_bytes="$7" pattern hits
+  if [ "$phase" = "latency" ]; then
+    pattern="^ok ${label}: METRIC mountTool=fusermount3 mountToolVersion=[0-9]+(\\.[0-9]+)+ protocol=7\\.[0-9]+ pump=leanin-iosource scope=${scope} op=${op} phase=latency count=${expected_count} bytes=${expected_bytes} elapsedNs=[0-9]+ minNs=[0-9]+ p50Ns=[0-9]+ p95Ns=[0-9]+ p99Ns=[0-9]+ maxNs=[0-9]+\$"
+  elif [ "$phase" = "throughput" ]; then
+    pattern="^ok ${label}: METRIC mountTool=fusermount3 mountToolVersion=[0-9]+(\\.[0-9]+)+ protocol=7\\.[0-9]+ pump=leanin-iosource scope=${scope} op=${op} phase=throughput count=${expected_count} bytes=${expected_bytes} elapsedNs=[0-9]+ rateMiBps=[0-9]+\\.[0-9]{3}\$"
+  else
+    fail "check_metric_line unknown phase '$phase'"
+  fi
+  hits="$(grep -Ec -- "$pattern" "$file" 2>/dev/null || true)"
+  [ "$hits" = "1" ] ||
+    fail "METRIC evidence ${label} scope=${scope} op=${op} phase=${phase} count=${hits} (expected 1)"
+}
+
 verify_passthrough_backing() {
   local path="$1" mode="$2"
   python3 -B - "$path" "$mode" <<'PY'
 import sys
 path, mode = sys.argv[1], sys.argv[2]
 initial = bytes((index * 7 + 3) % 251 for index in range(262144))
+pattern_b = bytes((index * 11 + 5) % 251 for index in range(262144))
 try:
     with open(path, "rb") as handle:
         data = handle.read()
 except OSError as error:
     print(f"cannot read {path}: {error}", file=sys.stderr)
     sys.exit(1)
-patch = b"KERNEL-PATCH"
-expected = initial if mode == "blocked" else patch + initial[len(patch):]
+expected = initial if mode == "blocked" else pattern_b
 if data != expected:
     print(f"bytes differ from expected {mode} bytes ({len(data)} vs {len(expected)})",
           file=sys.stderr)
@@ -327,6 +342,18 @@ case "$backing_mode" in
     ;;
 esac
 
+check_metric_line "$log" "$label" "extended-projection" "copy_file_range" "latency" 64 262144
+check_metric_line "$log" "$label" "extended-projection" "copy_file_range" "throughput" 256 1048576
+check_metric_line "$log" "$label" "extended-projection" "getxattr" "latency" 64 576
+if [ "$backing_mode" = "blocked" ]; then
+  kernel_metric_count="$(grep -Ec "^ok ${label}: METRIC .* scope=kernel-backing-read " "$log" 2>/dev/null || true)"
+  [ "$kernel_metric_count" = "0" ] ||
+    fail "blocked projection host path emitted ${kernel_metric_count} kernel-backing-read METRIC lines"
+else
+  check_metric_line "$log" "$label" "kernel-backing-read" "read" "latency" 64 262144
+  check_metric_line "$log" "$label" "kernel-backing-read" "read" "throughput" 64 262144
+fi
+
 pt_log="$tmp/client-passthrough.log"
 pt_report="$tmp/report.passthrough"
 pt_label="extended-mounted-host-passthrough"
@@ -503,6 +530,20 @@ case "$pt_mode" in
     fail "backing-write-open mode '$pt_mode' is neither blocked nor privileged"
     ;;
 esac
+
+check_metric_line "$pt_log" "$pt_label" "extended-virtual" "copy_file_range" "latency" 64 262144
+check_metric_line "$pt_log" "$pt_label" "extended-virtual" "copy_file_range" "throughput" 256 1048576
+check_metric_line "$pt_log" "$pt_label" "extended-virtual" "getxattr" "latency" 64 576
+if [ "$pt_mode" = "blocked" ]; then
+  pt_kernel_metric_count="$(grep -Ec "^ok ${pt_label}: METRIC .* scope=kernel-backing-write " "$pt_log" 2>/dev/null || true)"
+  [ "$pt_kernel_metric_count" = "0" ] ||
+    fail "blocked passthrough host path emitted ${pt_kernel_metric_count} kernel-backing-write METRIC lines"
+else
+  check_metric_line "$pt_log" "$pt_label" "kernel-backing-write" "write" "latency" 64 262144
+  check_metric_line "$pt_log" "$pt_label" "kernel-backing-write" "write" "throughput" 64 262144
+  grep -Fqx "ok ${pt_label}: backing-write-final pattern=b host-exact=1 mounted-exact=1" "$pt_log" ||
+    fail "privileged passthrough backing-write-final evidence line is missing"
+fi
 
 verify_passthrough_backing "$tmp/run-passthrough/backing.txt" "$pt_mode" ||
   fail "passthrough host backing file bytes differ from the expected $pt_mode bytes"

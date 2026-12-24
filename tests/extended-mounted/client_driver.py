@@ -18,6 +18,7 @@ that expires is a failure, never a skip.
 """
 
 import argparse
+import contextlib
 import ctypes
 import errno
 import os
@@ -133,6 +134,35 @@ PASSTHROUGH_STATS_KEYS = SPECIAL_COUNTERS + [
     "reuses", "kernelCloses", "closeFailures", "activeEntries", "activeHandles",
     "adapterRegisterFailures", "adapterReleases",
 ]
+METRIC_LATENCY_COUNT = 64
+METRIC_CHUNK_SIZE = 4096
+METRIC_CHUNK = bytes(range(256)) * (METRIC_CHUNK_SIZE // 256)
+METRIC_THROUGHPUT_BYTES = 1024 * 1024
+METRIC_THROUGHPUT_COUNT = METRIC_THROUGHPUT_BYTES // METRIC_CHUNK_SIZE
+KERNEL_BACKING_CHUNK_COUNT = BACKING_SIZE // METRIC_CHUNK_SIZE
+METRIC_XATTR_NAME = b"user.metric"
+METRIC_XATTR_VALUE = XATTR_VALUE1
+METRIC_GETXATTR_BYTES = METRIC_LATENCY_COUNT * len(METRIC_XATTR_VALUE)
+METRIC_QUANTILES = (
+    ("minNs", 0, 1),
+    ("p50Ns", 1, 2),
+    ("p95Ns", 95, 100),
+    ("p99Ns", 99, 100),
+    ("maxNs", 1, 1),
+)
+KERNEL_WRITE_PATTERN_A = bytes(
+    (index * 13 + 7) % 251 for index in range(METRIC_CHUNK_SIZE))
+KERNEL_WRITE_PATTERN_B = bytes(
+    (index * 11 + 5) % 251 for index in range(BACKING_SIZE))
+CRED_OWNER_UID = 1000
+CRED_OWNER_GID = 100
+CRED_GROUP_UID = 2000
+CRED_GROUP_GID = 100
+CRED_OTHER_UID = 3001
+CRED_OTHER_GID = 3001
+CRED_WRITE_BYTES = b"credential owner write\n"
+CRED_XATTR_NAME = b"user.cred"
+CRED_XATTR_VALUE = b"cred-owner"
 READY_TIMEOUT = 30.0
 STOP_TIMEOUT = 30.0
 
@@ -675,7 +705,7 @@ class MountedServer:
             require(bool(self.args.lib_dir),
                     "--lib-dir is required when --loader is supplied")
         env = os.environ.copy()
-        if self.args.lib_dir:
+        if self.args.lib_dir and not self.args.loader:
             existing = env.get("LD_LIBRARY_PATH", "")
             env["LD_LIBRARY_PATH"] = self.args.lib_dir + (":" + existing if existing else "")
         if self.mode == "passthrough":
@@ -1509,6 +1539,360 @@ def cleanup_dynamic(mnt):
         pass
 
 
+def quantile_ns(sorted_values, numerator, denominator):
+    n = len(sorted_values)
+    index = (numerator * n + denominator - 1) // denominator - 1
+    if index < 0:
+        index = 0
+    if index >= n:
+        index = n - 1
+    return sorted_values[index]
+
+
+def emit_metric(label, ready_fields, scope, op, phase, count, total_bytes, elapsed_ns,
+                latencies=None, rate_mibps=None):
+    require(count > 0, f"METRIC {scope} {op} {phase} count={count} (expected positive)")
+    require(total_bytes > 0,
+            f"METRIC {scope} {op} {phase} bytes={total_bytes} (expected positive)")
+    require(elapsed_ns > 0,
+            f"METRIC {scope} {op} {phase} elapsedNs={elapsed_ns} (expected positive)")
+    parts = [
+        f"mountTool={ready_fields['mountTool']}",
+        f"mountToolVersion={ready_fields['mountToolVersion']}",
+        f"protocol={ready_fields['protocol']}",
+        f"pump={ready_fields['pump']}",
+        f"scope={scope}",
+        f"op={op}",
+        f"phase={phase}",
+        f"count={count}",
+        f"bytes={total_bytes}",
+        f"elapsedNs={elapsed_ns}",
+    ]
+    if phase == "latency":
+        require(latencies is not None and len(latencies) == count,
+                f"METRIC {scope} {op} latency has {len(latencies or [])} samples for "
+                f"count={count}")
+        ordered = sorted(latencies)
+        require(ordered[0] >= 0,
+                f"METRIC {scope} {op} latency has negative sample {ordered[0]}")
+        require(ordered[-1] <= elapsed_ns,
+                f"METRIC {scope} {op} latency maxNs={ordered[-1]} exceeds "
+                f"elapsedNs={elapsed_ns}")
+        quantiles = []
+        for key, numerator, denominator in METRIC_QUANTILES:
+            value = quantile_ns(ordered, numerator, denominator)
+            if quantiles:
+                require(value >= quantiles[-1],
+                        f"METRIC {scope} {op} latency quantile {key}={value} is not ordered")
+            quantiles.append(value)
+            parts.append(f"{key}={value}")
+    elif phase == "throughput":
+        require(rate_mibps is not None and rate_mibps > 0,
+                f"METRIC {scope} {op} throughput rateMiBps={rate_mibps} (expected positive)")
+        parts.append(f"rateMiBps={rate_mibps:.3f}")
+    else:
+        raise SuiteFailure(f"unknown METRIC phase {phase!r}")
+    print(f"ok {label}: METRIC " + " ".join(parts))
+
+
+def measure_copy_file_range_metrics(label, ready_fields, mountpoint, scope):
+    ext = os.path.join(mountpoint, "ext")
+    src = os.path.join(ext, "xt-metric-src.bin")
+    make_file(src, METRIC_CHUNK)
+    latency_dst = os.path.join(ext, "xt-metric-copy-lat.bin")
+    fd_in = os.open(src, os.O_RDONLY)
+    fd_out = os.open(latency_dst, os.O_RDWR | os.O_CREAT | os.O_TRUNC, 0o644)
+    latencies = []
+    total_bytes = METRIC_LATENCY_COUNT * METRIC_CHUNK_SIZE
+    try:
+        start_ns = time.monotonic_ns()
+        for index in range(METRIC_LATENCY_COUNT):
+            copy_start = time.monotonic_ns()
+            count, err = copy_file_range_call(
+                fd_in, 0, fd_out, index * METRIC_CHUNK_SIZE, METRIC_CHUNK_SIZE)
+            copy_end = time.monotonic_ns()
+            require(count == METRIC_CHUNK_SIZE and err == 0,
+                    f"METRIC {scope} copy_file_range latency copy {index} returned "
+                    f"count={count} err={err}")
+            latencies.append(copy_end - copy_start)
+        os.fsync(fd_out)
+        end_ns = time.monotonic_ns()
+        require(os.fstat(fd_out).st_size == total_bytes,
+                f"METRIC {scope} copy_file_range latency size differs from {total_bytes}")
+        require(os.pread(fd_out, METRIC_CHUNK_SIZE,
+                         (METRIC_LATENCY_COUNT - 1) * METRIC_CHUNK_SIZE) == METRIC_CHUNK,
+                f"METRIC {scope} copy_file_range latency bytes differ from source chunk")
+    finally:
+        os.close(fd_out)
+        os.close(fd_in)
+    emit_metric(label, ready_fields, scope, "copy_file_range", "latency",
+                METRIC_LATENCY_COUNT, total_bytes, max(1, end_ns - start_ns),
+                latencies=latencies)
+
+    throughput_dst = os.path.join(ext, "xt-metric-copy-thr.bin")
+    total_bytes = METRIC_THROUGHPUT_COUNT * METRIC_CHUNK_SIZE
+    fd_in = os.open(src, os.O_RDONLY)
+    fd_out = os.open(throughput_dst, os.O_RDWR | os.O_CREAT | os.O_TRUNC, 0o644)
+    try:
+        start_ns = time.monotonic_ns()
+        for index in range(METRIC_THROUGHPUT_COUNT):
+            count, err = copy_file_range_call(
+                fd_in, 0, fd_out, index * METRIC_CHUNK_SIZE, METRIC_CHUNK_SIZE)
+            require(count == METRIC_CHUNK_SIZE and err == 0,
+                    f"METRIC {scope} copy_file_range throughput copy {index} returned "
+                    f"count={count} err={err}")
+        os.fsync(fd_out)
+        end_ns = time.monotonic_ns()
+        require(os.fstat(fd_out).st_size == total_bytes,
+                f"METRIC {scope} copy_file_range throughput size differs from {total_bytes}")
+        require(os.pread(fd_out, METRIC_CHUNK_SIZE,
+                         (METRIC_THROUGHPUT_COUNT - 1) * METRIC_CHUNK_SIZE) == METRIC_CHUNK,
+                f"METRIC {scope} copy_file_range throughput bytes differ from source chunk")
+    finally:
+        os.close(fd_out)
+        os.close(fd_in)
+    elapsed_ns = max(1, end_ns - start_ns)
+    rate_mibps = total_bytes * 1_000_000_000 / (elapsed_ns * 1024 * 1024)
+    emit_metric(label, ready_fields, scope, "copy_file_range", "throughput",
+                METRIC_THROUGHPUT_COUNT, total_bytes, elapsed_ns, rate_mibps=rate_mibps)
+
+
+def measure_getxattr_metrics(label, ready_fields, mountpoint, scope):
+    ext = os.path.join(mountpoint, "ext")
+    path = os.path.join(ext, "xt-metric-xattr.bin")
+    make_file(path, b"metric xattr file\n")
+    require(setxattr_call(path, METRIC_XATTR_NAME, METRIC_XATTR_VALUE) == 0,
+            "METRIC getxattr setup setxattr failed")
+    value_len = len(METRIC_XATTR_VALUE)
+    total_bytes = METRIC_GETXATTR_BYTES
+    latencies = []
+    start_ns = time.monotonic_ns()
+    for index in range(METRIC_LATENCY_COUNT):
+        get_start = time.monotonic_ns()
+        rc, err, value = getxattr_call(path, METRIC_XATTR_NAME, 64)
+        get_end = time.monotonic_ns()
+        require(rc == value_len and err == 0 and value == METRIC_XATTR_VALUE,
+                f"METRIC {scope} getxattr latency call {index} returned rc={rc} err={err} "
+                f"value={value!r}")
+        latencies.append(get_end - get_start)
+    end_ns = time.monotonic_ns()
+    emit_metric(label, ready_fields, scope, "getxattr", "latency",
+                METRIC_LATENCY_COUNT, total_bytes, max(1, end_ns - start_ns),
+                latencies=latencies)
+
+
+def emit_userspace_metrics(label, ready_fields, mountpoint, scope):
+    measure_copy_file_range_metrics(label, ready_fields, mountpoint, scope)
+    measure_getxattr_metrics(label, ready_fields, mountpoint, scope)
+
+
+def measure_kernel_backing_read_metrics(session, label):
+    ready_fields = session.ready_fields
+    mountpoint = session.mountpoint
+    path = os.path.join(mountpoint, "data", "backing.bin")
+    payload = backing_payload()
+    chunk = payload[:METRIC_CHUNK_SIZE]
+    total_bytes = METRIC_LATENCY_COUNT * METRIC_CHUNK_SIZE
+    fd = os.open(path, os.O_RDONLY)
+    latencies = []
+    try:
+        start_ns = time.monotonic_ns()
+        for index in range(METRIC_LATENCY_COUNT):
+            read_start = time.monotonic_ns()
+            data = os.pread(fd, METRIC_CHUNK_SIZE, 0)
+            read_end = time.monotonic_ns()
+            require(len(data) == METRIC_CHUNK_SIZE and data == chunk,
+                    f"METRIC kernel-backing-read latency read {index} returned "
+                    f"{len(data)} bytes differing from backing chunk")
+            latencies.append(read_end - read_start)
+        end_ns = time.monotonic_ns()
+    finally:
+        os.close(fd)
+    emit_metric(label, ready_fields, "kernel-backing-read", "read", "latency",
+                METRIC_LATENCY_COUNT, total_bytes, max(1, end_ns - start_ns),
+                latencies=latencies)
+
+    fd = os.open(path, os.O_RDONLY)
+    throughput_count = KERNEL_BACKING_CHUNK_COUNT
+    total_bytes = throughput_count * METRIC_CHUNK_SIZE
+    require(total_bytes == BACKING_SIZE,
+            f"METRIC kernel-backing-read throughput bytes={total_bytes} != BACKING_SIZE="
+            f"{BACKING_SIZE}")
+    try:
+        start_ns = time.monotonic_ns()
+        for index in range(throughput_count):
+            offset = index * METRIC_CHUNK_SIZE
+            data = os.pread(fd, METRIC_CHUNK_SIZE, offset)
+            require(len(data) == METRIC_CHUNK_SIZE and
+                    data == payload[offset:offset + METRIC_CHUNK_SIZE],
+                    f"METRIC kernel-backing-read throughput read {index} returned "
+                    f"{len(data)} bytes differing from backing slice")
+        end_ns = time.monotonic_ns()
+    finally:
+        os.close(fd)
+    elapsed_ns = max(1, end_ns - start_ns)
+    rate_mibps = total_bytes * 1_000_000_000 / (elapsed_ns * 1024 * 1024)
+    emit_metric(label, ready_fields, "kernel-backing-read", "read", "throughput",
+                throughput_count, total_bytes, elapsed_ns, rate_mibps=rate_mibps)
+
+
+def measure_kernel_backing_write_metrics(session, label):
+    ready_fields = session.ready_fields
+    mountpoint = session.mountpoint
+    path = os.path.join(mountpoint, "backing.txt")
+    pattern_a = KERNEL_WRITE_PATTERN_A
+    pattern_b = KERNEL_WRITE_PATTERN_B
+    total_bytes = METRIC_LATENCY_COUNT * len(pattern_a)
+    fd = os.open(path, os.O_RDWR)
+    latencies = []
+    try:
+        start_ns = time.monotonic_ns()
+        for index in range(METRIC_LATENCY_COUNT):
+            write_start = time.monotonic_ns()
+            written = os.pwrite(fd, pattern_a, 0)
+            write_end = time.monotonic_ns()
+            require(written == len(pattern_a),
+                    f"METRIC kernel-backing-write latency write {index} wrote {written} bytes")
+            latencies.append(write_end - write_start)
+        os.fsync(fd)
+        end_ns = time.monotonic_ns()
+    finally:
+        os.close(fd)
+    emit_metric(label, ready_fields, "kernel-backing-write", "write", "latency",
+                METRIC_LATENCY_COUNT, total_bytes, max(1, end_ns - start_ns),
+                latencies=latencies)
+
+    throughput_count = KERNEL_BACKING_CHUNK_COUNT
+    total_bytes = throughput_count * METRIC_CHUNK_SIZE
+    require(total_bytes == BACKING_SIZE and len(pattern_b) == BACKING_SIZE,
+            f"METRIC kernel-backing-write throughput bytes={total_bytes} pattern="
+            f"{len(pattern_b)} != BACKING_SIZE={BACKING_SIZE}")
+    fd = os.open(path, os.O_RDWR)
+    try:
+        start_ns = time.monotonic_ns()
+        for index in range(throughput_count):
+            offset = index * METRIC_CHUNK_SIZE
+            chunk = pattern_b[offset:offset + METRIC_CHUNK_SIZE]
+            require(len(chunk) == METRIC_CHUNK_SIZE,
+                    f"METRIC kernel-backing-write throughput chunk {index} has "
+                    f"{len(chunk)} bytes (expected {METRIC_CHUNK_SIZE})")
+            written = os.pwrite(fd, chunk, offset)
+            require(written == METRIC_CHUNK_SIZE,
+                    f"METRIC kernel-backing-write throughput write {index} wrote "
+                    f"{written} bytes")
+        os.fsync(fd)
+        end_ns = time.monotonic_ns()
+    finally:
+        os.close(fd)
+    elapsed_ns = max(1, end_ns - start_ns)
+    require(read_bytes(session.backing_path) == pattern_b,
+            "host backing bytes after kernel-backing-write differ from deterministic pattern B")
+    require(read_path(path) == pattern_b,
+            "mounted backing.txt bytes after kernel-backing-write differ from pattern B")
+    rate_mibps = total_bytes * 1_000_000_000 / (elapsed_ns * 1024 * 1024)
+    emit_metric(label, ready_fields, "kernel-backing-write", "write", "throughput",
+                throughput_count, total_bytes, elapsed_ns, rate_mibps=rate_mibps)
+    print(f"ok {label}: backing-write-final pattern=b host-exact=1 mounted-exact=1")
+
+
+_CRED_LIBC = None
+
+
+def credential_libc():
+    global _CRED_LIBC
+    if _CRED_LIBC is None:
+        libc = ctypes.CDLL(None, use_errno=True)
+        libc.setfsuid.argtypes = [ctypes.c_uint]
+        libc.setfsuid.restype = ctypes.c_int
+        libc.setfsgid.argtypes = [ctypes.c_uint]
+        libc.setfsgid.restype = ctypes.c_int
+        _CRED_LIBC = libc
+    return _CRED_LIBC
+
+
+def current_fsids():
+    status_path = "/proc/thread-self/status"
+    if not os.path.exists(status_path):
+        status_path = "/proc/self/status"
+    fsuid = None
+    fsgid = None
+    with open(status_path, "r", encoding="utf-8") as handle:
+        for line in handle:
+            parts = line.split()
+            if len(parts) < 5:
+                continue
+            if parts[0] == "Uid:":
+                fsuid = int(parts[4])
+            elif parts[0] == "Gid:":
+                fsgid = int(parts[4])
+    require(fsuid is not None and fsgid is not None,
+            f"could not read fsuid/fsgid from {status_path}")
+    return fsuid, fsgid
+
+
+def set_fsids(uid, gid, context):
+    libc = credential_libc()
+    ctypes.set_errno(0)
+    previous_gid = libc.setfsgid(gid)
+    previous_uid = libc.setfsuid(uid)
+    observed = current_fsids()
+    require(observed == (uid, gid),
+            f"{context}: setfsuid/setfsgid to ({uid},{gid}) failed; observed {observed}, "
+            f"returns=({previous_uid},{previous_gid}), errno={ctypes.get_errno()}")
+
+
+@contextlib.contextmanager
+def as_user(uid, gid, context="credential"):
+    old_uid, old_gid = current_fsids()
+    if (old_uid, old_gid) != (uid, gid):
+        set_fsids(uid, gid, context)
+    try:
+        yield
+    finally:
+        if (old_uid, old_gid) != current_fsids():
+            set_fsids(old_uid, old_gid, f"restore after {context}")
+
+
+def tree_snapshot(root):
+    entries = []
+    for current, dirs, files in os.walk(root):
+        dirs.sort()
+        rel_dir = os.path.relpath(current, root)
+        entries.append(("dir", rel_dir, b""))
+        for name in sorted(files):
+            path = os.path.join(current, name)
+            entries.append(("file", os.path.relpath(path, root), read_bytes(path)))
+    return sorted(entries)
+
+
+def validate_credentials_stats(stats_line, branch):
+    fields = parse_kv(stats_line)
+    for key in STATS_PRINT_KEYS:
+        value = fields.get(key, "")
+        require(re.fullmatch(r"[0-9]+", value) is not None,
+                f"STATS {key}={value!r} is not numeric")
+    for key in ("openHandles", "activeEntries", "activeHandles", "releaseFailures",
+                "closeFailures", "readsBacking", "registerFailures", "opensBacking",
+                "opensBackingWritable"):
+        require(fields[key] == "0",
+                f"STATS {key}={fields[key]} (expected 0)")
+    require(int(fields["permissionRefusals"]) >= 1,
+            f"STATS permissionRefusals={fields['permissionRefusals']} (expected >= 1)")
+    require(int(fields["deniedOpens"]) >= 1,
+            f"STATS deniedOpens={fields['deniedOpens']} (expected >= 1)")
+    for key in ("getxattr", "listxattr", "setxattr", "removexattr", "symlink", "link",
+                "mknod", "fallocate", "copy_file_range"):
+        require(int(fields[key]) >= 1,
+                f"STATS {key}={fields[key]} (expected >= 1)")
+    require(int(fields["opensVirtual"]) >= 1,
+            f"STATS opensVirtual={fields['opensVirtual']} (expected >= 1)")
+    require(int(fields["writeThroughs"]) >= 1,
+            f"STATS writeThroughs={fields['writeThroughs']} (expected >= 1)")
+    require(int(fields["releases"]) >= 1,
+            f"STATS releases={fields['releases']} (expected >= 1)")
+    return fields
+
+
 def validate_passthrough_stats(stats_line, branch):
     fields = parse_kv(stats_line)
     for key in PASSTHROUGH_STATS_KEYS:
@@ -1568,6 +1952,8 @@ def run_passthrough_suite(args, label, workdir, report_out):
         branch = None
         try:
             branch = check_backing_write_open(session, label)
+            if branch == "privileged":
+                measure_kernel_backing_write_metrics(session, label)
             read_passthrough_fixture_checks(mnt, label)
             check_statx_normal(mnt, label)
             check_refusals(mnt, label)
@@ -1581,6 +1967,7 @@ def run_passthrough_suite(args, label, workdir, report_out):
             require(read_path(os.path.join(mnt, "ext", "mutable.txt")) == EXT_MUTABLE_INITIAL,
                     "ext/mutable.txt bytes differ after extended-operation checks")
             check_passthrough_fixture(mnt)
+            emit_userspace_metrics(label, session.ready_fields, mnt, "extended-virtual")
             cleanup_dynamic(mnt)
             check_passthrough_fixture(mnt)
         finally:
@@ -1597,6 +1984,8 @@ def run_projection_suite(args, label, workdir, report_out):
         branch = None
         try:
             branch = check_backing_open(session, label)
+            if branch == "privileged":
+                measure_kernel_backing_read_metrics(session, label)
             read_fixture_checks(mnt, label)
             check_statx_normal(mnt, label)
             check_refusals(mnt, label)
@@ -1610,6 +1999,7 @@ def run_projection_suite(args, label, workdir, report_out):
             require(read_path(os.path.join(mnt, "ext", "mutable.txt")) == EXT_MUTABLE_INITIAL,
                     "ext/mutable.txt bytes differ after extended-operation checks")
             check_fixture(mnt)
+            emit_userspace_metrics(label, session.ready_fields, mnt, "extended-projection")
             cleanup_dynamic(mnt)
             check_fixture(mnt)
         finally:
@@ -1619,10 +2009,268 @@ def run_projection_suite(args, label, workdir, report_out):
         print(f"ok {label}: suite complete")
 
 
+def run_credentials_suite(args, label, workdir, report_out):
+    require(os.geteuid() == 0,
+            "credentials mode requires root for per-thread setfsuid/setfsgid")
+    with MountedServer(args, label, workdir, report_out) as session:
+        mnt = session.mountpoint
+        state_root = session.state_root
+        cred = os.path.join(mnt, "cred")
+        cred_dir = os.path.join(cred, "dir")
+        owned = os.path.join(cred, "owned.txt")
+        policy = os.path.join(cred, "policy.txt")
+
+        require(read_path(owned) == CRED_OWNED_BYTES,
+                f"cred/owned.txt initial bytes differ from {CRED_OWNED_BYTES!r}")
+        owned_stat = os.lstat(owned)
+        require(stat.S_IFMT(owned_stat.st_mode) == stat.S_IFREG and
+                stat.S_IMODE(owned_stat.st_mode) == 0o644 and
+                owned_stat.st_uid == CRED_OWNER_UID and owned_stat.st_gid == CRED_OWNER_GID,
+                f"cred/owned.txt fixture metadata mismatch: mode={oct(owned_stat.st_mode)} "
+                f"uid={owned_stat.st_uid} gid={owned_stat.st_gid}")
+        cred_stat = os.lstat(cred)
+        cred_dir_stat = os.lstat(cred_dir)
+        policy_stat = os.lstat(policy)
+        require(stat.S_IMODE(cred_stat.st_mode) == 0o755 and
+                cred_stat.st_uid == CRED_OWNER_UID and cred_stat.st_gid == CRED_OWNER_GID,
+                f"cred directory fixture metadata mismatch: mode={oct(cred_stat.st_mode)} "
+                f"uid={cred_stat.st_uid} gid={cred_stat.st_gid}")
+        require(stat.S_IMODE(cred_dir_stat.st_mode) == 0o755 and
+                cred_dir_stat.st_uid == CRED_OWNER_UID and
+                cred_dir_stat.st_gid == CRED_OWNER_GID,
+                f"cred/dir fixture metadata mismatch: mode={oct(cred_dir_stat.st_mode)} "
+                f"uid={cred_dir_stat.st_uid} gid={cred_dir_stat.st_gid}")
+        require(stat.S_IFMT(policy_stat.st_mode) == stat.S_IFREG and
+                stat.S_IMODE(policy_stat.st_mode) == 0o666 and
+                policy_stat.st_uid == CRED_OWNER_UID and policy_stat.st_gid == CRED_OWNER_GID
+                and policy_stat.st_size == len(CRED_POLICY_BYTES),
+                f"cred/policy.txt fixture metadata mismatch: mode={oct(policy_stat.st_mode)} "
+                f"uid={policy_stat.st_uid} gid={policy_stat.st_gid} size={policy_stat.st_size}")
+
+        owner_remote = remote_path(
+            state_root, CRED_OWNER_UID, CRED_OWNER_GID, ["cred", "owned.txt"])
+        owner_cache = cache_path(
+            state_root, CRED_OWNER_UID, CRED_OWNER_GID, ["cred", "owned.txt"])
+
+        with as_user(CRED_OWNER_UID, CRED_OWNER_GID, "credential owner"):
+            require(read_path(owned) == CRED_OWNED_BYTES,
+                    "credential owner initial read mismatch")
+            require(setxattr_call(owned, CRED_XATTR_NAME, CRED_XATTR_VALUE) == 0,
+                    "credential owner setxattr failed")
+            rc, err, value = getxattr_call(owned, CRED_XATTR_NAME, 64)
+            require(rc == len(CRED_XATTR_VALUE) and err == 0 and value == CRED_XATTR_VALUE,
+                    f"credential owner getxattr mismatch: rc={rc} err={err} value={value!r}")
+            rc, err, payload = listxattr_call(owned, 4096)
+            require(rc > 0 and err == 0 and
+                    "user.cred" in parse_xattr_names(payload),
+                    f"credential owner listxattr mismatch: rc={rc} err={err} payload={payload!r}")
+            fd = os.open(owned, os.O_WRONLY | os.O_TRUNC)
+            try:
+                write_fd_all(fd, CRED_WRITE_BYTES)
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+            require(read_path(owned) == CRED_WRITE_BYTES,
+                    "credential owner write did not update mounted cred/owned.txt")
+        require(os.path.isfile(owner_remote) and read_bytes(owner_remote) == CRED_WRITE_BYTES,
+                "credential owner remote record differs from written bytes")
+        require(os.path.isfile(owner_cache) and read_bytes(owner_cache) == CRED_WRITE_BYTES,
+                "credential owner cache file differs from written bytes")
+        print(f"ok {label}: cred-owner user=uid{CRED_OWNER_UID}/gid{CRED_OWNER_GID} "
+              f"role=owner read=ok write=ok bytes={len(CRED_WRITE_BYTES)} remote=exact "
+              "cache=exact xattr-set=1 xattr-get=1 xattr-list=1")
+
+        with as_user(CRED_OWNER_UID, CRED_OWNER_GID, "credential policy"):
+            expect_oserror(lambda: os.open(policy, os.O_RDONLY), errno.EPERM,
+                           "credential owner policy file open")
+            require(setxattr_call(policy, CRED_XATTR_NAME, b"v") == errno.EPERM,
+                    "credential owner policy setxattr expected EPERM")
+            require(getxattr_call(policy, CRED_XATTR_NAME, 64)[1] == errno.EPERM,
+                    "credential owner policy getxattr expected EPERM")
+            require(listxattr_call(policy, 64)[1] == errno.EPERM,
+                    "credential owner policy listxattr expected EPERM")
+            require(removexattr_call(policy, CRED_XATTR_NAME) == errno.EPERM,
+                    "credential owner policy removexattr expected EPERM")
+            policy_after = os.lstat(policy)
+            require(policy_after.st_size == policy_stat.st_size and
+                    policy_after.st_mode == policy_stat.st_mode and
+                    policy_after.st_uid == policy_stat.st_uid and
+                    policy_after.st_gid == policy_stat.st_gid and
+                    policy_after.st_ino == policy_stat.st_ino,
+                    "credential policy denial changed cred/policy.txt metadata")
+        print(f"ok {label}: cred-policy user=uid{CRED_OWNER_UID}/gid{CRED_OWNER_GID} "
+              "path=cred/policy.txt open-errno=1 setxattr-errno=1 getxattr-errno=1 "
+              "listxattr-errno=1 removexattr-errno=1 unchanged=1")
+
+        symlink_path = os.path.join(cred_dir, "xe-cred-sym")
+        mknod_path = os.path.join(cred_dir, "xe-cred-mknod")
+        hard_path = os.path.join(cred_dir, "xe-cred-hard")
+        falloc_path = os.path.join(cred_dir, "xe-cred-falloc.bin")
+        copy_path = os.path.join(cred_dir, "xe-cred-copy.bin")
+        with as_user(CRED_OWNER_UID, CRED_OWNER_GID, "credential owner namespace"):
+            os.symlink(b"../owned.txt", symlink_path)
+            require(os.readlink(symlink_path) == "../owned.txt",
+                    "credential owner symlink readlink mismatch")
+            os.mknod(mknod_path, stat.S_IFREG | 0o600)
+            mknod_stat = os.lstat(mknod_path)
+            require(stat.S_IFMT(mknod_stat.st_mode) == stat.S_IFREG and
+                    stat.S_IMODE(mknod_stat.st_mode) == 0o600 and
+                    mknod_stat.st_uid == CRED_OWNER_UID and
+                    mknod_stat.st_gid == CRED_OWNER_GID and mknod_stat.st_size == 0,
+                    f"credential owner mknod metadata mismatch: mode={oct(mknod_stat.st_mode)} "
+                    f"uid={mknod_stat.st_uid} gid={mknod_stat.st_gid}")
+            os.link(mknod_path, hard_path)
+            require(os.lstat(mknod_path).st_nlink == 2 and
+                    os.lstat(hard_path).st_nlink == 2,
+                    "credential owner hard link nlink is not 2")
+            fd = os.open(falloc_path, os.O_RDWR | os.O_CREAT | os.O_TRUNC, 0o644)
+            try:
+                require(fallocate_call(fd, 0, 0, 4096) == 0,
+                        "credential owner fallocate failed")
+                require(os.fstat(fd).st_size == 4096,
+                        "credential owner fallocate size is not 4096")
+            finally:
+                os.close(fd)
+            fd_in = os.open(owned, os.O_RDONLY)
+            fd_out = os.open(copy_path, os.O_RDWR | os.O_CREAT | os.O_TRUNC, 0o644)
+            try:
+                count, err = copy_file_range_call(fd_in, 0, fd_out, 0, 8)
+                require(count == 8 and err == 0,
+                        f"credential owner copy destination returned count={count} err={err}")
+                require(os.pread(fd_out, 8, 0) == CRED_WRITE_BYTES[:8],
+                        "credential owner copy destination bytes differ from source")
+            finally:
+                os.close(fd_out)
+                os.close(fd_in)
+            listing = sorted(os.listdir(cred_dir))
+            for name in ("xe-cred-sym", "xe-cred-mknod", "xe-cred-hard",
+                         "xe-cred-falloc.bin", "xe-cred-copy.bin"):
+                require(name in listing,
+                        f"credential owner namespace listing lacks {name}: {listing!r}")
+            for path in (symlink_path, hard_path, mknod_path, falloc_path, copy_path):
+                os.unlink(path)
+            require(sorted(os.listdir(cred_dir)) == CRED_DIR_LISTING,
+                    f"credential owner namespace cleanup left entries: "
+                    f"{os.listdir(cred_dir)!r}")
+        print(f"ok {label}: cred-owner-namespace user=uid{CRED_OWNER_UID}/gid{CRED_OWNER_GID} "
+              "symlink=ok mknod=ok hardlink=ok fallocate=ok copy-destination=ok cleanup=1")
+
+        ops_path = os.path.join(cred_dir, "xe-cred-ops.bin")
+        ops_bytes = b"credential denied baseline\n"
+        with as_user(CRED_OWNER_UID, CRED_OWNER_GID, "credential denied setup"):
+            make_file(ops_path, ops_bytes, 0o644)
+            fd_src = os.open(owned, os.O_RDONLY)
+            fd_dst = os.open(ops_path, os.O_RDWR)
+        ops_listing = sorted(os.listdir(cred_dir))
+        cred_listing = sorted(os.listdir(cred))
+        policy_before = os.lstat(policy)
+        policy_key = (policy_before.st_size, policy_before.st_mode, policy_before.st_uid,
+                      policy_before.st_gid, policy_before.st_ino)
+        state_before = tree_snapshot(state_root)
+
+        def verify_denied_unchanged(tag):
+            require(tree_snapshot(state_root) == state_before,
+                    f"credential {tag} requests changed remote/cache state")
+            require(read_path(owned) == CRED_WRITE_BYTES,
+                    f"credential {tag} requests changed cred/owned.txt bytes")
+            rc, err, value = getxattr_call(owned, CRED_XATTR_NAME, 64)
+            require(rc == len(CRED_XATTR_VALUE) and err == 0 and value == CRED_XATTR_VALUE,
+                    f"credential {tag} requests changed cred/owned.txt xattr: "
+                    f"rc={rc} err={err} value={value!r}")
+            rc, err, payload = listxattr_call(owned, 4096)
+            require(err == 0 and parse_xattr_names(payload) == ["user.cred"],
+                    f"credential {tag} requests changed cred/owned.txt xattr list: "
+                    f"err={err} payload={payload!r}")
+            policy_after = os.lstat(policy)
+            require((policy_after.st_size, policy_after.st_mode, policy_after.st_uid,
+                     policy_after.st_gid, policy_after.st_ino) == policy_key,
+                    f"credential {tag} requests changed cred/policy.txt metadata")
+            require(read_path(ops_path) == ops_bytes,
+                    f"credential {tag} requests changed cred/dir scratch bytes")
+            require(sorted(os.listdir(cred)) == cred_listing,
+                    f"credential {tag} requests changed cred listing")
+            require(sorted(os.listdir(cred_dir)) == ops_listing,
+                    f"credential {tag} requests changed cred/dir listing")
+
+        def denied_round(uid, gid, role, context):
+            with as_user(uid, gid, context):
+                require(read_path(owned) == CRED_WRITE_BYTES,
+                        f"credential {context} read mismatch")
+                rc, err, value = getxattr_call(owned, CRED_XATTR_NAME, 64)
+                require(rc == len(CRED_XATTR_VALUE) and err == 0 and
+                        value == CRED_XATTR_VALUE,
+                        f"credential {context} getxattr mismatch: rc={rc} err={err} "
+                        f"value={value!r}")
+                rc, err, payload = listxattr_call(owned, 4096)
+                require(err == 0 and "user.cred" in parse_xattr_names(payload),
+                        f"credential {context} listxattr mismatch: err={err} "
+                        f"payload={payload!r}")
+                set_err = setxattr_call(owned, b"user.refused", b"v")
+                require(set_err == errno.EACCES,
+                        f"credential {context} setxattr expected EACCES, observed {set_err}")
+                remove_err = removexattr_call(owned, CRED_XATTR_NAME)
+                require(remove_err == errno.EACCES,
+                        f"credential {context} removexattr expected EACCES, "
+                        f"observed {remove_err}")
+                open_err = expect_oserror(lambda: os.open(owned, os.O_WRONLY), errno.EACCES,
+                                          f"credential {context} open write")
+                falloc_err = fallocate_call(fd_dst, 0, 0, 4096)
+                require(falloc_err == errno.EACCES,
+                        f"credential {context} fallocate expected EACCES, observed {falloc_err}")
+                count, copy_err = copy_file_range_call(fd_src, 0, fd_dst, 0, 4)
+                require(count == -1 and copy_err == errno.EACCES,
+                        f"credential {context} copy destination expected EACCES, observed "
+                        f"count={count} err={copy_err}")
+                symlink_denied = os.path.join(cred, "xe-cred-denied-link")
+                mknod_denied = os.path.join(cred, "xe-cred-denied-node")
+                hard_denied = os.path.join(cred, "xe-cred-denied-hard")
+                expect_oserror(lambda: os.symlink("owned.txt", symlink_denied), errno.EACCES,
+                               f"credential {context} namespace symlink")
+                expect_oserror(lambda: os.mknod(mknod_denied, stat.S_IFREG | 0o600),
+                               errno.EACCES, f"credential {context} namespace mknod")
+                expect_oserror(lambda: os.link(owned, hard_denied), errno.EACCES,
+                               f"credential {context} namespace hardlink")
+                for path in (symlink_denied, mknod_denied, hard_denied):
+                    require(not os.path.exists(path),
+                            f"credential {context} denied namespace left {path}")
+            verify_denied_unchanged(context)
+            print(f"ok {label}: cred-{role} user=uid{uid}/gid{gid} role={role} read=ok "
+                  f"getxattr=ok setxattr-errno={set_err} removexattr-errno={remove_err} "
+                  f"open-write-errno={open_err} fallocate-errno={falloc_err} "
+                  f"copy-destination-errno={copy_err} namespace-eacces=1")
+
+        denied_round(CRED_GROUP_UID, CRED_GROUP_GID, "group", "credential group")
+        denied_round(CRED_OTHER_UID, CRED_OTHER_GID, "other", "credential other")
+        verify_denied_unchanged("group and other")
+        print(f"ok {label}: cred-denied state=unchanged bytes=unchanged xattrs=unchanged "
+              "remote=unchanged cache=unchanged")
+
+        os.close(fd_src)
+        os.close(fd_dst)
+        with as_user(CRED_OWNER_UID, CRED_OWNER_GID, "credential owner cleanup"):
+            os.unlink(ops_path)
+            require(removexattr_call(owned, CRED_XATTR_NAME) == 0,
+                    "credential owner removexattr failed")
+            rc, err, _ = getxattr_call(owned, CRED_XATTR_NAME, 64)
+            require(rc == -1 and err == errno.ENODATA,
+                    f"credential owner getxattr after remove expected ENODATA, observed "
+                    f"rc={rc} err={err}")
+            require(sorted(os.listdir(cred)) == cred_listing,
+                    "credential owner cleanup changed cred listing")
+            require(sorted(os.listdir(cred_dir)) == CRED_DIR_LISTING,
+                    "credential owner cleanup left cred/dir entries")
+        print(f"ok {label}: cred-owner-xattr-remove user=uid{CRED_OWNER_UID}/"
+              f"gid{CRED_OWNER_GID} remove=1 get-missing-errno={err}")
+
+        session.stop_and_report("privileged", validate_credentials_stats, STATS_PRINT_KEYS)
+        print(f"ok {label}: suite complete")
+
+
 def main():
     parser = argparse.ArgumentParser(
         description="Mounted extended-operation client verification driver")
-    parser.add_argument("--mode", default="projection", choices=["projection", "passthrough"],
+    parser.add_argument("--mode", default="projection",
+                        choices=["projection", "passthrough", "credentials"],
                         help="mounted suite mode")
     parser.add_argument("--server", required=True, help="built extended-mounted server")
     parser.add_argument("--lib-dir", default="", help="directory holding server shared libraries")
@@ -1632,7 +2280,7 @@ def main():
     parser.add_argument("--label", default="extended-mounted-host-projection",
                         help="ok-line evidence label")
     args = parser.parse_args()
-    if args.mode not in ("projection", "passthrough"):
+    if args.mode not in ("projection", "passthrough", "credentials"):
         print(f"FAIL {args.label}: unsupported mode {args.mode!r}", file=sys.stderr)
         return 1
     os.umask(0)
@@ -1640,6 +2288,8 @@ def main():
     try:
         if args.mode == "passthrough":
             run_passthrough_suite(args, label, args.workdir, args.report_out)
+        elif args.mode == "credentials":
+            run_credentials_suite(args, label, args.workdir, args.report_out)
         else:
             run_projection_suite(args, label, args.workdir, args.report_out)
         return 0

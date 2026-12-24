@@ -446,3 +446,203 @@ actions, the relation that must hold, and the requirement intent.
   the mode-specific passthrough usage line for invalid passthrough invocations, both startup
   failure paths report their exact blocker or error and exit nonzero without mounting or leaking
   temporary state, and startup failures stay loud rather than skipped.
+
+### XM8
+
+- **Actor:** an unprivileged host user (uid 1000, no initial-namespace `CAP_SYS_ADMIN`) invoking
+  the full gate from the worktree root inside the flake dev shell.
+- **Boundary:** `bash tests/extended-mounted/run.sh` — its stdout/stderr and exit status (build
+  steps, host projection/passthrough evidence, privileged VM step summary, raw report
+  READY/STATS/DONE lines printed by the gate), the relayed
+  `ok extended-mounted-host-*: METRIC ...` and `ok extended-vm-*: METRIC ...` lines, and
+  repository/temp state.
+- **Given:** built extended-mounted server/libraries; `/dev/fuse`, `fusermount3`, `python3`,
+  `unshare`, `nix`, accessible `/dev/kvm`; cached VM image
+  `/nix/store/gwgld47wlw19lns7p9kbap0zvhsxbd38-nixos-vm`; deterministic fixture and metric
+  constants (`METRIC_LATENCY_COUNT=64`, `METRIC_CHUNK_SIZE=4096`,
+  `METRIC_THROUGHPUT_COUNT=256`, `METRIC_THROUGHPUT_BYTES=1048576`, `XATTR_VALUE1` 9 bytes ×
+  64 = 576, `BACKING_SIZE=262144`, kernel backing chunks=64).
+- **When:** from the worktree root the scenario runs
+  `timeout 420 bash tests/extended-mounted/run.sh`, capturing stdout, stderr, and exit status;
+  it captures `git status --porcelain=v1 -uall` before and after and checks temp/cache/mount
+  state after.
+- **Then:**
+  1. **gate completion and steps:** exit status is `0`; stdout's final line is exactly
+     `ok tests/extended-mounted/run.sh`; stdout contains exactly one each of
+     `ok build writable-projection example`, `ok build leanin-fuse-device package`,
+     `ok build extended-mounted package`, `ok host projection evidence`,
+     `ok host passthrough evidence`, `ok privileged VM passthrough`; no `FAIL ` line in
+     stdout/stderr; no skip marker; no raw `BLOCKED ` or `ERROR ` line in captured output;
+  2. **host METRIC lines:** stdout contains exactly one each of:
+     - `ok extended-mounted-host-projection: METRIC mountTool=fusermount3
+       mountToolVersion=<dotted> protocol=7.<minor> pump=leanin-iosource
+       scope=extended-projection op=copy_file_range phase=latency count=64 bytes=262144
+       elapsedNs=<n> minNs=<n> p50Ns=<n> p95Ns=<n> p99Ns=<n> maxNs=<n>`;
+     - `ok extended-mounted-host-projection: METRIC ... scope=extended-projection
+       op=copy_file_range phase=throughput count=256 bytes=1048576 elapsedNs=<n>
+       rateMiBps=<d>.<ddd>`;
+     - `ok extended-mounted-host-projection: METRIC ... scope=extended-projection
+       op=getxattr phase=latency count=64 bytes=576 ...`;
+     - `ok extended-mounted-host-passthrough: METRIC ... scope=extended-virtual
+       op=copy_file_range phase=latency count=64 bytes=262144 ...`;
+     - `ok extended-mounted-host-passthrough: METRIC ... scope=extended-virtual
+       op=copy_file_range phase=throughput count=256 bytes=1048576 ... rateMiBps=<d>.<ddd>`;
+     - `ok extended-mounted-host-passthrough: METRIC ... scope=extended-virtual op=getxattr
+       phase=latency count=64 bytes=576 ...`;
+     and contains zero `scope=kernel-backing-read ` or `scope=kernel-backing-write ` lines
+     from host labels (blocked host branch emits no kernel metrics);
+  3. **VM METRIC lines:** stdout (gate relays guest lines) contains exactly one each of:
+     - `ok extended-vm-projection: METRIC ... scope=extended-projection op=copy_file_range
+       phase=latency count=64 bytes=262144 ...`;
+     - `ok extended-vm-projection: METRIC ... scope=extended-projection op=copy_file_range
+       phase=throughput count=256 bytes=1048576 ... rateMiBps=...`;
+     - `ok extended-vm-projection: METRIC ... scope=extended-projection op=getxattr
+       phase=latency count=64 bytes=576 ...`;
+     - `ok extended-vm-projection: METRIC ... scope=kernel-backing-read op=read
+       phase=latency count=64 bytes=262144 ...`;
+     - `ok extended-vm-projection: METRIC ... scope=kernel-backing-read op=read
+       phase=throughput count=64 bytes=262144 ... rateMiBps=...`;
+     - `ok extended-vm-passthrough: METRIC ... scope=extended-virtual op=copy_file_range
+       phase=latency count=64 bytes=262144 ...`;
+     - `ok extended-vm-passthrough: METRIC ... scope=extended-virtual op=copy_file_range
+       phase=throughput count=256 bytes=1048576 ... rateMiBps=...`;
+     - `ok extended-vm-passthrough: METRIC ... scope=extended-virtual op=getxattr
+       phase=latency count=64 bytes=576 ...`;
+     - `ok extended-vm-passthrough: METRIC ... scope=kernel-backing-write op=write
+       phase=latency count=64 bytes=262144 ...`;
+     - `ok extended-vm-passthrough: METRIC ... scope=kernel-backing-write op=write
+       phase=throughput count=64 bytes=262144 ... rateMiBps=...`;
+     total METRIC line count over gate stdout is exactly `16` (6 host + 10 VM);
+  4. **METRIC schema/quantiles/rate arithmetic:** for every METRIC line: `mountTool=fusermount3`,
+     dotted `mountToolVersion`, `protocol=7.<minor>`, `pump=leanin-iosource`; positive numeric
+     `count`/`bytes`/`elapsedNs`; for `phase=latency`: `minNs <= p50Ns <= p95Ns <= p99Ns <=
+     maxNs` and `maxNs <= elapsedNs`; for `phase=throughput`: `rateMiBps` matches
+     `bytes * 1e9 / (elapsedNs * 1048576)` within 0.002 and is printed with 3 decimals;
+  5. **READY bindings:** the parsed host READY lines for
+     `extended-mounted-host-projection` and `extended-mounted-host-passthrough` (as in XM2/XM6)
+     have `mountToolVersion` and `protocol` equal to every METRIC field for that label; the raw
+     pooled VM report READY lines printed by the gate (three READY lines keyed by report
+     filename and mountpoint; projection ends `/projection/mnt`, passthrough ends
+     `/passthrough/mnt`) have `mountToolVersion` and `protocol` equal to every
+     `extended-vm-projection` / `extended-vm-passthrough` METRIC field respectively;
+  6. **no repository writes/cleanup:** `git status --porcelain=v1 -uall` after the gate equals
+     the snapshot before it; no `__pycache__`/`*.pyc` under `tests/extended-mounted/`; no newly
+     created `/tmp/leanin-fuse-extended-mounted-gate.*` or `/tmp/xmvm.*` tree remains; no mounts
+     under those temp prefixes in `/proc/self/mountinfo`; no leftover server/VM process.
+- **Why:** pins that the full gate reports measurable latency/throughput evidence for extended
+  operations on host and privileged VM through the LeanIn `IoSource` pump, binds every metric to
+  the negotiated session READY, and never fabricates kernel metrics on the blocked host.
+
+### XM9
+
+- **Actor:** privileged NixOS QEMU guest-root user (via the full gate's VM step) invoking the
+  full gate from the worktree root inside the flake dev shell.
+- **Boundary:** `bash tests/extended-mounted/run.sh` — its stdout/stderr/exit, the VM step
+  summary lines, guest markers relayed by the gate, `ok extended-vm-projection:` /
+  `ok extended-vm-passthrough:` evidence lines, and the raw report READY/STATS/DONE lines the
+  gate prints with report filename prefixes (`report.projection`, `report.passthrough`);
+  `/proc/self/mountinfo`/temp state after exit.
+- **Given:** built extended-mounted server/libraries; KVM-accelerated NixOS VM from the
+  byte-identical flake/lock copy (`CONFIG_FUSE_PASSTHROUGH=y`, `/dev/fuse`, fuse module,
+  python3/fuse3, cached image output); deterministic 262144-byte backing payload and pattern B
+  for the kernel write metrics.
+- **When:** from the worktree root the scenario runs
+  `timeout 420 bash tests/extended-mounted/run.sh`, capturing stdout, stderr, and exit status;
+  it captures repository/temp state after.
+- **Then:**
+  1. **gate and guest markers:** exit status `0`; final line exactly
+     `ok tests/extended-mounted/run.sh`; stdout contains exactly one each of
+     `GUEST-KERNEL-CONFIG CONFIG_FUSE_FS=(m|y)`,
+     `GUEST-KERNEL-CONFIG CONFIG_FUSE_PASSTHROUGH=y`, `GUEST-DEVICE /dev/fuse char=1`,
+     `GUEST-MODULE fuse loaded=1`, `GUEST-PREFLIGHT server-usage-rc=2`, `GUEST-LIBS
+     staged=<n> loader=/tmp/.../ld-linux-x86-64.so.2`, `GUEST-PASS extended-vm`, and a summary
+     line matching `^ok vm: guest status=0 elapsed=[0-9]+s$`;
+  2. **privileged kernel read passthrough (projection):** stdout contains exactly one
+     `ok extended-vm-projection: backing-read-open path=data/backing.bin mode=privileged
+     bytes=262144 exact=1 blocked-lines=0 cache=exact remote=exact` line; no
+     `ok extended-vm-projection: blocker ` line; the projection report's raw READY/STATS/DONE
+     lines printed by the gate (`report.projection:...`) show DONE `status=ok
+     cleanUnmount=ok`, and STATS has `opensBacking>=1`, `kernelOpens>=1`,
+     `kernelCloses == kernelOpens`, `registerFailures=0`, `readsBacking=0`, `activeEntries=0`,
+     `activeHandles=0`; kernel-backing-read METRIC lines (`op=read` latency and throughput,
+     count=64 bytes=262144) are present and READY-bound;
+  3. **privileged kernel write passthrough (passthrough):** stdout contains exactly one
+     `ok extended-vm-passthrough: backing-write-open path=backing.txt mode=privileged
+     patch=12 host-exact=1 mounted-exact=1` line and exactly one
+     `ok extended-vm-passthrough: backing-write-final pattern=b host-exact=1 mounted-exact=1`
+     line; no `ok extended-vm-passthrough: blocker ` line; the passthrough report's raw
+     READY/STATS/DONE lines (`report.passthrough:...`) show DONE `status=ok cleanUnmount=ok`,
+     and STATS has `opensBacking>=1`, `opensBackingWritable>=1`, `kernelOpens>=1`,
+     `kernelCloses == kernelOpens`, `registerFailures=0`, `readsBacking=0`,
+     `backingWriteRefusals=0`, `activeEntries=0`, `activeHandles=0`; kernel-backing-write
+     METRIC lines (`op=write` latency and throughput, count=64 bytes=262144) are present and
+     READY-bound;
+  4. **extended operations continued in VM:** stdout contains the `extended-vm-projection:` and
+     `extended-vm-passthrough:` extended-operation evidence lines
+     (symlink/hardlink/mknod/fsyncdir/xattr/xattr-link/fallocate/copy-file-range/lseek/statx and
+     permission/refusal lines as in XM2–XM6), and the VM session READY/DONE `/tmp/wm/...` lines
+     printed by the gate are present with `DONE status=ok cleanUnmount=ok`;
+  5. **summary and no failure lines:** stdout contains
+     `ok vm: privileged projection kernel read passthrough opensBacking/kernelOpens asserted`
+     and `ok vm: privileged passthrough kernel write bytes exact and STATS asserted`; no `FAIL `
+     line; no skip marker; no raw `BLOCKED ` or `ERROR ` line in captured output;
+  6. **no repository writes/cleanup:** `git status --porcelain=v1 -uall` unchanged across the
+     gate; no `__pycache__`/`*.pyc` under `tests/extended-mounted/`; no new gate/xmvm temp tree
+     remains; no mounts under temp prefixes; no leftover server/VM process.
+- **Why:** pins that the privileged VM path stays valid: kernel read and write backing
+  passthrough produce exact bytes with balanced kernel opens/closes and no registration
+  failures, while extended operations remain served and the mount unmounts cleanly.
+
+### XM10
+
+- **Actor:** privileged NixOS QEMU guest-root user (via the full gate's VM credentials session)
+  switching fsuid/fsgid to owner/group/other credentials.
+- **Boundary:** `bash tests/extended-mounted/run.sh` — its stdout/stderr/exit, the
+  `ok extended-vm-credentials:` evidence lines echoed by the gate, the raw
+  `report.credentials:READY/STATS/DONE` lines printed by the gate, and
+  `/proc/self/mountinfo`/temp/repository state after exit.
+- **Given:** built extended-mounted server/libraries; KVM NixOS VM; deterministic credential
+  fixture (`cred/owned.txt` owner uid 1000/gid 100 mode 420, `cred/policy.txt` owner 1000:100
+  mode 438 `.deny .perm`, `cred/dir/` owner 1000:100); credentials owner uid 1000/gid 100,
+  group uid 2000/gid 100, other uid 3001/gid 3001.
+- **When:** from the worktree root the scenario runs
+  `timeout 420 bash tests/extended-mounted/run.sh`, capturing stdout, stderr, and exit status;
+  it captures repository/temp state after.
+- **Then:**
+  1. **gate completion:** exit status `0`; final line exactly
+     `ok tests/extended-mounted/run.sh`; no `FAIL ` line; no skip marker; no raw `BLOCKED ` or
+     `ERROR ` line in captured output;
+  2. **credential evidence lines:** stdout contains exactly one each of:
+     - `ok extended-vm-credentials: cred-owner user=uid1000/gid100 role=owner read=ok write=ok
+       bytes=23 remote=exact cache=exact xattr-set=1 xattr-get=1 xattr-list=1`;
+     - `ok extended-vm-credentials: cred-policy user=uid1000/gid100 path=cred/policy.txt
+       open-errno=1 setxattr-errno=1 getxattr-errno=1 listxattr-errno=1 removexattr-errno=1
+       unchanged=1`;
+     - `ok extended-vm-credentials: cred-owner-namespace user=uid1000/gid100 symlink=ok mknod=ok
+       hardlink=ok fallocate=ok copy-destination=ok cleanup=1`;
+     - `ok extended-vm-credentials: cred-group user=uid2000/gid100 role=group read=ok
+       getxattr=ok setxattr-errno=13 removexattr-errno=13 open-write-errno=13 fallocate-errno=13
+       copy-destination-errno=13 namespace-eacces=1`;
+     - `ok extended-vm-credentials: cred-other user=uid3001/gid3001 role=other read=ok
+       getxattr=ok setxattr-errno=13 removexattr-errno=13 open-write-errno=13 fallocate-errno=13
+       copy-destination-errno=13 namespace-eacces=1`;
+     - `ok extended-vm-credentials: cred-denied state=unchanged bytes=unchanged xattrs=unchanged
+       remote=unchanged cache=unchanged`;
+     - `ok extended-vm-credentials: cred-owner-xattr-remove user=uid1000/gid100 remove=1
+       get-missing-errno=61`;
+  3. **credentials report bindings:** stdout contains the raw `report.credentials:READY ...`
+     line with `mountTool=fusermount3`, dotted `mountToolVersion`, `protocol=7.<minor>`,
+     `passthrough=negotiated`, `mode=writable`, `pump=leanin-iosource`, mountpoint
+     `/tmp/wm/run/credentials/mnt`; the raw `report.credentials:DONE ...` line has `status=ok`,
+     `cleanUnmount=ok`, and the same mountTool/version/protocol/mountpoint; the raw
+     `report.credentials:STATS ...` line has `activeEntries=0`, `activeHandles=0`,
+     `permissionRefusals>=1`, `registerFailures=0`, `readsBacking=0`;
+  4. **vm summary and guest pass:** stdout contains
+     `ok vm: multi-credential permissions owner/group/other transitions asserted` and
+     `GUEST-PASS extended-vm`; no `BLOCKED`/`ERROR-DETAIL`/`ERROR` lines;
+  5. **no repository writes/cleanup:** `git status --porcelain=v1 -uall` unchanged across the
+     gate; no `__pycache__`/`*.pyc` under `tests/extended-mounted/`; no new gate/xmvm temp tree
+     remains; no mounts under temp prefixes; no leftover server/VM process.
+- **Why:** pins that mounted extended-operation permissions and `.deny` policy enforcement hold
+  across owner/group/other credentials in the privileged VM, denied requests leave state
+  unchanged, and the credentials session unmounts cleanly with honest refusal counters.
