@@ -4,15 +4,20 @@ import LeanInFuseDevice
 /-!
 # `leanin-fuse-shim-contract-check`
 
-Executable behavior contract for the native device shim. Four groups exercise the real
-`LeanInFuseDevice.Shim` API:
+Executable behavior contract for the native device shim. Seven executable groups exercise the
+real `LeanInFuseDevice.Shim` API:
 
 - SHIM1: header-derived ABI fields against an independent C fixture compiled from
   `<linux/fuse.h>`;
 - SHIM2: stop descriptor lifecycle, descriptor flags, signal/drain counters, and close;
 - SHIM3: owned-descriptor raw-fd accessor and ioctl hook errno on live and closed descriptors;
 - SHIM4: mount tool identity/version against the installed `fusermount3 --version` oracle and
-  mount/unmount refusal paths without creating a mount.
+  mount/unmount refusal paths without creating a mount;
+- SHIM6: writable mount validation and helper-failure parity with the read-only mount;
+- SHIM7: writable backing-open descriptor flags and typed errno with the read-only control;
+- SHIM8: source audit of mount/open options, entries, and thread absence.
+
+SHIM5 is the focused absence audit recorded in `shim.contract.md`.
 
 Each failing case prints `FAIL` and each group prints `ok` or `FAIL`; the process exits nonzero on
 any failure. No case is skipped silently.
@@ -388,6 +393,267 @@ private def shim4Group : IO CheckGroup := do
           s!"observed {repr err}"]
   pure { name, cases }
 
+-- SHIM6: writable mount validation and helper-failure parity ---------------------------------
+
+private def errorTag : Except Error Mounted → String
+  | .ok _ => "ok"
+  | .error (.invalidArgument _) => "invalidArgument"
+  | .error (.system _ _) => "system"
+  | .error (.helperUnavailable _ _) => "helperUnavailable"
+  | .error (.helperFailed _ _ _) => "helperFailed"
+  | .error (.protocol _) => "protocol"
+
+private def invalidMessage? : Except Error Mounted → Option String
+  | .error (.invalidArgument message) => some message
+  | _ => none
+
+private def helperFailureShapeOk : Except Error Mounted → Bool
+  | .error (.helperFailed exitCode signal message) =>
+      (exitCode.isSome || signal.isSome) && !message.isEmpty
+  | _ => false
+
+private def shim6Group : IO CheckGroup := do
+  let name := "SHIM6 writable mount validation and helper-failure parity"
+  let missing := "/nonexistent-leanin-fuse-shim-contract-writable-mountpoint"
+  let mut cases : List CheckCase := []
+  let invalidPairs : List (String × String × String) :=
+    [ ("", "leanin-fuse-contract-writable", "empty mountpoint")
+    , ("/tmp", "", "empty fsname")
+    , ("/tmp", "bad,fsname", "fsname containing a comma")
+    , ("/tmp\nx", "leanin-fuse-contract-writable", "mountpoint containing a newline") ]
+  for (mountpoint, fsname, desc) in invalidPairs do
+    let writable ← mountWritable mountpoint fsname
+    let control ← mount mountpoint fsname
+    let wtag := errorTag writable
+    let rtag := errorTag control
+    cases := cases ++
+      [ checkEq s!"{desc}: mountWritable returns invalidArgument" "invalidArgument" wtag
+      , checkEq s!"{desc}: mount control returns the same error constructor" wtag rtag
+      , checkCond s!"{desc}: both invalidArgument messages are nonempty"
+          ((invalidMessage? writable).any (fun m => !m.isEmpty) &&
+            (invalidMessage? control).any (fun m => !m.isEmpty))
+          s!"writable tag {wtag} message {(invalidMessage? writable).isSome}, \
+             control tag {rtag} message {(invalidMessage? control).isSome}" ]
+  let writableMissing ← mountWritable missing "leanin-fuse-contract-writable"
+  let controlMissing ← mount missing "leanin-fuse-contract-writable"
+  let wMissingTag := errorTag writableMissing
+  let rMissingTag := errorTag controlMissing
+  cases := cases ++
+    [ checkEq s!"nonexistent mountpoint: mountWritable returns helperFailed" "helperFailed"
+        wMissingTag
+    , checkEq s!"nonexistent mountpoint: mount control returns the same error constructor"
+        wMissingTag rMissingTag
+    , checkCond s!"nonexistent mountpoint: both helper failures carry exit/signal and message"
+        (helperFailureShapeOk writableMissing && helperFailureShapeOk controlMissing)
+        s!"writable shape {helperFailureShapeOk writableMissing}, \
+           control shape {helperFailureShapeOk controlMissing}"
+    , checkCond "nonexistent mountpoint: neither mount entry returns success"
+        (wMissingTag != "ok" && rMissingTag != "ok")
+        s!"writable tag {wMissingTag}, control tag {rMissingTag}" ]
+  pure { name, cases }
+
+-- SHIM7: writable backing-open descriptor and errno contract --------------------------------
+
+private def einval : Int32 := 22
+private def enoent : Int32 := 2
+private def eisdir : Int32 := 21
+
+private def shim7Group : IO CheckGroup := do
+  let name := "SHIM7 writable backing-open descriptor and errno contract"
+  let mut cases : List CheckCase := []
+  let nonexistent := "/nonexistent-leanin-fuse-open-writable-check-path"
+  let embeddedNul := "bad" ++ String.ofList [Char.ofNat 0] ++ "path"
+
+  match ← openWritable "/dev/null" with
+  | .error err =>
+    cases := cases ++ [checkEq "openWritable /dev/null returns .ok raw"
+      (Except.ok (0 : UInt32) : Except Int32 UInt32) (Except.error err)]
+  | .ok raw =>
+    cases := cases ++ [okCase "openWritable /dev/null returns .ok raw"]
+    match ← fdIsCloexec raw with
+    | .ok true => cases := cases ++ [okCase "openWritable /dev/null descriptor has FD_CLOEXEC"]
+    | other => cases := cases ++ [failCase
+        "openWritable /dev/null descriptor has FD_CLOEXEC" s!"observed {repr other}"]
+    let closed ← closeFd raw
+    cases := cases ++ [checkEq "closeFd on writable descriptor succeeds"
+      (Except.ok () : Except Int32 Unit) closed]
+    match ← fdIsCloexec raw with
+    | .error err => cases := cases ++ [checkEq
+        "captured writable descriptor reports EBADF after close" ebadf err]
+    | .ok flag => cases := cases ++ [failCase
+        "captured writable descriptor reports EBADF after close"
+        s!"fdIsCloexec observed {repr flag}"]
+
+  let emptyResult ← openWritable ""
+  cases := cases ++ [checkEq "openWritable of empty path is EINVAL"
+    (Except.error einval : Except Int32 UInt32) emptyResult]
+  let nulResult ← openWritable embeddedNul
+  cases := cases ++ [checkEq "openWritable of embedded-NUL path is EINVAL"
+    (Except.error einval : Except Int32 UInt32) nulResult]
+  let missingResult ← openWritable nonexistent
+  cases := cases ++ [checkEq "openWritable of nonexistent path is ENOENT"
+    (Except.error enoent : Except Int32 UInt32) missingResult]
+  let writableDir ← openWritable "/tmp"
+  let readOnlyDir ← openReadOnly "/tmp"
+  cases := cases ++ [checkEq "same /tmp path: openWritable returns EISDIR"
+    (Except.error eisdir : Except Int32 UInt32) writableDir]
+  match readOnlyDir with
+  | .error err =>
+    cases := cases ++ [checkEq "same /tmp path: openReadOnly succeeds with a live descriptor"
+      (Except.ok (0 : UInt32) : Except Int32 UInt32) (Except.error err)]
+  | .ok raw =>
+    let cloexec ← fdIsCloexec raw
+    let closed ← closeFd raw
+    cases := cases ++
+      [ okCase "same /tmp path: openReadOnly succeeds with a live descriptor"
+      , checkEq "same /tmp path: openReadOnly descriptor has FD_CLOEXEC"
+          (Except.ok true) cloexec
+      , checkEq "same /tmp path: openReadOnly descriptor closes successfully"
+          (Except.ok () : Except Int32 Unit) closed ]
+  let readOnlyEmpty ← openReadOnly ""
+  cases := cases ++ [checkEq "preserved control: openReadOnly of empty path is EINVAL"
+    (Except.error einval : Except Int32 UInt32) readOnlyEmpty]
+  pure { name, cases }
+
+-- SHIM8: source audit of mount/open options, entries, and thread absence ---------------------
+
+private def shimReadSource? (paths : List String) : IO (Option String) := do
+  let rec go : List String → IO (Option String)
+    | [] => pure none
+    | path :: rest => do
+      try
+        pure (some (← IO.FS.readFile path))
+      catch _ => go rest
+  go paths
+
+private def findFunctionBody? (src needle : String) : Option String :=
+  match (src.splitOn needle).drop 1 with
+  | [] => none
+  | rest =>
+    let tail := String.intercalate needle rest
+    let rec skipToOpen : List Char → Option (List Char)
+      | [] => none
+      | c :: cs => if c == '{' then some cs else skipToOpen cs
+    match skipToOpen tail.toList with
+    | none => none
+    | some afterOpen =>
+      let rec scan (depth : Nat) (acc : List Char) : List Char → Option String
+        | [] => none
+        | c :: cs =>
+          if c == '{' then
+            scan (depth + 1) (c :: acc) cs
+          else           if c == '}' then
+            if depth <= 1 then some (String.ofList acc.reverse)
+            else scan (depth - 1) (c :: acc) cs
+          else
+            scan depth (c :: acc) cs
+      scan 1 [] afterOpen
+
+private def shim8ThreadPatterns : List String :=
+  ["pthread_create", "std::thread", "Thread.create", "IO.asTask"]
+
+private def shim8ThreadHits (text : String) : List (String × Nat) :=
+  let lines := text.splitOn "\n"
+  let rec go (lineNo : Nat) : List String → List (String × Nat)
+    | [] => []
+    | line :: rest =>
+      let hits := shim8ThreadPatterns.filterMap (fun p =>
+        if line.contains p then some (p, lineNo) else none)
+      hits ++ go (lineNo + 1) rest
+  go 1 lines
+
+private def shim8Group : IO CheckGroup := do
+  let name := "SHIM8 source audit of mount/open options, entries, and thread absence"
+  let mut cases : List CheckCase := []
+  let cPaths := ["c/fuse_device_shim.c", "../c/fuse_device_shim.c",
+    "packages/leanin-fuse-device/c/fuse_device_shim.c"]
+  let leanPaths := ["LeanInFuseDevice/Shim.lean", "../LeanInFuseDevice/Shim.lean",
+    "packages/leanin-fuse-device/LeanInFuseDevice/Shim.lean"]
+  let cSource? ← shimReadSource? cPaths
+  let leanSource? ← shimReadSource? leanPaths
+  cases := cases ++
+    [ checkCond "native shim C source readable" cSource?.isSome
+        s!"none of {repr cPaths} readable"
+    , checkCond "Shim.lean source readable" leanSource?.isSome
+        s!"none of {repr leanPaths} readable" ]
+  match cSource?, leanSource? with
+  | some cSrc, some leanSrc =>
+    let mountRoBody? := findFunctionBody? cSrc "LEAN_EXPORT uint64_t lf_shim_mount("
+    let mountRwBody? := findFunctionBody? cSrc "LEAN_EXPORT uint64_t lf_shim_mount_writable("
+    let openRoBody? := findFunctionBody? cSrc "LEAN_EXPORT int32_t lf_shim_open_read_only("
+    let openRwBody? := findFunctionBody? cSrc "LEAN_EXPORT int32_t lf_shim_open_writable("
+    let mountImplBody? := findFunctionBody? cSrc "static uint64_t mount_impl("
+    let openImplBody? := findFunctionBody? cSrc "static int32_t open_impl("
+    let stopHandlerBody? := findFunctionBody? cSrc "static void stop_signal_handler("
+    let bodyHas (body : Option String) (needle : String) : Bool :=
+      match body with | some b => b.contains needle | none => false
+    cases := cases ++
+      [ checkCond "C source defines both mount entries"
+          (mountRoBody?.isSome && mountRwBody?.isSome)
+          s!"ro {mountRoBody?.isSome}, writable {mountRwBody?.isSome}"
+      , checkCond "C source defines both open entries"
+          (openRoBody?.isSome && openRwBody?.isSome)
+          s!"ro {openRoBody?.isSome}, writable {openRwBody?.isSome}"
+      , checkCond "read-only mount entry calls shared mount implementation with \"ro\""
+          (bodyHas mountRoBody? "mount_impl(" && bodyHas mountRoBody? "\"ro\"")
+          s!"body {repr mountRoBody?}"
+      , checkCond "writable mount entry calls shared mount implementation with \"rw\""
+          (bodyHas mountRwBody? "mount_impl(" && bodyHas mountRwBody? "\"rw\"")
+          s!"body {repr mountRwBody?}"
+      , checkCond "shared mount format preserves ,nosuid,nodev,fsname= and mode prefix"
+          (bodyHas mountImplBody? ",nosuid,nodev,fsname=" &&
+            bodyHas mountImplBody? "%s,nosuid,nodev,fsname=%s")
+          s!"body {repr mountImplBody?}"
+      , checkCond "read-only open entry calls shared open implementation with O_RDONLY"
+          (bodyHas openRoBody? "open_impl(" && bodyHas openRoBody? "O_RDONLY")
+          s!"body {repr openRoBody?}"
+      , checkCond "writable open entry calls shared open implementation with O_RDWR"
+          (bodyHas openRwBody? "open_impl(" && bodyHas openRwBody? "O_RDWR")
+          s!"body {repr openRwBody?}"
+      , checkCond "shared open implementation applies O_CLOEXEC"
+          (bodyHas openImplBody? "O_CLOEXEC")
+          s!"body {repr openImplBody?}"
+      , checkCond "Shim.lean declares both mount externs and both Lean mount functions"
+          (leanSrc.contains "@[extern \"lf_shim_mount\"]" &&
+            leanSrc.contains "@[extern \"lf_shim_mount_writable\"]" &&
+            leanSrc.contains "def mount " && leanSrc.contains "def mountWritable ")
+          "missing mount extern or Lean entry"
+      , checkCond "Shim.lean declares both open externs and both Lean open functions"
+          (leanSrc.contains "@[extern \"lf_shim_open_read_only\"]" &&
+            leanSrc.contains "@[extern \"lf_shim_open_writable\"]" &&
+            leanSrc.contains "def openReadOnly " && leanSrc.contains "def openWritable ")
+          "missing open extern or Lean entry"
+      , checkCond "stop signal handler contains only nonblocking write and no Lean entry"
+          (bodyHas stopHandlerBody? "write(fd, &one, sizeof(one))" &&
+            !bodyHas stopHandlerBody? "lean_" &&
+            (match stopHandlerBody? with
+              | some b => !b.contains "pthread" && !b.contains "Thread"
+              | none => false))
+          s!"body {repr stopHandlerBody?}" ]
+    let cHits := shim8ThreadHits cSrc
+    let leanHits := shim8ThreadHits leanSrc
+    IO.println s!"[SHIM8 detector] c/fuse_device_shim.c: {cHits.length} forbidden thread matches"
+    for (pat, lineNo) in cHits do
+      IO.println s!"[SHIM8 detector] c/fuse_device_shim.c:{lineNo}: {pat}"
+    IO.println s!"[SHIM8 detector] LeanInFuseDevice/Shim.lean: {leanHits.length} forbidden thread matches"
+    for (pat, lineNo) in leanHits do
+      IO.println s!"[SHIM8 detector] LeanInFuseDevice/Shim.lean:{lineNo}: {pat}"
+    let control :=
+      "pthread_create\nstd::thread\nThread.create\nIO.asTask"
+    let controlHits := shim8ThreadHits control
+    for (pat, lineNo) in controlHits do
+      IO.println s!"[SHIM8 detector control] line {lineNo}: {pat}"
+    let controlPatterns := controlHits.map (·.1)
+    cases := cases ++
+      [ checkEq "thread detector finds zero forbidden mechanisms in the C shim"
+          ([] : List (String × Nat)) cHits
+      , checkEq "thread detector finds zero forbidden mechanisms in Shim.lean"
+          ([] : List (String × Nat)) leanHits
+      , checkEq "same detector on the seeded control finds all four forbidden tokens"
+          shim8ThreadPatterns controlPatterns ]
+  | _, _ => pure ()
+  pure { name, cases }
+
 -- Main --------------------------------------------------------------------------------------
 
 private def groupOrFailure (name : String) (action : IO CheckGroup) : IO CheckGroup := do
@@ -413,7 +679,13 @@ def main : IO UInt32 := do
       pure { name := "SHIM3 raw-fd/ioctl hook"
              cases := [failCase "compile and run tests/device/shim_abi.c" detail] }
   let gMount ← groupOrFailure "SHIM4 mount tool version and mount refusal paths" shim4Group
-  let ok ← runGroups [gAbi, gStop, gIoctl, gMount]
+  let gWritableMount ← groupOrFailure
+    "SHIM6 writable mount validation and helper-failure parity" shim6Group
+  let gWritableOpen ← groupOrFailure
+    "SHIM7 writable backing-open descriptor and errno contract" shim7Group
+  let gSourceAudit ← groupOrFailure
+    "SHIM8 source audit of mount/open options, entries, and thread absence" shim8Group
+  let ok ← runGroups [gAbi, gStop, gIoctl, gMount, gWritableMount, gWritableOpen, gSourceAudit]
   pure (if ok then 0 else 1)
 
 end ShimContractCheck

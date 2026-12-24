@@ -10,16 +10,21 @@ import LeanInFuseDevice.Pump
 # `LeanInFuseDevice.Passthrough`
 
 The async mixed-tree request handler over `Fuse.Mem` and `Backing.Adapter`. The returned
-`Pump.Handler` runs every request through `Fuse.Mem.handleRequest` under the shared
-`Fuse.Mem.State` mutex on the pump's runtime; an optional `Pump.BlockingRunner` routes adapter
-registration and release (platform file open/ioctl/close) onto its blocking pool, while an
-absent runner runs them inline. Only a successful `OPEN` whose
-newly allocated Mem handle carries a `HandlePayload.passthrough` logical id is registered with the
-backing adapter and rewritten to reply `FOPEN_PASSTHROUGH` with the kernel backing id; a virtual
-open, a denied open, and every metadata request leave the Mem reply unchanged. A `RELEASE` lets
-Mem remove its handle and then releases the adapter mapping, closing the kernel backing id when
-the node's last handle releases. A backing `READ` remains the Mem `ENOSYS` refusal and is counted;
-no backing bytes are served in userspace.
+`Pump.Handler` runs every request under the shared `Fuse.Mem.State` mutex on the pump's
+runtime; an optional `Pump.BlockingRunner` routes adapter registration and release (platform file
+open/ioctl/close) onto its blocking pool, while an absent runner runs them inline. A write-intent
+`OPEN` on a freshly resolved writable backing entry is handled under that mutex instead of by
+`Fuse.Mem.handleRequest`: `O_TRUNC` and write-policy refusals return `EROFS` or the policy errno
+without platform contact, and a grant binds the node, allocates a passthrough handle, and then
+registers it with the adapter outside the mutex exactly like a read open. Every other request,
+including non-writable backing opens, virtual opens, and directory opens, goes through
+`Fuse.Mem.handleRequest` unchanged. Only a successful `OPEN` whose allocated Mem handle carries a
+`HandlePayload.passthrough` logical id is registered with the backing adapter and rewritten to
+reply `FOPEN_PASSTHROUGH` with the kernel backing id; a virtual open, a denied open, and a
+metadata request leave the Mem reply unchanged. A `RELEASE` lets Mem remove its handle and then
+releases the adapter mapping, closing the kernel backing id when the node's last handle releases.
+A backing `READ` remains the Mem `ENOSYS` refusal and is counted; no backing bytes are served in
+userspace. Write-category requests are counted apart from metadata requests.
 -/
 
 namespace LeanInFuseDevice.Passthrough
@@ -44,16 +49,28 @@ def protocolPassthroughEnabled (abi : Shim.Abi) (protocol : Pump.ProtocolVersion
 
 /-- Counters recorded by the mixed passthrough handler for checks and the mounted server. -/
 structure Stats where
-  /-- Backing opens that replied `FOPEN_PASSTHROUGH` with a kernel backing id. -/
+  /-- Backing opens that replied `FOPEN_PASSTHROUGH` with a kernel backing id, including
+  writable backing opens. -/
   opensBacking : Nat := 0
+  /-- Writable backing opens granted by the write-intent `OPEN` path and registered with a kernel
+  backing id. -/
+  opensBackingWritable : Nat := 0
   /-- Virtual opens that replied with `openFlags = 0` and `backingId = 0`. -/
   opensVirtual : Nat := 0
   /-- Read requests whose Mem handle carries a passthrough payload (answered `ENOSYS`). -/
   readsBacking : Nat := 0
   /-- Read requests whose Mem handle carries a virtual snapshot payload. -/
   readsVirtual : Nat := 0
-  /-- Requests other than `OPEN`, `READ`, and `RELEASE`, including directory operations and
-  no-reply forget notifications. -/
+  /-- Write-category requests: `WRITE`, `SETATTR`, `CREATE`, `MKDIR`, `UNLINK`, `RMDIR`,
+  `RENAME`, `RENAME2`, `FLUSH`, and `FSYNC`. -/
+  writeRequests : Nat := 0
+  /-- `WRITE` requests delegated to `Fuse.Mem` in userspace. -/
+  userspaceWrites : Nat := 0
+  /-- Write-intent `OPEN` requests on writable backing entries refused before platform contact by
+  `O_TRUNC` or the write open policy. -/
+  backingWriteRefusals : Nat := 0
+  /-- Requests other than `OPEN`, `READ`, `RELEASE`, and write-category requests, including
+  directory operations and no-reply forget notifications. -/
   metadataRequests : Nat := 0
   /-- `RELEASE` requests handled. -/
   releases : Nat := 0
@@ -90,24 +107,115 @@ private structure MemObservation where
   result : Except Fuse.Errno Fuse.Reply
   openHandle : Option Fuse.Projection.Handle := none
   readHandle : Option Fuse.Projection.Handle := none
+  /-- Whether the open was granted by the writable-backing interception path. -/
+  writableBackingOpen : Bool := false
+  /-- Whether the open was refused by the writable-backing interception path. -/
+  backingWriteRefused : Bool := false
+
+private def writeBit (attr : Fuse.Projection.NodeAttr)
+    (cred : Fuse.Projection.Credential) : UInt32 :=
+  if cred.uid == attr.uid then
+    0x80
+  else if cred.gid == attr.gid then
+    0x10
+  else
+    0x2
+
+/-- Authorize a write-intent backing open: an explicit deny returns its errno, `.allow` permits,
+and `.mode` requires the owner, group, or other write bit selected by the credential's primary
+uid and gid. -/
+private def authorizeBackingWrite (policy : Fuse.Projection.OpenPolicy)
+    (attr : Fuse.Projection.NodeAttr) (cred : Fuse.Projection.Credential) :
+    Except Fuse.Errno Unit :=
+  match policy with
+  | .allow => .ok ()
+  | .deny errno => .error errno
+  | .mode =>
+    if (attr.mode &&& writeBit attr cred) != 0 then
+      .ok ()
+    else
+      .error .acces
+
+private def observeMem (request : Fuse.Request) (next : Fuse.Mem.State)
+    (result : Except Fuse.Errno Fuse.Reply) : MemObservation :=
+  let openHandle :=
+    match result, request.body with
+    | .ok (.open out), .open _ =>
+      Fuse.Projection.HandleTable.findHandle? next.handles out.fh
+    | _, _ => none
+  let readHandle :=
+    match request.body with
+    | .read readIn =>
+      Fuse.Projection.HandleTable.findHandle? next.handles readIn.fh
+    | _ => none
+  { result := result, openHandle := openHandle, readHandle := readHandle }
+
+private def delegateMem (current : Fuse.Mem.State) (request : Fuse.Request) :
+    Fuse.Mem.State × MemObservation :=
+  let (next, result) := Fuse.Mem.handleRequest current request
+  (next, observeMem request next result)
 
 private def runMem (state : Std.Mutex Fuse.Mem.State) (request : Fuse.Request) :
     IO MemObservation :=
   state.atomically do
     let current ← get
-    let (next, result) := Fuse.Mem.handleRequest current request
-    set next
-    let openHandle :=
-      match result, request.body with
-      | .ok (.open out), .open _ =>
-        Fuse.Projection.HandleTable.findHandle? next.handles out.fh
-      | _, _ => none
-    let readHandle :=
-      match request.body with
-      | .read readIn =>
-        Fuse.Projection.HandleTable.findHandle? next.handles readIn.fh
-      | _ => none
-    pure { result := result, openHandle := openHandle, readHandle := readHandle }
+    match request.body with
+    | .open openIn =>
+      if Fuse.Projection.isWriteIntentOpen openIn.flags then
+        match Fuse.Mem.nodePath? current request.header.nodeid with
+        | none =>
+          let (next, observed) := delegateMem current request
+          set next
+          pure observed
+        | some path =>
+          let scope := Fuse.Provider.UserScope.ofHeader request.header
+          match Fuse.Provider.resolve current.provider scope path with
+          | .found target _ =>
+            match target.kind with
+            | .backing logicalId =>
+              if target.writable then
+                let cred := Fuse.Projection.Credential.ofHeader request.header
+                if (openIn.flags &&& 0x200) != 0 then
+                  pure { result := .error .rofs, backingWriteRefused := true }
+                else
+                  match authorizeBackingWrite target.openPolicy target.attr cred with
+                  | .error errno =>
+                    pure { result := .error errno, backingWriteRefused := true }
+                  | .ok () =>
+                    let (state1, nodeId) := Fuse.Mem.ensureNodeId current path
+                    let fh := state1.handles.nextFh
+                    let handle : Fuse.Projection.Handle :=
+                      { fh := fh, nodeId := nodeId, payload := .passthrough logicalId }
+                    let handles :=
+                      { state1.handles with
+                        nextFh := state1.handles.nextFh + 1
+                        handles := state1.handles.handles ++ [handle] }
+                    let next := { state1 with handles := handles }
+                    set next
+                    pure
+                      { result := .ok (.open { fh := fh, openFlags := 0, backingId := 0 })
+                        openHandle := some handle
+                        writableBackingOpen := true }
+              else
+                let (next, observed) := delegateMem current request
+                set next
+                pure observed
+            | _ =>
+              let (next, observed) := delegateMem current request
+              set next
+              pure observed
+          | _ =>
+            let (next, observed) := delegateMem current request
+            set next
+            pure observed
+      else
+        let (next, observed) := delegateMem current request
+        set next
+        pure observed
+    | _ =>
+      let (next, observed) := delegateMem current request
+      set next
+      pure observed
 
 private def rollbackHandle (state : Std.Mutex Fuse.Mem.State) (fh : UInt64) : IO Unit :=
   state.atomically do
@@ -120,14 +228,20 @@ private def rollbackHandle (state : Std.Mutex Fuse.Mem.State) (fh : UInt64) : IO
 `OPEN` for a handle whose payload is `passthrough logicalId` registers `(fh, nodeId, logicalId)`
 with `adapter` (which refuses registration before any file open or ioctl unless passthrough was
 negotiated) and rewrites the reply to `openFlags = abi.fopenPassthrough` with the returned kernel
-backing id as `Int32`. When `blocking` is supplied, adapter registration and release run on that
+backing id as `Int32`. A write-intent `OPEN` of a writable backing entry is intercepted under the
+Mem state mutex before `Fuse.Mem.handleRequest`: `O_TRUNC` replies `EROFS`, a write-policy refusal
+replies with the policy's errno, and a grant binds the node and allocates a passthrough handle
+before registration on the same path; a refused open leaves state unchanged and makes no
+platform call. When `blocking` is supplied, adapter registration and release run on that
 `BlockingRunner`'s pool; when absent, they run inline. A registration failure removes the
 allocated Mem handle (the monotonic `nextFh` is not rolled back), leaves no adapter entry or
 descriptor, records the failure, and replies with the mapped errno. Virtual and denied opens keep
 the Mem reply unchanged. A `RELEASE` removes the Mem handle and then releases the adapter mapping
 for `releaseIn.fh`, replying with a mapped error if the last backing close fails while the
 mapping and entry remain removed. All other requests pass through unchanged; a backing `READ`
-keeps the Mem `ENOSYS` refusal and is counted. A failed blocking job maps to `Fuse.Errno.io`. -/
+keeps the Mem `ENOSYS` refusal and is counted. Write-category requests are counted in
+`writeRequests` and, for `WRITE`, `userspaceWrites`, instead of `metadataRequests`. A failed
+blocking job maps to `Fuse.Errno.io`. -/
 def handlerWithStats (state : Std.Mutex Fuse.Mem.State) (adapter : Backing.Adapter)
     (abi : Shim.Abi := adapter.abi)
     (blocking : Option Pump.BlockingRunner := none) : IO (Pump.Handler × StatsCell) := do
@@ -152,7 +266,10 @@ def handlerWithStats (state : Std.Mutex Fuse.Mem.State) (adapter : Backing.Adapt
       match observed.result with
       | .error _ =>
         modifyStats fun current =>
-          { current with deniedOpens := current.deniedOpens + 1 }
+          if observed.backingWriteRefused then
+            { current with backingWriteRefusals := current.backingWriteRefusals + 1 }
+          else
+            { current with deniedOpens := current.deniedOpens + 1 }
         pure observed.result
       | .ok (.open out) =>
         match observed.openHandle with
@@ -162,7 +279,11 @@ def handlerWithStats (state : Std.Mutex Fuse.Mem.State) (adapter : Backing.Adapt
             match ← runAdapter (adapter.register handle.fh handle.nodeId logicalId) with
             | .ok (.ok kernelId) =>
               modifyStats fun current =>
-                { current with opensBacking := current.opensBacking + 1 }
+                { current with
+                  opensBacking := current.opensBacking + 1
+                  opensBackingWritable :=
+                    current.opensBackingWritable +
+                      (if observed.writableBackingOpen then 1 else 0) }
               pure (.ok (.open
                 { out with
                   openFlags := abi.fopenPassthrough
@@ -229,6 +350,17 @@ def handlerWithStats (state : Std.Mutex Fuse.Mem.State) (adapter : Backing.Adapt
             lastError := some
               s!"release fh={releaseIn.fh}: blocking job failed: {toString ioErr}" }
         pure (.error .io)
+    | .write _ _ =>
+      modifyStats fun current =>
+        { current with
+          writeRequests := current.writeRequests + 1
+          userspaceWrites := current.userspaceWrites + 1 }
+      pure observed.result
+    | .setattr _ | .create _ _ | .mkdir _ _ | .unlink _ | .rmdir _ | .rename _ _ _
+        | .rename2 _ _ _ | .flush _ | .fsync _ =>
+      modifyStats fun current =>
+        { current with writeRequests := current.writeRequests + 1 }
+      pure observed.result
     | _ =>
       modifyStats fun current =>
         { current with metadataRequests := current.metadataRequests + 1 }

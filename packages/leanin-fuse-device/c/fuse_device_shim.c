@@ -4,7 +4,8 @@
  * The shim is a thin syscall and helper-process layer: it creates no threads and never enters Lean
  * from another thread. It owns only the pieces LeanIn's IoSource and the pure Fuse library do not:
  *
- *   - a read-only mount through fusermount3's socketpair / `_FUSE_COMMFD` / `SCM_RIGHTS` handshake;
+ *   - read-only and writable mounts through fusermount3's socketpair / `_FUSE_COMMFD` /
+ *     `SCM_RIGHTS` handshake;
  *   - the matching `fusermount3 --unmount --quiet --lazy --` helper, with a direct `umount2`
  *     fallback only when the helper is unavailable, and idempotent reporting when the path is not a
  *     mount point;
@@ -335,9 +336,10 @@ static int recv_scm_rights(int sock, int *out_fd, int *out_errno, char *message,
     return 1;
 }
 
-/* Mount a directory read-only through fusermount3's SCM_RIGHTS handshake. The returned result owns
- * the received fuse descriptor on success. */
-LEAN_EXPORT uint64_t lf_shim_mount(lean_object *mountpoint_obj, lean_object *fsname_obj) {
+/* Mount a directory through fusermount3's SCM_RIGHTS handshake using `mode_option` ("ro" or "rw")
+ * as the access option. The returned result owns the received fuse descriptor on success. */
+static uint64_t mount_impl(lean_object *mountpoint_obj, lean_object *fsname_obj,
+                           const char *mode_option) {
     lf_shim_result *res = result_new();
     if (res == NULL)
         return 0;
@@ -357,13 +359,14 @@ LEAN_EXPORT uint64_t lf_shim_mount(lean_object *mountpoint_obj, lean_object *fsn
         return (uint64_t)(uintptr_t)res;
     }
 
-    size_t optlen = strlen("ro,nosuid,nodev,fsname=") + strlen(fsname) + 1;
+    size_t prefixlen = strlen(mode_option) + strlen(",nosuid,nodev,fsname=");
+    size_t optlen = prefixlen + strlen(fsname) + 1;
     char *opts = (char *)malloc(optlen);
     if (opts == NULL) {
         set_system(res, ENOMEM, "allocating mount options");
         return (uint64_t)(uintptr_t)res;
     }
-    snprintf(opts, optlen, "ro,nosuid,nodev,fsname=%s", fsname);
+    snprintf(opts, optlen, "%s,nosuid,nodev,fsname=%s", mode_option, fsname);
 
     int sv[2];
     if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) {
@@ -494,6 +497,18 @@ LEAN_EXPORT uint64_t lf_shim_mount(lean_object *mountpoint_obj, lean_object *fsn
     else
         set_message(res, "fusermount3 failed without diagnostic output");
     return (uint64_t)(uintptr_t)res;
+}
+
+/* Mount a directory read-only through fusermount3's SCM_RIGHTS handshake. The returned result owns
+ * the received fuse descriptor on success. */
+LEAN_EXPORT uint64_t lf_shim_mount(lean_object *mountpoint_obj, lean_object *fsname_obj) {
+    return mount_impl(mountpoint_obj, fsname_obj, "ro");
+}
+
+/* Mount a directory read-write through fusermount3's SCM_RIGHTS handshake. The returned result
+ * owns the received fuse descriptor on success. */
+LEAN_EXPORT uint64_t lf_shim_mount_writable(lean_object *mountpoint_obj, lean_object *fsname_obj) {
+    return mount_impl(mountpoint_obj, fsname_obj, "rw");
 }
 
 /* Decode a mountinfo field's octal escapes and compare it with the mountpoint path. */
@@ -1033,8 +1048,8 @@ LEAN_EXPORT lean_object *lf_shim_u32_free(uint64_t ptr) {
     return lean_box(0);
 }
 
-/* Open a path read-only with FD_CLOEXEC and return the raw descriptor, or -errno on failure. */
-LEAN_EXPORT int32_t lf_shim_open_read_only(lean_object *path_obj) {
+/* Open a path with `flags` plus FD_CLOEXEC and return the raw descriptor, or -errno on failure. */
+static int32_t open_impl(lean_object *path_obj, int flags) {
     size_t size = lean_string_size(path_obj);
     const char *path = lean_string_cstr(path_obj);
     if (size <= 1 || path[0] == '\0')
@@ -1043,9 +1058,19 @@ LEAN_EXPORT int32_t lf_shim_open_read_only(lean_object *path_obj) {
         return -EINVAL;
     int fd;
     do {
-        fd = open(path, O_RDONLY | O_CLOEXEC);
+        fd = open(path, flags | O_CLOEXEC);
     } while (fd < 0 && errno == EINTR);
     if (fd < 0)
         return -errno;
     return (int32_t)fd;
+}
+
+/* Open a path read-only with FD_CLOEXEC and return the raw descriptor, or -errno on failure. */
+LEAN_EXPORT int32_t lf_shim_open_read_only(lean_object *path_obj) {
+    return open_impl(path_obj, O_RDONLY);
+}
+
+/* Open a path read-write with FD_CLOEXEC and return the raw descriptor, or -errno on failure. */
+LEAN_EXPORT int32_t lf_shim_open_writable(lean_object *path_obj) {
+    return open_impl(path_obj, O_RDWR);
 }

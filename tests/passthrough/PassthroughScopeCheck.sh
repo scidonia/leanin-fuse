@@ -1,15 +1,15 @@
 #!/usr/bin/env bash
 # PASS7 scope and absence audit for the passthrough changes. Deterministic host-only: it compares
 # worktree changes, preserved file bytes, and prior commit contents with git, and runs grep search
-# detectors over files under packages/leanin-fuse-device/ and tests/passthrough/ plus temporary
-# affirmative-control and negative-control fixtures. It mounts nothing, reaches no external
-# service, and does not modify the worktree.
+# detectors over files under packages/leanin-fuse/, packages/leanin-fuse-device/, tests/device/,
+# and tests/passthrough/ plus temporary affirmative-control and negative-control fixtures. It
+# mounts nothing, reaches no external service, and does not modify the worktree.
 set -u
 
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 root="$(cd "$script_dir/../.." && pwd)"
 
-BASE=a4d164bd0813801ad49b166dcc1ce298289a488d
+BASE=0a254dfbed41b5f352d4d81bf3e4c582204b9822
 
 tmp="$(mktemp -d "${TMPDIR:-/tmp}/passthrough-scope-check.XXXXXX")" || {
   echo "FAIL scope: mktemp failed" >&2
@@ -43,26 +43,25 @@ done >> "$changed_list"
 
 owned_path() {
   case "$1" in
+    packages/leanin-fuse/*) return 0 ;;
+    packages/leanin-fuse-device/LeanInFuseDevice) return 0 ;;
+    packages/leanin-fuse-device/LeanInFuseDevice.lean) return 0 ;;
     packages/leanin-fuse-device/LeanInFuseDevice/*) return 0 ;;
-    packages/leanin-fuse-device/README.md) return 0 ;;
+    packages/leanin-fuse-device/c/*) return 0 ;;
     packages/leanin-fuse-device/tests/*) return 0 ;;
-    examples/cached-projection/*) return 0 ;;
-    tests/example/*) return 0 ;;
     tests/device/*) return 0 ;;
     tests/passthrough/*) return 0 ;;
-    tests/mounted/*) return 0 ;;
     *) return 1 ;;
   esac
 }
 owned_excludes=(
+  ':(exclude)packages/leanin-fuse'
   ':(exclude)packages/leanin-fuse-device/LeanInFuseDevice'
-  ':(exclude)packages/leanin-fuse-device/README.md'
+  ':(exclude)packages/leanin-fuse-device/LeanInFuseDevice.lean'
+  ':(exclude)packages/leanin-fuse-device/c'
   ':(exclude)packages/leanin-fuse-device/tests'
-  ':(exclude)examples/cached-projection'
-  ':(exclude)tests/example'
   ':(exclude)tests/device'
   ':(exclude)tests/passthrough'
-  ':(exclude)tests/mounted'
 )
 
 scope_clean=1
@@ -94,7 +93,7 @@ else
   ok "scope: no path outside the permitted change prefixes appears in status"
 fi
 
-control_path=packages/leanin-fuse-device/LeanInFuseDevice/Pump.lean
+control_path=packages/leanin-fuse-device/LeanInFuseDevice/Passthrough.lean
 control_diff="$(git diff --name-only "$BASE" -- "$control_path")"
 if printf '%s\n' "$control_diff" | grep -qxF "$control_path"; then
   ok "scope: git-diff detector affirmative control matched $control_path"
@@ -153,8 +152,8 @@ else
 fi
 
 readme_affirm="$tmp/readme.affirm"
-printf '%s\n' 'packages/leanin-fuse-device/README.md' \
-  'examples/cached-projection/README.md' \
+printf '%s\n' 'packages/leanin-fuse/README.md' \
+  'packages/leanin-fuse/tests/adapter.contract.md' \
   'packages/leanin-fuse-device/LeanInFuseDevice/Backing.lean' > "$readme_affirm"
 readme_neg="$tmp/readme.neg"
 printf '%s\n' 'README.md' > "$readme_neg"
@@ -318,7 +317,8 @@ done < <(
     while IFS= read -r path; do
       [ -n "$path" ] || continue
       case "$path" in
-        packages/leanin-fuse-device/*|tests/passthrough/*) printf '%s\n' "$path" ;;
+        packages/leanin-fuse/*|packages/leanin-fuse-device/*|tests/device/*|tests/passthrough/*)
+          printf '%s\n' "$path" ;;
       esac
     done < "$changed_list"
   } | LC_ALL=C sort -u
@@ -356,6 +356,8 @@ done
 container_pattern='[d]ocker'
 container_files=(
   tests/passthrough/*.sh
+  tests/passthrough/vm/guest_test.sh
+  tests/passthrough/vm/flake.nix
   packages/leanin-fuse-device/lakefile.lean
   tests/passthrough/MountedPassthrough.lean
 )

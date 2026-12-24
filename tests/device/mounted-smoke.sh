@@ -1,15 +1,35 @@
 #!/usr/bin/env bash
 # Driven by tests/device/run.sh (or directly from the worktree root inside the flake dev shell).
 #
-# Runs the mounted read-only smoke over the `Fuse.Mem` provider: starts the
+# Runs the mounted smoke over the `Fuse.Mem` provider: starts the
 # `leanin-fuse-mounted-smoke` server for a temporary mountpoint, waits for its machine-readable
 # READY report (mount tool and negotiated FUSE protocol version), performs `ls`, `cat`,
 # concurrent readers, and a read-only write refusal against the mount, stops the server, checks
 # the clean-unmount report and that the mountpoint is no longer mounted, and unmounts on every
-# exit path. When the caller lacks CAP_SYS_ADMIN and is not root, the whole mount + clients +
-# server run is re-executed inside `unshare -Urm`; a mount or userns failure is reported with its
-# exact blocker and exits nonzero.
+# exit path. With `--writable` the server mounts writable through `Shim.mountWritable`, the READY
+# line carries `mode=writable`, and the client checks exercise create, overwrite, append,
+# truncate, fsync, mkdir, rename, remove, rmdir, and concurrent writers with exact byte checks
+# instead of the read-only refusal. When the caller lacks CAP_SYS_ADMIN and is not root, the
+# whole mount + clients + server run is re-executed inside `unshare -Urm`; a mount or userns
+# failure is reported with its exact blocker and exits nonzero.
 set -u
+
+mode="read-only"
+case $# in
+  0) ;;
+  1)
+    if [ "$1" = "--writable" ]; then
+      mode="writable"
+    else
+      echo "usage: mounted-smoke.sh [--writable]" >&2
+      exit 2
+    fi
+    ;;
+  *)
+    echo "usage: mounted-smoke.sh [--writable]" >&2
+    exit 2
+    ;;
+esac
 
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 root="${LEANIN_FUSE_WORKTREE:-$(cd "$script_dir/../.." && pwd)}"
@@ -101,9 +121,14 @@ printf 'hello from leanin-fuse mounted smoke\n' > "$tmp/expected.hello"
 printf '42\n' > "$tmp/expected.answer"
 printf 'nested value\n' > "$tmp/expected.nested"
 
+server_args=("$mnt" "$report")
+if [ "$mode" = "writable" ]; then
+  server_args+=("writable")
+fi
+
 (
   cd "$root/packages/leanin-fuse-device" || exit 1
-  lake exe leanin-fuse-mounted-smoke "$mnt" "$report"
+  lake exe leanin-fuse-mounted-smoke "${server_args[@]}"
 ) > "$log" 2>&1 &
 server_proc_pid=$!
 
@@ -149,11 +174,22 @@ reported_mountpoint="$(field mountpoint "$ready_line")"
 [ "$reported_mountpoint" = "$mnt" ] || fail "reported mountpoint '$reported_mountpoint' != '$mnt'"
 [[ "$server_pid" =~ ^[0-9]+$ ]] || fail "reported server pid '$server_pid' is not numeric"
 
-echo "mounted smoke: mountTool=$mount_tool mountToolVersion=$mount_tool_version protocol=$protocol mountpoint=$mnt"
+ready_mode="$(field mode "$ready_line")"
+if [ "$mode" = "writable" ]; then
+  [ "$ready_mode" = "writable" ] || fail "writable READY mode '$ready_mode' != 'writable'"
+  echo "mounted smoke: mode=writable mountTool=$mount_tool mountToolVersion=$mount_tool_version protocol=$protocol mountpoint=$mnt"
+else
+  [ -z "$ready_mode" ] || fail "read-only READY unexpectedly reported mode '$ready_mode'"
+  echo "mounted smoke: mountTool=$mount_tool mountToolVersion=$mount_tool_version protocol=$protocol mountpoint=$mnt"
+fi
 
 # Directory listing: direct children sorted, dotfiles hidden by ls.
 ls_out="$(LC_ALL=C ls -1 "$mnt" | LC_ALL=C sort)" || fail "ls of mountpoint failed"
-expected_ls=$'answer.txt\nhello.txt\nsub'
+if [ "$mode" = "writable" ]; then
+  expected_ls=$'answer.txt\nhello.txt\nsub\nwrite.txt'
+else
+  expected_ls=$'answer.txt\nhello.txt\nsub'
+fi
 [ "$ls_out" = "$expected_ls" ] || fail "ls listing mismatch: observed $(printf '%q' "$ls_out"), expected $(printf '%q' "$expected_ls")"
 
 sub_ls="$(LC_ALL=C ls -1 "$mnt/sub" | LC_ALL=C sort)" || fail "ls of nested directory failed"
@@ -193,11 +229,99 @@ for idx in "${!reader_pids[@]}"; do
     fail "concurrent reader $((idx + 1)) bytes differ from expected content"
 done
 
-# The mount is read-only: opening a file for writing must fail and the content stay unchanged.
-if (printf 'x' > "$mnt/hello.txt") 2>/dev/null; then
-  fail "write to read-only mount unexpectedly succeeded"
+if [ "$mode" = "writable" ]; then
+  # Verify the initial writable tree fixture.
+  printf 'initial write content\n' > "$tmp/expected.write" || fail "cannot create expected write fixture"
+  cat "$mnt/write.txt" > "$tmp/actual.write" || fail "cat write.txt failed"
+  cmp -s "$tmp/expected.write" "$tmp/actual.write" || fail "initial write.txt bytes differ from expected content"
+
+  # Create a new file through shell redirection and verify exact bytes.
+  printf 'created via redirect\n' > "$mnt/created.txt" || fail "create created.txt failed"
+  printf 'created via redirect\n' > "$tmp/expected.created"
+  cat "$mnt/created.txt" > "$tmp/actual.created" || fail "cat created.txt failed"
+  cmp -s "$tmp/expected.created" "$tmp/actual.created" || fail "created.txt bytes differ from expected content"
+
+  # Overwrite an existing writable file through truncating redirection.
+  printf 'overwritten content\n' > "$mnt/write.txt" || fail "overwrite write.txt failed"
+  printf 'overwritten content\n' > "$tmp/expected.overwritten"
+  cat "$mnt/write.txt" > "$tmp/actual.write" || fail "cat overwritten write.txt failed"
+  cmp -s "$tmp/expected.overwritten" "$tmp/actual.write" || fail "overwritten write.txt bytes differ from expected content"
+
+  # Append to the existing file and verify the exact concatenation.
+  printf ' plus append\n' >> "$mnt/write.txt" || fail "append to write.txt failed"
+  printf 'overwritten content\n plus append\n' > "$tmp/expected.appended"
+  cat "$mnt/write.txt" > "$tmp/actual.write" || fail "cat appended write.txt failed"
+  cmp -s "$tmp/expected.appended" "$tmp/actual.write" || fail "appended write.txt bytes differ from expected content"
+
+  # Truncate and verify both the exact prefix bytes and the stat size.
+  truncate -s 4 "$mnt/write.txt" || fail "truncate write.txt failed"
+  printf 'over' > "$tmp/expected.truncated"
+  cat "$mnt/write.txt" > "$tmp/actual.write" || fail "cat truncated write.txt failed"
+  cmp -s "$tmp/expected.truncated" "$tmp/actual.write" || fail "truncated write.txt bytes differ from expected prefix"
+  trunc_size="$(stat -c %s "$mnt/write.txt")" || fail "stat write.txt failed"
+  [ "$trunc_size" = "4" ] || fail "truncated write.txt size '$trunc_size' != 4"
+
+  # fsync a 4096-byte zero write and verify exact size and bytes.
+  dd if=/dev/zero of="$tmp/expected.zeros" bs=4096 count=1 status=none || fail "cannot create expected zeros fixture"
+  dd if=/dev/zero of="$mnt/fsync.bin" bs=4096 count=1 conv=fsync status=none || fail "fsync write failed"
+  cat "$mnt/fsync.bin" > "$tmp/actual.zeros" || fail "cat fsync.bin failed"
+  cmp -s "$tmp/expected.zeros" "$tmp/actual.zeros" || fail "fsync.bin bytes differ from expected zeros"
+  fsync_size="$(stat -c %s "$mnt/fsync.bin")" || fail "stat fsync.bin failed"
+  [ "$fsync_size" = "4096" ] || fail "fsync.bin size '$fsync_size' != 4096"
+
+  # mkdir, create a file inside it, rename it, verify absence/exact bytes, remove and rmdir.
+  mkdir "$mnt/newdir" || fail "mkdir newdir failed"
+  printf 'move me\n' > "$mnt/newdir/move.txt" || fail "create newdir/move.txt failed"
+  printf 'move me\n' > "$tmp/expected.move"
+  cat "$mnt/newdir/move.txt" > "$tmp/actual.move" || fail "cat newdir/move.txt failed"
+  cmp -s "$tmp/expected.move" "$tmp/actual.move" || fail "newdir/move.txt bytes differ from expected content"
+  mv "$mnt/newdir/move.txt" "$mnt/newdir/moved.txt" || fail "mv newdir/move.txt failed"
+  if [ -e "$mnt/newdir/move.txt" ]; then
+    fail "renamed source newdir/move.txt still exists"
+  fi
+  cat "$mnt/newdir/moved.txt" > "$tmp/actual.move" || fail "cat newdir/moved.txt failed"
+  cmp -s "$tmp/expected.move" "$tmp/actual.move" || fail "newdir/moved.txt bytes differ from expected content"
+  rm "$mnt/newdir/moved.txt" || fail "rm newdir/moved.txt failed"
+  if [ -e "$mnt/newdir/moved.txt" ]; then
+    fail "removed file newdir/moved.txt still exists"
+  fi
+  rmdir "$mnt/newdir" || fail "rmdir newdir failed"
+  if [ -e "$mnt/newdir" ]; then
+    fail "removed directory newdir still exists"
+  fi
+
+  # Concurrent writers: simultaneous shell redirections to distinct files, each exactly checked.
+  writer_pids=()
+  for i in $(seq 1 8); do
+    printf 'concurrent writer %s\n' "$i" > "$tmp/expected.conc.$i"
+    ( printf 'concurrent writer %s\n' "$i" > "$mnt/conc.$i" ) &
+    writer_pids+=("$!")
+  done
+  for idx in "${!writer_pids[@]}"; do
+    wait "${writer_pids[$idx]}" || fail "concurrent writer $((idx + 1)) exited nonzero"
+  done
+  for i in $(seq 1 8); do
+    cat "$mnt/conc.$i" > "$tmp/actual.conc.$i" || fail "cat conc.$i failed"
+    cmp -s "$tmp/expected.conc.$i" "$tmp/actual.conc.$i" ||
+      fail "concurrent writer $i bytes differ from expected content"
+  done
+
+  expected_writable_ls="$(
+    {
+      printf '%s\n' answer.txt created.txt fsync.bin hello.txt sub write.txt
+      for i in $(seq 1 8); do printf 'conc.%s\n' "$i"; done
+    } | LC_ALL=C sort
+  )"
+  writable_ls="$(LC_ALL=C ls -1 "$mnt" | LC_ALL=C sort)" || fail "ls of writable mountpoint failed"
+  [ "$writable_ls" = "$expected_writable_ls" ] ||
+    fail "writable ls listing mismatch: observed $(printf '%q' "$writable_ls"), expected $(printf '%q' "$expected_writable_ls")"
+else
+  # The mount is read-only: opening a file for writing must fail and the content stay unchanged.
+  if (printf 'x' > "$mnt/hello.txt") 2>/dev/null; then
+    fail "write to read-only mount unexpectedly succeeded"
+  fi
+  check_cat "hello.txt" "$tmp/expected.hello"
 fi
-check_cat "hello.txt" "$tmp/expected.hello"
 
 if [ -n "$server_pid" ]; then
   kill -TERM "$server_pid" 2>/dev/null || true
@@ -235,5 +359,9 @@ if is_mounted "$mnt"; then
   fail "mountpoint $mnt is still mounted after server exit"
 fi
 
-echo "ok mounted smoke: mountTool=$mount_tool mountToolVersion=$mount_tool_version protocol=$protocol cleanUnmount=ok"
+if [ "$mode" = "writable" ]; then
+  echo "ok mounted writable smoke: mountTool=$mount_tool mountToolVersion=$mount_tool_version protocol=$protocol cleanUnmount=ok"
+else
+  echo "ok mounted smoke: mountTool=$mount_tool mountToolVersion=$mount_tool_version protocol=$protocol cleanUnmount=ok"
+fi
 exit 0
