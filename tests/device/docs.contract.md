@@ -83,7 +83,8 @@ the observable outcome, and why it matters.
      `tests/passthrough/passthrough.contract.md`, and
      `packages/leanin-fuse-device/LeanInFuseDevice.lean` contain zero matches for the configured
      stale-claim detector in `tests/device/docs_audit.sh` (covering stale pre-`v0.34.0` pins,
-     removed bridge and executor tokens, and old case counts); the affirmative fixture
+     removed bridge and executor tokens, old case counts, and pre-combined audit base revisions);
+     the affirmative fixture
      containing the stale tokens is matched by the same detector and the clean fixture containing
      current documentation wording with `v0.34.0` and the `79/101/560/1108` counts matches
      nothing (`stale-claims-control` passes);

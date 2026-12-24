@@ -354,7 +354,7 @@ the outcome that must hold, and the requirement intent. Check groups use the sam
   check,wait}`, `LeanIn.Net`, `IO.Ref`); affirmative control text containing every forbidden
   token and a safe control with none; the lowercased runner-token list (`sleep`, `timeout`,
   `flock`, `curl`, `wget`, `/dev/fuse`, `skip`); base revision
-  `0a254dfbed41b5f352d4d81bf3e4c582204b9822`.
+  `6f29202a51a36c50854e838c79f494f60e66fe84`.
 - **When:** run the check executable, whose WP8 group inspects the file set and contents and
   scans the Lean sources; run `tests/writable-example/run.sh` and
   `tests/writable-example/audit.sh`.
@@ -375,9 +375,10 @@ the outcome that must hold, and the requirement intent. Check groups use the sam
   `Locks.lean`, `Files.lean`, `Service.lean`, or `WritableProjectionCheck.lean`; `run.sh` builds
   the package and check target and runs the executable to a green result; `audit.sh` prints
   per-check `ok WPA/<label>` lines and a final `ok WPA (<n> checks)` line, exits `0`, and
-  confirms base-relative permitted-path confinement (including the landed write-support and
-  documentation surfaces), unchanged remaining non-owned surfaces (`Fuse/`, root
-  flake/lake/toolchain files, `LICENSE`, `NOTICE`), package pins and imports, direct
+  confirms base-relative permitted-path confinement (`Fuse.lean`, `Fuse/`, root
+  `README.md`/`AGENTS.md`/`ROADMAP.md`, and the `examples/`, `packages/`, and `tests/` trees),
+  unchanged remaining non-owned surfaces (root flake/lake/toolchain files, `LICENSE`, `NOTICE`),
+  package pins and imports, direct
   `Service.handleRequestAsync` composition, the write-through invariant, runner wiring, and its
   own read-only behavior.
 - **Why:** the example must remain confined to its own package and check paths, pin the

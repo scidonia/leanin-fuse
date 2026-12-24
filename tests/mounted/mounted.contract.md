@@ -569,12 +569,11 @@ actions, the relation that must hold, and the requirement intent.
 - **Boundary:** `bash tests/mounted/scope_audit.sh` stdout/stderr and exit status, and the
   repository `git status --porcelain=v1 -uall` before/after the invocation (read-only
   invariant).
-- **Given:** the worktree contents; base revision `a4d164bd0813801ad49b166dcc1ce298289a488d`
-  reachable in the worktree; all changed/untracked paths confined to the permitted change
-  prefixes (`packages/leanin-fuse-device/LeanInFuseDevice/`,
-  `packages/leanin-fuse-device/README.md`, `packages/leanin-fuse-device/tests/`,
-  `examples/cached-projection/`, `tests/example/`, `tests/device/`, `tests/passthrough/`,
-  `tests/mounted/`); root/shared surfaces outside those prefixes unchanged; nested VM flake
+- **Given:** the worktree contents; base revision `6f29202a51a36c50854e838c79f494f60e66fe84`
+  reachable in the worktree; all changed/untracked paths confined to the combined permitted
+  change prefixes (core `Fuse.lean`/`Fuse/`, root `README.md`/`AGENTS.md`/`ROADMAP.md`, and the
+  permitted package, example, and test surfaces under `packages/`, `examples/`, and `tests/`);
+  root/shared surfaces outside those prefixes unchanged; nested VM flake
   lock and root lock both pin nixpkgs `151fa4e8ddfdd8dd25d945ad94ed54a13de9f6e4`; temporary
   files only outside the repository.
 - **When:** the contract script records `git status --porcelain=v1 -uall`, runs

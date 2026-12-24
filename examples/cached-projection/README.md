@@ -288,7 +288,7 @@ bump.
   record removal; the example composes replacement operations (`putMetadata`, `putPolicy`) and
   cache invalidation and does not add removal operations to the library or example.
 - **`tests/example/audit.sh` needs the base commit.** The audit compares the worktree
-  against its recorded base revision `a4d164bd0813801ad49b166dcc1ce298289a488d` and checks that the
+  against its recorded base revision `6f29202a51a36c50854e838c79f494f60e66fe84` and checks that the
   worktree status does not change during its run.
 
 ## Build and checks
@@ -336,7 +336,7 @@ nix develop "path:$PWD" -c bash tests/example/audit.sh
 
 `audit.sh` prints one `ok CP16/<label>` or `FAIL CP16/<label>: <detail>` line for each of seven
 checks — permitted-path confinement and unchanged non-owned surfaces relative to base
-`a4d164bd0813801ad49b166dcc1ce298289a488d`, package requirements and `v0.34.0` manifest pins,
+`6f29202a51a36c50854e838c79f494f60e66fe84`, package requirements and `v0.34.0` manifest pins,
 imports and the module set without a bridge, forbidden source mechanisms, absence of
 `CachedProjection.Bridge`/second executor tokens with affirmative detector controls plus direct
 `Service.handleRequestAsync` composition and the read-only invariant, runner integration and

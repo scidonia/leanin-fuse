@@ -193,7 +193,7 @@ run is 384 passing cases: WP1 26, WP2 32, WP3 52, WP4 79, WP5 33, WP6 38, WP7 92
 - `WP8` — package/pin/import/check-file audit controls, runner wiring, and forbidden-token detection
   with affirmative and negative controls.
 
-`audit.sh` is a read-only audit relative to base `0a254dfbed41b5f352d4d81bf3e4c582204b9822`:
+`audit.sh` is a read-only audit relative to base `6f29202a51a36c50854e838c79f494f60e66fe84`:
 `WPA/A1` permitted-path confinement (including the landed write-support and documentation
 surfaces) and unchanged remaining non-owned surfaces, `WPA/A2` package requirements
 and pins, `WPA/A3` imports/module set, `WPA/A4` forbidden tokens with detector controls, `WPA/A5`

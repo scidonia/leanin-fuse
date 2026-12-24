@@ -237,9 +237,11 @@ nix develop "path:$PWD" -c bash tests/dynamic-example/run.sh
 `run.sh` builds the `dynamic-projection` package and its `dynamic-projection-check` target,
 creates a temporary cache root for `DYNAMIC_PROJECTION_CACHE_ROOT`, runs the deterministic check
 (groups DP1–DP8, 577 cases total), runs the read-only `tests/dynamic-example/audit.sh` (checks
-A1–A7, final line `ok DP8 (7 checks)`), and cleans up on every exit path. The audit permits only
-the example's owned tree plus the six documentation paths updated for this release to differ
-from the example's base revision, and confirms the rest of the repository is unchanged. The
+A1–A7, final line `ok DP8 (7 checks)`), and cleans up on every exit path. The audit permits
+changes under `Fuse.lean`, `Fuse/`, root `README.md`/`AGENTS.md`/`ROADMAP.md`, and the
+`examples/`, `packages/`, and `tests/` trees to differ from base
+`6f29202a51a36c50854e838c79f494f60e66fe84`, and confirms every path outside those prefixes is
+byte-identical to that base. The
 example check uses no network, clock, sleep, timeout, mount, `/dev/fuse`, process spawn, or
 thread; pump frames come from `ScriptedSource`.
 

@@ -445,7 +445,7 @@ for Slice 1 (DP1 through DP6). Slice 2 adds DP7 and DP8.
   `Projector.fillCache`, `Projector.reloadMetadata`, `Projector.stats`,
   `Projector.openRecords`, `Server.close`, and the runner/audit (`tests/dynamic-example/run.sh`,
   `tests/dynamic-example/audit.sh`); plus the read-only audit that inspects the repository
-  against base `d6e45d3423d017d9f86b6a6580c0ad90642b5b61`.
+  against base `6f29202a51a36c50854e838c79f494f60e66fe84`.
 - **Boundary:** the public `DynamicProjection` types and `Server`/`Projector` API, the fake
   fetcher/metadata-source/resource ledgers, content-cache files under a temporary root, and
   the script/audit observation surfaces of `run.sh` and `audit.sh`. The audit observes Git
@@ -599,14 +599,11 @@ for Slice 1 (DP1 through DP6). Slice 2 adds DP7 and DP8.
   - **Audit A1–A7:** `bash tests/dynamic-example/audit.sh` prints exactly one
     `ok DP8/A1` … `ok DP8/A7` line per check and final `ok DP8 (7 checks)` with exit `0`
     on the final bytes (each failing check prints `FAIL DP8/<label>: <detail>` and exits
-    `1`). A1 proves owned-path confinement and that `Fuse/`, `packages/leanin-fuse/`,
-    `packages/leanin-fuse-device/` code, `examples/cached-projection/` code, `tests/example/`,
-    `tests/dynamic/` other than `tests/dynamic/README.md`, `tests/mounted/`, and all other
-    non-owned paths are byte-identical to base `d6e45d3423d017d9f86b6a6580c0ad90642b5b61`
-    (direct diff exit 0); the six documentation paths `README.md`, `AGENTS.md`, `ROADMAP.md`,
-    `tests/dynamic/README.md`, `examples/cached-projection/README.md`, and
-    `packages/leanin-fuse-device/README.md` may differ from that base for the release
-    documentation, and example declarations stay in `DynamicProjection`; A2 proves the exact
+    `1`). A1 proves permitted-path confinement: changed and untracked paths stay within
+    `Fuse.lean`, `Fuse/`, root `README.md`/`AGENTS.md`/`ROADMAP.md`, and the `examples/`,
+    `packages/`, and `tests/` trees; every path outside those prefixes is byte-identical to
+    base `6f29202a51a36c50854e838c79f494f60e66fe84` (direct unstaged and staged diff exit 0);
+    and example declarations stay in `DynamicProjection`; A2 proves the exact
     four requirements and
     manifest/toolchain pins; A3 proves allowed imports and the five root-module imports
     (`DynamicProjection.Server` included); A4 proves no forbidden Lean/shell mechanism and

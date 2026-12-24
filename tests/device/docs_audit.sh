@@ -163,7 +163,7 @@ for token in 'all contract checks passed (666 cases)' 'all contract checks passe
 done
 report contract-counts
 
-STALE_PATTERN="${STALE_TAG_A_RE}|${STALE_REV_A}|${STALE_TAG_B_RE}|${STALE_REV_B}"'|eb4b065|950 cases|266 cases|631 wire|565 fake|### `Bridge`|Bridge\.new|Bridge\.handle|Bridge\.close|CachedProjection/Bridge\.lean|dedicated control executor|starts the `Bridge`|Control\.Executor\.new|all checks passed \(50 cases\)|all contract checks passed \(56 cases\)|all contract checks passed \(208 cases\)|all contract checks passed \(57 cases\)|all contract checks passed \(345 cases\)|all contract checks passed \(666 cases\)|all contract checks passed \(507 cases\)|all contract checks passed \(1058 cases\)|34 checks|52 checks'
+STALE_PATTERN="${STALE_TAG_A_RE}|${STALE_REV_A}|${STALE_TAG_B_RE}|${STALE_REV_B}"'|eb4b065|950 cases|266 cases|261 cases|649 cases|a4d164|0a254df|d6e45d|368af2cb|84990a8|599 passthrough|631 wire|565 fake|### `Bridge`|Bridge\.new|Bridge\.handle|Bridge\.close|CachedProjection/Bridge\.lean|dedicated control executor|starts the `Bridge`|Control\.Executor\.new|all checks passed \(50 cases\)|all contract checks passed \(56 cases\)|all contract checks passed \(208 cases\)|all contract checks passed \(57 cases\)|all contract checks passed \(345 cases\)|all contract checks passed \(666 cases\)|all contract checks passed \(507 cases\)|all contract checks passed \(1058 cases\)|34 checks|52 checks'
 STALE_FILES=(
   README.md
   AGENTS.md
@@ -190,6 +190,14 @@ report stale-claims
   printf '%s\n' "$STALE_REV_A"
   printf '%s\n' 'eb4b065'
   printf '%s\n' '950 cases'
+  printf '%s\n' '261 cases'
+  printf '%s\n' '649 cases'
+  printf '%s\n' 'a4d164'
+  printf '%s\n' '0a254df'
+  printf '%s\n' 'd6e45d'
+  printf '%s\n' '368af2cb'
+  printf '%s\n' '84990a8'
+  printf '%s\n' '599 passthrough'
   printf '%s\n' '### `Bridge`'
   printf '%s\n' 'Bridge.new'
   printf '%s\n' 'Bridge.handle'

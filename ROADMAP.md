@@ -368,8 +368,10 @@ FUSE notification frame as a benign suppression (frame dropped, capacity release
 later queued frames continue in FIFO order), while non-notification replies (including `ENOENT`),
 non-`ENOENT` notification failures, short or over-accepted writes, malformed/non-notification
 framing, and protocol errors remain fatal; `SourceFailure` gained additive `ioErrno` and
-`enoent?`. The device pump contract is 261 cases (PUMP10 14, PUMP11 39) and the passthrough
-adapter contract is 649 cases (PASS9 18, PASS10 32). F2 documented the suppression, the shared
+`enoent?`. On the combined tree the device pump contract is 560 cases across PUMP1–PUMP24, where
+PUMP23 has the 14 notification-`ENOENT` suppression cases and PUMP24 has the 39 fatal-regression
+cases; the passthrough adapter contract is 1108 cases, where PASS23 has 18 suppression cases and
+PASS24 has 32 fatal-regression cases. F2 documented the suppression, the shared
 busy-flag pattern for concurrent synchronous and asynchronous refresh across channels, and the
 per-`UserScope` provider-state versus coarser consumer cache-root guidance, targeting v0.3.1.
 
