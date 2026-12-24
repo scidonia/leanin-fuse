@@ -2367,8 +2367,201 @@ def xw7Group : CheckGroup :=
       xw6ErrorReplyCases "notsupp error reply" .notsupp
   }
 
+def pure1IsWordChar (c : Char) : Bool :=
+  let n := c.toNat
+  (n ≥ 48 && n ≤ 57) || (n ≥ 65 && n ≤ 90) || (n ≥ 97 && n ≤ 122) || n == 95
+
+def pure1StripCommentsGo (fuel : Nat) (chars : List Char) (blockDepth : Nat)
+    (inLineComment : Bool) (acc : List Char) : List Char :=
+  match fuel with
+  | 0 => acc.reverse
+  | steps + 1 =>
+    match chars with
+    | [] => acc.reverse
+    | c :: rest =>
+      if inLineComment then
+        if c == '\n' then pure1StripCommentsGo steps rest blockDepth false ('\n' :: acc)
+        else pure1StripCommentsGo steps rest blockDepth true (' ' :: acc)
+      else if blockDepth > 0 then
+        match rest with
+        | next :: tail =>
+          if c == '/' && next == '-' then
+            pure1StripCommentsGo steps tail (blockDepth + 1) false (' ' :: ' ' :: acc)
+          else if c == '-' && next == '/' then
+            pure1StripCommentsGo steps tail (blockDepth - 1) false (' ' :: ' ' :: acc)
+          else if c == '\n' then
+            pure1StripCommentsGo steps rest blockDepth false ('\n' :: acc)
+          else
+            pure1StripCommentsGo steps rest blockDepth false (' ' :: acc)
+        | [] =>
+          (if c == '\n' then '\n' :: acc else ' ' :: acc).reverse
+      else
+        match rest with
+        | next :: tail =>
+          if c == '/' && next == '-' then
+            pure1StripCommentsGo steps tail 1 false (' ' :: ' ' :: acc)
+          else if c == '-' && next == '-' then
+            pure1StripCommentsGo steps tail 0 true (' ' :: ' ' :: acc)
+          else
+            pure1StripCommentsGo steps rest 0 false (c :: acc)
+        | [] => (c :: acc).reverse
+
+def pure1StripComments (source : String) : String :=
+  let chars := source.toList
+  String.ofList (pure1StripCommentsGo chars.length chars 0 false [])
+
+def pure1WordRuns (text : String) : List String :=
+  let rec go (chars : List Char) (current : List Char) (acc : List String) : List String :=
+    match chars with
+    | [] =>
+      if current.isEmpty then acc.reverse
+      else (String.ofList current.reverse) :: acc.reverse
+    | c :: rest =>
+      if pure1IsWordChar c then
+        go rest (c :: current) acc
+      else if current.isEmpty then
+        go rest [] acc
+      else
+        go rest [] ((String.ofList current.reverse) :: acc)
+  go text.toList [] []
+
+def pure1HasSubstr (text sub : String) : Bool :=
+  (text.splitOn sub).length > 1
+
+def pure1Trim (s : String) : String :=
+  String.Slice.copy (String.trimAscii s)
+
+def pure1DropPrefix (s pre : String) : String :=
+  String.ofList (s.toList.drop pre.toList.length)
+
+def pure1FirstWhitespaceToken (s : String) : String :=
+  match (s.splitOn " ").filter (fun w => !w.isEmpty) with
+  | w :: _ => w
+  | [] => ""
+
+def pure1IsFuseModule (moduleName : String) : Bool :=
+  match moduleName.splitOn "." with
+  | "Fuse" :: _ => true
+  | _ => false
+
+def pure1ForbiddenWordTokens : List String :=
+  ["LeanIn", "Std", "IO", "System", "mount", "unmount", "backend", "FFI", "extern"]
+
+def pure1ViolationReasons (source : String) : List String :=
+  let code := pure1StripComments source
+  let importViolations :=
+    (code.splitOn "\n").filterMap fun line =>
+      let trimmed := pure1Trim line
+      if trimmed.startsWith "import " then
+        let rest := pure1Trim (pure1DropPrefix trimmed "import ")
+        let moduleName := pure1FirstWhitespaceToken rest
+        if pure1IsFuseModule moduleName then none
+        else some s!"import {moduleName}"
+      else none
+  let runs := pure1WordRuns code
+  let tokenViolations :=
+    pure1ForbiddenWordTokens.filterMap fun token =>
+      if runs.contains token then some s!"token {token}" else none
+  let attributeViolations :=
+    if pure1HasSubstr code "@[extern" then ["attribute @[extern"] else []
+  importViolations ++ tokenViolations ++ attributeViolations
+
+def pure1SourceCase (path source : String) : CheckCase :=
+  let reasons := pure1ViolationReasons source
+  { label := s!"pure source {path}"
+    passed := reasons.isEmpty
+    detail :=
+      if reasons.isEmpty then ""
+      else s!"violations in {path}: {repr reasons}" }
+
+def pure1DetectorControlCases : List CheckCase :=
+  let positiveSource := "import LeanIn\nimport Std\nIO.println \"x\"\n"
+  let positiveReasons := pure1ViolationReasons positiveSource
+  let attributeSource := "@[extern \"c\"]\ndef mount := 1\ndef System := 2\n"
+  let attributeReasons := pure1ViolationReasons attributeSource
+  let pureImportSource := "import Fuse.Wire\n"
+  let pureImportReasons := pure1ViolationReasons pureImportSource
+  let commentOnlySource :=
+    "/- import LeanIn\n   Std /- nested IO mount -/ backend -/\n" ++
+    "import Fuse.Wire\n" ++
+    "-- LeanIn Std IO System mount unmount backend FFI extern\n"
+  let commentOnlyReasons := pure1ViolationReasons commentOnlySource
+  let names (reasons : List String) (expected : String) : Bool :=
+    reasons.any (fun reason => pure1HasSubstr reason expected)
+  [ checkBool "detector flags forbidden import LeanIn"
+      (positiveReasons.contains "import LeanIn")
+  , checkBool "detector flags forbidden import Std"
+      (positiveReasons.contains "import Std")
+  , checkBool "detector flags forbidden token LeanIn"
+      (positiveReasons.contains "token LeanIn")
+  , checkBool "detector flags forbidden token Std"
+      (positiveReasons.contains "token Std")
+  , checkBool "detector flags forbidden token IO"
+      (positiveReasons.contains "token IO")
+  , checkBool "detector flags forbidden attribute and tokens"
+      (names attributeReasons "attribute @[extern" &&
+        names attributeReasons "token mount" &&
+        names attributeReasons "token System")
+  , checkEq "pure Fuse import yields no violations"
+      ([] : List String) pureImportReasons
+  , checkEq "comment-only forbidden tokens yield no violations"
+      ([] : List String) commentOnlyReasons
+  ]
+
+def pure1ExpectedModules : List String :=
+  ["Fuse.lean", "Fuse/Wire.lean", "Fuse/Op.lean", "Fuse/Session.lean",
+   "Fuse/Projection.lean", "Fuse/Provider.lean", "Fuse/Mem.lean"]
+
+def pure1SortStrings (xs : List String) : List String :=
+  let rec insert (s : String) : List String → List String
+    | [] => [s]
+    | x :: rest =>
+      match String.compare s x with
+      | .gt => x :: insert s rest
+      | _ => s :: x :: rest
+  xs.foldl (fun acc s => insert s acc) []
+
+def pure1LoadSources : IO (List (String × String)) := do
+  let rootSource ← IO.FS.readFile "Fuse.lean"
+  let dirEntries ← System.FilePath.readDir "Fuse"
+  let leanNames := pure1SortStrings
+    ((dirEntries.toList.map (fun entry => entry.fileName)).filter
+      (fun name => name.endsWith ".lean"))
+  let mut sources : List (String × String) := [("Fuse.lean", rootSource)]
+  for name in leanNames do
+    let path := "Fuse/" ++ name
+    let source ← IO.FS.readFile path
+    sources := sources ++ [(path, source)]
+  pure sources
+
+def pure1Group : IO CheckGroup := do
+  let groupName := "PURE1 pure library audit"
+  try
+    let sources ← pure1LoadSources
+    let paths := sources.map (fun entry => entry.1)
+    let missing := pure1ExpectedModules.filter (fun moduleName => !paths.contains moduleName)
+    let coverageCase : CheckCase :=
+      { label := "expected library modules scanned"
+        passed := !sources.isEmpty && missing.isEmpty
+        detail :=
+          if sources.isEmpty then "no library source files were read"
+          else if missing.isEmpty then ""
+          else s!"missing expected modules: {repr missing}" }
+    let sourceCases := sources.map (fun entry => pure1SourceCase entry.1 entry.2)
+    pure
+      { name := groupName
+        cases := pure1DetectorControlCases ++ [coverageCase] ++ sourceCases }
+  catch error =>
+    pure
+      { name := groupName
+        cases :=
+          [ { label := "load library sources"
+              passed := false
+              detail := s!"failed to read Fuse.lean or Fuse/*.lean: {error.toString}" } ] }
+
 def main : IO Unit := do
   let pairs ← runAbiFixture
+  let pure1 ← pure1Group
   let groups :=
     [ sampleGroup pairs
     , abiSizeGroup pairs
@@ -2401,6 +2594,7 @@ def main : IO Unit := do
     , xw5Group pairs
     , xw6Group
     , xw7Group
+    , pure1
     ]
   let ok ← runGroups groups
   if !ok then IO.Process.exit 1
