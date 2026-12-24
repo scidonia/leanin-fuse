@@ -1,0 +1,2357 @@
+import Std
+import LeanIn
+import WritableProjection
+import Fuse.Op
+import Fuse.Wire
+import Fuse.Session
+import Fuse.Mem
+import Fuse.Provider
+import Fuse.Projection
+
+/-!
+# `writable-projection-check`
+
+Deterministic in-process checks for the writable-projection example package, its public
+`WritableProjection` API, the per-user cache layout under `WRITABLE_PROJECTION_CACHE_ROOT`, and
+its composition with public `Fuse` primitives. Groups WP1 through WP8 print `ok` or `FAIL` with
+case counts and the process exits nonzero on any failure.
+-/
+
+set_option maxRecDepth 4000
+
+namespace WritableProjectionCheck
+
+open WritableProjection
+open Fuse
+open Fuse.Provider
+open Fuse.Projection
+
+-- Result/groups -----------------------------------------------------------------------------
+
+structure CheckCase where
+  label : String
+  passed : Bool
+  detail : String
+
+structure CheckGroup where
+  name : String
+  cases : List CheckCase
+
+private def okCase (label : String) : CheckCase :=
+  { label, passed := true, detail := "" }
+
+private def failCase (label : String) (detail : String) : CheckCase :=
+  { label, passed := false, detail }
+
+private def checkEq [BEq α] [Repr α] (label : String) (expected observed : α) : CheckCase :=
+  if expected == observed then
+    okCase label
+  else
+    failCase label s!"expected {repr expected}, observed {repr observed}"
+
+private def checkBool (label : String) (condition : Bool) (detail : String) : CheckCase :=
+  if condition then okCase label else failCase label detail
+
+private def describeBytes (b : ByteArray) : String :=
+  s!"[{String.intercalate ", " (b.toList.map (fun x => toString x.toNat))}]"
+
+private instance : Repr ByteArray where
+  reprPrec b _ := Std.Format.text (describeBytes b)
+
+private def checkBytesEq (label : String) (expected observed : ByteArray) : CheckCase :=
+  if expected == observed then
+    okCase label
+  else
+    failCase label s!"expected bytes {describeBytes expected}, observed bytes {describeBytes observed}"
+
+private def checkOptBytesEq (label : String) (expected observed : Option ByteArray) : CheckCase :=
+  match expected, observed with
+  | none, none => okCase label
+  | some e, some o => checkBytesEq label e o
+  | none, some o => failCase label s!"expected none, observed bytes {describeBytes o}"
+  | some e, none => failCase label s!"expected bytes {describeBytes e}, observed none"
+
+private def describeResult : Except Fuse.Errno Fuse.Reply → String
+  | .ok r => s!"ok {repr r}"
+  | .error e => s!"error {repr e}"
+
+private def checkErr (label : String) (expected : Fuse.Errno)
+    (observed : Except Fuse.Errno Fuse.Reply) : CheckCase :=
+  match observed with
+  | .error e => checkEq label expected e
+  | .ok r => failCase label s!"expected error {repr expected}, observed ok {repr r}"
+
+private def checkOkEmpty (label : String) (observed : Except Fuse.Errno Fuse.Reply) : CheckCase :=
+  match observed with
+  | .ok .empty => okCase label
+  | other => failCase label s!"expected ok empty, observed {describeResult other}"
+
+private def checkOkUnit (label : String) (result : Except Fuse.Errno Unit) : CheckCase :=
+  match result with
+  | .ok () => okCase label
+  | .error e => failCase label s!"expected ok (), observed error {repr e}"
+
+private def checkErrUnit (label : String) (expected : Fuse.Errno)
+    (result : Except Fuse.Errno Unit) : CheckCase :=
+  match result with
+  | .error e => checkEq label expected e
+  | .ok () => failCase label s!"expected error {repr expected}, observed ok ()"
+
+private def entryOut? : Except Fuse.Errno Fuse.Reply → Option EntryOut
+  | .ok (.entry e) => some e
+  | _ => none
+
+private def attrOut? : Except Fuse.Errno Fuse.Reply → Option AttrOut
+  | .ok (.attr a) => some a
+  | _ => none
+
+private def openOut? : Except Fuse.Errno Fuse.Reply → Option OpenOut
+  | .ok (.open o) => some o
+  | _ => none
+
+private def dataOut? : Except Fuse.Errno Fuse.Reply → Option ByteArray
+  | .ok (.data b) => some b
+  | _ => none
+
+private def dirOut? : Except Fuse.Errno Fuse.Reply → Option (List Dirent)
+  | .ok (.directory entries) => some entries
+  | _ => none
+
+private def writeOut? : Except Fuse.Errno Fuse.Reply → Option WriteOut
+  | .ok (.write w) => some w
+  | _ => none
+
+private def createOut? : Except Fuse.Errno Fuse.Reply → Option (EntryOut × OpenOut)
+  | .ok (.create e o) => some (e, o)
+  | _ => none
+
+private def emitGroup (group : CheckGroup) : IO (Nat × Nat) := do
+  let mut groupFailures := 0
+  for c in group.cases do
+    if !c.passed then
+      groupFailures := groupFailures + 1
+      IO.println s!"FAIL {group.name}/{c.label}: {c.detail}"
+  let count := group.cases.length
+  if groupFailures == 0 then
+    IO.println s!"ok   {group.name} ({count} cases)"
+  else
+    IO.println s!"FAIL {group.name} ({groupFailures}/{count} cases failed)"
+  pure (count, groupFailures)
+
+-- Byte/string helpers ----------------------------------------------------------------------
+
+private def filledBytes (n : Nat) (marker : Nat) : ByteArray :=
+  ByteArray.mk (Array.replicate n (UInt8.ofNat marker))
+
+private def utf8Bytes (s : String) : ByteArray := s.toUTF8
+
+private def bytesEqList (b : ByteArray) (xs : List Nat) : Bool :=
+  b.toList == xs.map (fun n => UInt8.ofNat n)
+
+private def strStartsWith (s pre : String) : Bool :=
+  let sl := s.toList
+  let pl := pre.toList
+  sl.take pl.length == pl
+
+private def strEndsWith (s suffix : String) : Bool :=
+  let sl := s.toList
+  let xl := suffix.toList
+  if xl.length > sl.length then false
+  else sl.drop (sl.length - xl.length) == xl
+
+private def distinctStrings (xs : List String) : Bool :=
+  match xs with
+  | [] => true
+  | x :: rest => !rest.contains x && distinctStrings rest
+
+private def insertSorted (s : String) : List String → List String
+  | [] => [s]
+  | x :: rest =>
+    match String.compare s x with
+    | .lt => s :: x :: rest
+    | _ => x :: insertSorted s rest
+
+private def sortStrings (xs : List String) : List String :=
+  xs.foldl (fun acc x => insertSorted x acc) []
+
+private def containsSubstr (text token : String) : Bool :=
+  (text.splitOn token).length > 1
+
+-- File helpers -----------------------------------------------------------------------------
+
+private def pathMetadata? (p : System.FilePath) : IO (Option IO.FS.Metadata) := do
+  try
+    pure (some (← System.FilePath.symlinkMetadata p))
+  catch e =>
+    match e with
+    | .noFileOrDirectory .. => pure none
+    | _ => throw e
+
+private def pathAbsent (p : System.FilePath) : IO Bool := do
+  let m ← pathMetadata? p
+  pure m.isNone
+
+private def isRegularFile (p : System.FilePath) : IO Bool := do
+  match ← pathMetadata? p with
+  | some md => pure (md.type == .file)
+  | none => pure false
+
+private def isDirectory (p : System.FilePath) : IO Bool := do
+  match ← pathMetadata? p with
+  | some md => pure (md.type == .dir)
+  | none => pure false
+
+private def readFileBytes? (p : System.FilePath) : IO (Option ByteArray) := do
+  try
+    pure (some (← IO.FS.readBinFile p))
+  catch e =>
+    match e with
+    | .noFileOrDirectory .. => pure none
+    | _ => throw e
+
+private def readFileText? (p : System.FilePath) : IO (Option String) := do
+  try
+    pure (some (← IO.FS.readFile p))
+  catch e =>
+    match e with
+    | .noFileOrDirectory .. => pure none
+    | _ => throw e
+
+private def fileHasBytes (p : System.FilePath) (expected : ByteArray) : IO Bool := do
+  match ← readFileBytes? p with
+  | some b => pure (b == expected)
+  | none => pure false
+
+private def writeFixture (p : System.FilePath) (bytes : ByteArray) : IO Unit := do
+  match p.parent with
+  | some d => IO.FS.createDirAll d
+  | none => pure ()
+  IO.FS.writeBinFile p bytes
+
+private def ensureDir (p : System.FilePath) : IO Unit := IO.FS.createDirAll p
+
+private partial def walkFiles (p : System.FilePath) (acc : List String) : IO (List String) := do
+  match ← pathMetadata? p with
+  | none => pure acc
+  | some md =>
+    if md.type == .dir then
+      let entries ← System.FilePath.readDir p
+      let mut acc' := acc
+      for entry in entries do
+        acc' ← walkFiles entry.path acc'
+      pure acc'
+    else
+      pure (p.toString :: acc)
+
+private def fileSet (p : System.FilePath) : IO (List String) := do
+  let xs ← walkFiles p []
+  pure (sortStrings xs)
+
+private def noTmpUnder (p : System.FilePath) : IO Bool := do
+  let xs ← fileSet p
+  pure (!xs.any (fun s => strEndsWith s ".~tmp"))
+
+-- Fakes ------------------------------------------------------------------------------------
+
+structure FetchCall where
+  scope : UserScope
+  path : Provider.Path
+  size : UInt64
+  deriving Repr, BEq
+
+structure PutCall where
+  scope : UserScope
+  path : Provider.Path
+  data : ByteArray
+  deriving Repr, BEq
+
+structure DeleteCall where
+  scope : UserScope
+  path : Provider.Path
+  deriving Repr, BEq
+
+structure MoveCall where
+  scope : UserScope
+  fromPath : Provider.Path
+  toPath : Provider.Path
+  deriving Repr, BEq
+
+structure RemoteRecord where
+  scope : UserScope
+  path : Provider.Path
+  data : ByteArray
+  deriving Repr, BEq
+
+structure RemoteState where
+  records : List RemoteRecord := []
+  fetchCalls : List FetchCall := []
+  putCalls : List PutCall := []
+  deleteCalls : List DeleteCall := []
+  moveCalls : List MoveCall := []
+  fetchFault : Option Fuse.Errno := none
+  putFault : Option Fuse.Errno := none
+  deleteFault : Option Fuse.Errno := none
+  moveFault : Option Fuse.Errno := none
+
+structure FakeRemote where
+  state : Std.Mutex RemoteState
+
+private def newFakeRemote : IO FakeRemote := do
+  let state ← Std.Mutex.new ({} : RemoteState)
+  pure { state := state }
+
+private def FakeRemote.seed (remote : FakeRemote) (scope : UserScope)
+    (path : Provider.Path) (data : ByteArray) : IO Unit :=
+  remote.state.atomically do
+    let st ← get
+    let records :=
+      st.records.filter (fun r => !(r.scope == scope && r.path == path)) ++
+        [{ scope := scope, path := path, data := data }]
+    set { st with records := records }
+
+private def FakeRemote.setFetchFault (remote : FakeRemote) (fault : Option Fuse.Errno) :
+    IO Unit :=
+  remote.state.atomically do
+    let st ← get
+    set { st with fetchFault := fault }
+
+private def FakeRemote.setPutFault (remote : FakeRemote) (fault : Option Fuse.Errno) :
+    IO Unit :=
+  remote.state.atomically do
+    let st ← get
+    set { st with putFault := fault }
+
+private def FakeRemote.setDeleteFault (remote : FakeRemote) (fault : Option Fuse.Errno) :
+    IO Unit :=
+  remote.state.atomically do
+    let st ← get
+    set { st with deleteFault := fault }
+
+private def FakeRemote.setMoveFault (remote : FakeRemote) (fault : Option Fuse.Errno) :
+    IO Unit :=
+  remote.state.atomically do
+    let st ← get
+    set { st with moveFault := fault }
+
+private def FakeRemote.record? (remote : FakeRemote) (scope : UserScope)
+    (path : Provider.Path) : IO (Option ByteArray) :=
+  remote.state.atomically do
+    let st ← get
+    match st.records.find? (fun r => r.scope == scope && r.path == path) with
+    | some r => pure (some r.data)
+    | none => pure none
+
+private def FakeRemote.fetchCalls (remote : FakeRemote) : IO (List FetchCall) :=
+  remote.state.atomically do pure (← get).fetchCalls
+
+private def FakeRemote.putCalls (remote : FakeRemote) : IO (List PutCall) :=
+  remote.state.atomically do pure (← get).putCalls
+
+private def FakeRemote.deleteCalls (remote : FakeRemote) : IO (List DeleteCall) :=
+  remote.state.atomically do pure (← get).deleteCalls
+
+private def FakeRemote.moveCalls (remote : FakeRemote) : IO (List MoveCall) :=
+  remote.state.atomically do pure (← get).moveCalls
+
+private def FakeRemote.asStorage (remote : FakeRemote) : RemoteStorage :=
+  { fetch := fun scope path size => remote.state.atomically do
+      let st ← get
+      set { st with fetchCalls := st.fetchCalls ++
+        ([{ scope := scope, path := path, size := size }] : List FetchCall) }
+      match st.fetchFault with
+      | some errno => pure (.error errno)
+      | none =>
+        match st.records.find? (fun r => r.scope == scope && r.path == path) with
+        | some r => pure (.ok r.data)
+        | none => pure (.error .noent)
+    put := fun scope path data => remote.state.atomically do
+      let st ← get
+      let st1 := { st with putCalls := st.putCalls ++
+        ([{ scope := scope, path := path, data := data }] : List PutCall) }
+      match st.putFault with
+      | some errno =>
+        set st1
+        pure (.error errno)
+      | none =>
+        let records :=
+          st1.records.filter (fun r => !(r.scope == scope && r.path == path)) ++
+            ([{ scope := scope, path := path, data := data }] : List RemoteRecord)
+        set { st1 with records := records }
+        pure (.ok ())
+    delete := fun scope path => remote.state.atomically do
+      let st ← get
+      let st1 := { st with deleteCalls := st.deleteCalls ++
+        ([{ scope := scope, path := path }] : List DeleteCall) }
+      match st.deleteFault with
+      | some errno =>
+        set st1
+        pure (.error errno)
+      | none =>
+        let records := st1.records.filter (fun r => !(r.scope == scope && r.path == path))
+        set { st1 with records := records }
+        pure (.ok ())
+    move := fun scope oldPath newPath => remote.state.atomically do
+      let st ← get
+      let st1 := { st with moveCalls := st.moveCalls ++
+        ([{ scope := scope, fromPath := oldPath, toPath := newPath }] : List MoveCall) }
+      match st.moveFault with
+      | some errno =>
+        set st1
+        pure (.error errno)
+      | none =>
+        let old? := st1.records.find? (fun r => r.scope == scope && r.path == oldPath)
+        let base := st1.records.filter (fun r =>
+          !(r.scope == scope && (r.path == oldPath || r.path == newPath)))
+        let records :=
+          match old? with
+          | some r => base ++ ([{ scope := scope, path := newPath, data := r.data }] : List RemoteRecord)
+          | none => base
+        set { st1 with records := records }
+        pure (.ok ())
+  }
+
+structure MetaCall where
+  scope : UserScope
+  dir : Provider.Path
+  deriving Repr, BEq
+
+structure MetaEntry where
+  scope : UserScope
+  dir : Provider.Path
+  metadata : Provider.Metadata
+  deriving Repr, BEq
+
+structure MetadataState where
+  responses : List MetaEntry := []
+  calls : List MetaCall := []
+  fault : Option Fuse.Errno := none
+
+structure FakeMetadataSource where
+  state : Std.Mutex MetadataState
+
+private def newFakeMetadata : IO FakeMetadataSource := do
+  let state ← Std.Mutex.new ({} : MetadataState)
+  pure { state := state }
+
+private def FakeMetadataSource.putResponse (source : FakeMetadataSource) (scope : UserScope)
+    (dir : Provider.Path) (metadata : Provider.Metadata) : IO Unit :=
+  source.state.atomically do
+    let st : MetadataState ← get
+    set { st with responses :=
+      st.responses.filter (fun (r : MetaEntry) => !(r.scope == scope && r.dir == dir)) ++
+        ([{ scope := scope, dir := dir, metadata := metadata }] : List MetaEntry) }
+
+private def FakeMetadataSource.setFault (source : FakeMetadataSource)
+    (fault : Option Fuse.Errno) : IO Unit :=
+  source.state.atomically do
+    let st : MetadataState ← get
+    set { st with fault := fault }
+
+private def FakeMetadataSource.calls (source : FakeMetadataSource) : IO (List MetaCall) :=
+  source.state.atomically do
+    let st : MetadataState ← get
+    pure st.calls
+
+private def FakeMetadataSource.asSource (source : FakeMetadataSource) : MetadataSource :=
+  { load := fun scope dir => source.state.atomically do
+      let st : MetadataState ← get
+      set { st with calls := st.calls ++
+        ([{ scope := scope, dir := dir }] : List MetaCall) }
+      match st.fault with
+      | some errno => pure (.error errno)
+      | none =>
+        match st.responses.find? (fun r => r.scope == scope && r.dir == dir) with
+        | some r => pure (.ok (some r.metadata))
+        | none => pure (.ok none) }
+
+-- Provider/service helpers -----------------------------------------------------------------
+
+private def scopeRoot : UserScope := { uid := 0, gid := 0 }
+private def scopeA : UserScope := { uid := 1000, gid := 1000 }
+private def scopeB : UserScope := { uid := 2000, gid := 1000 }
+private def scopeOther : UserScope := { uid := 2000, gid := 3000 }
+private def scopeGroup : UserScope := { uid := 2000, gid := 1000 }
+
+private def mkNodeAttr (size : UInt64) (mode : UInt32) (uid gid : UInt32)
+    (nlink : UInt32) (mtime : UInt64 := 0) : NodeAttr :=
+  { ino := 0, size := size, mode := mode, nlink := nlink, uid := uid, gid := gid,
+    mtime := mtime, mtimeNsec := 0 }
+
+private def dirEntry (path : Provider.Path) (mode : UInt32 := 0x1ed)
+    (uid : UInt32 := 0) (gid : UInt32 := 0) (writable : Bool := false)
+    (openPolicy : OpenPolicy := .mode) : Provider.Entry :=
+  { path := path, kind := .directory, attr := mkNodeAttr 0 mode uid gid 2,
+    openPolicy := openPolicy, writable := writable }
+
+private def backingEntry (path : Provider.Path) (backingId : Int32) (size : UInt64)
+    (mode : UInt32 := 0x124) (uid : UInt32 := 0) (gid : UInt32 := 0)
+    (openPolicy : OpenPolicy := .mode) : Provider.Entry :=
+  { path := path, kind := .backing backingId, attr := mkNodeAttr size mode uid gid 1,
+    openPolicy := openPolicy, writable := false }
+
+private def virtualEntry (path : Provider.Path) (data : ByteArray) (mode : UInt32)
+    (uid gid : UInt32) (writable : Bool := true) (version : UInt64 := 1)
+    (openPolicy : OpenPolicy := .allow) : Provider.Entry :=
+  { path := path
+    kind := .virtual { version := version, data := data }
+    attr := mkNodeAttr (UInt64.ofNat data.size) mode uid gid 1
+    openPolicy := openPolicy
+    writable := writable }
+
+private def newServiceIO (cacheRoot : System.FilePath) (remote : FakeRemote)
+    (metaSrc : FakeMetadataSource) (workers : Nat := 2) : IO Service :=
+  Service.new { cacheRoot := cacheRoot, blockingWorkers := workers }
+    remote.asStorage metaSrc.asSource
+
+private def newService (cacheRoot : System.FilePath) (remote : FakeRemote)
+    (metaSrc : FakeMetadataSource) (workers : Nat := 2) : LeanIn.Task.Async Service :=
+  LeanIn.Task.Async.ofIO (newServiceIO cacheRoot remote metaSrc workers)
+
+private def mkHeader (scope : UserScope) (nodeid unique : UInt64) : InHeader :=
+  { len := 0, opcode := 0, unique := unique, nodeid := nodeid, uid := scope.uid, gid := scope.gid,
+    pid := 1234, totalExtlen := 0, padding := 0 }
+
+private def reqUnique (scope : UserScope) (nodeid unique : UInt64) (body : RequestBody) :
+    Request :=
+  { header := mkHeader scope nodeid unique, body := body }
+
+private def req (scope : UserScope) (nodeid : UInt64) (body : RequestBody) : Request :=
+  reqUnique scope nodeid 1 body
+
+private def sendReq (svc : Service) (request : Request) :
+    LeanIn.Task.Async (Except Fuse.Errno Fuse.Reply) :=
+  Service.handleRequestAsync svc request
+
+private def lookupReq (scope : UserScope) (parent : UInt64) (name : String) : Request :=
+  req scope parent (.lookup (utf8Bytes name))
+
+private def getattrReq (scope : UserScope) (nodeid : UInt64) : Request :=
+  req scope nodeid (.getattr { getattrFlags := 0, dummy := 0, fh := 0 })
+
+private def openReq (scope : UserScope) (nodeid : UInt64) (flags : UInt32) : Request :=
+  req scope nodeid (.open { flags := flags, openFlags := 0 })
+
+private def opendirReq (scope : UserScope) (nodeid : UInt64) (flags : UInt32) : Request :=
+  req scope nodeid (.opendir { flags := flags, openFlags := 0 })
+
+private def readReq (scope : UserScope) (nodeid fh : UInt64) (offset : UInt64) (size : UInt32) :
+    Request :=
+  req scope nodeid
+    (.read { fh := fh, offset := offset, size := size, readFlags := 0, lockOwner := 0,
+             flags := 0, padding := 0 })
+
+private def releaseReq (scope : UserScope) (nodeid fh : UInt64) : Request :=
+  req scope nodeid (.release { fh := fh, flags := 0, releaseFlags := 0, lockOwner := 0 })
+
+private def readdirReq (scope : UserScope) (nodeid fh : UInt64) (offset : UInt64)
+    (size : UInt32) : Request :=
+  req scope nodeid
+    (.readdir { fh := fh, offset := offset, size := size, readFlags := 0, lockOwner := 0,
+                flags := 0, padding := 0 })
+
+private def releasedirReq (scope : UserScope) (nodeid fh : UInt64) : Request :=
+  req scope nodeid (.releasedir { fh := fh, flags := 0, releaseFlags := 0, lockOwner := 0 })
+
+private def accessReq (scope : UserScope) (nodeid : UInt64) (mask : UInt32) : Request :=
+  req scope nodeid (.access { mask := mask, padding := 0 })
+
+private def writeReq (scope : UserScope) (nodeid fh : UInt64) (offset : UInt64)
+    (data : ByteArray) : Request :=
+  req scope nodeid
+    (.write { fh := fh, offset := offset, size := UInt32.ofNat data.size, writeFlags := 0,
+              lockOwner := 0, flags := 0, padding := 0 } data)
+
+private def createReq (scope : UserScope) (parent : UInt64) (name : String) (flags : UInt32)
+    (mode : UInt32 := 0x1b6) (umask : UInt32 := 0) : Request :=
+  req scope parent
+    (.create { flags := flags, mode := mode, umask := umask, openFlags := 0 } (utf8Bytes name))
+
+private def mkdirReq (scope : UserScope) (parent : UInt64) (name : String)
+    (mode : UInt32 := 0x1ed) (umask : UInt32 := 0) : Request :=
+  req scope parent (.mkdir { mode := mode, umask := umask } (utf8Bytes name))
+
+private def unlinkReq (scope : UserScope) (parent : UInt64) (name : String) : Request :=
+  req scope parent (.unlink (utf8Bytes name))
+
+private def rmdirReq (scope : UserScope) (parent : UInt64) (name : String) : Request :=
+  req scope parent (.rmdir (utf8Bytes name))
+
+private def renameReq (scope : UserScope) (parent newdir : UInt64) (oldName newName : String) :
+    Request :=
+  req scope parent
+    (.rename { newdir := newdir } (utf8Bytes oldName) (utf8Bytes newName))
+
+private def rename2Req (scope : UserScope) (parent newdir : UInt64) (flags : UInt32)
+    (oldName newName : String) : Request :=
+  req scope parent
+    (.rename2 { newdir := newdir, flags := flags, padding := 0 }
+      (utf8Bytes oldName) (utf8Bytes newName))
+
+private def setattrSizeIn (valid : UInt32) (size : UInt64) (fh : UInt64) : SetattrIn :=
+  { valid := valid, padding := 0, fh := fh, size := size, lockOwner := 0,
+    atime := 0, mtime := 0, ctime := 0, atimensec := 0, mtimensec := 0, ctimensec := 0,
+    mode := 0, unused4 := 0, uid := 0, gid := 0, unused5 := 0 }
+
+private def setattrReq (scope : UserScope) (nodeid : UInt64) (sa : SetattrIn) : Request :=
+  req scope nodeid (.setattr sa)
+
+private def flushReq (scope : UserScope) (nodeid fh : UInt64) : Request :=
+  req scope nodeid (.flush { fh := fh, unused := 0, padding := 0, lockOwner := 0 })
+
+private def fsyncReq (scope : UserScope) (nodeid fh : UInt64) (flags : UInt32) : Request :=
+  req scope nodeid (.fsync { fh := fh, fsyncFlags := flags, padding := 0 })
+
+private def nodeIdOrZero (res : Except Fuse.Errno Fuse.Reply) : UInt64 :=
+  match entryOut? res with
+  | some e => e.nodeid
+  | none => 0
+
+private def entryAttr? (res : Except Fuse.Errno Fuse.Reply) : Option Attr :=
+  match entryOut? res with
+  | some e => some e.attr
+  | none => none
+
+private def lookupNode (svc : Service) (scope : UserScope) (parent : UInt64)
+    (name : String) : LeanIn.Task.Async UInt64 := do
+  let res ← sendReq svc (lookupReq scope parent name)
+  pure (nodeIdOrZero res)
+
+private def putEntry (svc : Service) (entry : Provider.Entry) :
+    LeanIn.Task.Async (Except Fuse.Errno Unit) :=
+  Service.putBaseEntry svc entry
+
+private def putShadow (svc : Service) (entry : Provider.Entry) :
+    LeanIn.Task.Async (Except Fuse.Errno Unit) :=
+  Service.putShadowEntry svc entry
+
+private def putMetadataCall (svc : Service) (scope : UserScope) (dir : Provider.Path)
+    (metadata : Provider.Metadata) : LeanIn.Task.Async (Except Fuse.Errno Unit) :=
+  Service.putMetadata svc scope dir metadata
+
+private def putPolicyCall (svc : Service) (path : Provider.Path) (policy : OpenPolicy) :
+    LeanIn.Task.Async (Except Fuse.Errno Unit) :=
+  Service.putPolicy svc path policy
+
+private def invalidateCall (svc : Service) (scope : UserScope) (path : Provider.Path) :
+    LeanIn.Task.Async (Except Fuse.Errno Unit) :=
+  Service.invalidate svc scope path
+
+private def invalidateScopeCall (svc : Service) (scope : UserScope) :
+    LeanIn.Task.Async (Except Fuse.Errno Unit) :=
+  Service.invalidateScope svc scope
+
+private def statsOf (svc : Service) : LeanIn.Task.Async Stats :=
+  LeanIn.Task.Async.ofIO (Service.stats svc)
+
+private def findDirent (name : String) (entries : List Dirent) : Option Dirent :=
+  entries.find? (fun d => (String.fromUTF8? d.name).getD "" == name)
+
+private def openOutMatches (res : Except Fuse.Errno Fuse.Reply) (fh : UInt64)
+    (backingId : Int32) : Bool :=
+  match openOut? res with
+  | some o => o.fh == fh && o.openFlags == 0 && o.backingId == backingId
+  | none => false
+
+-- WP1 --------------------------------------------------------------------------------------
+
+private def wp1Cases (root : System.FilePath) : LeanIn.Task.Async (List CheckCase) := do
+  let grpRoot := root / "WP1"
+  LeanIn.Task.Async.ofIO (ensureDir grpRoot)
+  let remote ← LeanIn.Task.Async.ofIO newFakeRemote
+  let metaSrc ← LeanIn.Task.Async.ofIO newFakeMetadata
+  let valid : Config := { cacheRoot := grpRoot, blockingWorkers := 2 }
+  let cfgZero : Config := { cacheRoot := grpRoot, blockingWorkers := 0 }
+  let cfgEmpty : Config := { cacheRoot := "", blockingWorkers := 2 }
+  let a : UserScope := { uid := 1000, gid := 1000 }
+  let b : UserScope := { uid := 2000, gid := 1000 }
+  let zeroError ← LeanIn.Task.Async.ofIO <| try
+      let _ ← Service.new cfgZero remote.asStorage metaSrc.asSource
+      pure ""
+    catch e => pure (toString e)
+  let emptyError ← LeanIn.Task.Async.ofIO <| try
+      let _ ← Service.new cfgEmpty remote.asStorage metaSrc.asSource
+      pure ""
+    catch e => pure (toString e)
+  let usersAbsent ← LeanIn.Task.Async.ofIO (pathAbsent (grpRoot / "users"))
+  let svc ← newService grpRoot remote metaSrc 2
+  let st0 ← statsOf svc
+  let _ ← LeanIn.Task.Async.ofIO (do
+    Service.close svc
+    Service.close svc)
+  let reqRes ← sendReq svc (lookupReq a 1 "x")
+  let st1 ← statsOf svc
+  let rFetch ← LeanIn.Task.Async.ofIO remote.fetchCalls
+  let rPut ← LeanIn.Task.Async.ofIO remote.putCalls
+  let rDel ← LeanIn.Task.Async.ofIO remote.deleteCalls
+  let rMove ← LeanIn.Task.Async.ofIO remote.moveCalls
+  let mCalls ← LeanIn.Task.Async.ofIO metaSrc.calls
+  let validOutcome :=
+    (some (st0, st1, reqRes, rFetch.length, rPut.length, rDel.length,
+      rMove.length, mCalls.length))
+  let usersAfter ← LeanIn.Task.Async.ofIO (pathAbsent (grpRoot / "users"))
+  let encodedSet := (encodeStoragePath? ["a/b", "x%y", "a..b", "é"]).getD []
+  let noSlash := encodedSet.all (fun c => c.toList.all (fun ch => ch != '/'))
+  let cacheMetaOpt := cachePath? valid a ["a", ".metadata.json"]
+  let cacheMetaShape :=
+    match cacheMetaOpt with
+    | some p =>
+      p.fileName == some ".metadata.json" &&
+      (match p.parent with
+        | some parent => parent == (grpRoot / "users" / "1000" / "1000" / "a")
+        | none => false)
+    | none => false
+  let zeroCfg := (Config.valid cfgZero == false) && (Config.valid cfgEmpty == false)
+  let validCfg := Config.valid valid == true
+  pure
+    [ checkBool "valid config accepted" validCfg (s!"Config.valid {repr valid} = false")
+    , checkBool "zero-worker and empty-root configs refused" zeroCfg
+        "Config.valid accepted an invalid configuration"
+    , checkEq "usersDir is root/users" (grpRoot / "users") (Config.usersDir valid)
+    , checkEq "scopeDir A uses unpadded decimal uid/gid"
+        (grpRoot / "users" / "1000" / "1000") (scopeDir valid a)
+    , checkEq "scopeDir B uses unpadded decimal uid/gid"
+        (grpRoot / "users" / "2000" / "1000") (scopeDir valid b)
+    , checkEq "cachePath? joins normal components"
+        (some (grpRoot / "users" / "1000" / "1000" / "a" / "b"))
+        (cachePath? valid a ["a", "b"])
+    , checkEq "encodeStoragePath? keeps safe components"
+        (some ["a", "b"]) (encodeStoragePath? ["a", "b"])
+    , checkEq "metadataStoragePath appends .metadata.json"
+        ["a", ".metadata.json"] (metadataStoragePath ["a"])
+    , checkBool "metadata cache path shape" cacheMetaShape s!"{repr cacheMetaOpt}"
+    , checkEq "encodeStoragePath? root is none" (none : Option (List String))
+        (encodeStoragePath? [])
+    , checkEq "cachePath? root is none" (none : Option System.FilePath)
+        (cachePath? valid a [])
+    , checkEq "encodeStoragePath? rejects ." (none : Option (List String))
+        (encodeStoragePath? ["."])
+    , checkEq "encodeStoragePath? rejects .." (none : Option (List String))
+        (encodeStoragePath? [".."])
+    , checkEq "encodeStoragePath? rejects empty component" (none : Option (List String))
+        (encodeStoragePath? ["a", "", "b"])
+    , checkEq "percentEncodeComponent escapes slash" "a%2Fb" (percentEncodeComponent "a/b")
+    , checkEq "percentEncodeComponent escapes percent" "x%25y" (percentEncodeComponent "x%y")
+    , checkEq "percentEncodeComponent keeps dots and dashes" "a..b"
+        (percentEncodeComponent "a..b")
+    , checkEq "percentEncodeComponent keeps .metadata.json" ".metadata.json"
+        (percentEncodeComponent ".metadata.json")
+    , checkEq "percentEncodeComponent encodes UTF-8 uppercase" "%C3%A9"
+        (percentEncodeComponent "é")
+    , checkEq "encoded component set" ["a%2Fb", "x%25y", "a..b", "%C3%A9"] encodedSet
+    , checkBool "encoded components are distinct and slash-free"
+        (distinctStrings encodedSet && noSlash) s!"{repr encodedSet}"
+    , checkBool "invalid worker config error text"
+        (zeroError.contains
+          "WritableProjection: invalid configuration: blockingWorkers must be positive (got 0)")
+        zeroError
+    , checkBool "invalid empty root config error text"
+        (emptyError.contains
+          "WritableProjection: invalid configuration: cacheRoot must not be empty")
+        emptyError
+    , checkBool "invalid config creates no users tree" usersAbsent "users directory exists"
+    , checkBool "valid service starts with zero stats and no calls"
+        (match validOutcome with
+          | some (st0, st1, res, f, p, d, m, mc) =>
+            st0 == ({} : Stats) && st1 == ({} : Stats) &&
+              f == 0 && p == 0 && d == 0 && m == 0 && mc == 0 &&
+              (match res with | .error .io => true | _ => false)
+          | none => false)
+        s!"{repr validOutcome}"
+    , checkBool "closed request performs no cache tree creation" usersAfter
+        "users directory exists after closed request"
+    ]
+
+private def wp1Group (root : System.FilePath)
+    (_push : LeanIn.Task.Item → BaseIO Unit) : LeanIn.Task.Async CheckGroup := do
+  let cases ← wp1Cases root
+  pure { name := "WP1", cases := cases }
+
+-- WP2 --------------------------------------------------------------------------------------
+
+private def wp2Cases (root : System.FilePath) : LeanIn.Task.Async (List CheckCase) := do
+  let grpRoot := root / "WP2"
+  LeanIn.Task.Async.ofIO (ensureDir grpRoot)
+  let flowRoot := grpRoot / "flow"
+  LeanIn.Task.Async.ofIO (ensureDir flowRoot)
+  let bytesA := ByteArray.mk #[0xA1, 0xA2, 0xA3, 0xA4, 0xA5]
+  let bytesB := ByteArray.mk #[0xB1, 0xB2, 0xB3, 0xB4, 0xB5]
+  let remote ← LeanIn.Task.Async.ofIO newFakeRemote
+  let metaSrc ← LeanIn.Task.Async.ofIO newFakeMetadata
+  LeanIn.Task.Async.ofIO do
+    remote.seed scopeA ["dir", "file"] bytesA
+    remote.seed scopeB ["dir", "file"] bytesB
+  let config : Config := { cacheRoot := flowRoot, blockingWorkers := 2 }
+  let svc ← newService flowRoot remote metaSrc 2
+  let dirE := dirEntry ["dir"] 0x1ed 0 0
+  let fileE := backingEntry ["dir", "file"] 7 5 0x124 0 0
+  let _ ← putEntry svc dirE
+  let _ ← putEntry svc fileE
+  let dirNode ← lookupNode svc scopeA 1 "dir"
+  let fileNode ← lookupNode svc scopeA dirNode "file"
+  let cases0 : List CheckCase := []
+
+  -- scope A first open: fetch once and persist only scope A
+  let r1 ← sendReq svc (openReq scopeA fileNode 0)
+  let cases := cases0 ++
+    [ checkBool "scope A open grants backing fh1 and backingId 7"
+        (openOutMatches r1 1 7) (describeResult r1) ]
+  let fetch1 ← LeanIn.Task.Async.ofIO remote.fetchCalls
+  let cacheA := (cachePath? config scopeA ["dir", "file"]).getD ""
+  let cacheB := (cachePath? config scopeB ["dir", "file"]).getD ""
+  let fileA1 ← LeanIn.Task.Async.ofIO (fileHasBytes cacheA bytesA)
+  let fileBAbsent1 ← LeanIn.Task.Async.ofIO (pathAbsent cacheB)
+  let st1 ← statsOf svc
+  let files1 ← LeanIn.Task.Async.ofIO (fileSet flowRoot)
+  let cases := cases ++
+    [ checkEq "scope A open fetches once with exact key"
+        ([{ scope := scopeA, path := ["dir", "file"], size := 5 }] : List FetchCall) fetch1
+    , checkEq "scope A stats after first fetch"
+        ({ fetches := 1, cacheHits := 0, fetchFailures := 0 } : Stats) st1
+    , checkBool "scope A cache file has fetched bytes" fileA1 s!"{cacheA}"
+    , checkBool "scope B cache file absent after scope A open" fileBAbsent1 s!"{cacheB}"
+    , checkEq "only scope A cache file exists" [cacheA.toString] files1 ]
+
+  -- same service second open uses model cache marker
+  let r2 ← sendReq svc (openReq scopeA fileNode 0)
+  let fetch2 ← LeanIn.Task.Async.ofIO remote.fetchCalls
+  let st2 ← statsOf svc
+  let cases := cases ++
+    [ checkBool "same-service second open grants fh2 without fetch"
+        (openOutMatches r2 2 7) (describeResult r2)
+    , checkEq "same-service second open does not fetch again" (1 : Nat) fetch2.length
+    , checkEq "same-service second open increments cacheHits"
+        ({ fetches := 1, cacheHits := 1, fetchFailures := 0 } : Stats) st2 ]
+
+  -- scope B open fetches into its own cache file
+  let r3 ← sendReq svc (openReq scopeB fileNode 0)
+  let fetch3 ← LeanIn.Task.Async.ofIO remote.fetchCalls
+  let fileA2 ← LeanIn.Task.Async.ofIO (fileHasBytes cacheA bytesA)
+  let fileB2 ← LeanIn.Task.Async.ofIO (fileHasBytes cacheB bytesB)
+  let st3 ← statsOf svc
+  let files3 ← LeanIn.Task.Async.ofIO (fileSet flowRoot)
+  let cases := cases ++
+    [ checkBool "scope B open grants fh3 backingId 7"
+        (openOutMatches r3 3 7) (describeResult r3)
+    , checkEq "scope B fetch uses scope B key"
+        ([{ scope := scopeA, path := ["dir", "file"], size := 5 },
+          { scope := scopeB, path := ["dir", "file"], size := 5 }] : List FetchCall) fetch3
+    , checkBool "scope A cache file unchanged by scope B" fileA2 s!"{cacheA}"
+    , checkBool "scope B cache file has its own bytes" fileB2 s!"{cacheB}"
+    , checkEq "both scope cache files exist" (sortStrings [cacheA.toString, cacheB.toString]) files3
+    , checkEq "scope B stats after fetch"
+        ({ fetches := 2, cacheHits := 1, fetchFailures := 0 } : Stats) st3 ]
+
+  -- fresh service reuses valid persistent cache files
+  let remoteFresh ← LeanIn.Task.Async.ofIO newFakeRemote
+  let metaFresh ← LeanIn.Task.Async.ofIO newFakeMetadata
+  let svcFresh ← newService flowRoot remoteFresh metaFresh 2
+  let _ ← putEntry svcFresh dirE
+  let _ ← putEntry svcFresh fileE
+  let dirNodeFresh ← lookupNode svcFresh scopeA 1 "dir"
+  let fileNodeFresh ← lookupNode svcFresh scopeA dirNodeFresh "file"
+  let r4 ← sendReq svcFresh (openReq scopeA fileNodeFresh 0)
+  let fetch4 ← LeanIn.Task.Async.ofIO remoteFresh.fetchCalls
+  let st4 ← statsOf svcFresh
+  let cases := cases ++
+    [ checkBool "fresh service open grants fh1 backingId 7 from persistent cache"
+        (openOutMatches r4 1 7) (describeResult r4)
+    , checkEq "fresh service performs no fetch on valid cache file" (0 : Nat) fetch4.length
+    , checkEq "fresh service counts size hit as cacheHits"
+        ({ fetches := 0, cacheHits := 1, fetchFailures := 0 } : Stats) st4 ]
+
+  -- declared-size mismatch
+  let mismatchRoot := grpRoot / "mismatch"
+  LeanIn.Task.Async.ofIO (ensureDir mismatchRoot)
+  let remoteM ← LeanIn.Task.Async.ofIO newFakeRemote
+  let metaM ← LeanIn.Task.Async.ofIO newFakeMetadata
+  LeanIn.Task.Async.ofIO (remoteM.seed scopeA ["dir", "file"] (filledBytes 3 0x77))
+  let svcM ← newService mismatchRoot remoteM metaM 2
+  let _ ← putEntry svcM dirE
+  let _ ← putEntry svcM fileE
+  let dirNodeM ← lookupNode svcM scopeA 1 "dir"
+  let fileNodeM ← lookupNode svcM scopeA dirNodeM "file"
+  let rM ← sendReq svcM (openReq scopeA fileNodeM 0)
+  let stM ← statsOf svcM
+  let fetchM ← LeanIn.Task.Async.ofIO remoteM.fetchCalls
+  let cacheM := (cachePath? { cacheRoot := mismatchRoot, blockingWorkers := 2 } scopeA
+    ["dir", "file"]).getD ""
+  let cacheMAbsent ← LeanIn.Task.Async.ofIO (pathAbsent cacheM)
+  let noTmpM ← LeanIn.Task.Async.ofIO (noTmpUnder mismatchRoot)
+  let cases := cases ++
+    [ checkErr "declared-size mismatch returns io" .io rM
+    , checkEq "declared-size mismatch counts fetch and failure"
+        ({ fetches := 1, cacheHits := 0, fetchFailures := 1 } : Stats) stM
+    , checkEq "declared-size mismatch performs one fetch" (1 : Nat) fetchM.length
+    , checkBool "declared-size mismatch leaves no cache file" cacheMAbsent s!"{cacheM}"
+    , checkBool "declared-size mismatch leaves no temp file" noTmpM "temp file present" ]
+
+  -- fetch error leaves no cache file or remote write
+  let failRoot := grpRoot / "fetchfail"
+  LeanIn.Task.Async.ofIO (ensureDir failRoot)
+  let remoteF ← LeanIn.Task.Async.ofIO newFakeRemote
+  let metaF ← LeanIn.Task.Async.ofIO newFakeMetadata
+  let svcF ← newService failRoot remoteF metaF 2
+  let _ ← putEntry svcF dirE
+  let _ ← putEntry svcF fileE
+  let dirNodeF ← lookupNode svcF scopeA 1 "dir"
+  let fileNodeF ← lookupNode svcF scopeA dirNodeF "file"
+  let rF ← sendReq svcF (openReq scopeA fileNodeF 0)
+  let stF ← statsOf svcF
+  let cacheF := (cachePath? { cacheRoot := failRoot, blockingWorkers := 2 } scopeA
+    ["dir", "file"]).getD ""
+  let cacheFAbsent ← LeanIn.Task.Async.ofIO (pathAbsent cacheF)
+  let putF ← LeanIn.Task.Async.ofIO remoteF.putCalls
+  let delF ← LeanIn.Task.Async.ofIO remoteF.deleteCalls
+  let moveF ← LeanIn.Task.Async.ofIO remoteF.moveCalls
+  let cases := cases ++
+    [ checkErr "missing remote record surfaces noent" .noent rF
+    , checkEq "fetch error counts fetch and failure"
+        ({ fetches := 1, cacheHits := 0, fetchFailures := 1 } : Stats) stF
+    , checkBool "fetch error leaves no cache file" cacheFAbsent s!"{cacheF}"
+    , checkBool "fetch error performs no remote write, delete, or move"
+        (putF.isEmpty && delF.isEmpty && moveF.isEmpty) "remote mutation recorded" ]
+
+  -- wrong-size persistent cache file is repaired by a fetch
+  let repairRoot := grpRoot / "repair"
+  LeanIn.Task.Async.ofIO (ensureDir repairRoot)
+  let remoteR ← LeanIn.Task.Async.ofIO newFakeRemote
+  let metaR ← LeanIn.Task.Async.ofIO newFakeMetadata
+  LeanIn.Task.Async.ofIO (remoteR.seed scopeA ["dir", "file"] bytesA)
+  let cacheR := (cachePath? { cacheRoot := repairRoot, blockingWorkers := 2 } scopeA
+    ["dir", "file"]).getD ""
+  LeanIn.Task.Async.ofIO (writeFixture cacheR (filledBytes 2 0x11))
+  let svcR ← newService repairRoot remoteR metaR 2
+  let _ ← putEntry svcR dirE
+  let _ ← putEntry svcR fileE
+  let dirNodeR ← lookupNode svcR scopeA 1 "dir"
+  let fileNodeR ← lookupNode svcR scopeA dirNodeR "file"
+  let rR ← sendReq svcR (openReq scopeA fileNodeR 0)
+  let fetchR ← LeanIn.Task.Async.ofIO remoteR.fetchCalls
+  let fileR ← LeanIn.Task.Async.ofIO (fileHasBytes cacheR bytesA)
+  let stR ← statsOf svcR
+  let noTmpR ← LeanIn.Task.Async.ofIO (noTmpUnder repairRoot)
+  let cases := cases ++
+    [ checkBool "wrong-size cache file causes fetch and open success"
+        (openOutMatches rR 1 7) (describeResult rR)
+    , checkEq "wrong-size cache file performs one fetch" (1 : Nat) fetchR.length
+    , checkBool "wrong-size cache file rewritten with fetched bytes" fileR s!"{cacheR}"
+    , checkEq "wrong-size cache file stats"
+        ({ fetches := 1, cacheHits := 0, fetchFailures := 0 } : Stats) stR
+    , checkBool "wrong-size repair leaves no temp file" noTmpR "temp file present" ]
+  pure cases
+
+private def wp2Group (root : System.FilePath)
+    (_push : LeanIn.Task.Item → BaseIO Unit) : LeanIn.Task.Async CheckGroup := do
+  let cases ← wp2Cases root
+  pure { name := "WP2", cases := cases }
+
+-- WP3 --------------------------------------------------------------------------------------
+
+private def wp3Cases (root : System.FilePath) : LeanIn.Task.Async (List CheckCase) := do
+  let grpRoot := root / "WP3"
+  LeanIn.Task.Async.ofIO (ensureDir grpRoot)
+  let original := ByteArray.mk #[10, 20, 30, 40, 50]
+  let remote ← LeanIn.Task.Async.ofIO newFakeRemote
+  let metaSrc ← LeanIn.Task.Async.ofIO newFakeMetadata
+  LeanIn.Task.Async.ofIO (remote.seed scopeA ["data", "blob"] original)
+  let config : Config := { cacheRoot := grpRoot, blockingWorkers := 2 }
+  let svc ← newService grpRoot remote metaSrc 2
+  let _ ← putEntry svc (dirEntry ["data"] 0x1ed 0 0)
+  let _ ← putEntry svc (backingEntry ["data", "blob"] 42 5 0x1b6 1000 1000)
+  let dataNode ← lookupNode svc scopeA 1 "data"
+  let blobNode ← lookupNode svc scopeA dataNode "blob"
+  let cacheFile := (cachePath? config scopeA ["data", "blob"]).getD ""
+  let cases0 : List CheckCase := []
+
+  -- 1: write-intent open promotes backing to writable virtual after download
+  let r1 ← sendReq svc (openReq scopeA blobNode 0x1)
+  let fetch1 ← LeanIn.Task.Async.ofIO remote.fetchCalls
+  let st1 ← statsOf svc
+  let file1 ← LeanIn.Task.Async.ofIO (fileHasBytes cacheFile original)
+  let put1 ← LeanIn.Task.Async.ofIO remote.putCalls
+  let cases := cases0 ++
+    [ checkBool "write-intent open promotes backing to virtual open fh1"
+        (openOutMatches r1 1 0) (describeResult r1)
+    , checkEq "promotion downloads once" (1 : Nat) fetch1.length
+    , checkEq "promotion performs no write-through"
+        ({ fetches := 1, writeThroughs := 0, writeThroughFailures := 0 } : Stats) st1
+    , checkBool "promotion persists original bytes" file1 s!"{cacheFile}"
+    , checkEq "promotion performs no remote put" (0 : Nat) put1.length ]
+
+  -- 2: read open after promotion pins the snapshot
+  let r2 ← sendReq svc (openReq scopeA blobNode 0)
+  let rd2 ← sendReq svc (readReq scopeA blobNode 2 0 16)
+  let cases := cases ++
+    [ checkBool "read open after promotion grants virtual fh2"
+        (openOutMatches r2 2 0) (describeResult r2)
+    , checkEq "read open after promotion returns pinned original bytes"
+        (some original) (dataOut? rd2) ]
+
+  -- 3: overwrite write through
+  let w3Data := ByteArray.mk #[99, 100]
+  let w3 ← sendReq svc (writeReq scopeA blobNode 1 1 w3Data)
+  let expected3 := ByteArray.mk #[10, 99, 100, 40, 50]
+  let put3 ← LeanIn.Task.Async.ofIO remote.putCalls
+  let rec3 ← LeanIn.Task.Async.ofIO (remote.record? scopeA ["data", "blob"])
+  let file3 ← LeanIn.Task.Async.ofIO (fileHasBytes cacheFile expected3)
+  let st3 ← statsOf svc
+  let rdPinned3 ← sendReq svc (readReq scopeA blobNode 2 0 16)
+  let rdLive3 ← sendReq svc (readReq scopeA blobNode 1 0 16)
+  let cases := cases ++
+    [ checkEq "WRITE overwrite reply size 2" (some (2 : UInt32))
+        ((writeOut? w3).map (fun w => w.size))
+    , checkEq "WRITE overwrite remote put exact bytes"
+        ([{ scope := scopeA, path := ["data", "blob"], data := expected3 }] : List PutCall) put3
+    , checkOptBytesEq "WRITE overwrite remote record bytes" (some expected3) rec3
+    , checkBool "WRITE overwrite cache file bytes" file3 s!"{cacheFile}"
+    , checkEq "WRITE overwrite increments writeThroughs"
+        ({ fetches := 1, writeThroughs := 1, writeThroughFailures := 0 } : Stats) st3
+    , checkEq "pinned read handle unchanged after write" (some original) (dataOut? rdPinned3)
+    , checkEq "writable handle reads live content" (some expected3) (dataOut? rdLive3) ]
+
+  -- 4: gap zero-fill write through
+  let w4Data := ByteArray.mk #[55, 66]
+  let w4 ← sendReq svc (writeReq scopeA blobNode 1 7 w4Data)
+  let expected4 := ByteArray.mk #[10, 99, 100, 40, 50, 0, 0, 55, 66]
+  let put4 ← LeanIn.Task.Async.ofIO remote.putCalls
+  let rec4 ← LeanIn.Task.Async.ofIO (remote.record? scopeA ["data", "blob"])
+  let file4 ← LeanIn.Task.Async.ofIO (fileHasBytes cacheFile expected4)
+  let st4 ← statsOf svc
+  let cases := cases ++
+    [ checkEq "WRITE gap reply size 2" (some (2 : UInt32))
+        ((writeOut? w4).map (fun w => w.size))
+    , checkEq "WRITE gap remote put exact bytes"
+        (List.drop 1 (List.take 2 put4))
+        ([{ scope := scopeA, path := ["data", "blob"], data := expected4 }] : List PutCall)
+    , checkOptBytesEq "WRITE gap remote record bytes" (some expected4) rec4
+    , checkBool "WRITE gap cache file bytes" file4 s!"{cacheFile}"
+    , checkEq "WRITE gap increments writeThroughs"
+        ({ fetches := 1, writeThroughs := 2, writeThroughFailures := 0 } : Stats) st4 ]
+
+  -- 5: append open does not mutate or write through
+  let r5 ← sendReq svc (openReq scopeA blobNode 0x401)
+  let put5 ← LeanIn.Task.Async.ofIO remote.putCalls
+  let st5 ← statsOf svc
+  let cases := cases ++
+    [ checkBool "append open grants writable fh3"
+        (openOutMatches r5 3 0) (describeResult r5)
+    , checkEq "append open performs no put" (2 : Nat) put5.length
+    , checkEq "append open performs no write-through"
+        ({ fetches := 1, writeThroughs := 2, writeThroughFailures := 0 } : Stats) st5 ]
+
+  -- 6: append write ignores offset and writes through at EOF
+  let w6Data := ByteArray.mk #[77, 88]
+  let w6 ← sendReq svc (writeReq scopeA blobNode 3 0 w6Data)
+  let expected6 := ByteArray.mk #[10, 99, 100, 40, 50, 0, 0, 55, 66, 77, 88]
+  let put6 ← LeanIn.Task.Async.ofIO remote.putCalls
+  let rec6 ← LeanIn.Task.Async.ofIO (remote.record? scopeA ["data", "blob"])
+  let file6 ← LeanIn.Task.Async.ofIO (fileHasBytes cacheFile expected6)
+  let st6 ← statsOf svc
+  let cases := cases ++
+    [ checkEq "WRITE append reply size 2" (some (2 : UInt32))
+        ((writeOut? w6).map (fun w => w.size))
+    , checkEq "WRITE append remote put exact bytes"
+        (List.drop 2 (List.take 3 put6))
+        ([{ scope := scopeA, path := ["data", "blob"], data := expected6 }] : List PutCall)
+    , checkOptBytesEq "WRITE append remote record bytes" (some expected6) rec6
+    , checkBool "WRITE append cache file bytes" file6 s!"{cacheFile}"
+    , checkEq "WRITE append increments writeThroughs"
+        ({ fetches := 1, writeThroughs := 3, writeThroughFailures := 0 } : Stats) st6 ]
+
+  -- 7: empty write is a no-op
+  let w7 ← sendReq svc (writeReq scopeA blobNode 1 0 (ByteArray.mk #[]))
+  let put7 ← LeanIn.Task.Async.ofIO remote.putCalls
+  let st7 ← statsOf svc
+  let cases := cases ++
+    [ checkEq "empty WRITE reply size 0" (some (0 : UInt32))
+        ((writeOut? w7).map (fun w => w.size))
+    , checkEq "empty WRITE performs no put" (3 : Nat) put7.length
+    , checkEq "empty WRITE performs no write-through"
+        ({ fetches := 1, writeThroughs := 3, writeThroughFailures := 0 } : Stats) st7 ]
+
+  -- 8: O_TRUNC open truncates and writes through empty bytes
+  let r8 ← sendReq svc (openReq scopeA blobNode 0x201)
+  let expected8 := ByteArray.mk #[]
+  let put8 ← LeanIn.Task.Async.ofIO remote.putCalls
+  let rec8 ← LeanIn.Task.Async.ofIO (remote.record? scopeA ["data", "blob"])
+  let file8 ← LeanIn.Task.Async.ofIO (fileHasBytes cacheFile expected8)
+  let st8 ← statsOf svc
+  let rdPinned8 ← sendReq svc (readReq scopeA blobNode 2 0 16)
+  let rdTrunc8 ← sendReq svc (readReq scopeA blobNode 4 0 16)
+  let cases := cases ++
+    [ checkBool "O_TRUNC open grants writable fh4"
+        (openOutMatches r8 4 0) (describeResult r8)
+    , checkEq "O_TRUNC open writes through empty bytes"
+        (List.drop 3 (List.take 4 put8))
+        ([{ scope := scopeA, path := ["data", "blob"], data := expected8 }] : List PutCall)
+    , checkOptBytesEq "O_TRUNC remote record empty" (some expected8) rec8
+    , checkBool "O_TRUNC cache file empty" file8 s!"{cacheFile}"
+    , checkEq "O_TRUNC open increments writeThroughs"
+        ({ fetches := 1, writeThroughs := 4, writeThroughFailures := 0 } : Stats) st8
+    , checkEq "pinned read handle still original after truncate"
+        (some original) (dataOut? rdPinned8)
+    , checkEq "truncate write handle reads empty" (some expected8) (dataOut? rdTrunc8) ]
+
+  -- 9: write after truncate
+  let w9Data := ByteArray.mk #[1, 2, 3]
+  let w9 ← sendReq svc (writeReq scopeA blobNode 4 0 w9Data)
+  let put9 ← LeanIn.Task.Async.ofIO remote.putCalls
+  let rec9 ← LeanIn.Task.Async.ofIO (remote.record? scopeA ["data", "blob"])
+  let file9 ← LeanIn.Task.Async.ofIO (fileHasBytes cacheFile w9Data)
+  let st9 ← statsOf svc
+  let cases := cases ++
+    [ checkEq "WRITE after truncate reply size 3" (some (3 : UInt32))
+        ((writeOut? w9).map (fun w => w.size))
+    , checkEq "WRITE after truncate remote put bytes"
+        (List.drop 4 (List.take 5 put9))
+        ([{ scope := scopeA, path := ["data", "blob"], data := w9Data }] : List PutCall)
+    , checkOptBytesEq "WRITE after truncate remote record" (some w9Data) rec9
+    , checkBool "WRITE after truncate cache file" file9 s!"{cacheFile}"
+    , checkEq "WRITE after truncate writeThroughs"
+        ({ fetches := 1, writeThroughs := 5, writeThroughFailures := 0 } : Stats) st9 ]
+
+  -- 10: SETATTR truncate writes through
+  let sa := setattrSizeIn fattrSize 1 0
+  let r10 ← sendReq svc (setattrReq scopeA blobNode sa)
+  let expected10 := ByteArray.mk #[1]
+  let put10 ← LeanIn.Task.Async.ofIO remote.putCalls
+  let rec10 ← LeanIn.Task.Async.ofIO (remote.record? scopeA ["data", "blob"])
+  let file10 ← LeanIn.Task.Async.ofIO (fileHasBytes cacheFile expected10)
+  let st10 ← statsOf svc
+  let rd10 ← sendReq svc (readReq scopeA blobNode 4 0 16)
+  let open11 ← sendReq svc (openReq scopeA blobNode 0)
+  let rd11 ← sendReq svc (readReq scopeA blobNode 5 0 16)
+  let noTmp ← LeanIn.Task.Async.ofIO (noTmpUnder grpRoot)
+  let cases := cases ++
+    [ checkBool "SETATTR truncate replies attr with size 1"
+        ((attrOut? r10).map (fun a => a.attr.size) == some 1) (describeResult r10)
+    , checkEq "SETATTR truncate remote put bytes"
+        (List.drop 5 (List.take 6 put10))
+        ([{ scope := scopeA, path := ["data", "blob"], data := expected10 }] : List PutCall)
+    , checkOptBytesEq "SETATTR truncate remote record" (some expected10) rec10
+    , checkBool "SETATTR truncate cache file bytes" file10 s!"{cacheFile}"
+    , checkEq "SETATTR truncate writeThroughs"
+        ({ fetches := 1, writeThroughs := 6, writeThroughFailures := 0 } : Stats) st10
+    , checkEq "writable handle reads truncated content" (some expected10) (dataOut? rd10)
+    , checkBool "new read open after truncate grants fh5"
+        (openOutMatches open11 5 0) (describeResult open11)
+    , checkEq "new read open snapshot is truncated content" (some expected10)
+        (dataOut? rd11)
+    , checkEq "final remote put call count" (6 : Nat) put10.length
+    , checkBool "no temp file remains" noTmp "temp file present" ]
+  pure cases
+
+private def wp3Group (root : System.FilePath)
+    (_push : LeanIn.Task.Item → BaseIO Unit) : LeanIn.Task.Async CheckGroup := do
+  let cases ← wp3Cases root
+  pure { name := "WP3", cases := cases }
+
+-- WP4 --------------------------------------------------------------------------------------
+
+private def wp4Cases (root : System.FilePath) : LeanIn.Task.Async (List CheckCase) := do
+  let grpRoot := root / "WP4"
+  LeanIn.Task.Async.ofIO (ensureDir grpRoot)
+  let remote ← LeanIn.Task.Async.ofIO newFakeRemote
+  let metaSrc ← LeanIn.Task.Async.ofIO newFakeMetadata
+  let config : Config := { cacheRoot := grpRoot, blockingWorkers := 2 }
+  let svc ← newService grpRoot remote metaSrc 2
+  let rootEntry := dirEntry [] 0x1ed 1000 1000 true
+  let _ ← putEntry svc rootEntry
+  let cases0 : List CheckCase := []
+
+  -- CREATE file and write through initial empty bytes
+  let r1 ← sendReq svc (createReq scopeA 1 "file.txt" 0x1 0x1b6)
+  let cases := cases0 ++
+    [ checkBool "CREATE returns entry and writable open fh1"
+        (match createOut? r1 with
+          | some (e, o) => e.nodeid != 0 && o.fh == 1 && o.backingId == 0
+          | none => false) (describeResult r1) ]
+  let fileN := (match createOut? r1 with | some (e, _) => e.nodeid | none => 0)
+  let fileFh := (match createOut? r1 with | some (_, o) => o.fh | none => 0)
+  let rec1 ← LeanIn.Task.Async.ofIO (remote.record? scopeA ["file.txt"])
+  let cacheFileTxt := (cachePath? config scopeA ["file.txt"]).getD ""
+  let file1 ← LeanIn.Task.Async.ofIO (fileHasBytes cacheFileTxt (ByteArray.mk #[]))
+  let put1 ← LeanIn.Task.Async.ofIO remote.putCalls
+  let st1 ← statsOf svc
+  let cases := cases ++
+    [ checkEq "CREATE writes through empty remote record" (some (ByteArray.mk #[])) rec1
+    , checkBool "CREATE writes empty cache file" file1 s!"{cacheFileTxt}"
+    , checkEq "CREATE performs one remote put"
+        ([{ scope := scopeA, path := ["file.txt"], data := ByteArray.mk #[] }] : List PutCall)
+        put1
+    , checkEq "CREATE increments writeThroughs" (1 : Nat) st1.writeThroughs ]
+
+  -- WRITE creates content
+  let hello := utf8Bytes "hello"
+  let w2 ← sendReq svc (writeReq scopeA fileN fileFh 0 hello)
+  let rec2 ← LeanIn.Task.Async.ofIO (remote.record? scopeA ["file.txt"])
+  let file2 ← LeanIn.Task.Async.ofIO (fileHasBytes cacheFileTxt hello)
+  let put2 ← LeanIn.Task.Async.ofIO remote.putCalls
+  let st2 ← statsOf svc
+  let cases := cases ++
+    [ checkEq "WRITE to created handle reply size 5"
+        ((writeOut? w2).map (fun w => w.size)) (some (5 : UInt32))
+    , checkOptBytesEq "WRITE updates remote record" (some hello) rec2
+    , checkBool "WRITE updates cache file" file2 s!"{cacheFileTxt}"
+    , checkEq "WRITE second remote put" (2 : Nat) put2.length
+    , checkEq "WRITE writeThroughs" (2 : Nat) st2.writeThroughs ]
+
+  -- FLUSH and FSYNC delegate without mutation
+  let f3 ← sendReq svc (flushReq scopeA fileN fileFh)
+  let fs3a ← sendReq svc (fsyncReq scopeA fileN fileFh 0)
+  let fs3b ← sendReq svc (fsyncReq scopeA fileN fileFh 1)
+  let fs3c ← sendReq svc (fsyncReq scopeA fileN fileFh 2)
+  let put3 ← LeanIn.Task.Async.ofIO remote.putCalls
+  let st3 ← statsOf svc
+  let cases := cases ++
+    [ checkOkEmpty "FLUSH open handle ok empty" f3
+    , checkOkEmpty "FSYNC flags 0 ok empty" fs3a
+    , checkOkEmpty "FSYNC data-sync flag ok empty" fs3b
+    , checkErr "FSYNC invalid flag returns inval" .inval fs3c
+    , checkEq "FLUSH/FSYNC perform no remote put" (2 : Nat) put3.length
+    , checkEq "FLUSH/FSYNC do not change writeThroughs" (2 : Nat) st3.writeThroughs ]
+
+  -- MKDIR creates directory without remote put
+  let r4 ← sendReq svc (mkdirReq scopeA 1 "dir")
+  let dirN := (match entryOut? r4 with | some e => e.nodeid | none => 0)
+  let put4 ← LeanIn.Task.Async.ofIO remote.putCalls
+  let st4 ← statsOf svc
+  let cases := cases ++
+    [ checkBool "MKDIR returns directory entry"
+        (match entryOut? r4 with
+          | some e => e.nodeid != 0 && (e.attr.mode &&& 0x4000) != 0
+          | none => false) (describeResult r4)
+    , checkEq "MKDIR performs no remote put" (2 : Nat) put4.length
+    , checkEq "MKDIR does not change writeThroughs" (2 : Nat) st4.writeThroughs ]
+
+  -- CREATE inside directory
+  let r5 ← sendReq svc (createReq scopeA dirN "nested.txt" 0x1 0x1b6)
+  let nestedN := (match entryOut? r5 with | some e => e.nodeid | none => 0)
+  let nestedFh := (match createOut? r5 with | some (_, o) => o.fh | none => 0)
+  let rec5 ← LeanIn.Task.Async.ofIO (remote.record? scopeA ["dir", "nested.txt"])
+  let cacheNested := (cachePath? config scopeA ["dir", "nested.txt"]).getD ""
+  let file5 ← LeanIn.Task.Async.ofIO (fileHasBytes cacheNested (ByteArray.mk #[]))
+  let put5 ← LeanIn.Task.Async.ofIO remote.putCalls
+  let st5 ← statsOf svc
+  let cases := cases ++
+    [ checkBool "CREATE nested file returns entry and fh2"
+        (match createOut? r5 with
+          | some (e, o) => e.nodeid != 0 && o.fh == 2
+          | none => false) (describeResult r5)
+    , checkOptBytesEq "CREATE nested puts empty remote record"
+        (some (ByteArray.mk #[])) rec5
+    , checkBool "CREATE nested writes empty cache file" file5 s!"{cacheNested}"
+    , checkEq "CREATE nested third remote put" (3 : Nat) put5.length
+    , checkEq "CREATE nested writeThroughs" (3 : Nat) st5.writeThroughs ]
+
+  -- WRITE nested file
+  let abc := utf8Bytes "abc"
+  let w6 ← sendReq svc (writeReq scopeA nestedN nestedFh 0 abc)
+  let rec6 ← LeanIn.Task.Async.ofIO (remote.record? scopeA ["dir", "nested.txt"])
+  let file6 ← LeanIn.Task.Async.ofIO (fileHasBytes cacheNested abc)
+  let put6 ← LeanIn.Task.Async.ofIO remote.putCalls
+  let st6 ← statsOf svc
+  let cases := cases ++
+    [ checkEq "WRITE nested reply size 3"
+        ((writeOut? w6).map (fun w => w.size)) (some (3 : UInt32))
+    , checkOptBytesEq "WRITE nested updates remote" (some abc) rec6
+    , checkBool "WRITE nested updates cache" file6 s!"{cacheNested}"
+    , checkEq "WRITE nested fourth remote put" (4 : Nat) put6.length
+    , checkEq "WRITE nested writeThroughs" (4 : Nat) st6.writeThroughs ]
+
+  -- RMDIR nonempty refused
+  let r7 ← sendReq svc (rmdirReq scopeA 1 "dir")
+  let del7 ← LeanIn.Task.Async.ofIO remote.deleteCalls
+  let st7 ← statsOf svc
+  let cases := cases ++
+    [ checkErr "RMDIR nonempty returns notempty" .notempty r7
+    , checkEq "RMDIR nonempty performs no remote delete" (0 : Nat) del7.length
+    , checkEq "RMDIR nonempty does not change writeThroughs" (4 : Nat) st7.writeThroughs ]
+
+  -- UNLINK nested file deletes remote and cache file
+  let r8 ← sendReq svc (unlinkReq scopeA dirN "nested.txt")
+  let rec8 ← LeanIn.Task.Async.ofIO (remote.record? scopeA ["dir", "nested.txt"])
+  let cacheNestedAbsent ← LeanIn.Task.Async.ofIO (pathAbsent cacheNested)
+  let del8 ← LeanIn.Task.Async.ofIO remote.deleteCalls
+  let st8 ← statsOf svc
+  let cases := cases ++
+    [ checkOkEmpty "UNLINK nested ok empty" r8
+    , checkEq "UNLINK nested deletes remote record" (none : Option ByteArray) rec8
+    , checkBool "UNLINK nested removes cache file" cacheNestedAbsent s!"{cacheNested}"
+    , checkEq "UNLINK nested delete call"
+        ([{ scope := scopeA, path := ["dir", "nested.txt"] }] : List DeleteCall) del8
+    , checkEq "UNLINK nested writeThroughs" (5 : Nat) st8.writeThroughs ]
+
+  -- RMDIR empty directory removes cache tree
+  let r9 ← sendReq svc (rmdirReq scopeA 1 "dir")
+  let cacheDir := (cachePath? config scopeA ["dir"]).getD ""
+  let cacheDirAbsent ← LeanIn.Task.Async.ofIO (pathAbsent cacheDir)
+  let del9 ← LeanIn.Task.Async.ofIO remote.deleteCalls
+  let st9 ← statsOf svc
+  let cases := cases ++
+    [ checkOkEmpty "RMDIR empty ok empty" r9
+    , checkBool "RMDIR removes directory cache tree" cacheDirAbsent s!"{cacheDir}"
+    , checkEq "RMDIR empty performs no extra remote delete" (1 : Nat) del9.length
+    , checkEq "RMDIR empty does not change writeThroughs" (5 : Nat) st9.writeThroughs ]
+
+  -- RENAME write-through move and cache move
+  let r10 ← sendReq svc (renameReq scopeA 1 1 "file.txt" "renamed.txt")
+  let recOld10 ← LeanIn.Task.Async.ofIO (remote.record? scopeA ["file.txt"])
+  let recNew10 ← LeanIn.Task.Async.ofIO (remote.record? scopeA ["renamed.txt"])
+  let cacheRenamed := (cachePath? config scopeA ["renamed.txt"]).getD ""
+  let oldAbsent10 ← LeanIn.Task.Async.ofIO (pathAbsent cacheFileTxt)
+  let newBytes10 ← LeanIn.Task.Async.ofIO (fileHasBytes cacheRenamed hello)
+  let move10 ← LeanIn.Task.Async.ofIO remote.moveCalls
+  let st10 ← statsOf svc
+  let cases := cases ++
+    [ checkOkEmpty "RENAME ok empty" r10
+    , checkEq "RENAME removes old remote record" (none : Option ByteArray) recOld10
+    , checkOptBytesEq "RENAME moves remote record bytes" (some hello) recNew10
+    , checkBool "RENAME removes old cache file" oldAbsent10 s!"{cacheFileTxt}"
+    , checkBool "RENAME moves cache file bytes" newBytes10 s!"{cacheRenamed}"
+    , checkEq "RENAME remote move call"
+        ([{ scope := scopeA, fromPath := ["file.txt"], toPath := ["renamed.txt"] }] :
+          List MoveCall) move10
+    , checkEq "RENAME writeThroughs" (6 : Nat) st10.writeThroughs ]
+
+  -- CREATE target for RENAME2 overwrite check
+  let r11 ← sendReq svc (createReq scopeA 1 "other.txt" 0x1 0x1b6)
+  let otherN := (match entryOut? r11 with | some e => e.nodeid | none => 0)
+  let _ := otherN
+  let put11 ← LeanIn.Task.Async.ofIO remote.putCalls
+  let st11 ← statsOf svc
+  let cases := cases ++
+    [ checkBool "CREATE other file returns node"
+        (match createOut? r11 with | some (e, _) => e.nodeid != 0 | none => false)
+        (describeResult r11)
+    , checkEq "CREATE other fifth remote put" (5 : Nat) put11.length
+    , checkEq "CREATE other writeThroughs" (7 : Nat) st11.writeThroughs ]
+
+  -- RENAME2 noreplace refused
+  let r12 ← sendReq svc (rename2Req scopeA 1 1 1 "renamed.txt" "other.txt")
+  let move12 ← LeanIn.Task.Async.ofIO remote.moveCalls
+  let recOther12 ← LeanIn.Task.Async.ofIO (remote.record? scopeA ["other.txt"])
+  let st12 ← statsOf svc
+  let cases := cases ++
+    [ checkErr "RENAME2 noreplace existing target returns exist" .exist r12
+    , checkEq "RENAME2 noreplace performs no move" (1 : Nat) move12.length
+    , checkOptBytesEq "RENAME2 noreplace leaves target remote unchanged"
+        (some (ByteArray.mk #[])) recOther12
+    , checkEq "RENAME2 noreplace does not change writeThroughs" (7 : Nat) st12.writeThroughs ]
+
+  -- RENAME2 overwrite target
+  let r13 ← sendReq svc (rename2Req scopeA 1 1 0 "renamed.txt" "other.txt")
+  let recRenamed13 ← LeanIn.Task.Async.ofIO (remote.record? scopeA ["renamed.txt"])
+  let recOther13 ← LeanIn.Task.Async.ofIO (remote.record? scopeA ["other.txt"])
+  let cacheOther := (cachePath? config scopeA ["other.txt"]).getD ""
+  let cacheRenamedAbsent ← LeanIn.Task.Async.ofIO (pathAbsent cacheRenamed)
+  let otherBytes ← LeanIn.Task.Async.ofIO (fileHasBytes cacheOther hello)
+  let move13 ← LeanIn.Task.Async.ofIO remote.moveCalls
+  let st13 ← statsOf svc
+  let cases := cases ++
+    [ checkOkEmpty "RENAME2 overwrite ok empty" r13
+    , checkEq "RENAME2 overwrite removes old remote" (none : Option ByteArray) recRenamed13
+    , checkOptBytesEq "RENAME2 overwrite moves bytes" (some hello) recOther13
+    , checkBool "RENAME2 overwrite removes old cache" cacheRenamedAbsent s!"{cacheRenamed}"
+    , checkBool "RENAME2 overwrite moves cache bytes" otherBytes s!"{cacheOther}"
+    , checkEq "RENAME2 overwrite second move call"
+        ([{ scope := scopeA, fromPath := ["file.txt"], toPath := ["renamed.txt"] },
+          { scope := scopeA, fromPath := ["renamed.txt"], toPath := ["other.txt"] }] :
+          List MoveCall) move13
+    , checkEq "RENAME2 overwrite writeThroughs" (8 : Nat) st13.writeThroughs ]
+
+  -- directory rename propagates child file move
+  let r14 ← sendReq svc (mkdirReq scopeA 1 "mvd")
+  let mvdN := (match entryOut? r14 with | some e => e.nodeid | none => 0)
+  let r15 ← sendReq svc (createReq scopeA mvdN "a.txt" 0x1 0x1b6)
+  let aN := (match entryOut? r15 with | some e => e.nodeid | none => 0)
+  let aFh := (match createOut? r15 with | some (_, o) => o.fh | none => 0)
+  let xyz := utf8Bytes "xyz"
+  let _ ← sendReq svc (writeReq scopeA aN aFh 0 xyz)
+  let st15 ← statsOf svc
+  let r16 ← sendReq svc (renameReq scopeA 1 1 "mvd" "newdir")
+  let recOld16 ← LeanIn.Task.Async.ofIO (remote.record? scopeA ["mvd", "a.txt"])
+  let recNew16 ← LeanIn.Task.Async.ofIO (remote.record? scopeA ["newdir", "a.txt"])
+  let cacheOldDir := (cachePath? config scopeA ["mvd"]).getD ""
+  let cacheNewFile := (cachePath? config scopeA ["newdir", "a.txt"]).getD ""
+  let oldDirAbsent ← LeanIn.Task.Async.ofIO (pathAbsent cacheOldDir)
+  let newFileBytes ← LeanIn.Task.Async.ofIO (fileHasBytes cacheNewFile xyz)
+  let move16 ← LeanIn.Task.Async.ofIO remote.moveCalls
+  let lookup16 ← sendReq svc (lookupReq scopeA 1 "newdir")
+  let st16 ← statsOf svc
+  let cases := cases ++
+    [ checkEq "directory create/writeThroughs before rename" (10 : Nat) st15.writeThroughs
+    , checkOkEmpty "directory RENAME ok empty" r16
+    , checkEq "directory RENAME removes old child remote" (none : Option ByteArray) recOld16
+    , checkOptBytesEq "directory RENAME moves child remote bytes" (some xyz) recNew16
+    , checkBool "directory RENAME removes old cache tree" oldDirAbsent s!"{cacheOldDir}"
+    , checkBool "directory RENAME moves child cache bytes" newFileBytes s!"{cacheNewFile}"
+    , checkEq "directory RENAME third move call"
+        ([{ scope := scopeA, fromPath := ["mvd", "a.txt"], toPath := ["newdir", "a.txt"] }] :
+          List MoveCall)
+        (List.drop 2 (List.take 3 move16))
+    , checkBool "directory RENAME lookup of new directory succeeds"
+        ((entryOut? lookup16).isSome) (describeResult lookup16)
+    , checkEq "directory RENAME writeThroughs" (11 : Nat) st16.writeThroughs ]
+
+  -- refused mutations leave remote, cache, and counters unchanged
+  let r17 ← sendReq svc (unlinkReq scopeA 1 "missing")
+  let r18 ← sendReq svc (rmdirReq scopeA 1 "other.txt")
+  let r19 ← sendReq svc (createReq scopeA 1 "other.txt" 0x1 0x1b6)
+  let put17 ← LeanIn.Task.Async.ofIO remote.putCalls
+  let del17 ← LeanIn.Task.Async.ofIO remote.deleteCalls
+  let move17 ← LeanIn.Task.Async.ofIO remote.moveCalls
+  let st17 ← statsOf svc
+  let cases := cases ++
+    [ checkErr "UNLINK missing returns noent" .noent r17
+    , checkErr "RMDIR file returns notdir" .notdir r18
+    , checkErr "CREATE existing returns exist" .exist r19
+    , checkEq "refused mutations perform no remote put" (7 : Nat) put17.length
+    , checkEq "refused mutations perform no remote delete" (1 : Nat) del17.length
+    , checkEq "refused mutations perform no remote move" (3 : Nat) move17.length
+    , checkEq "refused mutations do not change writeThroughs" (11 : Nat) st17.writeThroughs
+    , checkEq "refused mutations do not change writeThroughFailures"
+        (0 : Nat) st17.writeThroughFailures ]
+  pure cases
+
+private def wp4Group (root : System.FilePath)
+    (_push : LeanIn.Task.Item → BaseIO Unit) : LeanIn.Task.Async CheckGroup := do
+  let cases ← wp4Cases root
+  pure { name := "WP4", cases := cases }
+
+-- WP5 --------------------------------------------------------------------------------------
+
+private def wp5Cases (root : System.FilePath) : LeanIn.Task.Async (List CheckCase) := do
+  let grpRoot := root / "WP5"
+  LeanIn.Task.Async.ofIO (ensureDir grpRoot)
+  let remote ← LeanIn.Task.Async.ofIO newFakeRemote
+  let metaSrc ← LeanIn.Task.Async.ofIO newFakeMetadata
+  let metadata1 : Provider.Metadata :=
+    { version := 1, entries := [("b", "2"), ("a", "1")] }
+  let metadata2 : Provider.Metadata :=
+    { version := 2, entries := [("c", "3")] }
+  let rendered1 := Provider.Metadata.renderJson metadata1
+  let rendered2 := Provider.Metadata.renderJson metadata2
+  LeanIn.Task.Async.ofIO (metaSrc.putResponse scopeA ["meta"] metadata1)
+  let config : Config := { cacheRoot := grpRoot, blockingWorkers := 2 }
+  let svc ← newService grpRoot remote metaSrc 2
+  let _ ← putEntry svc (dirEntry ["meta"] 0x1ed 1000 1000 true .mode)
+  let metadataPath := metadataStoragePath ["meta"]
+  let metadataCache := (cachePath? config scopeA metadataPath).getD ""
+  let metaNode ← lookupNode svc scopeA 1 "meta"
+  let cases0 : List CheckCase := []
+
+  -- policy denial on metadata path grants no metadata load, persist, or file
+  let _ ← putPolicyCall svc metadataPath (.deny .perm)
+  let rDeny ← sendReq svc (lookupReq scopeA metaNode ".metadata.json")
+  let stDeny ← statsOf svc
+  let metaCallsDeny ← LeanIn.Task.Async.ofIO metaSrc.calls
+  let cacheAbsentDeny ← LeanIn.Task.Async.ofIO (pathAbsent metadataCache)
+  let cases := cases0 ++
+    [ checkErr "metadata policy deny returns perm" .perm rDeny
+    , checkEq "metadata deny loads nothing" (0 : Nat) metaCallsDeny.length
+    , checkEq "metadata deny persists nothing"
+        ({ metadataLoads := 0, metadataPersists := 0, permissionRefusals := 1 } : Stats) stDeny
+    , checkBool "metadata deny leaves no cache file" cacheAbsentDeny s!"{metadataCache}" ]
+
+  -- restore policy; lookup metadata renders and persists
+  let _ ← putPolicyCall svc metadataPath .mode
+  let rLookup ← sendReq svc (lookupReq scopeA metaNode ".metadata.json")
+  let mdNode := nodeIdOrZero rLookup
+  let st1 ← statsOf svc
+  let metaCalls1 ← LeanIn.Task.Async.ofIO metaSrc.calls
+  let cache1 ← LeanIn.Task.Async.ofIO (fileHasBytes metadataCache rendered1)
+  let cases := cases ++
+    [ checkBool "LOOKUP metadata returns entry node"
+        (mdNode != 0) (describeResult rLookup)
+    , checkEq "metadata lookup loads once"
+        ([{ scope := scopeA, dir := ["meta"] }] : List MetaCall) metaCalls1
+    , checkBool "metadata lookup persists once"
+        (st1.metadataLoads == 1 && st1.metadataPersists == 1)
+        s!"loads {st1.metadataLoads} persists {st1.metadataPersists}"
+    , checkBool "metadata cache file rendered bytes" cache1 s!"{metadataCache}" ]
+
+  -- read open pins snapshot and READ returns rendered bytes
+  let rOpen1 ← sendReq svc (openReq scopeA mdNode 0)
+  let rd1 ← sendReq svc (readReq scopeA mdNode 1 0 4096)
+  let st2 ← statsOf svc
+  let cases := cases ++
+    [ checkBool "metadata read open grants fh1 backingId0"
+        (openOutMatches rOpen1 1 0) (describeResult rOpen1)
+    , checkEq "metadata READ returns rendered1" (some rendered1) (dataOut? rd1)
+    , checkBool "metadata open reloads source but persists once"
+        (st2.metadataLoads == 2 && st2.metadataPersists == 1)
+        s!"loads {st2.metadataLoads} persists {st2.metadataPersists}" ]
+
+  -- READDIR lists .metadata.json as virtual file
+  let dOpen ← sendReq svc (opendirReq scopeA metaNode 0)
+  let dFh := match openOut? dOpen with | some o => o.fh | none => 0
+  let dRead ← sendReq svc (readdirReq scopeA metaNode dFh 0 4096)
+  let _ ← sendReq svc (releasedirReq scopeA metaNode dFh)
+  let entries := (dirOut? dRead).getD []
+  let mdDirent := findDirent ".metadata.json" entries
+  let st3 ← statsOf svc
+  let cases := cases ++
+    [ checkBool "READDIR includes .metadata.json dirent type 8"
+        (match mdDirent with | some d => d.direntType == 8 | none => false)
+        s!"entries {repr entries}"
+    , checkEq "READDIR does not load metadata" (2 : Nat) st3.metadataLoads ]
+
+  -- metadata update via MetadataSource and putMetadata; old snapshot stays pinned
+  LeanIn.Task.Async.ofIO (metaSrc.putResponse scopeA ["meta"] metadata2)
+  let _ ← putMetadataCall svc scopeA ["meta"] metadata2
+  let cacheGone ← LeanIn.Task.Async.ofIO (pathAbsent metadataCache)
+  let rGet ← sendReq svc (getattrReq scopeA mdNode)
+  let cache2 ← LeanIn.Task.Async.ofIO (fileHasBytes metadataCache rendered2)
+  let st4 ← statsOf svc
+  let rdOld ← sendReq svc (readReq scopeA mdNode 1 0 4096)
+  let rOpen2 ← sendReq svc (openReq scopeA mdNode 0)
+  let rd2 ← sendReq svc (readReq scopeA mdNode 2 0 4096)
+  let st5 ← statsOf svc
+  let cases := cases ++
+    [ checkBool "putMetadata removes stale cache file" cacheGone s!"{metadataCache}"
+    , checkBool "GETATTR metadata resolves updated entry"
+        ((attrOut? rGet).isSome) (describeResult rGet)
+    , checkBool "metadata cache updated to rendered2" cache2 s!"{metadataCache}"
+    , checkBool "metadata update persisted second time"
+        (st4.metadataLoads == 3 && st4.metadataPersists == 2)
+        s!"loads {st4.metadataLoads} persists {st4.metadataPersists}"
+    , checkEq "old metadata read handle keeps pinned snapshot"
+        (some rendered1) (dataOut? rdOld)
+    , checkBool "new metadata read open grants fh2"
+        (openOutMatches rOpen2 2 0) (describeResult rOpen2)
+    , checkEq "new metadata read handle reads rendered2"
+        (some rendered2) (dataOut? rd2)
+    , checkBool "second metadata open does not rewrite file"
+        (st5.metadataLoads == 4 && st5.metadataPersists == 2)
+        s!"loads {st5.metadataLoads} persists {st5.metadataPersists}" ]
+
+  -- write-intent open of metadata refused before metadata work
+  let stBefore ← statsOf svc
+  let rW1 ← sendReq svc (openReq scopeA mdNode 0x1)
+  let stAfter ← statsOf svc
+  let cacheStill ← LeanIn.Task.Async.ofIO (fileHasBytes metadataCache rendered2)
+  let fetchCallsW ← LeanIn.Task.Async.ofIO remote.fetchCalls
+  let putCallsW ← LeanIn.Task.Async.ofIO remote.putCalls
+  let rW2 ← sendReq svc (openReq scopeA mdNode 0x201)
+  let stAfter2 ← statsOf svc
+  let cases := cases ++
+    [ checkErr "write-intent metadata open returns rofs" .rofs rW1
+    , checkEq "write-intent metadata open increments metadataRefusals"
+        (stBefore.metadataRefusals + 1) stAfter.metadataRefusals
+    , checkEq "write-intent metadata open performs no metadata load"
+        stBefore.metadataLoads stAfter.metadataLoads
+    , checkEq "write-intent metadata open performs no metadata persist"
+        stBefore.metadataPersists stAfter.metadataPersists
+    , checkEq "write-intent metadata open does not increment permissionRefusals"
+        stBefore.permissionRefusals stAfter.permissionRefusals
+    , checkBool "write-intent metadata open leaves cache file unchanged"
+        cacheStill s!"{metadataCache}"
+    , checkBool "write-intent metadata open performs no remote work"
+        (fetchCallsW.isEmpty && putCallsW.isEmpty) "remote calls recorded"
+    , checkErr "O_TRUNC metadata open returns rofs" .rofs rW2
+    , checkEq "O_TRUNC metadata open increments metadataRefusals"
+        (stBefore.metadataRefusals + 2) stAfter2.metadataRefusals
+    , checkEq "O_TRUNC metadata open performs no metadata load"
+        stBefore.metadataLoads stAfter2.metadataLoads ]
+
+  -- unlink metadata refused and cache unchanged
+  let rUnlink ← sendReq svc (unlinkReq scopeA metaNode ".metadata.json")
+  let cacheAfterUnlink ← LeanIn.Task.Async.ofIO (fileHasBytes metadataCache rendered2)
+  let cases := cases ++
+    [ checkErr "UNLINK metadata returns rofs" .rofs rUnlink
+    , checkBool "UNLINK metadata leaves cache file unchanged"
+        cacheAfterUnlink s!"{metadataCache}" ]
+  pure cases
+
+private def wp5Group (root : System.FilePath)
+    (_push : LeanIn.Task.Item → BaseIO Unit) : LeanIn.Task.Async CheckGroup := do
+  let cases ← wp5Cases root
+  pure { name := "WP5", cases := cases }
+
+-- WP6 --------------------------------------------------------------------------------------
+
+private def wp6Cases (root : System.FilePath) : LeanIn.Task.Async (List CheckCase) := do
+  let grpRoot := root / "WP6"
+  LeanIn.Task.Async.ofIO (ensureDir grpRoot)
+  let remote ← LeanIn.Task.Async.ofIO newFakeRemote
+  let metaSrc ← LeanIn.Task.Async.ofIO newFakeMetadata
+  let backingBytes := ByteArray.mk #[1, 2, 3, 4]
+  LeanIn.Task.Async.ofIO (remote.seed scopeA ["perm", "bfile"] backingBytes)
+  let config : Config := { cacheRoot := grpRoot, blockingWorkers := 2 }
+  let svc ← newService grpRoot remote metaSrc 2
+  let _ ← putEntry svc (dirEntry ["perm"] 0x1ed 1000 1000 true .mode)
+  let _ ← putEntry svc (backingEntry ["perm", "bfile"] 5 4 0x180 1000 1000 .mode)
+  let _ ← putShadow svc (virtualEntry ["perm", "vfile"] (ByteArray.mk #[1, 2, 3])
+    0x180 1000 1000 true 1 .allow)
+  let _ ← putEntry svc (virtualEntry ["perm", "rovirt"] (ByteArray.mk #[1])
+    0x1b6 1000 1000 false 1 .allow)
+  let dirNode ← lookupNode svc scopeA 1 "perm"
+  let bNode ← lookupNode svc scopeA dirNode "bfile"
+  let vNode ← lookupNode svc scopeA dirNode "vfile"
+  let roNode ← lookupNode svc scopeA dirNode "rovirt"
+  let cacheB := (cachePath? config scopeA ["perm", "bfile"]).getD ""
+  let cacheV := (cachePath? config scopeA ["perm", "vfile"]).getD ""
+  let cases0 : List CheckCase := []
+
+  -- backing write denied by policy before fetch
+  let _ ← putPolicyCall svc ["perm", "bfile"] (.deny .rofs)
+  let stB0 ← statsOf svc
+  let rDenyB ← sendReq svc (openReq scopeA bNode 0x1)
+  let stB1 ← statsOf svc
+  let fetchBDeny ← LeanIn.Task.Async.ofIO remote.fetchCalls
+  let cacheBDenyAbsent ← LeanIn.Task.Async.ofIO (pathAbsent cacheB)
+  let cases := cases0 ++
+    [ checkErr "denied backing write-intent open returns rofs" .rofs rDenyB
+    , checkEq "denied backing open increments permissionRefusals"
+        (stB0.permissionRefusals + 1) stB1.permissionRefusals
+    , checkEq "denied backing open performs no fetch" (0 : Nat) fetchBDeny.length
+    , checkBool "denied backing open leaves no cache file" cacheBDenyAbsent s!"{cacheB}" ]
+
+  -- allow policy then owner write-intent open fetches and promotes
+  let _ ← putPolicyCall svc ["perm", "bfile"] (.allow)
+  let rAllowB ← sendReq svc (openReq scopeA bNode 0x1)
+  let fetchB1 ← LeanIn.Task.Async.ofIO remote.fetchCalls
+  let cacheB1 ← LeanIn.Task.Async.ofIO (fileHasBytes cacheB backingBytes)
+  let stB2 ← statsOf svc
+  let cases := cases ++
+    [ checkBool "allow-policy backing write open grants fh1"
+        (openOutMatches rAllowB 1 0) (describeResult rAllowB)
+    , checkEq "allow-policy backing write open fetches once" (1 : Nat) fetchB1.length
+    , checkBool "allow-policy backing open persists cache bytes" cacheB1 s!"{cacheB}"
+    , checkEq "allow-policy backing open performs no write-through"
+        (0 : Nat) stB2.writeThroughs ]
+
+  -- policy change to deny after open makes write denied with no mutation
+  let _ ← putPolicyCall svc ["perm", "bfile"] (.deny .acces)
+  let stW0 ← statsOf svc
+  let rWriteDenyB ← sendReq svc (writeReq scopeA bNode 1 0 (ByteArray.mk #[9]))
+  let stW1 ← statsOf svc
+  let putW0 ← LeanIn.Task.Async.ofIO remote.putCalls
+  let cases := cases ++
+    [ checkErr "policy deny after open refuses WRITE with acces" .acces rWriteDenyB
+    , checkEq "denied WRITE increments permissionRefusals"
+        (stW0.permissionRefusals + 1) stW1.permissionRefusals
+    , checkEq "denied WRITE performs no write-through"
+        stW0.writeThroughs stW1.writeThroughs
+    , checkEq "denied WRITE performs no remote put" (0 : Nat) putW0.length ]
+
+  -- read open on backing denied by mode for other credential before fetch
+  let _ ← putPolicyCall svc ["perm", "bfile"] .mode
+  let fetchBeforeReadDeny ← LeanIn.Task.Async.ofIO remote.fetchCalls
+  let stRD0 ← statsOf svc
+  let rReadDeny ← sendReq svc (openReq scopeOther bNode 0)
+  let stRD1 ← statsOf svc
+  let fetchAfterReadDeny ← LeanIn.Task.Async.ofIO remote.fetchCalls
+  let cases := cases ++
+    [ checkErr "other read open on backing denied by mode" .acces rReadDeny
+    , checkEq "denied read open increments permissionRefusals"
+        (stRD0.permissionRefusals + 1) stRD1.permissionRefusals
+    , checkEq "denied read open performs no fetch"
+        fetchBeforeReadDeny.length fetchAfterReadDeny.length ]
+
+  -- vfile policy changes: deny open, allow open, deny write after open, allow write
+  let _ ← putPolicyCall svc ["perm", "vfile"] (.deny .perm)
+  let stV0 ← statsOf svc
+  let rDenyV ← sendReq svc (openReq scopeA vNode 0x1)
+  let stV1 ← statsOf svc
+  let cases := cases ++
+    [ checkErr "policy-denied vfile write open returns perm" .perm rDenyV
+    , checkEq "denied vfile open increments permissionRefusals"
+        (stV0.permissionRefusals + 1) stV1.permissionRefusals
+    , checkEq "denied vfile open performs no write-through"
+        stV0.writeThroughs stV1.writeThroughs ]
+
+  let _ ← putPolicyCall svc ["perm", "vfile"] (.allow)
+  let rOpenV ← sendReq svc (openReq scopeA vNode 0x1)
+  let cacheVAbsent ← LeanIn.Task.Async.ofIO (pathAbsent cacheV)
+  let cases := cases ++
+    [ checkBool "allow-policy vfile write open grants fh2"
+        (openOutMatches rOpenV 2 0) (describeResult rOpenV)
+    , checkBool "vfile open without write performs no cache file" cacheVAbsent s!"{cacheV}" ]
+
+  let _ ← putPolicyCall svc ["perm", "vfile"] (.deny .acces)
+  let stV2 ← statsOf svc
+  let rWriteDenyV ← sendReq svc (writeReq scopeA vNode 2 0 (ByteArray.mk #[9]))
+  let stV3 ← statsOf svc
+  let putVDeny ← LeanIn.Task.Async.ofIO remote.putCalls
+  let rdVDeny ← sendReq svc (readReq scopeA vNode 2 0 16)
+  let cases := cases ++
+    [ checkErr "policy deny after open refuses vfile WRITE" .acces rWriteDenyV
+    , checkEq "denied vfile WRITE increments permissionRefusals"
+        (stV2.permissionRefusals + 1) stV3.permissionRefusals
+    , checkEq "denied vfile WRITE performs no write-through"
+        stV2.writeThroughs stV3.writeThroughs
+    , checkEq "denied vfile WRITE performs no remote put" (0 : Nat) putVDeny.length
+    , checkEq "denied vfile WRITE leaves content unchanged"
+        (some (ByteArray.mk #[1, 2, 3])) (dataOut? rdVDeny) ]
+
+  -- allow policy then successful write-through
+  let _ ← putPolicyCall svc ["perm", "vfile"] (.allow)
+  let rWriteV ← sendReq svc (writeReq scopeA vNode 2 0 (ByteArray.mk #[9]))
+  let expectedV := ByteArray.mk #[9, 2, 3]
+  let putV1 ← LeanIn.Task.Async.ofIO remote.putCalls
+  let recV1 ← LeanIn.Task.Async.ofIO (remote.record? scopeA ["perm", "vfile"])
+  let cacheV1 ← LeanIn.Task.Async.ofIO (fileHasBytes cacheV expectedV)
+  let stV4 ← statsOf svc
+  let cases := cases ++
+    [ checkEq "allowed vfile WRITE reply size 1"
+        ((writeOut? rWriteV).map (fun w => w.size)) (some (1 : UInt32))
+    , checkEq "allowed vfile WRITE remote put exact bytes"
+        ([{ scope := scopeA, path := ["perm", "vfile"], data := expectedV }] :
+          List PutCall) putV1
+    , checkOptBytesEq "allowed vfile remote record" (some expectedV) recV1
+    , checkBool "allowed vfile cache file" cacheV1 s!"{cacheV}"
+    , checkEq "allowed vfile writeThroughs" (1 : Nat) stV4.writeThroughs ]
+
+  -- read handle pinned; policy change after open affects next open
+  let rReadV ← sendReq svc (openReq scopeA vNode 0)
+  let _ ← putPolicyCall svc ["perm", "vfile"] (.deny .acces)
+  let stV5 ← statsOf svc
+  let rReadDenyV ← sendReq svc (openReq scopeA vNode 0)
+  let stV6 ← statsOf svc
+  let rdPinnedV ← sendReq svc (readReq scopeA vNode 3 0 16)
+  let cases := cases ++
+    [ checkBool "read open vfile grants pinned fh3"
+        (openOutMatches rReadV 3 0) (describeResult rReadV)
+    , checkErr "new read open denied after policy change" .acces rReadDenyV
+    , checkEq "denied read open increments permissionRefusals"
+        (stV5.permissionRefusals + 1) stV6.permissionRefusals
+    , checkEq "pinned vfile read handle unchanged after policy deny"
+        (some expectedV) (dataOut? rdPinnedV) ]
+
+  -- mode denial for group credential on vfile
+  let _ ← putPolicyCall svc ["perm", "vfile"] .mode
+  let stM0 ← statsOf svc
+  let rGroupDeny ← sendReq svc (openReq scopeGroup vNode 0x1)
+  let stM1 ← statsOf svc
+  let cases := cases ++
+    [ checkErr "group write open on owner-only vfile denied" .acces rGroupDeny
+    , checkEq "group denial increments permissionRefusals"
+        (stM0.permissionRefusals + 1) stM1.permissionRefusals ]
+
+  -- non-writable virtual refusal follows Fuse.Mem rofs
+  let stRO0 ← statsOf svc
+  let rRovirt ← sendReq svc (openReq scopeA roNode 0x1)
+  let stRO1 ← statsOf svc
+  let cases := cases ++
+    [ checkErr "non-writable virtual write open returns rofs" .rofs rRovirt
+    , checkEq "non-writable virtual denial increments permissionRefusals"
+        (stRO0.permissionRefusals + 1) stRO1.permissionRefusals ]
+  pure cases
+
+private def wp6Group (root : System.FilePath)
+    (_push : LeanIn.Task.Item → BaseIO Unit) : LeanIn.Task.Async CheckGroup := do
+  let cases ← wp6Cases root
+  pure { name := "WP6", cases := cases }
+
+-- WP7 --------------------------------------------------------------------------------------
+
+private def wp7Cases (root : System.FilePath) : LeanIn.Task.Async (List CheckCase) := do
+  let grpRoot := root / "WP7"
+  LeanIn.Task.Async.ofIO (ensureDir grpRoot)
+  let cases0 : List CheckCase := []
+
+  -- Part A: two user scopes writing the same storage path
+  let isoRoot := grpRoot / "iso"
+  LeanIn.Task.Async.ofIO (ensureDir isoRoot)
+  let remoteIso ← LeanIn.Task.Async.ofIO newFakeRemote
+  let metaIso ← LeanIn.Task.Async.ofIO newFakeMetadata
+  let configIso : Config := { cacheRoot := isoRoot, blockingWorkers := 2 }
+  let svcIso ← newService isoRoot remoteIso metaIso 2
+  let _ ← putEntry svcIso (dirEntry ["iso"] 0x1ed 0 0)
+  let _ ← putShadow svcIso (virtualEntry ["iso", "file"] (ByteArray.mk #[0])
+    0x1b6 1000 1000 true 1 .allow)
+  let isoDir ← lookupNode svcIso scopeA 1 "iso"
+  let isoFile ← lookupNode svcIso scopeA isoDir "file"
+  let oA ← sendReq svcIso (openReq scopeA isoFile 0x1)
+  let fhA := match openOut? oA with | some o => o.fh | none => 0
+  let wA ← sendReq svcIso (writeReq scopeA isoFile fhA 0 (ByteArray.mk #[1]))
+  let oB ← sendReq svcIso (openReq scopeB isoFile 0x1)
+  let fhB := match openOut? oB with | some o => o.fh | none => 0
+  let wB ← sendReq svcIso (writeReq scopeB isoFile fhB 0 (ByteArray.mk #[2]))
+  let recA ← LeanIn.Task.Async.ofIO (remoteIso.record? scopeA ["iso", "file"])
+  let recB ← LeanIn.Task.Async.ofIO (remoteIso.record? scopeB ["iso", "file"])
+  let cacheA := (cachePath? configIso scopeA ["iso", "file"]).getD ""
+  let cacheB := (cachePath? configIso scopeB ["iso", "file"]).getD ""
+  let fileA ← LeanIn.Task.Async.ofIO (fileHasBytes cacheA (ByteArray.mk #[1]))
+  let fileB ← LeanIn.Task.Async.ofIO (fileHasBytes cacheB (ByteArray.mk #[2]))
+  let putIso ← LeanIn.Task.Async.ofIO remoteIso.putCalls
+  let stIso ← statsOf svcIso
+  let cases := cases0 ++
+    [ checkEq "scope A write reply size 1"
+        ((writeOut? wA).map (fun w => w.size)) (some (1 : UInt32))
+    , checkEq "scope B write reply size 1"
+        ((writeOut? wB).map (fun w => w.size)) (some (1 : UInt32))
+    , checkOptBytesEq "scope A remote record keeps its own bytes"
+        (some (ByteArray.mk #[1])) recA
+    , checkOptBytesEq "scope B remote record has its own bytes"
+        (some (ByteArray.mk #[2])) recB
+    , checkBool "scope A cache file keeps its own bytes" fileA s!"{cacheA}"
+    , checkBool "scope B cache file has its own bytes" fileB s!"{cacheB}"
+    , checkEq "two scopes write-through with separate keys"
+        ([{ scope := scopeA, path := ["iso", "file"], data := ByteArray.mk #[1] },
+          { scope := scopeB, path := ["iso", "file"], data := ByteArray.mk #[2] }] :
+          List PutCall) putIso
+    , checkEq "two scope writes count two writeThroughs" (2 : Nat) stIso.writeThroughs ]
+
+  -- Part B: explicit and model-driven invalidation
+  let invRoot := grpRoot / "inv"
+  LeanIn.Task.Async.ofIO (ensureDir invRoot)
+  let remoteInv ← LeanIn.Task.Async.ofIO newFakeRemote
+  let metaInv ← LeanIn.Task.Async.ofIO newFakeMetadata
+  let invBytes := ByteArray.mk #[1, 2, 3, 4]
+  LeanIn.Task.Async.ofIO do
+    remoteInv.seed scopeA ["inv", "blob"] invBytes
+    remoteInv.seed scopeB ["inv", "blob"] invBytes
+  let configInv : Config := { cacheRoot := invRoot, blockingWorkers := 2 }
+  let svcInv ← newService invRoot remoteInv metaInv 2
+  let _ ← putEntry svcInv (dirEntry ["inv"] 0x1ed 0 0)
+  let _ ← putEntry svcInv (backingEntry ["inv", "blob"] 9 4 0x1b6 1000 1000 .mode)
+  let invDir ← lookupNode svcInv scopeA 1 "inv"
+  let invBlob ← lookupNode svcInv scopeA invDir "blob"
+  let rInvA1 ← sendReq svcInv (openReq scopeA invBlob 0)
+  let rInvB1 ← sendReq svcInv (openReq scopeB invBlob 0)
+  let cacheIA := (cachePath? configInv scopeA ["inv", "blob"]).getD ""
+  let cacheIB := (cachePath? configInv scopeB ["inv", "blob"]).getD ""
+  let invFileA1 ← LeanIn.Task.Async.ofIO (fileHasBytes cacheIA invBytes)
+  let invFileB1 ← LeanIn.Task.Async.ofIO (fileHasBytes cacheIB invBytes)
+  let fetchInv1 ← LeanIn.Task.Async.ofIO remoteInv.fetchCalls
+  let stInv1 ← statsOf svcInv
+  let cases := cases ++
+    [ checkBool "invalidation setup scope A open ok"
+        (openOutMatches rInvA1 1 9) (describeResult rInvA1)
+    , checkBool "invalidation setup scope B open ok"
+        (openOutMatches rInvB1 2 9) (describeResult rInvB1)
+    , checkBool "invalidation setup cache A bytes" invFileA1 s!"{cacheIA}"
+    , checkBool "invalidation setup cache B bytes" invFileB1 s!"{cacheIB}"
+    , checkEq "invalidation setup fetches twice" (2 : Nat) fetchInv1.length
+    , checkEq "invalidation setup writeThroughs zero" (0 : Nat) stInv1.writeThroughs ]
+
+  let invRes1 ← invalidateCall svcInv scopeA ["inv", "blob"]
+  let cacheIAAbsent ← LeanIn.Task.Async.ofIO (pathAbsent cacheIA)
+  let cacheIBStill ← LeanIn.Task.Async.ofIO (fileHasBytes cacheIB invBytes)
+  let stInv2 ← statsOf svcInv
+  let rInvA2 ← sendReq svcInv (openReq scopeA invBlob 0)
+  let fetchInv2 ← LeanIn.Task.Async.ofIO remoteInv.fetchCalls
+  let cacheIARefetched ← LeanIn.Task.Async.ofIO (fileHasBytes cacheIA invBytes)
+  let cases := cases ++
+    [ checkOkUnit "invalidate scope A path ok" invRes1
+    , checkBool "invalidate removes scope A cache file" cacheIAAbsent s!"{cacheIA}"
+    , checkBool "invalidate leaves scope B cache file"
+        (cacheIBStill) s!"{cacheIB}"
+    , checkEq "invalidate increments invalidations" (stInv1.invalidations + 1)
+        stInv2.invalidations
+    , checkBool "open after invalidate refetches scope A"
+        (openOutMatches rInvA2 3 9) (describeResult rInvA2)
+    , checkEq "invalidate causes third fetch" (3 : Nat) fetchInv2.length
+    , checkBool "open after invalidate rewrites scope A cache file"
+        cacheIARefetched s!"{cacheIA}" ]
+
+  let invRes2 ← invalidateScopeCall svcInv scopeA
+  let cacheIATreeAbsent ← LeanIn.Task.Async.ofIO (pathAbsent (scopeDir configInv scopeA))
+  let cacheIBStill2 ← LeanIn.Task.Async.ofIO (fileHasBytes cacheIB invBytes)
+  let stInv3 ← statsOf svcInv
+  let rInvA3 ← sendReq svcInv (openReq scopeA invBlob 0)
+  let fetchInv3 ← LeanIn.Task.Async.ofIO remoteInv.fetchCalls
+  let rInvB2 ← sendReq svcInv (openReq scopeB invBlob 0)
+  let fetchInv4 ← LeanIn.Task.Async.ofIO remoteInv.fetchCalls
+  let stInv4 ← statsOf svcInv
+  let cases := cases ++
+    [ checkOkUnit "invalidateScope scope A ok" invRes2
+    , checkBool "invalidateScope removes scope A tree" cacheIATreeAbsent
+        s!"{scopeDir configInv scopeA}"
+    , checkBool "invalidateScope leaves scope B cache file" cacheIBStill2 s!"{cacheIB}"
+    , checkEq "invalidateScope increments invalidations" (stInv2.invalidations + 1)
+        stInv3.invalidations
+    , checkBool "open after invalidateScope refetches scope A"
+        (openOutMatches rInvA3 4 9) (describeResult rInvA3)
+    , checkEq "invalidateScope causes fourth fetch" (4 : Nat) fetchInv3.length
+    , checkBool "scope B open after scope A invalidation grants fh5"
+        (openOutMatches rInvB2 5 9) (describeResult rInvB2)
+    , checkEq "scope B open after scope A invalidation does not fetch"
+        (4 : Nat) fetchInv4.length
+    , checkEq "scope B open after invalidation counts cacheHit"
+        (stInv3.cacheHits + 1) stInv4.cacheHits ]
+
+  let newBacking := backingEntry ["inv", "blob"] 9 4 0x1b7 1000 1000 .mode
+  let _ ← putEntry svcInv newBacking
+  let cacheIAAllGone ← LeanIn.Task.Async.ofIO (pathAbsent cacheIA)
+  let cacheIBAllGone ← LeanIn.Task.Async.ofIO (pathAbsent cacheIB)
+  let stInv5 ← statsOf svcInv
+  let rInvA4 ← sendReq svcInv (openReq scopeA invBlob 0)
+  let fetchInv5 ← LeanIn.Task.Async.ofIO remoteInv.fetchCalls
+  let cases := cases ++
+    [ checkBool "model-driven putBaseEntry removes scope A cache file" cacheIAAllGone
+        s!"{cacheIA}"
+    , checkBool "model-driven putBaseEntry removes scope B cache file" cacheIBAllGone
+        s!"{cacheIB}"
+    , checkEq "model-driven replacement increments invalidations"
+        (stInv4.invalidations + 1) stInv5.invalidations
+    , checkBool "open after model-driven invalidation refetches"
+        (openOutMatches rInvA4 6 9) (describeResult rInvA4)
+    , checkEq "model-driven invalidation causes fifth fetch" (5 : Nat) fetchInv5.length ]
+
+  -- Part C: remote put failure then recovery
+  let putFailRoot := grpRoot / "putfail"
+  LeanIn.Task.Async.ofIO (ensureDir putFailRoot)
+  let remotePF ← LeanIn.Task.Async.ofIO newFakeRemote
+  let metaPF ← LeanIn.Task.Async.ofIO newFakeMetadata
+  let configPF : Config := { cacheRoot := putFailRoot, blockingWorkers := 2 }
+  let svcPF ← newService putFailRoot remotePF metaPF 2
+  let _ ← putEntry svcPF (dirEntry ["err"] 0x1ed 0 0)
+  let _ ← putShadow svcPF (virtualEntry ["err", "f"] (ByteArray.mk #[7])
+    0x1b6 1000 1000 true 1 .allow)
+  let errDir ← lookupNode svcPF scopeA 1 "err"
+  let errFile ← lookupNode svcPF scopeA errDir "f"
+  let oPF ← sendReq svcPF (openReq scopeA errFile 0x1)
+  let fhPF := match openOut? oPF with | some o => o.fh | none => 0
+  let cachePF := (cachePath? configPF scopeA ["err", "f"]).getD ""
+  LeanIn.Task.Async.ofIO (remotePF.setPutFault (some .nospc))
+  let stPF0 ← statsOf svcPF
+  let wPF1 ← sendReq svcPF (writeReq scopeA errFile fhPF 0 (ByteArray.mk #[8, 9]))
+  let stPF1 ← statsOf svcPF
+  let recPF1 ← LeanIn.Task.Async.ofIO (remotePF.record? scopeA ["err", "f"])
+  let cachePFAbsent ← LeanIn.Task.Async.ofIO (pathAbsent cachePF)
+  let rdPF1 ← sendReq svcPF (readReq scopeA errFile fhPF 0 16)
+  LeanIn.Task.Async.ofIO (remotePF.setPutFault none)
+  let wPF2 ← sendReq svcPF (writeReq scopeA errFile fhPF 0 (ByteArray.mk #[4]))
+  let stPF2 ← statsOf svcPF
+  let putPF2 ← LeanIn.Task.Async.ofIO remotePF.putCalls
+  let recPF2 ← LeanIn.Task.Async.ofIO (remotePF.record? scopeA ["err", "f"])
+  let cachePF2 ← LeanIn.Task.Async.ofIO (fileHasBytes cachePF (ByteArray.mk #[4, 9]))
+  let cases := cases ++
+    [ checkErr "remote put failure returns its errno" .nospc wPF1
+    , checkEq "remote put failure increments writeThroughFailures"
+        (stPF0.writeThroughFailures + 1) stPF1.writeThroughFailures
+    , checkEq "remote put failure does not increment writeThroughs"
+        stPF0.writeThroughs stPF1.writeThroughs
+    , checkEq "remote put failure leaves remote record absent" (none : Option ByteArray)
+        recPF1
+    , checkBool "remote put failure leaves cache file absent" cachePFAbsent s!"{cachePF}"
+    , checkEq "remote put failure leaves model updated" (some (ByteArray.mk #[8, 9]))
+        (dataOut? rdPF1)
+    , checkEq "recovered write succeeds"
+        ((writeOut? wPF2).map (fun w => w.size)) (some (1 : UInt32))
+    , checkOptBytesEq "recovered write updates remote record"
+        (some (ByteArray.mk #[4, 9])) recPF2
+    , checkBool "recovered write updates cache file" cachePF2 s!"{cachePF}"
+    , checkEq "recovered write increments writeThroughs"
+        (stPF1.writeThroughs + 1) stPF2.writeThroughs
+    , checkEq "remote put failure count stays one"
+        (stPF0.writeThroughFailures + 1) stPF2.writeThroughFailures
+    , checkEq "remote put calls recorded twice" (2 : Nat) putPF2.length ]
+
+  -- Part D: cache write failure then recovery
+  let cacheFailRoot := grpRoot / "cachefail"
+  LeanIn.Task.Async.ofIO (ensureDir cacheFailRoot)
+  let remoteCF ← LeanIn.Task.Async.ofIO newFakeRemote
+  let metaCF ← LeanIn.Task.Async.ofIO newFakeMetadata
+  let configCF : Config := { cacheRoot := cacheFailRoot, blockingWorkers := 2 }
+  let svcCF ← newService cacheFailRoot remoteCF metaCF 2
+  let _ ← putEntry svcCF (dirEntry ["err"] 0x1ed 0 0)
+  let _ ← putShadow svcCF (virtualEntry ["err", "f"] (ByteArray.mk #[1])
+    0x1b6 1000 1000 true 1 .allow)
+  let cfDir ← lookupNode svcCF scopeA 1 "err"
+  let cfFile ← lookupNode svcCF scopeA cfDir "f"
+  let oCF ← sendReq svcCF (openReq scopeA cfFile 0x1)
+  let fhCF := match openOut? oCF with | some o => o.fh | none => 0
+  let cacheCF := (cachePath? configCF scopeA ["err", "f"]).getD ""
+  LeanIn.Task.Async.ofIO (ensureDir cacheCF)
+  let stCF0 ← statsOf svcCF
+  let wCF1 ← sendReq svcCF (writeReq scopeA cfFile fhCF 0 (ByteArray.mk #[3]))
+  let stCF1 ← statsOf svcCF
+  let recCF1 ← LeanIn.Task.Async.ofIO (remoteCF.record? scopeA ["err", "f"])
+  let cacheCFIsDir ← LeanIn.Task.Async.ofIO (isDirectory cacheCF)
+  let noTmpCF1 ← LeanIn.Task.Async.ofIO (noTmpUnder cacheFailRoot)
+  let rdCF1 ← sendReq svcCF (readReq scopeA cfFile fhCF 0 16)
+  let _ ← LeanIn.Task.Async.ofIO (IO.FS.removeDir cacheCF)
+  let wCF2 ← sendReq svcCF (writeReq scopeA cfFile fhCF 0 (ByteArray.mk #[4]))
+  let stCF2 ← statsOf svcCF
+  let recCF2 ← LeanIn.Task.Async.ofIO (remoteCF.record? scopeA ["err", "f"])
+  let cacheCF2 ← LeanIn.Task.Async.ofIO (fileHasBytes cacheCF (ByteArray.mk #[4]))
+  let noTmpCF2 ← LeanIn.Task.Async.ofIO (noTmpUnder cacheFailRoot)
+  let cases := cases ++
+    [ checkErr "cache failure returns io" .io wCF1
+    , checkEq "cache failure increments writeThroughFailures"
+        (stCF0.writeThroughFailures + 1) stCF1.writeThroughFailures
+    , checkEq "cache failure does not increment writeThroughs"
+        stCF0.writeThroughs stCF1.writeThroughs
+    , checkOptBytesEq "cache failure still wrote remote record"
+        (some (ByteArray.mk #[3])) recCF1
+    , checkBool "cache failure left directory in place" cacheCFIsDir s!"{cacheCF}"
+    , checkBool "cache failure leaves no temp file" noTmpCF1 "temp file present"
+    , checkEq "cache failure leaves model updated" (some (ByteArray.mk #[3]))
+        (dataOut? rdCF1)
+    , checkEq "recovered cache write succeeds"
+        ((writeOut? wCF2).map (fun w => w.size)) (some (1 : UInt32))
+    , checkOptBytesEq "recovered cache write updates remote"
+        (some (ByteArray.mk #[4])) recCF2
+    , checkBool "recovered cache write writes cache file" cacheCF2 s!"{cacheCF}"
+    , checkEq "recovered cache write increments writeThroughs"
+        (stCF1.writeThroughs + 1) stCF2.writeThroughs
+    , checkEq "recovered cache write keeps failure count"
+        (stCF0.writeThroughFailures + 1) stCF2.writeThroughFailures
+    , checkBool "recovered cache write leaves no temp file" noTmpCF2 "temp file present" ]
+
+  -- Part E: remote delete failure
+  let delFailRoot := grpRoot / "delfail"
+  LeanIn.Task.Async.ofIO (ensureDir delFailRoot)
+  let remoteDF ← LeanIn.Task.Async.ofIO newFakeRemote
+  let metaDF ← LeanIn.Task.Async.ofIO newFakeMetadata
+  let configDF : Config := { cacheRoot := delFailRoot, blockingWorkers := 2 }
+  let dfBytes := ByteArray.mk #[5]
+  LeanIn.Task.Async.ofIO (remoteDF.seed scopeA ["del", "f"] dfBytes)
+  let cacheDF := (cachePath? configDF scopeA ["del", "f"]).getD ""
+  LeanIn.Task.Async.ofIO (writeFixture cacheDF dfBytes)
+  let svcDF ← newService delFailRoot remoteDF metaDF 2
+  let _ ← putEntry svcDF (dirEntry ["del"] 0x1ed 1000 1000 true)
+  let _ ← putShadow svcDF (virtualEntry ["del", "f"] dfBytes 0x1b6 1000 1000 true 1 .allow)
+  let dfDir ← lookupNode svcDF scopeA 1 "del"
+  let dfFile ← lookupNode svcDF scopeA dfDir "f"
+  let _ := dfFile
+  LeanIn.Task.Async.ofIO (remoteDF.setDeleteFault (some .io))
+  let stDF0 ← statsOf svcDF
+  let rDF ← sendReq svcDF (unlinkReq scopeA dfDir "f")
+  let stDF1 ← statsOf svcDF
+  let recDF ← LeanIn.Task.Async.ofIO (remoteDF.record? scopeA ["del", "f"])
+  let cacheDFStill ← LeanIn.Task.Async.ofIO (fileHasBytes cacheDF dfBytes)
+  let delDF ← LeanIn.Task.Async.ofIO remoteDF.deleteCalls
+  let lookupDF ← sendReq svcDF (lookupReq scopeA dfDir "f")
+  let cases := cases ++
+    [ checkErr "remote delete failure returns io" .io rDF
+    , checkEq "remote delete failure increments writeThroughFailures"
+        (stDF0.writeThroughFailures + 1) stDF1.writeThroughFailures
+    , checkEq "remote delete failure does not increment writeThroughs"
+        stDF0.writeThroughs stDF1.writeThroughs
+    , checkOptBytesEq "remote delete failure leaves remote record"
+        (some dfBytes) recDF
+    , checkBool "remote delete failure leaves cache file" cacheDFStill s!"{cacheDF}"
+    , checkEq "remote delete failure records one delete call"
+        ([{ scope := scopeA, path := ["del", "f"] }] : List DeleteCall) delDF
+    , checkErr "remote delete failure leaves model removed" .noent lookupDF ]
+
+  -- Part F: remote move failure
+  let moveFailRoot := grpRoot / "movefail"
+  LeanIn.Task.Async.ofIO (ensureDir moveFailRoot)
+  let remoteMF ← LeanIn.Task.Async.ofIO newFakeRemote
+  let metaMF ← LeanIn.Task.Async.ofIO newFakeMetadata
+  let configMF : Config := { cacheRoot := moveFailRoot, blockingWorkers := 2 }
+  let mfBytes := ByteArray.mk #[6]
+  LeanIn.Task.Async.ofIO (remoteMF.seed scopeA ["mv", "old"] mfBytes)
+  let cacheMFOld := (cachePath? configMF scopeA ["mv", "old"]).getD ""
+  let cacheMFNew := (cachePath? configMF scopeA ["mv", "new"]).getD ""
+  LeanIn.Task.Async.ofIO (writeFixture cacheMFOld mfBytes)
+  let svcMF ← newService moveFailRoot remoteMF metaMF 2
+  let _ ← putEntry svcMF (dirEntry ["mv"] 0x1ed 1000 1000 true)
+  let _ ← putShadow svcMF (virtualEntry ["mv", "old"] mfBytes 0x1b6 1000 1000 true 1 .allow)
+  let mfDir ← lookupNode svcMF scopeA 1 "mv"
+  let _ ← lookupNode svcMF scopeA mfDir "old"
+  LeanIn.Task.Async.ofIO (remoteMF.setMoveFault (some .io))
+  let stMF0 ← statsOf svcMF
+  let rMF ← sendReq svcMF (renameReq scopeA mfDir mfDir "old" "new")
+  let stMF1 ← statsOf svcMF
+  let recMFOld ← LeanIn.Task.Async.ofIO (remoteMF.record? scopeA ["mv", "old"])
+  let recMFNew ← LeanIn.Task.Async.ofIO (remoteMF.record? scopeA ["mv", "new"])
+  let cacheMFOldStill ← LeanIn.Task.Async.ofIO (fileHasBytes cacheMFOld mfBytes)
+  let cacheMFNewAbsent ← LeanIn.Task.Async.ofIO (pathAbsent cacheMFNew)
+  let moveMF ← LeanIn.Task.Async.ofIO remoteMF.moveCalls
+  let lookupNew ← sendReq svcMF (lookupReq scopeA mfDir "new")
+  let cases := cases ++
+    [ checkErr "remote move failure returns io" .io rMF
+    , checkEq "remote move failure increments writeThroughFailures"
+        (stMF0.writeThroughFailures + 1) stMF1.writeThroughFailures
+    , checkEq "remote move failure does not increment writeThroughs"
+        stMF0.writeThroughs stMF1.writeThroughs
+    , checkOptBytesEq "remote move failure leaves old remote record"
+        (some mfBytes) recMFOld
+    , checkEq "remote move failure leaves new remote record absent"
+        (none : Option ByteArray) recMFNew
+    , checkBool "remote move failure leaves old cache file" cacheMFOldStill s!"{cacheMFOld}"
+    , checkBool "remote move failure leaves new cache absent" cacheMFNewAbsent
+        s!"{cacheMFNew}"
+    , checkEq "remote move failure records one move call"
+        ([{ scope := scopeA, fromPath := ["mv", "old"], toPath := ["mv", "new"] }] :
+          List MoveCall) moveMF
+    , checkBool "remote move failure leaves model renamed"
+        ((entryOut? lookupNew).isSome) (describeResult lookupNew) ]
+
+  -- Part G: policy refusal before fetch
+  let polRoot := grpRoot / "policy"
+  LeanIn.Task.Async.ofIO (ensureDir polRoot)
+  let remotePol ← LeanIn.Task.Async.ofIO newFakeRemote
+  let metaPol ← LeanIn.Task.Async.ofIO newFakeMetadata
+  let configPol : Config := { cacheRoot := polRoot, blockingWorkers := 2 }
+  LeanIn.Task.Async.ofIO (remotePol.seed scopeA ["p", "b"] (ByteArray.mk #[1, 2]))
+  let svcPol ← newService polRoot remotePol metaPol 2
+  let _ ← putEntry svcPol (dirEntry ["p"] 0x1ed 0 0)
+  let _ ← putEntry svcPol (backingEntry ["p", "b"] 3 2 0x1b6 1000 1000 .mode)
+  let polDir ← lookupNode svcPol scopeA 1 "p"
+  let polFile ← lookupNode svcPol scopeA polDir "b"
+  let _ ← putPolicyCall svcPol ["p", "b"] (.deny .rofs)
+  let stPol0 ← statsOf svcPol
+  let rPol ← sendReq svcPol (openReq scopeA polFile 0x1)
+  let stPol1 ← statsOf svcPol
+  let fetchPol ← LeanIn.Task.Async.ofIO remotePol.fetchCalls
+  let cachePol := (cachePath? configPol scopeA ["p", "b"]).getD ""
+  let cachePolAbsent ← LeanIn.Task.Async.ofIO (pathAbsent cachePol)
+  let cases := cases ++
+    [ checkErr "policy refusal returns rofs" .rofs rPol
+    , checkEq "policy refusal increments permissionRefusals"
+        (stPol0.permissionRefusals + 1) stPol1.permissionRefusals
+    , checkEq "policy refusal performs no fetch" (0 : Nat) fetchPol.length
+    , checkBool "policy refusal leaves no cache file" cachePolAbsent s!"{cachePol}" ]
+
+  -- Part H: fetch failure has no cache or remote mutation
+  let ffRoot := grpRoot / "fetchfail"
+  LeanIn.Task.Async.ofIO (ensureDir ffRoot)
+  let remoteFF ← LeanIn.Task.Async.ofIO newFakeRemote
+  let metaFF ← LeanIn.Task.Async.ofIO newFakeMetadata
+  let configFF : Config := { cacheRoot := ffRoot, blockingWorkers := 2 }
+  let svcFF ← newService ffRoot remoteFF metaFF 2
+  let _ ← putEntry svcFF (dirEntry ["f"] 0x1ed 0 0)
+  let _ ← putEntry svcFF (backingEntry ["f", "b"] 4 3 0x1b6 1000 1000 .mode)
+  LeanIn.Task.Async.ofIO (remoteFF.setFetchFault (some .io))
+  let ffDir ← lookupNode svcFF scopeA 1 "f"
+  let ffFile ← lookupNode svcFF scopeA ffDir "b"
+  let rFF ← sendReq svcFF (openReq scopeA ffFile 0)
+  let stFF ← statsOf svcFF
+  let cacheFF := (cachePath? configFF scopeA ["f", "b"]).getD ""
+  let cacheFFAbsent ← LeanIn.Task.Async.ofIO (pathAbsent cacheFF)
+  let putFF ← LeanIn.Task.Async.ofIO remoteFF.putCalls
+  let delFF ← LeanIn.Task.Async.ofIO remoteFF.deleteCalls
+  let moveFF ← LeanIn.Task.Async.ofIO remoteFF.moveCalls
+  let cases := cases ++
+    [ checkErr "fetch failure returns its errno" .io rFF
+    , checkEq "fetch failure increments fetchFailures"
+        (1 : Nat) stFF.fetchFailures
+    , checkEq "fetch failure increments fetches" (1 : Nat) stFF.fetches
+    , checkBool "fetch failure leaves no cache file" cacheFFAbsent s!"{cacheFF}"
+    , checkBool "fetch failure performs no remote mutation"
+        (putFF.isEmpty && delFF.isEmpty && moveFF.isEmpty) "remote mutation recorded" ]
+
+  -- Part I: close idempotence and post-close refusal
+  let closeRoot := grpRoot / "close"
+  LeanIn.Task.Async.ofIO (ensureDir closeRoot)
+  let remoteCl ← LeanIn.Task.Async.ofIO newFakeRemote
+  let metaCl ← LeanIn.Task.Async.ofIO newFakeMetadata
+  let svcCl ← newService closeRoot remoteCl metaCl 2
+  let _ ← putEntry svcCl (dirEntry ["c"] 0x1ed 0 0)
+  let _ ← putShadow svcCl (virtualEntry ["c", "f"] (ByteArray.mk #[1])
+    0x1b6 1000 1000 true 1 .allow)
+  let clDir ← lookupNode svcCl scopeA 1 "c"
+  let clFile ← lookupNode svcCl scopeA clDir "f"
+  let oCl ← sendReq svcCl (openReq scopeA clFile 0x1)
+  let fhCl := match openOut? oCl with | some o => o.fh | none => 0
+  let _ ← sendReq svcCl (writeReq scopeA clFile fhCl 0 (ByteArray.mk #[2]))
+  let stCl0 ← statsOf svcCl
+  let putCl0 ← LeanIn.Task.Async.ofIO remoteCl.putCalls
+  let filesCl0 ← LeanIn.Task.Async.ofIO (fileSet closeRoot)
+  let closeOk ← LeanIn.Task.Async.ofIO do
+    Service.close svcCl
+    Service.close svcCl
+    pure true
+  let rCl1 ← sendReq svcCl (writeReq scopeA clFile fhCl 0 (ByteArray.mk #[3]))
+  let rCl2 ← sendReq svcCl (unlinkReq scopeA clDir "f")
+  let rCl3 ← sendReq svcCl (lookupReq scopeA 1 "c")
+  let stCl1 ← statsOf svcCl
+  let putCl1 ← LeanIn.Task.Async.ofIO remoteCl.putCalls
+  let filesCl1 ← LeanIn.Task.Async.ofIO (fileSet closeRoot)
+  let cases := cases ++
+    [ checkBool "close idempotent" closeOk ""
+    , checkErr "post-close WRITE returns io" .io rCl1
+    , checkErr "post-close UNLINK returns io" .io rCl2
+    , checkErr "post-close LOOKUP returns io" .io rCl3
+    , checkEq "post-close stats unchanged" stCl0 stCl1
+    , checkEq "post-close remote put calls unchanged" putCl0.length putCl1.length
+    , checkEq "post-close cache files unchanged" filesCl0 filesCl1 ]
+  pure cases
+
+private def wp7Group (root : System.FilePath)
+    (_push : LeanIn.Task.Item → BaseIO Unit) : LeanIn.Task.Async CheckGroup := do
+  let cases ← wp7Cases root
+  pure { name := "WP7", cases := cases }
+
+-- WP8 --------------------------------------------------------------------------------------
+
+private def forbiddenLeanTokens : List String :=
+  [ "IO." ++ "asTask", "Thread." ++ "create", "pthread_" ++ "create",
+    "sor" ++ "ry", "native_" ++ "decide", "axi" ++ "om", "mono" ++ "MsNow",
+    "mono" ++ "tonic", "IO." ++ "sleep", "System." ++ "time", "IO." ++ "monoNanosNow",
+    "/dev/" ++ "fuse", "mou" ++ "nt", "net" ++ "work", "Sock" ++ "et",
+    "IO." ++ "Process." ++ "spawn", "IO." ++ "Process." ++ "run",
+    "IO." ++ "Process." ++ "output", "IO." ++ "Process." ++ "check",
+    "IO." ++ "Process." ++ "wait", "Lean" ++ "In.Net", "IO." ++ "Ref" ]
+
+private def forbiddenRunTokens : List String :=
+  [ "sle" ++ "ep", "time" ++ "out", "fl" ++ "ock", "cu" ++ "rl", "wg" ++ "et",
+    "/dev/" ++ "fuse", "sk" ++ "ip" ]
+
+private def containsAnyToken (text : String) (tokens : List String) : Bool :=
+  tokens.any (fun token => containsSubstr text token)
+
+private def resolvePackageRoots : IO (System.FilePath × System.FilePath) := do
+  let cwd ← IO.currentDir
+  if ← isRegularFile (cwd / "lakefile.lean") then
+    pure (cwd, cwd / ".." / "..")
+  else if ← isRegularFile (cwd / "examples" / "writable-projection" / "lakefile.lean") then
+    pure (cwd / "examples" / "writable-projection", cwd)
+  else
+    pure (cwd, cwd / ".." / "..")
+
+private def wp8Cases (_root : System.FilePath) : IO (List CheckCase) := do
+  let (pkgRoot, repoRoot) ← resolvePackageRoots
+  let exampleDir := pkgRoot
+  let testDir := repoRoot / "tests" / "writable-example"
+  let lake := exampleDir / "lakefile.lean"
+  let manifest := exampleDir / "lake-manifest.json"
+  let toolchain := exampleDir / "lean-toolchain"
+  let rootMod := exampleDir / "WritableProjection.lean"
+  let readme := exampleDir / "README.md"
+  let checkFile := testDir / "WritableProjectionCheck.lean"
+  let runSh := testDir / "run.sh"
+  let auditSh := testDir / "audit.sh"
+  let expectedFiles : List System.FilePath :=
+    [ lake, manifest, toolchain, rootMod, readme,
+      exampleDir / "WritableProjection" / "Types.lean",
+      exampleDir / "WritableProjection" / "Locks.lean",
+      exampleDir / "WritableProjection" / "Files.lean",
+      exampleDir / "WritableProjection" / "Service.lean",
+      checkFile, runSh, auditSh ]
+  let cases0 : List CheckCase := []
+  let mut cases := cases0
+  for file in expectedFiles do
+    let present ← isRegularFile file
+    cases := cases ++
+      [ checkBool s!"package/check file present: {file.fileName.getD file.toString}"
+          present s!"missing {file}" ]
+  let lakeText ← (readFileText? lake).map (fun o => o.getD "")
+  let manifestText ← (readFileText? manifest).map (fun o => o.getD "")
+  let toolText ← (readFileText? toolchain).map (fun o => o.getD "")
+  let rootText ← (readFileText? rootMod).map (fun o => o.getD "")
+  let checkText ← (readFileText? checkFile).map (fun o => o.getD "")
+  let runText ← (readFileText? runSh).map (fun o => o.getD "")
+  let auditText ← (readFileText? auditSh).map (fun o => o.getD "")
+  cases := cases ++
+    [ checkBool "lakefile requires exact LeanIn v0.32.1"
+        (containsSubstr lakeText
+          "require leanin from git \"https://github.com/scidonia/leanin\" @ \"v0.32.1\"")
+        "leanin require line absent"
+    , checkBool "lakefile requires fuse from ../.."
+        (containsSubstr lakeText "require fuse from \"../..\"") "fuse require line absent"
+    , checkBool "lakefile defines writable-projection-check executable"
+        (containsSubstr lakeText "lean_exe «writable-projection-check»" &&
+          containsSubstr lakeText "srcDir := \"../../tests/writable-example\"")
+        "check executable wiring absent"
+    , checkBool "manifest pins LeanIn rev and inputRev"
+        (containsSubstr manifestText
+            "\"rev\": \"69a9c3a6415751ff5d0b8751c2cfabe79671caa0\"" &&
+          containsSubstr manifestText "\"inputRev\": \"v0.32.1\"" &&
+          containsSubstr manifestText "\"dir\": \"../..\"" &&
+          containsSubstr manifestText "\"name\": \"«writable-projection»\"")
+        "manifest pins differ"
+    , checkBool "lean-toolchain pins v4.35.0"
+        (containsSubstr toolText "leanprover/lean4:v4.35.0") "toolchain pin absent"
+    , checkBool "root module imports all four submodules"
+        (containsSubstr rootText "import WritableProjection.Types" &&
+          containsSubstr rootText "import WritableProjection.Locks" &&
+          containsSubstr rootText "import WritableProjection.Files" &&
+          containsSubstr rootText "import WritableProjection.Service")
+        "submodule imports incomplete"
+    , checkBool "root module documents direct handleRequestAsync composition"
+        (containsSubstr rootText "Service.handleRequestAsync") "composition doc absent"
+    , checkBool "check uses Service.handleRequestAsync composition"
+        (containsSubstr checkText "Service.handleRequestAsync") "check composition absent"
+    , checkBool "check defines exactly one executor"
+        ((checkText.splitOn ("LeanIn.Sched." ++ "Executor.new")).length == 2)
+        s!"executor token occurrences: {(checkText.splitOn ("LeanIn.Sched." ++ "Executor.new")).length - 1}"
+    , checkBool "run.sh wires package build, check build, temp root, and executable"
+        (containsSubstr runText "pkg=\"$root/examples/writable-projection\"" &&
+          containsSubstr runText "(cd \"$pkg\" && lake build)" &&
+          containsSubstr runText "(cd \"$pkg\" && lake build writable-projection-check)" &&
+          containsSubstr runText "mktemp -d" &&
+          containsSubstr runText "export WRITABLE_PROJECTION_CACHE_ROOT=\"$cache_root\"" &&
+          containsSubstr runText "lake exe writable-projection-check" &&
+          containsSubstr runText "exit 1")
+        "runner wiring incomplete"
+    , checkBool "run.sh has no prohibited runner token"
+        (!containsAnyToken runText.toLower forbiddenRunTokens) "prohibited runner token present"
+    , checkBool "audit.sh has per-check and summary reporting"
+        (containsSubstr auditText "ok WPA/" && containsSubstr auditText "FAIL WPA/" &&
+          containsSubstr auditText "ok WPA (" && containsSubstr auditText "exit 0" &&
+          containsSubstr auditText "exit 1")
+        "audit reporting absent" ]
+  -- Forbidden token scan with affirmative and negative detector controls.
+  let badControl := String.intercalate " " forbiddenLeanTokens
+  let safeControl := "ordinary source text with no prohibited markers"
+  let detector := fun text => containsAnyToken text forbiddenLeanTokens
+  cases := cases ++
+    [ checkBool "forbidden token detector matches affirmative control" (detector badControl)
+        "detector missed known-prohibited control text"
+    , checkBool "forbidden token detector rejects safe control" (!detector safeControl)
+        "detector matched safe control text" ]
+  let leanFiles : List System.FilePath :=
+    [ rootMod, exampleDir / "WritableProjection" / "Types.lean",
+      exampleDir / "WritableProjection" / "Locks.lean",
+      exampleDir / "WritableProjection" / "Files.lean",
+      exampleDir / "WritableProjection" / "Service.lean", checkFile ]
+  for file in leanFiles do
+    let text ← (readFileText? file).map (fun o => o.getD "")
+    let hits := forbiddenLeanTokens.filter (fun token => containsSubstr text token)
+    cases := cases ++
+      [ checkBool s!"no prohibited Lean token in {file.fileName.getD file.toString}"
+          hits.isEmpty s!"found tokens {repr hits}" ]
+  pure cases
+
+private def wp8Group (root : System.FilePath)
+    (_push : LeanIn.Task.Item → BaseIO Unit) : LeanIn.Task.Async CheckGroup := do
+  let cases ← LeanIn.Task.Async.ofIO (wp8Cases root)
+  pure { name := "WP8", cases := cases }
+
+-- Main -------------------------------------------------------------------------------------
+
+private def groupBuilders :
+    List (String × (System.FilePath → (LeanIn.Task.Item → BaseIO Unit) →
+      LeanIn.Task.Async CheckGroup)) :=
+  [ ("WP1", wp1Group), ("WP2", wp2Group), ("WP3", wp3Group), ("WP4", wp4Group),
+    ("WP5", wp5Group), ("WP6", wp6Group), ("WP7", wp7Group), ("WP8", wp8Group) ]
+
+def main : IO UInt32 := do
+  let root? ← IO.getEnv "WRITABLE_PROJECTION_CACHE_ROOT"
+  match root? with
+  | none =>
+    IO.println "FAIL WP1: WRITABLE_PROJECTION_CACHE_ROOT is required and must name an absolute existing directory"
+    pure 1
+  | some root =>
+    if root.isEmpty || !strStartsWith root "/" || !(← isDirectory root) then
+      IO.println s!"FAIL WP1: WRITABLE_PROJECTION_CACHE_ROOT must name an absolute existing directory (got {root})"
+      pure 1
+    else
+      let rootPath : System.FilePath := System.FilePath.mk root
+      let executor ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 3
+      let push := LeanIn.Runtime.sharedPush executor
+      let program : LeanIn.Task.Async (Nat × Nat) := do
+        let mut total := 0
+        let mut failures := 0
+        for (_name, build) in groupBuilders do
+          let group ← build rootPath push
+          let (count, groupFailures) ← LeanIn.Task.Async.ofIO (emitGroup group)
+          total := total + count
+          failures := failures + groupFailures
+        pure (total, failures)
+      try
+        let (_, (total, failures)) ← LeanIn.Runtime.runCarriersWait executor 3 program
+        if failures == 0 then
+          IO.println s!"all checks passed ({total} cases)"
+        else
+          IO.println s!"{failures} of {total} checks failed"
+        (← IO.getStdout).flush
+        IO.Process.exit (if failures == 0 then (0 : UInt8) else 1)
+      catch err =>
+        IO.println s!"FAIL check execution: {err}"
+        (← IO.getStdout).flush
+        pure 1
+
+end WritableProjectionCheck
+
+def main : IO UInt32 := WritableProjectionCheck.main
