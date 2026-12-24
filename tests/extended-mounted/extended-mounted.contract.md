@@ -1,0 +1,284 @@
+# Mounted extended-operation host behavior contract
+
+Behavior of the nested `extended-mounted` package, its projection server executable, and the
+host projection suite under `tests/extended-mounted/`, expressed through the public
+`tests/extended-mounted/host_suite.sh` script boundary, the built
+`tests/extended-mounted/.lake/build/bin/leanin-fuse-extended-mounted` server executable over
+`/dev/fuse`, `fusermount3`, and the `unshare -Urm` mount wrapper, the mounted projection fixture
+paths (`ext/mutable.txt`, `ext/readonly.txt`, `ext/perm-0444.txt`, `ext/deny.txt`,
+`ext/dir-0555`, `data/backing.bin`, `cred/owned.txt`, `cred/policy.txt`, and roots `/`, `/ext`,
+`/data`, `/cred`), the relayed `ok extended-mounted-host-projection:` evidence lines, the server
+`READY`/`BLOCKED`/`STATS`/`DONE` report protocol, `/proc/self/mountinfo`, and repository status.
+
+Each scenario names its actor, the external boundary it crosses, the observable state and
+actions, the relation that must hold, and the requirement intent.
+
+---
+
+### XM1
+
+- **Actor:** an unprivileged host user (uid 1000, no initial-namespace `CAP_SYS_ADMIN`) and
+  package builder at the worktree root inside the flake dev shell.
+- **Boundary:** the nested Lake package build in `tests/extended-mounted/`, the built executable
+  `tests/extended-mounted/.lake/build/bin/leanin-fuse-extended-mounted` invoked with invalid
+  argument lists, and `tests/extended-mounted/host_suite.sh` invoked with `LEANIN_FUSE_WORKTREE`
+  pointing at a temporary empty root whose built server prerequisite is missing.
+- **Given:** the worktree with `tests/extended-mounted/` present; a flake dev shell providing
+  `lake`, `nix`, `python3`, `fusermount3`, and `unshare`; `/dev/fuse` present; a temporary
+  directory created outside the repository by the contract script; no built server at the
+  missing worktree path.
+- **When:** the scenario runs `(cd tests/extended-mounted && lake build)` from the worktree root,
+  invokes the built server with no arguments, with an unknown mode, and with incomplete or
+  over-arity `projection` arguments under an isolated `TMPDIR`, and invokes
+  `LEANIN_FUSE_WORKTREE="$tmp/missing" bash tests/extended-mounted/host_suite.sh` under a bounded
+  watchdog.
+- **Then:**
+  1. `lake build` in `tests/extended-mounted` exits `0` and produces an executable
+     `tests/extended-mounted/.lake/build/bin/leanin-fuse-extended-mounted` (the file exists and
+     is executable);
+  2. each invalid server invocation exits exactly `2`, writes to stderr the exact usage line
+     `usage: leanin-fuse-extended-mounted projection <mountpoint> <state-root> <report-path>`,
+     emits no `READY ` line on stdout or stderr, creates no report file at any passed report
+     path, and creates no temporary file or directory under the invocation's `TMPDIR`;
+  3. the missing-server `host_suite.sh` invocation exits nonzero (not `0`, not a skip or watchdog
+     expiry), prints to stderr a `FAIL extended-mounted-host:` line naming the missing built
+     server path
+     `$tmp/missing/tests/extended-mounted/.lake/build/bin/leanin-fuse-extended-mounted`, prints
+     no `ok extended-mounted-host: projection evidence verified` line and no
+     `ok extended-mounted-host-projection:` line, and leaves no mount under `$tmp` and no
+     temporary tree created under `$tmp/missing` beyond the scenario's own empty directory;
+  4. the scenario cleans its temporary tree on every exit path and leaves no mount or server
+     process behind.
+- **Why:** the nested package must build as a real package, expose a machine-checkable CLI
+  preflight that refuses invalid invocations with an exact usage line and nonzero exit, and fail
+  loudly rather than skip when its built server prerequisite is absent.
+
+### XM2
+
+- **Actor:** an unprivileged host user (uid 1000, no initial-namespace `CAP_SYS_ADMIN`, running
+  inside the suite's `unshare -Urm` wrapper) invoking the host projection suite from the worktree
+  root inside the flake dev shell.
+- **Boundary:** `bash tests/extended-mounted/host_suite.sh` — its stdout, stderr, and exit status,
+  the relayed `ok extended-mounted-host-projection:` client evidence lines and their parsed
+  `READY`/`DONE`/`STATS` fields, the mounted projection mountpoint and fixture paths
+  (`ext/mutable.txt`, `ext/readonly.txt`, `ext/perm-0444.txt`, `ext/deny.txt`, `ext/dir-0555`,
+  `data/backing.bin`, `cred/owned.txt`, `cred/policy.txt`, roots `/`, `/ext`, `/data`, `/cred`),
+  `/proc/self/mountinfo`, and `git status --porcelain=v1 -uall` over the repository.
+- **Given:** the built server executable and LeanIn shared libraries present from the package
+  build; `/dev/fuse`, `fusermount3`, `python3`, and `unshare`; the worktree's
+  tracked/untracked status captured immediately before the scenario invokes `host_suite.sh`;
+  temporary trees created by `host_suite.sh` under
+  `${TMPDIR:-/tmp}/leanin-fuse-extended-mounted-host.XXXXXX` and removed by its cleanup trap; the
+  deterministic fixture bytes (`ext/mutable.txt` 25 bytes, `ext/readonly.txt` 26 bytes,
+  `ext/perm-0444.txt` 25 bytes, `ext/deny.txt` 27 bytes, `data/backing.bin` 262144 bytes,
+  `cred/owned.txt` 26 bytes, `cred/policy.txt` 27 bytes).
+- **When:** from the worktree root the scenario runs `timeout 180 bash tests/extended-mounted/host_suite.sh`,
+  capturing stdout, stderr, and exit status; then captures `git status --porcelain=v1 -uall` and
+  checks for `__pycache__` or `*.pyc` under `tests/extended-mounted/` immediately after.
+- **Then:**
+  1. **completion:** exit status is `0`; stdout's final line is exactly
+     `ok extended-mounted-host: projection evidence verified`; no line beginning `FAIL ` appears
+     in stdout or stderr; no skip marker appears; no raw `BLOCKED ` or `ERROR ` line appears in
+     the captured output;
+  2. **READY bindings:** stdout contains exactly one
+     `ok extended-mounted-host-projection: READY ...` line with `mountTool=fusermount3`,
+     `mountToolVersion` matching `[0-9]+(\.[0-9]+)+`, `protocol` matching `7\.[0-9]+`, numeric
+     `flags` with `(flags & 8192) != 0` (`FUSE_DO_READDIRPLUS`), numeric `flags2` with
+     `(flags2 & 32) != 0` (`FUSE_PASSTHROUGH`), `maxStackDepth=1`, `passthrough=negotiated`,
+     `mode=writable`, `pump=leanin-iosource`, and a `mountpoint` under
+     `${TMPDIR:-/tmp}/leanin-fuse-extended-mounted-host.` ending `/run/mnt`, outside the
+     repository;
+  3. **DONE/STATS/clean-unmount bindings:** stdout contains exactly one
+     `ok extended-mounted-host-projection: DONE ...` line with `status=ok`,
+     `cleanUnmount=ok`, `mountTool=fusermount3`, and `mountToolVersion`, `protocol`, and
+     `mountpoint` equal to the parsed READY fields; the single parsed `STATS` line has numeric
+     extended-op counters `readdirplus`, `readlink`, `getxattr`, `listxattr`, `statx`, `lseek`,
+     `fsyncdir`, `symlink`, `link`, `mknod`, `setxattr`, `removexattr`, `fallocate`, and
+     `copy_file_range` all `>= 1`, and `activeEntries=0`, `activeHandles=0`, `openHandles=0`,
+     `releaseFailures=0`, `closeFailures=0`, `readsBacking=0`, `opensBackingWritable=0`,
+     `writeThroughFailures=0`, and `fetchFailures=0`; stdout contains exactly one
+     `ok extended-mounted-host-projection: clean-unmount mountpoint=<READY mountpoint> gone=1`
+     line and one `ok extended-mounted-host-projection: suite complete` line;
+  4. **fixture and readdirplus evidence:** stdout contains exactly one each of
+     `ok extended-mounted-host-projection: readdirplus path=/ exact=1 attrs=exact`,
+     `ok extended-mounted-host-projection: readdirplus path=/ext exact=1 attrs=exact`,
+     `ok extended-mounted-host-projection: readdirplus path=/data exact=1 attrs=exact`,
+     `ok extended-mounted-host-projection: readdirplus path=/cred exact=1 attrs=exact`,
+     `ok extended-mounted-host-projection: fixture path=ext/mutable.txt bytes=25 exact=1`,
+     `ok extended-mounted-host-projection: fixture path=ext/readonly.txt bytes=26 exact=1`,
+     `ok extended-mounted-host-projection: fixture path=ext/perm-0444.txt bytes=25 exact=1`,
+     `ok extended-mounted-host-projection: fixture path=ext/deny.txt size=27 mode=438 policy=deny-perm`,
+     `ok extended-mounted-host-projection: fixture path=data/backing.bin size=262144 mode=438`,
+     `ok extended-mounted-host-projection: fixture path=cred/owned.txt bytes=26 mode=420`, and
+     `ok extended-mounted-host-projection: fixture path=cred/policy.txt size=27 mode=438 policy=deny-perm`;
+  5. **namespace/metadata operations:** stdout contains exactly one each of
+     `ok extended-mounted-host-projection: symlink path=ext/xe-link target=mutable.txt readlink=exact lstat=lnk read=exact einval=1 eloop=1 empty-target-errno=2 kernel-filtered=1 nofollow-statx=lnk`,
+     `ok extended-mounted-host-projection: hardlink path=ext/xe-hard source=ext/mutable.txt ino=shared nlink=2 bytes=exact write-shared=1 unlink-nlink=1 missing-enoent=1 dir-eperm=1 dir0555-eacces=1`,
+     `ok extended-mounted-host-projection: mknod path=ext/xe-mknod kind=reg size=0 mode=384 readwrite=1 fifo-eopnotsupp=1 dir0555-eacces=1`,
+     `ok extended-mounted-host-projection: fsyncdir paths=root,ext ok=1`,
+     `ok extended-mounted-host-projection: lseek path=ext/xt-lseek.bin data=0 hole=10 set=3 cur=5 end=6 end-neg=6 data-at-end=61 exact=1`,
+     `ok extended-mounted-host-projection: statx path=ext/mutable.txt mask=0x7ff blksize=4096 type=S_IFREG attrs=exact`,
+     `ok extended-mounted-host-projection: statx path=cred/owned.txt attrs=exact`, and
+     `ok extended-mounted-host-projection: statx path=ext/xe-missing errno=2`;
+  6. **host permission/policy refusals:** stdout contains exactly one each of
+     `ok extended-mounted-host-projection: perm-readonly path=ext/readonly.txt open-write=30 setxattr=30 removexattr=30 bytes=unchanged xattrs=unchanged`,
+     `ok extended-mounted-host-projection: perm-mode path=ext/perm-0444.txt open-write=13 setxattr=13 removexattr=13 bytes=unchanged xattrs=unchanged`,
+     `ok extended-mounted-host-projection: perm-policy path=ext/deny.txt open=1 getxattr=1 listxattr=1 setxattr=1 removexattr=1 size=unchanged listing=unchanged`,
+     `ok extended-mounted-host-projection: perm-dir path=ext/dir-0555 symlink=13 mknod=13 link=13 listing=unchanged`, and
+     `ok extended-mounted-host-projection: refusal-state ext-listing=unchanged dir0555-listing=unchanged bytes=unchanged xattrs=unchanged`;
+  7. **no repository writes:** the worktree's `git status --porcelain=v1 -uall` immediately after
+     `host_suite.sh` is identical to the snapshot immediately before it, and no `__pycache__`
+     directory or `*.pyc` file exists under `tests/extended-mounted/` after the run;
+  8. **cleanup:** `/proc/self/mountinfo` has no entry under
+     `leanin-fuse-extended-mounted-host.`; no newly created temporary tree matching
+     `${TMPDIR:-/tmp}/leanin-fuse-extended-mounted-host.*` remains after the script exits; no
+     leftover process whose command line contains the READY mountpoint or the server invocation
+     remains.
+- **Why:** the unprivileged host mounts the projection server through the LeanIn pump and native
+  shim, serves the full namespace/metadata extended-operation surface and host permission
+  refusals, reports mount tool, version, and protocol bound to DONE, cleans up completely, and
+  leaves the repository untouched.
+
+### XM3
+
+- **Actor:** an unprivileged host user (uid 1000, no initial-namespace `CAP_SYS_ADMIN`, running
+  inside the suite's `unshare -Urm` wrapper) invoking `host_suite.sh` from the worktree root
+  inside the flake dev shell.
+- **Boundary:** `bash tests/extended-mounted/host_suite.sh` output, exit status, and the
+  `ok extended-mounted-host-projection:` xattr evidence lines for mounted `ext/xt-xattr` and
+  hard-linked `ext/xt-xshare`/`ext/xe-xhard`, mounted permission/policy entries
+  (`ext/readonly.txt`, `ext/perm-0444.txt`, `ext/deny.txt`), and `/proc/self/mountinfo`.
+- **Given:** the built server executable and LeanIn shared libraries, `/dev/fuse`,
+  `fusermount3`, `python3`, and `unshare` as in XM2; deterministic fixture entries; xattr value
+  constants `value-one` (9 bytes) and `value-two-longer` (15 bytes), 255-byte accepted name,
+  256-byte over-long name; mounted xattr behavior observes kernel/VFS filtering (empty and
+  256-byte names return `ERANGE`, 255-byte name succeeds; embedded-NUL names are truncated by
+  the syscall layer and are not asserted mounted).
+- **When:** from the worktree root the scenario runs
+  `timeout 180 bash tests/extended-mounted/host_suite.sh`, capturing stdout, stderr, and exit
+  status, and asserts the xattr evidence, permission refusals, STATS, and completion relations.
+- **Then:**
+  1. **xattr matrix:** stdout contains exactly one line
+     `ok extended-mounted-host-projection: xattr path=ext/xt-xattr set=1 get=1 replace=1 list=1 create-eexist=1 replace-enodata=1 get-missing-enodata=1 size0=1 erange-get=1 erange-list=1 empty-name-errno=34 long-name-errno=34 long255=ok remove=1 remove-missing-enodata=1`
+     (asserting the mounted `ERANGE`/`EEXIST`/`ENODATA` outcomes, size-0 size query, 1-byte
+     get/list `ERANGE`, and 255-byte name success);
+  2. **shared xattrs across hard link:** stdout contains exactly one
+     `ok extended-mounted-host-projection: xattr-link path=ext/xt-xshare shared=1 replace=1 remove=1`
+     line;
+  3. **permission/policy refusals:** stdout contains exactly one each of
+     `ok extended-mounted-host-projection: perm-readonly path=ext/readonly.txt open-write=30 setxattr=30 removexattr=30 bytes=unchanged xattrs=unchanged`,
+     `ok extended-mounted-host-projection: perm-mode path=ext/perm-0444.txt open-write=13 setxattr=13 removexattr=13 bytes=unchanged xattrs=unchanged`,
+     `ok extended-mounted-host-projection: perm-policy path=ext/deny.txt open=1 getxattr=1 listxattr=1 setxattr=1 removexattr=1 size=unchanged listing=unchanged`, and
+     `ok extended-mounted-host-projection: refusal-state ext-listing=unchanged dir0555-listing=unchanged bytes=unchanged xattrs=unchanged`;
+  4. **STATS and completion:** the single parsed `STATS` line has `getxattr>=1`, `listxattr>=1`,
+     `setxattr>=1`, `removexattr>=1`, `activeEntries=0`, and `activeHandles=0`; the gate exits
+     `0`, stdout's final line is
+     `ok extended-mounted-host: projection evidence verified`, no `FAIL ` line appears, and
+     `ok extended-mounted-host-projection: clean-unmount mountpoint=<READY mountpoint> gone=1`
+     is present with no mount under `leanin-fuse-extended-mounted-host.` remaining in
+     `/proc/self/mountinfo`;
+  5. **no repository writes:** `git status --porcelain=v1 -uall` after the run equals the
+     snapshot before it, and no `__pycache__` or `*.pyc` exists under `tests/extended-mounted/`.
+- **Why:** pins the mounted xattr contract (create/replace/list/remove, size queries, `ERANGE`,
+  policy/mode/read-only refusals, hard-link sharing) at the external mount syscall boundary while
+  recording the observed kernel/VFS name filtering.
+
+### XM4
+
+- **Actor:** an unprivileged host user (uid 1000, no initial-namespace `CAP_SYS_ADMIN`, running
+  inside the suite's `unshare -Urm` wrapper) invoking `host_suite.sh` from the worktree root
+  inside the flake dev shell.
+- **Boundary:** `bash tests/extended-mounted/host_suite.sh` output, exit status, and the
+  `ok extended-mounted-host-projection:` content evidence lines for mounted `ext/xt-falloc.bin`,
+  `ext/xt-src.txt`, and `ext/xt-dst.txt`, destination refusal checks (`ext/readonly.txt`,
+  `ext/perm-0444.txt`), STATS, and `/proc/self/mountinfo`.
+- **Given:** the built server executable and LeanIn shared libraries and prerequisites as in XM2;
+  deterministic fixture; client umask `0`; mounted behavior observes kernel/VFS filtering:
+  `fallocate(fd, 0, 0, 4096)` allocates 4096 zero bytes; write `abc`; `KEEP_SIZE` past the end
+  leaves size and bytes; `PUNCH_HOLE|KEEP_SIZE` over 0..2 yields `\0\0c` plus zeros; zero-length
+  fallocate returns mounted `EINVAL` (22) with unchanged size and bytes and is recorded
+  `kernel-filtered=1`; unsupported mode `0x8` returns `EOPNOTSUPP` (95); `copy_file_range` copies
+  exact 8 bytes and offset 6 bytes at offset 5 to 3 (destination 9 bytes with a 3-zero-byte
+  gap), zero-length returns `0` with unchanged destination, `flags=1` returns `EINVAL` (22) with
+  unchanged destination; destination open refusals `EROFS`/`EACCES` leave bytes unchanged.
+- **When:** from the worktree root the scenario runs
+  `timeout 180 bash tests/extended-mounted/host_suite.sh`, capturing stdout, stderr, and exit
+  status, and asserts the content-operation evidence, refusal isolation, STATS, and completion
+  relations.
+- **Then:**
+  1. **fallocate evidence:** stdout contains exactly one
+     `ok extended-mounted-host-projection: fallocate path=ext/xt-falloc.bin allocate=1 keep-size=1 punch-hole=1 zero-length-errno=22 kernel-filtered=1 unsupported-errno=95 size=4096 exact=1`
+     line;
+  2. **copy_file_range evidence:** stdout contains exactly one
+     `ok extended-mounted-host-projection: copy-file-range exact=8 offset=6 zero=0 flags-errno=22 dest-readonly=30 dest-mode=13 src-unchanged=1 dest-bytes=exact`
+     line;
+  3. **destination refusal isolation:** stdout contains exactly one each of
+     `ok extended-mounted-host-projection: perm-readonly path=ext/readonly.txt open-write=30 setxattr=30 removexattr=30 bytes=unchanged xattrs=unchanged`,
+     `ok extended-mounted-host-projection: perm-mode path=ext/perm-0444.txt open-write=13 setxattr=13 removexattr=13 bytes=unchanged xattrs=unchanged`, and
+     `ok extended-mounted-host-projection: refusal-state ext-listing=unchanged dir0555-listing=unchanged bytes=unchanged xattrs=unchanged`;
+  4. **STATS and completion:** the single parsed `STATS` line has `fallocate>=1`,
+     `copy_file_range>=1`, `activeEntries=0`, and `activeHandles=0`; the gate exits `0` with
+     final line `ok extended-mounted-host: projection evidence verified`, no `FAIL ` line, READY
+     and DONE `protocol`/`mountpoint`/`mountToolVersion` bound as in XM2, and
+     `ok extended-mounted-host-projection: clean-unmount mountpoint=<READY mountpoint> gone=1`
+     with no mount under `leanin-fuse-extended-mounted-host.` in `/proc/self/mountinfo`;
+  5. **no repository writes:** `git status --porcelain=v1 -uall` after the run equals the
+     snapshot before it, and no `__pycache__` or `*.pyc` exists under `tests/extended-mounted/`.
+- **Why:** pins mounted fallocate and copy_file_range content semantics, permitted-mode
+  forwarding through STATS, destruction-free error paths, and the observed user-visible errnos
+  for kernel-filtered calls.
+
+### XM5
+
+- **Actor:** an unprivileged host user (uid 1000, no initial-namespace `CAP_SYS_ADMIN`,
+  `unshare -Urm`) invoking the host projection suite; the mounted client opens
+  `data/backing.bin` read-only.
+- **Boundary:** `LEANIN_FUSE_EXTENDED_MOUNTED_EVIDENCE_DIR="$tmp/evidence" bash tests/extended-mounted/host_suite.sh`
+  — its stdout, stderr, and exit status, the copied server report
+  `$tmp/evidence/report.projection`, the relayed `ok extended-mounted-host-projection:` evidence
+  lines (`READY`, `backing-read-open`, `blocker`, extended-operation lines, `STATS`, `DONE`,
+  `clean-unmount`, `suite complete`), and `/proc/self/mountinfo`.
+- **Given:** the built server executable and LeanIn shared libraries; a temporary work tree and
+  evidence directory outside the repository; an unprivileged host (no initial-namespace
+  `CAP_SYS_ADMIN`); the deterministic seeded remote record `data/backing.bin` of 262144 bytes in
+  the projection state root; the fixture's backing entry logical id 1; the projection server
+  mounted through `Shim.mountWritable` and a single `Device.runMounted` pump.
+- **When:** from the worktree root the scenario runs
+  `LEANIN_FUSE_EXTENDED_MOUNTED_EVIDENCE_DIR="$tmp/evidence" timeout 180 bash tests/extended-mounted/host_suite.sh`,
+  capturing stdout, stderr, and exit status; then inspects `$tmp/evidence/report.projection` and
+  the captured output.
+- **Then:**
+  1. **blocked branch and exact raw report line:** `host_suite.sh` exits `0`; stdout contains
+     exactly one `READY` line (parsed for `protocol` and `mountpoint`); stdout contains exactly
+     one `ok extended-mounted-host-projection: backing-read-open path=data/backing.bin mode=blocked errno=1 blocked-lines=1 cache=exact remote=exact`
+     line (must be `mode=blocked`, not `privileged`, on this unprivileged host);
+     `$tmp/evidence/report.projection` contains exactly one line matching
+     `^BLOCKED phase=backing-open errno=1 detail=registering backing file for logical id 1 failed: errno 1 mountTool=fusermount3 protocol=([0-9]+\.[0-9]+) mountpoint=(.+)$`,
+     and the captured protocol and mountpoint groups equal the parsed READY `protocol` and
+     `mountpoint` exactly; the report has no `ERROR ` or `ERROR-DETAIL ` line;
+  2. **structured relayed blocker and no leak/masking:** stdout contains exactly one
+     `ok extended-mounted-host-projection: blocker phase=backing-open errno=1 detail=registering backing file for logical id 1 failed: errno 1 mountTool=fusermount3 protocol=<READY protocol> mountpoint=<READY mountpoint> blocked-lines=1`
+     line; no line in stdout or stderr begins with `BLOCKED ` or `ERROR ` (the raw report line
+     stays in the report file); no `FAIL ` line appears; the gate does not exit nonzero to mask
+     the expected nonfatal refusal;
+  3. **honest STATS (no fallback or fabrication):** the single parsed `STATS` line has
+     `registerFailures=1`, `adapterRegisterFailures=1`, `opensBacking=0`, `kernelOpens=0`,
+     `kernelCloses=0`, `readsBacking=0`, `opensBackingWritable=0`, `releaseFailures=0`,
+     `closeFailures=0`, `activeEntries=0`, `activeHandles=0`, and `openHandles=0`;
+  4. **continued extended operations after the blocker:** the same client run contains the
+     extended-operation evidence lines emitted after the backing read-open (`perm-readonly`,
+     `symlink`, `hardlink`, `mknod`, `fsyncdir`, `xattr`, `xattr-link`, `fallocate`,
+     `copy-file-range`, `lseek`, and `statx` lines as in XM2–XM4), and in the captured output the
+     `blocker` and `backing-read-open` lines precede those extended-operation lines (they are
+     performed in the same mount after the EPERM refusal);
+  5. **completion and cleanup:** stdout ends with
+     `ok extended-mounted-host: projection evidence verified`; the single `DONE` line has
+     `status=ok` and `cleanUnmount=ok` with `mountTool=fusermount3` and `mountToolVersion`,
+     `protocol`, and `mountpoint` bound to READY; `clean-unmount mountpoint=<READY mountpoint>
+     gone=1` and `suite complete` are present; `/proc/self/mountinfo` has no entry under
+     `leanin-fuse-extended-mounted-host.`; no temporary host tree remains; no leftover server
+     process remains; no `__pycache__` or `*.pyc` was created under `tests/extended-mounted/`
+     and repository status is unchanged.
+- **Why:** the unprivileged host reports the exact backing-registration `EPERM` blocker bound to
+  the negotiated protocol and mountpoint without masking or fabricating kernel success, while the
+  same mount continues serving userspace extended operations and unmounts cleanly.
