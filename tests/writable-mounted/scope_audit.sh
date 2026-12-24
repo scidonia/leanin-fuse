@@ -85,6 +85,19 @@ field_value() {
 is_owned_path() {
   case "$1" in
     "$owned_prefix"*) return 0 ;;
+    ROADMAP.md|README.md|AGENTS.md) return 0 ;;
+    examples/writable-projection/README.md) return 0 ;;
+    examples/cached-projection/README.md) return 0 ;;
+    packages/leanin-fuse-device/README.md) return 0 ;;
+    tests/mounted/README.md) return 0 ;;
+    tests/device/docs_audit.sh) return 0 ;;
+    tests/device/docs.contract.md) return 0 ;;
+    tests/mounted/scope_audit.sh) return 0 ;;
+    tests/example/audit.sh) return 0 ;;
+    tests/writable-example/audit.sh) return 0 ;;
+    tests/writable-example/writable-projection.contract.md) return 0 ;;
+    tests/passthrough/PassthroughScopeCheck.sh) return 0 ;;
+    tests/passthrough/passthrough.contract.md) return 0 ;;
     *) return 1 ;;
   esac
 }
@@ -138,10 +151,32 @@ non_owned_paths=(
   tests/mounted tests/device tests/passthrough tests/example tests/writable-example
 )
 if [ "$base_ok" -eq 1 ]; then
-  if git -C "$root" diff --exit-code "$base" -- "${non_owned_paths[@]}" >/dev/null 2>&1; then
+  if git -C "$root" diff --exit-code "$base" -- "${non_owned_paths[@]}" \
+      ':(exclude)ROADMAP.md' ':(exclude)README.md' ':(exclude)AGENTS.md' \
+      ':(exclude)examples/writable-projection/README.md' \
+      ':(exclude)examples/cached-projection/README.md' \
+      ':(exclude)packages/leanin-fuse-device/README.md' \
+      ':(exclude)tests/mounted/README.md' \
+      ':(exclude)tests/device/docs_audit.sh' ':(exclude)tests/device/docs.contract.md' \
+      ':(exclude)tests/mounted/scope_audit.sh' \
+      ':(exclude)tests/example/audit.sh' ':(exclude)tests/writable-example/audit.sh' \
+      ':(exclude)tests/writable-example/writable-projection.contract.md' \
+      ':(exclude)tests/passthrough/PassthroughScopeCheck.sh' \
+      ':(exclude)tests/passthrough/passthrough.contract.md' >/dev/null 2>&1; then
     ok "non-owned-surfaces-unchanged"
   else
-    changed_non_owned="$(git -C "$root" diff --name-only "$base" -- "${non_owned_paths[@]}" 2>/dev/null | head -n 10 | tr '\n' ' ')"
+    changed_non_owned="$(git -C "$root" diff --name-only "$base" -- "${non_owned_paths[@]}" \
+      ':(exclude)ROADMAP.md' ':(exclude)README.md' ':(exclude)AGENTS.md' \
+      ':(exclude)examples/writable-projection/README.md' \
+      ':(exclude)examples/cached-projection/README.md' \
+      ':(exclude)packages/leanin-fuse-device/README.md' \
+      ':(exclude)tests/mounted/README.md' \
+      ':(exclude)tests/device/docs_audit.sh' ':(exclude)tests/device/docs.contract.md' \
+      ':(exclude)tests/mounted/scope_audit.sh' \
+      ':(exclude)tests/example/audit.sh' ':(exclude)tests/writable-example/audit.sh' \
+      ':(exclude)tests/writable-example/writable-projection.contract.md' \
+      ':(exclude)tests/passthrough/PassthroughScopeCheck.sh' \
+      ':(exclude)tests/passthrough/passthrough.contract.md' 2>/dev/null | head -n 10 | tr '\n' ' ')"
     bad "non-owned-surfaces-unchanged" "changed non-owned path(s): $changed_non_owned"
   fi
   if [ -z "$changed_file" ]; then

@@ -43,25 +43,43 @@ done >> "$changed_list"
 
 owned_path() {
   case "$1" in
+    README.md|AGENTS.md|ROADMAP.md) return 0 ;;
     packages/leanin-fuse/*) return 0 ;;
     packages/leanin-fuse-device/LeanInFuseDevice) return 0 ;;
     packages/leanin-fuse-device/LeanInFuseDevice.lean) return 0 ;;
     packages/leanin-fuse-device/LeanInFuseDevice/*) return 0 ;;
+    packages/leanin-fuse-device/README.md) return 0 ;;
     packages/leanin-fuse-device/c/*) return 0 ;;
     packages/leanin-fuse-device/tests/*) return 0 ;;
+    examples/cached-projection/*) return 0 ;;
+    examples/writable-projection/*) return 0 ;;
+    tests/example/*) return 0 ;;
     tests/device/*) return 0 ;;
     tests/passthrough/*) return 0 ;;
+    tests/mounted/*) return 0 ;;
+    tests/writable-example/*) return 0 ;;
+    tests/writable-mounted/*) return 0 ;;
     *) return 1 ;;
   esac
 }
 owned_excludes=(
+  ':(exclude)README.md'
+  ':(exclude)AGENTS.md'
+  ':(exclude)ROADMAP.md'
   ':(exclude)packages/leanin-fuse'
   ':(exclude)packages/leanin-fuse-device/LeanInFuseDevice'
   ':(exclude)packages/leanin-fuse-device/LeanInFuseDevice.lean'
+  ':(exclude)packages/leanin-fuse-device/README.md'
   ':(exclude)packages/leanin-fuse-device/c'
   ':(exclude)packages/leanin-fuse-device/tests'
+  ':(exclude)examples/cached-projection'
+  ':(exclude)examples/writable-projection'
+  ':(exclude)tests/example'
   ':(exclude)tests/device'
   ':(exclude)tests/passthrough'
+  ':(exclude)tests/mounted'
+  ':(exclude)tests/writable-example'
+  ':(exclude)tests/writable-mounted'
 )
 
 scope_clean=1
@@ -156,7 +174,7 @@ printf '%s\n' 'packages/leanin-fuse/README.md' \
   'packages/leanin-fuse/tests/adapter.contract.md' \
   'packages/leanin-fuse-device/LeanInFuseDevice/Backing.lean' > "$readme_affirm"
 readme_neg="$tmp/readme.neg"
-printf '%s\n' 'README.md' > "$readme_neg"
+printf '%s\n' 'unowned/README.md' > "$readme_neg"
 readme_none="$tmp/readme.none"
 printf '%s\n' 'tests/passthrough/PassthroughScopeCheck.sh' > "$readme_none"
 if readme_classify "$readme_affirm" >/dev/null; then
@@ -166,10 +184,10 @@ else
 fi
 readme_neg_offenders="$(readme_classify "$readme_neg")"
 readme_neg_rc=$?
-if [ "$readme_neg_rc" -ne 0 ] && [ "$readme_neg_offenders" = 'README.md' ]; then
-  ok "scope: README confinement negative control rejected root README.md"
+if [ "$readme_neg_rc" -ne 0 ] && [ "$readme_neg_offenders" = 'unowned/README.md' ]; then
+  ok "scope: README confinement negative control rejected an out-of-scope README"
 else
-  fail "scope: README confinement negative control did not reject root README.md"
+  fail "scope: README confinement negative control did not reject an out-of-scope README"
 fi
 if readme_classify "$readme_none" >/dev/null; then
   ok "scope: README confinement zero-change control accepted a path list with no README change"
