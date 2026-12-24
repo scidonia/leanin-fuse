@@ -405,10 +405,10 @@ projection and dynamic-filesystem verification; all items P1–P7 and N1–N4 ha
 dynamic-example E1–E2 delivery shipped as v0.3.0, and the JSON block below is the follow-up
 `dag/notify-enoent` manifest (F1–F2, target v0.3.1) whose F1 has landed. The real
 device pump uses LeanIn's generic `IoSource` support pinned at `v0.34.0` rather than a
-dedicated reader/writer-thread workaround. The JSON
-block is the plan of record:
+dedicated reader/writer-thread workaround. This block is a historical manifest and is kept as
+plain text; the active manifest is in section 8:
 
-```json
+```text
 {
  "version": 2,
  "collector": "dag/notify-enoent",
@@ -476,10 +476,10 @@ library/adapter gaps), A1 (async pump handler and single-runtime bridge removal)
 write protocol/session, writable pure provider and in-memory handler, adapter/device write path,
 reference writable cached-projection composition, and mounted writable verification), and D1
 (reader-facing documentation). The real device pump uses LeanIn's generic `IoSource` support
-rather than a dedicated reader/writer-thread workaround. The JSON block is the plan of record for
-the roadmap:
+rather than a dedicated reader/writer-thread workaround. This block is the historical write-support
+manifest and is kept as plain text; the active manifest is in section 8:
 
-```json
+```text
 {
   "version": 2,
   "amendments": [
@@ -1049,3 +1049,229 @@ device checks 79, shim contract 101, pump contract 560 across PUMP1–PUMP24; pa
 IN4 9) plus IN5–IN6 static audit phases. The unprivileged-host `EPERM` blocker for kernel backing
 registration remains reported exactly, while privileged read and write passthrough are verified in
 the NixOS QEMU guest-root runs.
+
+## 8. Extended operations work-DAG manifest
+
+The extended-operations DAG (`dag/extended-ops`) adds the remaining widely used FUSE operation
+surface — `LINK`, `SYMLINK`, `READLINK`, `MKNOD`, `FALLOCATE`, `COPY_FILE_RANGE`, xattrs
+(`SETXATTR`, `GETXATTR`, `LISTXATTR`, `REMOVEXATTR`), `FSYNCDIR`, `READDIRPLUS`, `LSEEK`, and
+`STATX` — across the pure protocol and model, adapter/device path, reference composition, mounted
+verification, and documentation. Operations left out of this DAG are `TMPFILE`, file locks
+(`GETLK`/`SETLK`/`SETLKW`), `IOCTL`, `POLL`, `SYNCFS`, and setup/removemapping. The chain
+X1 -> X2 -> X3 and the join X5 -> X6 are genuine consumption edges — each layer consumes the
+preceding layer's API and the mounted suite consumes adapter and example behavior — so the
+frontier is width 1 there by design; X3 (adapter/device dispatch) and X4 (reference composition)
+run in parallel once X2 lands. The single JSON block below is the plan of record for this DAG:
+
+```json
+{
+  "version": 2,
+  "collector": "dag/extended-ops",
+  "base": "main",
+  "merge": "merge",
+  "delivery": "branch",
+  "ci": "advisory",
+  "gate": "nix develop \"path:$PWD\" -c bash -c 'set -e; lake build; lake build fuse-check; lake exe fuse-check; lake build fuse-session-check; lake exe fuse-session-check; for f in tests/FuseProjectionCheck.lean tests/FuseMemCheck.lean tests/FuseDynamicCheck.lean tests/FuseNotificationCheck.lean; do if [ -f \"$f\" ]; then lake env lean --run \"$f\"; fi; done; if [ -d packages/leanin-fuse ]; then (cd packages/leanin-fuse && lake build && lake exe leanin-fuse-check); fi; if [ -d packages/leanin-fuse-device ]; then (cd packages/leanin-fuse-device && lake build); fi; if [ -f tests/device/run.sh ]; then bash tests/device/run.sh --deterministic-only; fi; if [ -f tests/passthrough/run.sh ]; then bash tests/passthrough/run.sh --deterministic-only; fi; if [ -d examples/writable-projection ]; then (cd examples/writable-projection && lake build); fi; if [ -f tests/writable-example/run.sh ]; then bash tests/writable-example/run.sh; fi; if [ -f tests/extended-mounted/run.sh ]; then bash tests/extended-mounted/run.sh; fi'",
+  "interfaces": [
+    {
+      "id": "FOP",
+      "name": "extended wire, operation, and session API",
+      "owner": "X1",
+      "surface": [
+        "Fuse/Wire.lean",
+        "Fuse/Op.lean",
+        "Fuse/Session.lean"
+      ]
+    },
+    {
+      "id": "PMODEL",
+      "name": "extended pure projection and handler API",
+      "owner": "X2",
+      "surface": [
+        "Fuse/Projection.lean",
+        "Fuse/Provider.lean",
+        "Fuse/Mem.lean"
+      ]
+    }
+  ],
+  "settlements": [],
+  "items": [
+    {
+      "id": "X1",
+      "title": "Extended operation protocol and session core",
+      "outcome": "The pure Fuse wire, operation, and session layers support the extended operation surface: LINK, SYMLINK, READLINK, MKNOD, FALLOCATE, COPY_FILE_RANGE, SETXATTR, GETXATTR, LISTXATTR, REMOVEXATTR, FSYNCDIR, READDIRPLUS, LSEEK, and STATX requests and their reply payloads; the Linux errno set gains the codes the surface needs (including ENODATA, ERANGE, ELOOP, and EOPNOTSUPP); the kernel ABI fixture binds every added struct layout and sample bytes against <linux/fuse.h>; session dispatch dispatches the new operations, rejects malformed bodies, and still answers unknown opcodes ENOSYS; the pure library performs no IO and imports no LeanIn or Std.Async.",
+      "dependsOn": [],
+      "ownedPaths": [
+        "Fuse/Wire.lean",
+        "Fuse/Op.lean",
+        "Fuse/Session.lean",
+        "Fuse.lean",
+        "lakefile.lean",
+        "tests/FuseCheck.lean",
+        "tests/FuseSessionCheck.lean",
+        "tests/abi/",
+        "tests/wire.contract.md",
+        "tests/session.contract.md"
+      ],
+      "profile": "Assurance",
+      "workflow": "build-first",
+      "delivery": "branch",
+      "evidence": [
+        "independent <linux/fuse.h> fixture and deterministic wire checks for every added request/reply struct and opcode layout, including variable-length names and xattr payloads",
+        "fake-kernel session contracts for dispatch, replies, malformed bodies, and unchanged ENOSYS for unknown opcodes",
+        "the pure Fuse library imports no LeanIn, Std.Async, or IO and contains no backend or mount",
+        "each ledger outcome carries a pinned behavioral contract or a recorded new-surface/focused-alternative classification"
+      ],
+      "commit": "Add extended FUSE protocol and session support"
+    },
+    {
+      "id": "X2",
+      "title": "Extended pure provider and in-memory handler",
+      "outcome": "The pure projection provider and in-memory reference handler model the extended operations without IO: symbolic links with target storage and READLINK, hard links with shared node identity and nlink lifecycle, MKNOD creating regular virtual files with typed refusal for unsupported special types, per-node extended attributes (SETXATTR with create/replace flags, GETXATTR, LISTXATTR, REMOVEXATTR including ENODATA and ERANGE size queries), FALLOCATE on writable virtual content with allocate, keep-size, and punch-hole/zero-range semantics and typed refusal of unsupported modes, COPY_FILE_RANGE between open handles, FSYNCDIR, READDIRPLUS returning entries with attributes and handles, LSEEK for SEEK_SET/SEEK_CUR/SEEK_END/SEEK_DATA/SEEK_HOLE, and STATX attributes; every operation enforces per-node permissions and writable policy and preserves dynamic snapshot, retired-node, and open-handle semantics; the pure library performs no IO and imports no LeanIn or Std.Async.",
+      "dependsOn": [
+        "X1"
+      ],
+      "consumes": [
+        "FOP"
+      ],
+      "ownedPaths": [
+        "Fuse/Projection.lean",
+        "Fuse/Provider.lean",
+        "Fuse/Mem.lean",
+        "tests/FuseProjectionCheck.lean",
+        "tests/FuseMemCheck.lean",
+        "tests/FuseDynamicCheck.lean",
+        "tests/projection.contract.md",
+        "tests/mem.contract.md",
+        "tests/write-model.contract.md",
+        "tests/dynamic.contract.md"
+      ],
+      "profile": "Assurance",
+      "workflow": "build-first",
+      "delivery": "branch",
+      "evidence": [
+        "deterministic fake-kernel contracts for symlink/readlink, hard links, mknod, xattr set/get/list/remove, fallocate, copy_file_range, fsyncdir, readdirplus, lseek, and statx including permissions, error paths, and open-handle interactions",
+        "per-open and per-operation policy checks preserve existing read-only, dynamic-snapshot, and writable behavior",
+        "the pure library imports no LeanIn, Std.Async, or IO and performs no backend or mount work"
+      ],
+      "commit": "Add extended operations to the pure provider and memory handler"
+    },
+    {
+      "id": "X3",
+      "title": "Adapter and device dispatch for extended operations",
+      "outcome": "The LeanIn adapter and native device package dispatch the extended operations as Lean tasks through the existing async Pump.Handler and IoSource pump: LINK, SYMLINK, READLINK, MKNOD, FALLOCATE, COPY_FILE_RANGE, xattr, FSYNCDIR, READDIRPLUS, LSEEK, and STATX requests reach the pure handler and their replies are encoded and written with bounded in-flight work, interrupts, framing, dynamic invalidation emission, notification-ENOENT suppression, and clean shutdown; kernel backing passthrough continues to cover read and write data while extended metadata and namespace operations are served by the userspace handler; deterministic adapter/device contracts and a mounted host smoke verify the extended operations; the unprivileged host keeps the exact EPERM backing blocker and the privileged NixOS VM passthrough path remains valid; no dedicated reader/writer threads are introduced.",
+      "dependsOn": [
+        "X1",
+        "X2"
+      ],
+      "consumes": [
+        "FOP",
+        "PMODEL"
+      ],
+      "ownedPaths": [
+        "packages/leanin-fuse/LeanInFuse.lean",
+        "packages/leanin-fuse/LeanInFuse/",
+        "packages/leanin-fuse/tests/",
+        "packages/leanin-fuse-device/LeanInFuseDevice.lean",
+        "packages/leanin-fuse-device/LeanInFuseDevice/",
+        "packages/leanin-fuse-device/c/",
+        "packages/leanin-fuse-device/tests/",
+        "tests/device/",
+        "tests/passthrough/"
+      ],
+      "profile": "Assurance",
+      "workflow": "build-first",
+      "delivery": "branch",
+      "evidence": [
+        "adapter/device deterministic contracts and mounted host smoke covering the extended operations through Pump.Handler and the native shim",
+        "read/write kernel passthrough remains green; the unprivileged host reports the exact EPERM backing blocker without masking it",
+        "no dedicated reader/writer thread or foreign-thread workaround remains; the pump uses LeanIn IoSource"
+      ],
+      "commit": "Dispatch extended operations through the LeanIn adapter and device pump"
+    },
+    {
+      "id": "X4",
+      "title": "Extended writable-projection reference composition",
+      "outcome": "The writable cached-projection reference example and its deterministic checks exercise the extended operation surface over the public Fuse.Provider, Fuse.Mem, and Fuse.Projection primitives: symlink and readlink, hard links, mknod, per-node xattrs, fallocate, copy_file_range, fsyncdir, readdirplus, lseek, and statx compose with cache write-through, synthetic .metadata.json, and per-open permission policy without adding any cache, metadata, permission, or extended-operation backend API to the library; the composition checks run with fake storage and metadata sources and no network, clock, sleep, or mount.",
+      "dependsOn": [
+        "X2"
+      ],
+      "consumes": [
+        "PMODEL"
+      ],
+      "ownedPaths": [
+        "examples/writable-projection/",
+        "tests/writable-example/"
+      ],
+      "profile": "Standard",
+      "workflow": "build-first",
+      "delivery": "branch",
+      "evidence": [
+        "composition checks over public primitives for each extended operation, including interactions with cache write-through, metadata virtual files, and per-open permissions",
+        "no cache/download/metadata/permission/extended-operation backend API is added to the Fuse library; any missing primitive is recorded as a library gap",
+        "the example checks run without network, clock, sleep, or a mount"
+      ],
+      "commit": "Exercise extended operations in the writable projection example"
+    },
+    {
+      "id": "X5",
+      "title": "Mounted extended-operation end-to-end verification",
+      "outcome": "A mounted end-to-end suite verifies the extended operations through the LeanIn IoSource pump and native shim: symlink creation and readlink, hard links, mknod, xattr set/get/list/remove with create/replace and ERANGE behavior, fallocate, copy_file_range, fsyncdir, readdirplus, lseek, and statx behave on a mounted filesystem; the unprivileged host run reports the exact backing-registration EPERM blocker while serving userspace operations, and a privileged NixOS QEMU guest-root run verifies the path with kernel backing passthrough; the suite reports the mount tool, negotiated protocol version, and latency/throughput metrics and unmounts cleanly on every path.",
+      "dependsOn": [
+        "X3",
+        "X4"
+      ],
+      "ownedPaths": [
+        "tests/extended-mounted/"
+      ],
+      "profile": "Assurance",
+      "workflow": "build-first",
+      "delivery": "branch",
+      "evidence": [
+        "mounted host and privileged NixOS VM suites covering each extended operation, permissions, error paths, and clean unmount",
+        "the unprivileged host reports the exact EPERM blocker without masking it, and the privileged VM proves the passthrough path stays valid",
+        "measured latency/throughput with the LeanIn IoSource pump and no dedicated reader/writer threads"
+      ],
+      "commit": "Verify extended FUSE operations mounted end to end"
+    },
+    {
+      "id": "X6",
+      "title": "Document extended operation support and remaining boundaries",
+      "outcome": "Reader-facing root, package, example, and mounted documentation accurately describe the extended operation support (LINK, SYMLINK, READLINK, MKNOD, FALLOCATE, COPY_FILE_RANGE, SETXATTR, GETXATTR, LISTXATTR, REMOVEXATTR, FSYNCDIR, READDIRPLUS, LSEEK, STATX), the operations still out of scope (TMPFILE, file locks, IOCTL/POLL, SYNCFS, setup/removemapping), the documented check commands and counts matching the final tree, and the unchanged passthrough privilege requirements; the stale audit expectations and allowlists for the combined tree are refreshed with their detectors intact.",
+      "dependsOn": [
+        "X1",
+        "X2",
+        "X3",
+        "X4",
+        "X5"
+      ],
+      "ownedPaths": [
+        "README.md",
+        "AGENTS.md",
+        "ROADMAP.md",
+        "examples/writable-projection/README.md",
+        "packages/leanin-fuse-device/README.md",
+        "tests/mounted/README.md",
+        "tests/writable-mounted/README.md",
+        "tests/device/docs_audit.sh",
+        "tests/example/audit.sh",
+        "tests/dynamic-example/audit.sh",
+        "tests/mounted/scope_audit.sh",
+        "tests/writable-example/audit.sh",
+        "tests/writable-mounted/scope_audit.sh",
+        "tests/passthrough/PassthroughScopeCheck.sh",
+        "tests/extended-mounted/scope_audit.sh"
+      ],
+      "profile": "Focused",
+      "workflow": "build-first",
+      "delivery": "branch",
+      "evidence": [
+        "every documented operation list, out-of-scope list, check command, count, and status sentence matches the final tree",
+        "no documentation advertises an operation or capability the tests do not verify",
+        "all documented and refreshed audits pass on the final tree"
+      ],
+      "commit": "Document extended FUSE operation support and remaining boundaries"
+    }
+  ]
+}
+```
