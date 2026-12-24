@@ -5,13 +5,21 @@ import Fuse.Op
 
 The pure, transport-neutral projection and authorization model. A projected node is a directory,
 a backing node carrying a kernel backing id, or a virtual node carrying versioned content; each
-node carries its own transport-neutral attributes and open policy. Opening a node evaluates the
-policy against the caller credential and returns a passthrough, virtual, or denied outcome, and a
-granted virtual open pins the node's content as an immutable handle snapshot.
+node carries its own transport-neutral attributes, open policy, and explicit `writable`
+designation (off by default). Opening a node with read intent evaluates the policy against the
+caller credential and returns a passthrough, virtual, or denied outcome, and a granted virtual
+open pins the node's content as an immutable handle snapshot. Writable open is a separate
+authorization path: `HandleTable.openNodeWritable` accepts writable virtual nodes, evaluates
+`.allow`, `.deny errno`, and `.mode` write authorization with owner, group, and other precedence,
+and yields a `.writable content append` outcome with a `.writableVirtual append` handle payload;
+directories and backing or non-writable virtual nodes are denied with `.isdir` or `.rofs`.
 
-The module is pure: it imports only `Fuse.Op`, performs no `IO`, and contains no backend. The
-POSIX open-flag write-intent predicate (`isWriteIntentOpen`) is modeled; write-authorization
-policy is not modeled here.
+`VirtualContent` carries versioned bytes and pure `truncated`, `written`, and `appended` mutation
+helpers with byte-exact overwrite, zero-filled gap, append, no-op, and overflow semantics and
+deterministic version increments. The POSIX open-flag write-intent predicate
+(`isWriteIntentOpen`) is modeled here.
+
+The module is pure: it imports only `Fuse.Op`, performs no `IO`, and contains no backend.
 
 ## Credential rule
 
@@ -46,6 +54,10 @@ structure NodeAttr where
   gid : UInt32
   mtime : UInt64
   mtimeNsec : UInt32
+  atime : UInt64 := 0
+  atimeNsec : UInt32 := 0
+  ctime : UInt64 := 0
+  ctimeNsec : UInt32 := 0
   deriving Repr, BEq, Inhabited
 
 private def reprBytes (b : ByteArray) : String :=
@@ -78,6 +90,49 @@ def VirtualContent.read (content : VirtualContent) (offset : UInt64)
     let n := min (total - start) length.toNat
     content.data.extract start (start + n)
 
+/-- Truncate or zero-extend the virtual content to exactly `size` bytes, bumping its version. -/
+def VirtualContent.truncated (content : VirtualContent) (size : UInt64) : VirtualContent :=
+  let target := size.toNat
+  let data :=
+    if target ≤ content.data.size then
+      content.data.extract 0 target
+    else
+      content.data ++
+        ByteArray.mk (Array.replicate (target - content.data.size) (0 : UInt8))
+  { version := content.version + 1, data := data }
+
+/-- Write `bytes` at `offset`, overwriting any overlapping bytes, zero-filling any gap, and
+extending the content when the write reaches past the current end. An empty write returns the
+content unchanged with no version bump; an offset plus length that exceeds `UInt64` range is
+`.error .fbig`. A non-empty write bumps the content version by one. -/
+def VirtualContent.written (content : VirtualContent) (offset : UInt64)
+    (bytes : ByteArray) : Except Errno VirtualContent :=
+  if bytes.size == 0 then
+    .ok content
+  else if offset.toNat + bytes.size > (2 ^ 64 - 1) then
+    .error .fbig
+  else
+    let start := offset.toNat
+    let finish := start + bytes.size
+    let padded :=
+      if finish ≤ content.data.size then
+        content.data
+      else
+        content.data ++
+          ByteArray.mk (Array.replicate (finish - content.data.size) (0 : UInt8))
+    let data :=
+      ((padded.extract 0 start).append bytes).append (padded.extract finish padded.size)
+    .ok { version := content.version + 1, data := data }
+
+/-- Append `bytes` at the current end of the virtual content. An empty append returns the content
+unchanged with no version bump; otherwise it is a write at the current size bumping the version. -/
+def VirtualContent.appended (content : VirtualContent) (bytes : ByteArray) :
+    Except Errno VirtualContent :=
+  if bytes.size == 0 then
+    .ok content
+  else
+    content.written content.size bytes
+
 /-- The kind of a projected node. A backing node carries the kernel backing id; a virtual node
 carries its versioned content. -/
 inductive NodeKind where
@@ -95,12 +150,14 @@ inductive OpenPolicy where
   | deny (errno : Errno)
   deriving Repr, BEq, Inhabited
 
-/-- A projected node: identity, kind, attributes, and open policy. -/
+/-- A projected node: identity, kind, attributes, and open policy. `writable` is opt-in and
+defaults off; only writable nodes accept write-intent opens or content mutation. -/
 structure Node where
   id : NodeId
   kind : NodeKind
   attr : NodeAttr
   openPolicy : OpenPolicy := .mode
+  writable : Bool := false
   deriving Repr, BEq, Inhabited
 
 /-- The caller's credential read from a request header.
@@ -120,18 +177,22 @@ def Credential.ofHeader (h : InHeader) : Credential :=
   { uid := h.uid, gid := h.gid, pid := h.pid }
 
 /-- The result of opening a projected node. `passthrough` carries the backing node's id;
-`virtual` carries the pinned content snapshot; `denied` carries the refusal. -/
+`virtual` carries the pinned content snapshot; `writable` carries the accepted live content
+(post-truncation) and whether the handle appends; `denied` carries the refusal. -/
 inductive OpenOutcome where
   | passthrough (backingId : Int32)
   | virtual (snapshot : VirtualContent)
+  | writable (content : VirtualContent) (append : Bool)
   | denied (errno : Errno)
   deriving Repr, BEq, Inhabited
 
 /-- The state stored for an open handle. A virtual handle pins the content snapshot captured at
-open time, so later node content updates do not mutate it. -/
+open time, so later node content updates do not mutate it. A writable virtual handle references
+the node's live provider content and records whether writes append at the current end. -/
 inductive HandlePayload where
   | passthrough (backingId : Int32)
   | virtual (snapshot : VirtualContent)
+  | writableVirtual (append : Bool)
   deriving Repr, BEq, Inhabited
 
 /-- One open handle: its fresh file handle value, node identity, and payload. -/
@@ -166,6 +227,24 @@ private def authorize (node : Node) (cred : Credential) : Except Errno Unit :=
     else
       .error .acces
 
+private def modeWriteBit (attr : NodeAttr) (cred : Credential) : UInt32 :=
+  if cred.uid == attr.uid then
+    0x80
+  else if cred.gid == attr.gid then
+    0x10
+  else
+    0x2
+
+private def authorizeWrite (node : Node) (cred : Credential) : Except Errno Unit :=
+  match node.openPolicy with
+  | .allow => .ok ()
+  | .deny errno => .error errno
+  | .mode =>
+    if (node.attr.mode &&& modeWriteBit node.attr cred) != 0 then
+      .ok ()
+    else
+      .error .acces
+
 private def grant (table : HandleTable) (node : Node) (payload : HandlePayload)
     (outcome : OpenOutcome) : HandleTable × OpenOutcome :=
   let handle : Handle := { fh := table.nextFh, nodeId := node.id, payload }
@@ -192,6 +271,28 @@ def HandleTable.openNode (table : HandleTable) (node : Node) (cred : Credential)
     match authorize node cred with
     | .error errno => (table, .denied errno)
     | .ok () => grant table node (.virtual content) (.virtual content)
+
+/-- Open a projected node with write intent. A directory is denied with `.isdir` first; a
+backing node and a non-writable virtual node are denied with `.rofs` before policy is evaluated;
+a writable virtual node evaluates its write policy/mode bits against the credential with owner,
+group, and other precedence. When `truncate` is set the accepted content is truncated to empty
+with its version bumped. A denial returns the table unchanged and consumes no handle value; a
+grant stores a `.writableVirtual append` payload, allocates `table.nextFh`, increments `nextFh`,
+and returns `.writable content' append`. -/
+def HandleTable.openNodeWritable (table : HandleTable) (node : Node) (cred : Credential)
+    (truncate append : Bool) : HandleTable × OpenOutcome :=
+  match node.kind with
+  | .directory => (table, .denied .isdir)
+  | .backing _ => (table, .denied .rofs)
+  | .virtual content =>
+    if !node.writable then
+      (table, .denied .rofs)
+    else
+      match authorizeWrite node cred with
+      | .error errno => (table, .denied errno)
+      | .ok () =>
+        let content' := if truncate then content.truncated 0 else content
+        grant table node (.writableVirtual append) (.writable content' append)
 
 private def findHandleIn : List Handle → UInt64 → Option Handle
   | [], _ => none
