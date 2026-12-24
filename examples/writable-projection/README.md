@@ -157,9 +157,10 @@ changed.
 - **`READDIRPLUS`.** Serves the pinned directory stream from `Fuse.Mem`, including the synthetic
   `.metadata.json` entry (rendered metadata attributes when already resolved for that scope,
   placeholder attributes otherwise), symlinks with dirent type 10, and hard links sharing a child
-  node id, with offset and size packing and `EBADF` errors. No metadata source load, remote call,
-  cache write, or counter change occurs during `OPENDIR`/`READDIRPLUS`; existing streams retain
-  their generation while new opens observe metadata updates.
+  node id, with offset and size packing and `EBADF` errors. Directory `OPENDIR` and `READDIRPLUS`
+  perform no metadata source load, remote call, cache write, or counter change; opening the
+  `.metadata.json` node itself follows the metadata-target flow of step 2 and then returns
+  `ENOTDIR`. Existing streams retain their generation while new opens observe metadata updates.
 - **`LSEEK`.** Delegates to `Fuse.Mem` over pinned virtual/metadata snapshot sizes or live
   writable content sizes, with `SEEK_SET`/`SEEK_CUR`/`SEEK_END`/`SEEK_DATA`/`SEEK_HOLE` and its
   error table. Passthrough backing handles return `ENOSYS`; there is no per-handle cursor.
@@ -170,8 +171,8 @@ changed.
   and shared attributes for hard-link groups. On a bound `.metadata.json` node it follows the
   metadata-target flow of step 2 (policy override denial, fresh source load, render/persist under
   the cache, and timestamp/counter accounting matching the rendered metadata); an unbound node
-  returns `ENOENT` without metadata work. `STATX` itself never writes through or writes cache
-  bytes.
+  returns `ENOENT` without metadata work. `STATX` performs no content write-through and, apart
+  from the metadata-cache persistence of step 2 on `.metadata.json`, writes no cache bytes.
 
 ### Invalidation
 
