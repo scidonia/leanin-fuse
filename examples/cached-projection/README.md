@@ -2,7 +2,6 @@
 
 A consumer example package under `examples/cached-projection/` that composes the public pure
 `Fuse.Provider`, `Fuse.Mem`, and `Fuse.Projection` primitives with LeanIn `v0.34.0` runtime, task,
-`Fuse.Provider`, `Fuse.Mem`, and `Fuse.Projection` primitives with LeanIn `v0.34.0` runtime, task,
 sync, and blocking-pool primitives into a user-scoped, read-only projection with a persistent
 per-user local cache.
 
@@ -35,9 +34,6 @@ static per-user composition; the dynamically refreshed reference composition, wi
 | `lakefile.lean` | package `«cached-projection»`, requires `fuse` from `../..` and LeanIn `v0.34.0`; default `CachedProjection` library and non-default `cached-projection-check` executable |
 | `lean-toolchain` | `leanprover/lean4:v4.35.0` |
 | `lake-manifest.json` | path pin for `fuse` (`../..`) and git pin for LeanIn `v0.34.0` (rev `49e73fd50da0d53ab2f9dbf07b659b24ef84397d`, with inherited `leanin-core`) |
-| `lakefile.lean` | package `«cached-projection»`, requires `fuse` from `../..` and LeanIn `v0.34.0`; default `CachedProjection` library and non-default `cached-projection-check` executable |
-| `lean-toolchain` | `leanprover/lean4:v4.35.0` |
-| `lake-manifest.json` | path pin for `fuse` (`../..`) and git pin for LeanIn `v0.34.0` (rev `49e73fd50da0d53ab2f9dbf07b659b24ef84397d`, with inherited `leanin-core`) |
 | `CachedProjection.lean` | root module importing the submodules below |
 | `CachedProjection/Types.lean` | `Config`, cache path layout and component encoding, `Fetcher`, `MetadataSource`, `Stats`, `ServiceError` |
 | `CachedProjection/Locks.lean` | `KeyedLocks` over `Task.Sync.Mutex` and `CacheAdmin` generation lock |
@@ -49,7 +45,6 @@ static per-user composition; the dynamically refreshed reference composition, wi
 | `../../tests/example/cached-projection.contract.md` | behavior contract for groups CP1–CP16 |
 
 The package uses `fixedToolchain := true` and `precompileImports := true`. It requires only the
-public `fuse` library and LeanIn `v0.34.0`; it does not import or require `packages/leanin-fuse` or
 public `fuse` library and LeanIn `v0.34.0`; it does not import or require `packages/leanin-fuse` or
 `packages/leanin-fuse-device`. The `cached-projection-check` executable takes its source from
 `../../tests/example` (root `CachedProjectionCheck`) and links with LeanIn's `-L` build

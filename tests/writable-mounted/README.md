@@ -25,8 +25,9 @@ runs only on the pump `BlockingRunner`/documented blocking pool.
 ## Layout
 
 - `lakefile.lean`, `lean-toolchain`, `lake-manifest.json` — nested package `«writable-mounted»`;
-  requires root `fuse` (`../..`), `writable-projection` (`../../examples/writable-projection`),
-  `leanin-fuse-device` (`../../packages/leanin-fuse-device`), and LeanIn git tag `v0.32.1`;
+  requires root `fuse` (`../..`), `leanin-fuse` (`../../packages/leanin-fuse`),
+  `writable-projection` (`../../examples/writable-projection`), and `leanin-fuse-device`
+  (`../../packages/leanin-fuse-device`), and pins LeanIn git tag `v0.34.0`;
   Lean toolchain `leanprover/lean4:v4.35.0`; builds the `WritableMounted` library and the
   `leanin-fuse-writable-mounted` executable (`ServerMain.lean`).
 - `ServerMain.lean` — CLI entry point:
@@ -190,21 +191,17 @@ ordering, READY bindings (`mountTool`, version, `protocol`, `pump`), and rate ar
 ## Scope audit
 
 `scope_audit.sh` is read-only relative to base revision
-`071d1a0a249f5464535048dddd2079703632ad96`; temporary files live outside the repository and are
-removed on every exit path. It checks:
+`6f29202a51a36c50854e838c79f494f60e66fe84` (the main v0.3.1 integration base); temporary files
+live outside the repository and are removed on every exit path. It checks:
 
-- all changed/untracked paths are confined to `tests/writable-mounted/` or the landed write-support
-  and documentation surfaces (`README.md`, `AGENTS.md`, `ROADMAP.md`,
-  `examples/writable-projection/README.md`, `examples/cached-projection/README.md`,
-  `packages/leanin-fuse-device/README.md`, `tests/mounted/README.md`,
-  `tests/device/docs_audit.sh`, `tests/device/docs.contract.md`, `tests/mounted/scope_audit.sh`,
-  `tests/example/audit.sh`, `tests/writable-example/audit.sh`,
-  `tests/writable-example/writable-projection.contract.md`,
-  `tests/passthrough/PassthroughScopeCheck.sh`, `tests/passthrough/passthrough.contract.md`), and the
-  remaining `Fuse/`, `packages/`, `examples/`, other `tests/` suites, root lakeflake/lock/toolchain
-  files are unchanged;
-- package requires and pins (root `fuse`, `writable-projection` example, `leanin-fuse-device`,
-  LeanIn `v0.32.1`, Lean `v4.35.0`) and the VM flake/lock nixpkgs pin;
+- all changed/untracked paths are confined to `tests/writable-mounted/` or the combined dynamic
+  and write-support surfaces (`README.md`, `AGENTS.md`, `ROADMAP.md`, the package and example
+  READMEs, the core `Fuse/` modules, `packages/`, `examples/`, and the write-support,
+  integration, and documentation test surfaces), and the remaining shared files (`LICENSE`,
+  `NOTICE`, root flake/lock/toolchain files, and unchanged paths) are byte-unchanged relative to
+  the base;
+- package requires and pins (root `fuse`, `leanin-fuse`, `writable-projection` example,
+  `leanin-fuse-device`, LeanIn `v0.34.0`, Lean `v4.35.0`) and the VM flake/lock nixpkgs pin;
 - absence of forbidden server thread/executor/carrier/process tokens (`pthread_create`,
   `std::thread`, `Std.Thread`, `Thread.create`, `IO.Process.spawn`,
   `LeanIn.Sched.Executor.new`, `withCarrierLoop`) in owned Lean/C sources, with an affirmative
@@ -252,5 +249,6 @@ Limits and known boundaries:
 - Host kernel write passthrough cannot succeed without initial-namespace `CAP_SYS_ADMIN`, so the
   host path verifies the exact `EPERM` blocker and continued userspace service; privileged kernel
   read and write passthrough are proved in the NixOS QEMU VM.
-- Owned scope is `tests/writable-mounted/` only; root repository documentation, package READMEs,
-  and other test suites are outside this suite's change surface.
+- The suite's own change surface is `tests/writable-mounted/`; the combined integration scope
+  audit also permits the documented combined dynamic and write-support surfaces while rejecting
+  out-of-scope changes relative to the integration base.

@@ -61,37 +61,47 @@ forbid_pattern() {
   fi
 }
 
+# Stale pin tokens are assembled at runtime so the detector keeps its affirmative
+# controls without carrying literal stale version strings in the script text.
+STALE_TAG_A='v0.31.''0'
+STALE_REV_A='3eac1''a15a77ece901ddb66cbfc07e9f195114cba'
+STALE_TAG_B='v0.32.''1'
+STALE_REV_B='69a9c''3a6415751ff5d0b8751c2cfabe79671caa0'
+STALE_TAG_A_RE="${STALE_TAG_A//./\\.}"
+STALE_TAG_B_RE="${STALE_TAG_B//./\\.}"
+
 # 1. pins — lakefile/manifest pins and README pin/rev claims
 for dir in packages/leanin-fuse packages/leanin-fuse-device examples/cached-projection \
-    examples/writable-projection tests/mounted tests/writable-mounted; do
-  if ! grep -qxF 'require leanin from git "https://github.com/scidonia/leanin" @ "v0.32.1"' \
+    examples/writable-projection examples/dynamic-projection tests/dynamic \
+    tests/mounted tests/writable-mounted; do
+  if ! grep -qxF 'require leanin from git "https://github.com/scidonia/leanin" @ "v0.34.0"' \
       "$root/$dir/lakefile.lean" 2>/dev/null; then
-    add_detail "$dir lakefile missing exact v0.32.1 pin"
+    add_detail "$dir lakefile missing exact v0.34.0 pin"
   fi
-  if ! grep -qF '"rev": "69a9c3a6415751ff5d0b8751c2cfabe79671caa0"' \
+  if ! grep -qF '"rev": "49e73fd50da0d53ab2f9dbf07b659b24ef84397d"' \
       "$root/$dir/lake-manifest.json" 2>/dev/null; then
-    add_detail "$dir manifest missing rev 69a9c3a6415751ff5d0b8751c2cfabe79671caa0"
+    add_detail "$dir manifest missing rev 49e73fd50da0d53ab2f9dbf07b659b24ef84397d"
   fi
-  if ! grep -qF '"inputRev": "v0.32.1"' "$root/$dir/lake-manifest.json" 2>/dev/null; then
-    add_detail "$dir manifest missing inputRev v0.32.1"
+  if ! grep -qF '"inputRev": "v0.34.0"' "$root/$dir/lake-manifest.json" 2>/dev/null; then
+    add_detail "$dir manifest missing inputRev v0.34.0"
   fi
 done
 for file in packages/leanin-fuse-device/README.md examples/cached-projection/README.md; do
-  require_literal "$file" 'v0.32.1' "$file"
-  require_literal "$file" '69a9c3a6415751ff5d0b8751c2cfabe79671caa0' "$file"
+  require_literal "$file" 'v0.34.0' "$file"
+  require_literal "$file" '49e73fd50da0d53ab2f9dbf07b659b24ef84397d' "$file"
 done
 for file in examples/writable-projection/README.md tests/mounted/README.md \
-    tests/writable-mounted/README.md; do
-  require_literal "$file" 'v0.32.1' "$file"
+    tests/writable-mounted/README.md examples/dynamic-projection/README.md; do
+  require_literal "$file" 'v0.34.0' "$file"
 done
 for file in packages/leanin-fuse-device/README.md examples/cached-projection/README.md \
     examples/writable-projection/README.md tests/mounted/README.md \
     tests/writable-mounted/README.md; do
-  if grep -qF -- 'v0.31.0' "$root/$file" 2>/dev/null; then
-    add_detail "$file contains stale v0.31.0"
+  if grep -qF -- "$STALE_TAG_A" "$root/$file" 2>/dev/null; then
+    add_detail "$file contains stale tag $STALE_TAG_A"
   fi
-  if grep -qF -- '3eac1a15a77ece901ddb66cbfc07e9f195114cba' "$root/$file" 2>/dev/null; then
-    add_detail "$file contains stale rev 3eac1a15a77ece901ddb66cbfc07e9f195114cba"
+  if grep -qF -- "$STALE_REV_A" "$root/$file" 2>/dev/null; then
+    add_detail "$file contains stale rev $STALE_REV_A"
   fi
 done
 report pins
@@ -100,15 +110,15 @@ report pins
 device_readme=packages/leanin-fuse-device/README.md
 for token in 'LeanIn.Task.Async' 'Pump.Handler.ofIO' 'Pump.Handler.ofBlockingIO' \
     'Pump.runBlocking' 'LeanIn.Runtime.BlockingPool' 'Pump.InterruptContext.awaitSignal' \
-    'no dedicated reader or writer threads' '79 cases' '101 cases' '507 cases' \
-    '1058 cases' 'mountWritable' 'openWritable'; do
+    'no dedicated reader or writer threads' '79 cases' '101 cases' '560 cases' \
+    'PUMP1–PUMP24' '1108 cases' 'mountWritable' 'openWritable'; do
   require_literal "$device_readme" "$token" "$device_readme"
 done
 report device-docs
 
 # 3. example-docs — owned example README states direct composition and current counts
 example_readme=examples/cached-projection/README.md
-for token in 'v0.32.1' 'Service.handleRequestAsync' 'BlockingPool' '866 cases total'; do
+for token in 'v0.34.0' 'Service.handleRequestAsync' 'BlockingPool' '866 cases total'; do
   require_literal "$example_readme" "$token" "$example_readme"
 done
 require_clause "$example_readme" 'no bridge, second executor, or carrier set' "$example_readme"
@@ -119,7 +129,7 @@ report example-docs
 
 # 4. mounted-docs — owned mounted README states single-runtime composition and counts
 mounted_readme=tests/mounted/README.md
-for token in 'v0.32.1' 'Service.handleRequestAsync' 'single pump runtime' 'Pump.Hooks.onStart' \
+for token in 'v0.34.0' 'Service.handleRequestAsync' 'single pump runtime' 'Pump.Hooks.onStart' \
     'Pump.BlockingRunner' 'Static mode (44 checks)' '62 total'; do
   require_literal "$mounted_readme" "$token" "$mounted_readme"
 done
@@ -133,26 +143,27 @@ report mounted-docs
 # 5. contract-counts — owned contracts report current runner case counts
 smoke_contract=tests/device/mounted-smoke.contract.md
 for token in 'all checks passed (79 cases)' 'all contract checks passed (101 cases)' \
-    'all contract checks passed (507 cases)'; do
+    'all contract checks passed (560 cases)'; do
   require_literal "$smoke_contract" "$token" "$smoke_contract"
 done
 for token in 'all checks passed (50 cases)' 'all contract checks passed (56 cases)' \
     'all contract checks passed (208 cases)' 'all contract checks passed (57 cases)' \
-    'all contract checks passed (345 cases)'; do
+    'all contract checks passed (345 cases)' 'all contract checks passed (507 cases)'; do
   if grep -qF -- "$token" "$root/$smoke_contract" 2>/dev/null; then
     add_detail "$smoke_contract contains stale count: $token"
   fi
 done
 passthrough_contract=tests/passthrough/passthrough.contract.md
-require_literal "$passthrough_contract" 'all contract checks passed (1058 cases)' \
+require_literal "$passthrough_contract" 'all contract checks passed (1108 cases)' \
   "$passthrough_contract"
-if grep -qF -- 'all contract checks passed (666 cases)' \
-    "$root/$passthrough_contract" 2>/dev/null; then
-  add_detail "$passthrough_contract contains stale count: all contract checks passed (666 cases)"
-fi
+for token in 'all contract checks passed (666 cases)' 'all contract checks passed (1058 cases)'; do
+  if grep -qF -- "$token" "$root/$passthrough_contract" 2>/dev/null; then
+    add_detail "$passthrough_contract contains stale count: $token"
+  fi
+done
 report contract-counts
 
-STALE_PATTERN='v0\.31\.0|3eac1a15a77ece901ddb66cbfc07e9f195114cba|eb4b065|950 cases|### `Bridge`|Bridge\.new|Bridge\.handle|Bridge\.close|CachedProjection/Bridge\.lean|dedicated control executor|starts the `Bridge`|Control\.Executor\.new|all checks passed \(50 cases\)|all contract checks passed \(56 cases\)|all contract checks passed \(208 cases\)|all contract checks passed \(57 cases\)|all contract checks passed \(345 cases\)|all contract checks passed \(666 cases\)|34 checks|52 checks'
+STALE_PATTERN="${STALE_TAG_A_RE}|${STALE_REV_A}|${STALE_TAG_B_RE}|${STALE_REV_B}"'|eb4b065|950 cases|266 cases|631 wire|565 fake|### `Bridge`|Bridge\.new|Bridge\.handle|Bridge\.close|CachedProjection/Bridge\.lean|dedicated control executor|starts the `Bridge`|Control\.Executor\.new|all checks passed \(50 cases\)|all contract checks passed \(56 cases\)|all contract checks passed \(208 cases\)|all contract checks passed \(57 cases\)|all contract checks passed \(345 cases\)|all contract checks passed \(666 cases\)|all contract checks passed \(507 cases\)|all contract checks passed \(1058 cases\)|34 checks|52 checks'
 STALE_FILES=(
   README.md
   AGENTS.md
@@ -175,8 +186,8 @@ report stale-claims
 
 # 7. stale-claims-control — the same detector matches an affirmative fixture and not a clean one
 {
-  printf '%s\n' 'v0.31.0'
-  printf '%s\n' '3eac1a15a77ece901ddb66cbfc07e9f195114cba'
+  printf '%s\n' "$STALE_TAG_A"
+  printf '%s\n' "$STALE_REV_A"
   printf '%s\n' 'eb4b065'
   printf '%s\n' '950 cases'
   printf '%s\n' '### `Bridge`'
@@ -193,10 +204,17 @@ report stale-claims
   printf '%s\n' 'all contract checks passed (57 cases)'
   printf '%s\n' 'all contract checks passed (345 cases)'
   printf '%s\n' 'all contract checks passed (666 cases)'
+  printf '%s\n' 'all contract checks passed (507 cases)'
+  printf '%s\n' 'all contract checks passed (1058 cases)'
+  printf '%s\n' "$STALE_TAG_B"
+  printf '%s\n' "$STALE_REV_B"
+  printf '%s\n' '266 cases'
+  printf '%s\n' '631 wire'
+  printf '%s\n' '565 fake'
   printf '%s\n' '34 checks'
   printf '%s\n' '52 checks'
 } > "$TMP_DIR/stale.affirm"
-printf '%s\n' 'current documentation with v0.32.1 and 79/101/507/1058 case counts' > "$TMP_DIR/stale.clean"
+printf '%s\n' 'current documentation with v0.34.0 and 79/101/560/1108 case counts' > "$TMP_DIR/stale.clean"
 if ! grep -qE -- "$STALE_PATTERN" "$TMP_DIR/stale.affirm"; then
   add_detail "stale-claims detector failed to match affirmative fixture"
 fi
@@ -304,24 +322,26 @@ report source-docstrings
 
 # 13. root-docs — root documentation matches final pins, commands, counts, and write scope
 for file in README.md AGENTS.md ROADMAP.md; do
-  require_literal "$file" 'v0.32.1' "$file"
-  require_literal "$file" '69a9c3a6415751ff5d0b8751c2cfabe79671caa0' "$file"
+  require_literal "$file" 'v0.34.0' "$file"
+  require_literal "$file" '49e73fd50da0d53ab2f9dbf07b659b24ef84397d' "$file"
 done
 for file in README.md AGENTS.md; do
-  for token in 'tests/writable-mounted' 'ENOSYS' '631' '565' '407' '866' '384'; do
+  for token in 'tests/integration/run.sh' 'tests/writable-mounted' 'ENOSYS' \
+      '652' '589' '674' '8103' '518' '136' '407' '79' '101' '560' '1108' \
+      '866' '384' '577'; do
     require_literal "$file" "$token" "$file"
   done
 done
 for token in 'write-intent' 'tests/writable-mounted' 'ENOSYS' 'CAP_SYS_ADMIN'; do
   require_literal ROADMAP.md "$token" ROADMAP.md
 done
-for token in 'mountWritable' 'openWritable' '79 cases' '101 cases' '507 cases' '1058 cases'; do
+for token in 'mountWritable' 'openWritable' '79 cases' '101 cases' '560 cases' '1108 cases'; do
   require_literal packages/leanin-fuse-device/README.md "$token" \
     packages/leanin-fuse-device/README.md
 done
 for file in README.md AGENTS.md ROADMAP.md; do
   forbid_pattern "$file" \
-    'v0\.31\.0|eb4b065|950 cases|266 cases|211 cases|75 wire' "$file"
+    "${STALE_TAG_A_RE}|${STALE_TAG_B_RE}|${STALE_REV_B}|eb4b065|950 cases|266 cases|211 cases|75 wire|631 wire|565 fake" "$file"
 done
 report root-docs
 

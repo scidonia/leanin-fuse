@@ -15,9 +15,10 @@ the observable outcome, and why it matters.
 - **Boundary:** stdout/stderr and exit status of `bash tests/device/docs_audit.sh`; the owned
   READMEs (`packages/leanin-fuse-device/README.md`, `examples/cached-projection/README.md`,
   `examples/writable-projection/README.md`, `tests/mounted/README.md`,
-  `tests/writable-mounted/README.md`); the lakefiles/manifests for `packages/leanin-fuse`,
-  `packages/leanin-fuse-device`, `examples/cached-projection`, `examples/writable-projection`,
-  `tests/mounted`, and `tests/writable-mounted`; the six owned contract files
+  `tests/writable-mounted/README.md`, and the pin claim in `examples/dynamic-projection/README.md`);
+  the lakefiles/manifests for `packages/leanin-fuse`, `packages/leanin-fuse-device`,
+  `examples/cached-projection`, `examples/writable-projection`, `examples/dynamic-projection`,
+  `tests/dynamic`, `tests/mounted`, and `tests/writable-mounted`; the six owned contract files
   (`tests/example/cached-projection.contract.md`, `tests/device/pump.contract.md`,
   `tests/device/shim.contract.md`, `tests/device/mounted-smoke.contract.md`,
   `tests/mounted/mounted.contract.md`, `tests/passthrough/passthrough.contract.md`); the three
@@ -43,26 +44,27 @@ the observable outcome, and why it matters.
      `neutral-vocabulary`, `neutral-vocabulary-control`, `contract-vocabulary`,
      `contract-vocabulary-control`, `source-docstrings`, `root-docs`, `readonly-status`;
   2. **pins:** for each of `packages/leanin-fuse`, `packages/leanin-fuse-device`,
-     `examples/cached-projection`, `examples/writable-projection`, `tests/mounted`, and
-     `tests/writable-mounted`, the `lakefile.lean` contains exactly
-     `require leanin from git "https://github.com/scidonia/leanin" @ "v0.32.1"` and
-     `lake-manifest.json` contains `"rev": "69a9c3a6415751ff5d0b8751c2cfabe79671caa0"` and
-     `"inputRev": "v0.32.1"`; the device and cached-projection READMEs contain `v0.32.1` and the
-     rev `69a9c3a6415751ff5d0b8751c2cfabe79671caa0`, and the writable-projection, mounted, and
-     writable-mounted READMEs contain `v0.32.1`; none of those files contains `v0.31.0` or the
-     old rev `3eac1a15a77ece901ddb66cbfc07e9f195114cba`;
+     `examples/cached-projection`, `examples/writable-projection`,
+     `examples/dynamic-projection`, `tests/dynamic`, `tests/mounted`, and `tests/writable-mounted`,
+     the `lakefile.lean` contains exactly
+     `require leanin from git "https://github.com/scidonia/leanin" @ "v0.34.0"` and
+     `lake-manifest.json` contains `"rev": "49e73fd50da0d53ab2f9dbf07b659b24ef84397d"` and
+     `"inputRev": "v0.34.0"`; the device and cached-projection READMEs contain `v0.34.0` and the
+     rev `49e73fd50da0d53ab2f9dbf07b659b24ef84397d`, and the writable-projection, mounted,
+     writable-mounted, and dynamic-projection READMEs contain `v0.34.0`; none of those READMEs
+     contains a stale pre-`v0.34.0` LeanIn tag or revision;
   3. **device-docs:** `packages/leanin-fuse-device/README.md` contains
      `LeanIn.Task.Async`, `Pump.Handler.ofIO`, `Pump.Handler.ofBlockingIO`,
      `Pump.runBlocking`, `LeanIn.Runtime.BlockingPool`,
      `Pump.InterruptContext.awaitSignal`, `no dedicated reader or writer threads`, the
-     current counts `79 cases`, `101 cases`, `507 cases`, and `1058 cases`, and the writable
-     entries `mountWritable` and `openWritable`;
-  4. **example-docs:** `examples/cached-projection/README.md` contains `v0.32.1`,
+     current counts `79 cases`, `101 cases`, `560 cases`, `PUMP1–PUMP24`, and `1108 cases`, and
+     the writable entries `mountWritable` and `openWritable`;
+  4. **example-docs:** `examples/cached-projection/README.md` contains `v0.34.0`,
      `Service.handleRequestAsync`, `BlockingPool`, the clause
      `no bridge, second executor, or carrier set`, and `866 cases total`; it contains none of
      `CachedProjection/Bridge.lean`, `Bridge.new`, `Bridge.handle`, `Bridge.close`, or
      `Sched.Executor`;
-  5. **mounted-docs:** `tests/mounted/README.md` contains `v0.32.1`,
+  5. **mounted-docs:** `tests/mounted/README.md` contains `v0.34.0`,
      `Service.handleRequestAsync`, `single pump runtime`, `Pump.Hooks.onStart`,
      `Pump.BlockingRunner`, the clause
      `No `Bridge`, control executor, or second executor/carrier set exists`,
@@ -70,29 +72,21 @@ the observable outcome, and why it matters.
      `Bridge.new`, `Bridge.handle`, `dedicated control executor`, `34 checks`, or `52 checks`;
   6. **contract-counts:** `tests/device/mounted-smoke.contract.md` contains
      `all checks passed (79 cases)`, `all contract checks passed (101 cases)`, and
-     `all contract checks passed (507 cases)`, and contains none of
-     `all checks passed (50 cases)`, `all contract checks passed (56 cases)`,
-     `all contract checks passed (208 cases)`, `all contract checks passed (57 cases)`, or
-     `all contract checks passed (345 cases)`; `tests/passthrough/passthrough.contract.md`
-     contains `all contract checks passed (1058 cases)` and none of
-     `all contract checks passed (666 cases)`;
+     `all contract checks passed (560 cases)`, and contains none of the stale count lines
+     rejected by the audit; `tests/passthrough/passthrough.contract.md` contains
+     `all contract checks passed (1108 cases)` and none of the stale count lines rejected by the
+     audit;
   7. **stale-claims:** `README.md`, `AGENTS.md`, `ROADMAP.md`, the five package/example/mounted
      READMEs (`packages/leanin-fuse-device/README.md`, `examples/cached-projection/README.md`,
      `examples/writable-projection/README.md`, `tests/mounted/README.md`,
      `tests/writable-mounted/README.md`), `tests/device/mounted-smoke.contract.md`,
      `tests/passthrough/passthrough.contract.md`, and
-     `packages/leanin-fuse-device/LeanInFuseDevice.lean` contain zero matches for the
-     stale-claim detector tokens `v0\.31\.0`,
-     `3eac1a15a77ece901ddb66cbfc07e9f195114cba`, `eb4b065`, `950 cases`, `### \`Bridge\``,
-     `Bridge\.new`, `Bridge\.handle`, `Bridge\.close`, `CachedProjection/Bridge\.lean`,
-     `dedicated control executor`, `starts the \`Bridge\``, `Control\.Executor\.new`,
-     `all checks passed \(50 cases\)`, `all contract checks passed \(56 cases\)`,
-     `all contract checks passed \(208 cases\)`, `all contract checks passed \(57 cases\)`,
-     `all contract checks passed \(345 cases\)`, `all contract checks passed \(666 cases\)`,
-     `34 checks`, and `52 checks`; the affirmative fixture containing every listed token is
-     matched by the same detector and the clean fixture containing current documentation wording
-     with `v0.32.1` and the `79/101/507/1058` counts matches nothing (`stale-claims-control`
-     passes);
+     `packages/leanin-fuse-device/LeanInFuseDevice.lean` contain zero matches for the configured
+     stale-claim detector in `tests/device/docs_audit.sh` (covering stale pre-`v0.34.0` pins,
+     removed bridge and executor tokens, and old case counts); the affirmative fixture
+     containing the stale tokens is matched by the same detector and the clean fixture containing
+     current documentation wording with `v0.34.0` and the `79/101/560/1108` counts matches
+     nothing (`stale-claims-control` passes);
   8. **neutral-vocabulary:** the three READMEs (`packages/leanin-fuse-device/README.md`,
      `examples/cached-projection/README.md`, `tests/mounted/README.md`) and the three audit scripts
      (`tests/example/audit.sh`, `tests/mounted/scope_audit.sh`,
@@ -109,23 +103,24 @@ the observable outcome, and why it matters.
      one of the six scanned files and records only repository behavior;
   10. **source-docstrings:** `packages/leanin-fuse-device/LeanInFuseDevice.lean` contains the
       literals `mountWritable`, `openWritable`, `opensBackingWritable`, and `userspaceWrites` in
-      its module docstring (no stale `eb4b065`, covered by stale-claims), and
-      `packages/leanin-fuse-device/LeanInFuseDevice/Shim.lean` contains the normalized clause
+      its module docstring, and `packages/leanin-fuse-device/LeanInFuseDevice/Shim.lean` contains
+      the normalized clause
       ``the read-only and writable backing path open helpers (`openReadOnly`/`openWritable`)``;
       the remaining checked owned docstrings (`Passthrough.lean`, `Backing.lean`, `Pump.lean`,
       `Device.lean`, and the adapter root, `Device`, and `FakeDevice` modules) already describe
       their delivered behavior accurately and need no edit;
-  11. **root-docs:** `README.md`, `AGENTS.md`, and `ROADMAP.md` each contain `v0.32.1` and
-      the LeanIn rev `69a9c3a6415751ff5d0b8751c2cfabe79671caa0`; `README.md` and `AGENTS.md`
-      carry the current check counts and write-scope tokens `tests/writable-mounted`, `ENOSYS`,
-      `631`, `565`, `407`, `866`, and `384`; `ROADMAP.md` carries `write-intent`,
-      `tests/writable-mounted`, `ENOSYS`, and `CAP_SYS_ADMIN`; `packages/leanin-fuse-device/README.md`
-      carries the current device/passthrough counts and writable mount/open entries; none of the
-      root documents contains stale tokens `v0.31.0`, `eb4b065`, `950 cases`, `266 cases`,
-      `211 cases`, or `75 wire`;
+  11. **root-docs:** `README.md`, `AGENTS.md`, and `ROADMAP.md` each contain `v0.34.0` and the
+      LeanIn rev `49e73fd50da0d53ab2f9dbf07b659b24ef84397d`; `README.md` and `AGENTS.md` carry
+      `tests/integration/run.sh`, the write-support token `tests/writable-mounted`, `ENOSYS`,
+      and the current counts `652`, `589`, `674`, `8103`, `518`, `136`, `407`, `79`, `101`,
+      `560`, `1108`, `866`, `384`, and `577`; `ROADMAP.md` carries `write-intent`,
+      `tests/writable-mounted`, `ENOSYS`, and `CAP_SYS_ADMIN`;
+      `packages/leanin-fuse-device/README.md` carries the current device/passthrough counts
+      `79 cases`, `101 cases`, `560 cases`, `1108 cases` and writable mount/open entries; none
+      of the root documents contains a stale pin, count, or scope token rejected by the audit;
   12. **read-only:** `git status --porcelain=v1 -uall` before and after the run is byte-identical;
       the temporary fixture directory is removed by an EXIT trap; the script uses no network,
       clock, sleep, timeout, mount, or `/dev/fuse`.
 - **Why:** so the root, package, example, and mounted documentation, contracts, and source
-  docstrings state the delivered LeanIn pin, writable behavior, and observed check counts, and
-  stale claims are rejected with an affirmative/negative control.
+  docstrings state the delivered combined LeanIn pin, writable behavior, and observed check
+  counts, and stale claims are rejected with an affirmative/negative control.

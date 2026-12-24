@@ -6,9 +6,9 @@ The nested `writable-mounted` package: the mounted writable-projection verificat
 the `writable-projection` example composed from the public repository `fuse` library, the
 `writable-projection` example, the `leanin-fuse-device` package, and LeanIn v0.34.0.
 
-The package requires the repository root `fuse` library by relative path, the
-`writable-projection` example by relative path, the `leanin-fuse-device` package by relative
-path, and pins LeanIn to tag `v0.34.0`. `precompileImports := true` is needed because Lean 4.35
+The package requires the repository root `fuse` library, the `leanin-fuse` and
+`leanin-fuse-device` packages, and the `writable-projection` example by relative path, and pins
+LeanIn to tag `v0.34.0`. `precompileImports := true` is needed because Lean 4.35
 elaborates non-module files whose imported LeanIn modules carry `@[extern]`-backed initializers.
 -/
 

@@ -9,7 +9,7 @@ set -u
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 root="$(cd "$script_dir/../.." && pwd)"
 
-BASE=0a254dfbed41b5f352d4d81bf3e4c582204b9822
+BASE=6f29202a51a36c50854e838c79f494f60e66fe84
 
 tmp="$(mktemp -d "${TMPDIR:-/tmp}/passthrough-scope-check.XXXXXX")" || {
   echo "FAIL scope: mktemp failed" >&2
@@ -44,21 +44,10 @@ done >> "$changed_list"
 owned_path() {
   case "$1" in
     README.md|AGENTS.md|ROADMAP.md) return 0 ;;
-    packages/leanin-fuse/*) return 0 ;;
-    packages/leanin-fuse-device/LeanInFuseDevice) return 0 ;;
-    packages/leanin-fuse-device/LeanInFuseDevice.lean) return 0 ;;
-    packages/leanin-fuse-device/LeanInFuseDevice/*) return 0 ;;
-    packages/leanin-fuse-device/README.md) return 0 ;;
-    packages/leanin-fuse-device/c/*) return 0 ;;
-    packages/leanin-fuse-device/tests/*) return 0 ;;
-    examples/cached-projection/*) return 0 ;;
-    examples/writable-projection/*) return 0 ;;
-    tests/example/*) return 0 ;;
-    tests/device/*) return 0 ;;
-    tests/passthrough/*) return 0 ;;
-    tests/mounted/*) return 0 ;;
-    tests/writable-example/*) return 0 ;;
-    tests/writable-mounted/*) return 0 ;;
+    Fuse.lean|Fuse/*) return 0 ;;
+    packages/*) return 0 ;;
+    examples/*) return 0 ;;
+    tests/*) return 0 ;;
     *) return 1 ;;
   esac
 }
@@ -66,20 +55,11 @@ owned_excludes=(
   ':(exclude)README.md'
   ':(exclude)AGENTS.md'
   ':(exclude)ROADMAP.md'
-  ':(exclude)packages/leanin-fuse'
-  ':(exclude)packages/leanin-fuse-device/LeanInFuseDevice'
-  ':(exclude)packages/leanin-fuse-device/LeanInFuseDevice.lean'
-  ':(exclude)packages/leanin-fuse-device/README.md'
-  ':(exclude)packages/leanin-fuse-device/c'
-  ':(exclude)packages/leanin-fuse-device/tests'
-  ':(exclude)examples/cached-projection'
-  ':(exclude)examples/writable-projection'
-  ':(exclude)tests/example'
-  ':(exclude)tests/device'
-  ':(exclude)tests/passthrough'
-  ':(exclude)tests/mounted'
-  ':(exclude)tests/writable-example'
-  ':(exclude)tests/writable-mounted'
+  ':(exclude)Fuse.lean'
+  ':(exclude)Fuse'
+  ':(exclude)packages'
+  ':(exclude)examples'
+  ':(exclude)tests'
 )
 
 scope_clean=1

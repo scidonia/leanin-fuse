@@ -3,60 +3,50 @@
 A Lean 4 FUSE protocol core, pure projection model, and LeanIn adapter for Linux FUSE
 filesystems, supporting read-only and writable projections. The root `fuse` package remains pure
 and FFI-free; runtime adapters live in separate packages, and consumer examples demonstrate
-user-scoped cached read-only and writable projections.
+user-scoped cached read-only, dynamic, and writable projections.
 
-Status: roadmap items P1–P7 and dynamic-filesystem items N1–N4 are landed and tagged `v0.2.0`.
-The follow-up `dag/dynamic-example` delivery (dynamic cached-projection reference example and
-integration documentation) is landed and tagged `v0.3.0`. The follow-up DAG `dag/notify-enoent`
-adds the benign libuv `ENOENT` notification-write suppression in the ordered writers and its
-documentation, targeting `v0.3.1`. This remains a read-only filesystem; no write-support path is
-included. The repository contains:
+## Status
 
-- the pure `Fuse` library (`Fuse.Wire`, `Fuse.Op`, `Fuse.Session`, `Fuse.Projection`,
-  `Fuse.Provider`, and `Fuse.Mem`), with C kernel-ABI fixtures and deterministic fake-kernel
-  checks, including immutable per-scope snapshots, stable/retired node ids, pinned handles and
-  directory streams, versioned `.metadata.json`, and kernel invalidation notification framing;
-- the transport-neutral `packages/leanin-fuse` adapter core, fake device, and
-  `LeanInFuse.Dynamic` state cell/refresher/sink integration;
-- the native `packages/leanin-fuse-device` mount shim, LeanIn `IoSource` pump (including dynamic
-  invalidation emission and zero-validity replies), and kernel passthrough backing adapter;
-- the `examples/cached-projection` reference composition showing how to build download-on-miss,
-  per-user caching, virtual `.metadata.json` files, and per-open permission enforcement from the
-  public `Fuse` and LeanIn primitives without adding cache/download APIs to the library;
-- the `examples/dynamic-projection` reference composition showing per-scope installation and
-  refresh over one shared request-handler mutex, external cache/backing invalidation and
-  open-handle retirement mapped from `RefreshReport`, and versioned synthetic `.metadata.json`
-  files generated from layout metadata paths without adding any `Fuse` or adapter API;
-- mounted end-to-end verification under `tests/mounted/`, including unprivileged-host fallback
-  evidence and a privileged NixOS QEMU guest-root passthrough run, dynamic projection
-  verification under `tests/dynamic/` (deterministic contracts plus a live mounted refresh run),
-  and deterministic verification and audit of the dynamic example under `tests/dynamic-example/`.
+Roadmap items P1–P7 and dynamic-filesystem items N1–N4 are landed and tagged `v0.2.0`; the
+dynamic-example delivery (E1–E2) shipped as `v0.3.0`; and the notification-`ENOENT` delivery
+(F1–F2) landed for `v0.3.1`. The write-support items U1 (LeanIn `v0.34.0` pin), G1 (easy library
+and adapter gaps), A1 (async pump handler and single-runtime execution), W1–W5 (core write
+protocol/session, writable pure provider and in-memory handler, adapter/device write path,
+writable cached-projection example, and mounted writable verification), and D1 (documentation)
+are landed on the combined tree. All LeanIn-dependent packages and tests pin released LeanIn tag
+`v0.34.0` (commit `49e73fd50da0d53ab2f9dbf07b659b24ef84397d`, which provides the `IoSource` and
+blocking-pool primitives).
 
-The runtime packages pin LeanIn at released tag `v0.34.0` (commit
-`49e73fd50da0d53ab2f9dbf07b659b24ef84397d`, which provides the `IoSource` primitive).
-`ROADMAP.md` records the exploration, design decisions, and the P1–P7, N1–N4, and dynamic-example
-E1–E2 delivery history.
-Status: roadmap items P1–P7 and the follow-on write-support items U1, G1, A1, W1–W5, and D1 are
-landed. All LeanIn-dependent packages pin LeanIn `v0.34.0` (commit
-`49e73fd50da0d53ab2f9dbf07b659b24ef84397d`). The repository contains:
+The repository contains:
 
 - the pure `Fuse` library (`Fuse.Wire`, `Fuse.Op`, `Fuse.Session`, `Fuse.Projection`,
   `Fuse.Provider`, and `Fuse.Mem`), with read and core write protocol support, C kernel-ABI
-  fixtures, and deterministic fake-kernel checks;
-- the transport-neutral `packages/leanin-fuse` adapter core and fake device;
+  fixtures, deterministic fake-kernel checks, immutable per-scope snapshots, stable and retired
+  node ids, pinned handles and directory streams, versioned `.metadata.json`, and kernel
+  invalidation notification framing;
+- the transport-neutral `packages/leanin-fuse` adapter core, fake device, and
+  `LeanInFuse.Dynamic` state cell/refresher/emission-sink integration;
 - the native `packages/leanin-fuse-device` mount shim (`mount` for read-only mounts and
-  `mountWritable` for writable mounts), async LeanIn `IoSource` pump, and kernel passthrough
-  backing adapter for read-intent and write-intent backing opens;
+  `mountWritable` for writable mounts), async LeanIn `IoSource` pump with dynamic invalidation
+  emission and zero-validity replies, and kernel passthrough backing adapter for read-intent and
+  write-intent backing opens;
 - the `examples/cached-projection` read-only reference composition showing how to build
   download-on-miss, per-user caching, virtual `.metadata.json` files, and per-open permission
   enforcement from the public `Fuse` and LeanIn primitives without adding cache/download APIs to
   the library;
+- the `examples/dynamic-projection` reference composition showing per-scope installation and
+  refresh over one shared request-handler mutex, external cache/backing invalidation and
+  open-handle retirement mapped from `RefreshReport`, and versioned synthetic `.metadata.json`
+  files generated from layout metadata paths without adding any `Fuse` or adapter API;
 - the `examples/writable-projection` writable reference composition built on the same public
   primitives: persistent per-user cache, download-on-miss and write-through flow, virtual
   `.metadata.json` files, per-open permission policy, and the core write operations; and
-- mounted end-to-end verification under `tests/mounted/` (read-only) and `tests/writable-mounted/`
-  (writable), including unprivileged-host fallback evidence and privileged NixOS QEMU guest-root
-  passthrough runs.
+- deterministic, mounted, and integration verification under `tests/`: dynamic contracts and a
+  live mounted refresh run (`tests/dynamic/`), dynamic-example check and audit
+  (`tests/dynamic-example/`), read-only and writable example checks and audits
+  (`tests/example/`, `tests/writable-example/`), mounted read-only and writable host/VM suites
+  (`tests/mounted/`, `tests/writable-mounted/`), and the combined integration runner
+  (`tests/integration/run.sh`).
 
 Core write support covers `WRITE` (overwrite, zero-filled extension, append), `SETATTR`
 (size/truncate and timestamps), `CREATE`, `MKDIR`, `UNLINK`, `RMDIR`, `RENAME`, `RENAME2`,
@@ -67,25 +57,20 @@ answers them `ENOSYS`. In the pure model, writable entries are writable virtual 
 directories; backing nodes are non-writable in `Fuse.Mem` and refuse write-intent opens and writes
 with `EROFS`. Writeback cache is not implemented or negotiated.
 
-`ROADMAP.md` records the exploration, design decisions, and the P1–P7 and write-support delivery
-history.
+`ROADMAP.md` records the exploration, design decisions, and the P1–P7, N1–N4, E1–E2, F1–F2, and
+write-support delivery history.
 
 ## Repository shape
 
 | piece | runtime | role |
 | --- | --- | --- |
-| root `fuse` | none | Linux FUSE wire/session codecs, projection and provider model, in-memory reference filesystem (`Fuse.Mem`), proofs |
-| `packages/leanin-fuse` | LeanIn | transport-neutral message device boundary, fake device, per-request LeanIn tasks, bounded request/reply handling, correlation, shutdown drain, `LeanInFuse.Dynamic` state cell/refresher/emission sink |
-| `packages/leanin-fuse-device` | LeanIn + C shim | `/dev/fuse` mount/unmount (`fusermount3`/`SCM_RIGHTS`), LeanIn `IoSource` pump, stop descriptor, raw-fd ioctl hook, kernel passthrough backing adapter, dynamic invalidation emission and zero-validity reply policy |
-| `examples/cached-projection` | LeanIn | consumer reference composition over public `Fuse` and LeanIn primitives: per-user cache store, download-on-miss through `BlockingPool`, virtual `.metadata.json`, per-open policy evaluation — not library API |
-| `examples/dynamic-projection` | LeanIn | dynamic consumer reference composition: per-scope layout install/refresh over one shared `Std.Mutex Fuse.Mem.State` with `StateCell.ofMutex`, `RefreshReport` mapping to content-cache/backing invalidation and open-handle/resource retirement, layout-generated `.metadata.json`, and `Pump.Hooks.onPump`/`Pump.toSink` notification wiring — not library API |
-| `tests/` | varies | wire/session/projection/memory/dynamic/notification checks, adapter and device contracts, example composition checks, mounted host/VM suite, dynamic deterministic and mounted suite, dynamic-example check and audit, and C fixtures compiled against `<linux/fuse.h>` |
 | root `fuse` | none | Linux FUSE wire/session codecs with read and core write operations, projection and provider model with writable virtual entries and namespaces, in-memory reference filesystem (`Fuse.Mem`), proofs |
-| `packages/leanin-fuse` | LeanIn | transport-neutral message device boundary, fake device, per-request LeanIn tasks, bounded request/reply handling, correlation, shutdown drain |
-| `packages/leanin-fuse-device` | LeanIn + C shim | read-only and writable `/dev/fuse` mount/unmount (`fusermount3`/`SCM_RIGHTS`), async LeanIn `IoSource` pump, stop descriptor, raw-fd ioctl hook, kernel passthrough backing adapter for read and write backing opens |
+| `packages/leanin-fuse` | LeanIn | transport-neutral message device boundary, fake device, per-request LeanIn tasks, bounded request/reply handling, correlation, shutdown drain, `LeanInFuse.Dynamic` state cell/refresher/emission sink |
+| `packages/leanin-fuse-device` | LeanIn + C shim | read-only and writable `/dev/fuse` mount/unmount (`fusermount3`/`SCM_RIGHTS`), async LeanIn `IoSource` pump, stop descriptor, raw-fd ioctl hook, kernel passthrough backing adapter for read-intent and write-intent backing opens, dynamic invalidation emission and zero-validity reply policy |
 | `examples/cached-projection` | LeanIn | read-only consumer reference composition over public `Fuse` and LeanIn primitives: per-user cache store, download-on-miss through `BlockingPool`, virtual `.metadata.json`, per-open policy evaluation — not library API |
+| `examples/dynamic-projection` | LeanIn | dynamic consumer reference composition: per-scope layout install/refresh over one shared `Std.Mutex Fuse.Mem.State` with `StateCell.ofMutex`, `RefreshReport` mapping to content-cache/backing invalidation and open-handle/resource retirement, layout-generated `.metadata.json`, and `Pump.Hooks.onPump`/`Pump.toSink` notification wiring — not library API |
 | `examples/writable-projection` | LeanIn | writable consumer reference composition over public `Fuse` and LeanIn primitives: per-user cache, download-on-miss and write-through flow, virtual `.metadata.json`, per-open policy, core write operations — not library API |
-| `tests/` | varies | wire/session/projection/memory and write-model checks, adapter and device contracts, read-only and writable example composition checks, mounted read-only and writable host/VM suites, and C fixtures compiled against `<linux/fuse.h>` |
+| `tests/` | varies | wire/session/projection/memory and write-model checks, adapter and device contracts, read-only, dynamic, and writable example composition checks, mounted read-only and writable host/VM suites, dynamic deterministic and mounted suites, combined integration runner, and C fixtures compiled against `<linux/fuse.h>` |
 
 The core keeps the same split `sc-http-lean` and `leanin-quic` use: the library defines values and
 decisions and performs no I/O; adapters own the device, executor, and tasks.
@@ -112,7 +97,9 @@ The read-only dynamic path is documented in `tests/dynamic/README.md`. In summar
   alter already-open handles, while new lookup/open of a removed path returns `NOENT` and a new
   open of a changed path sees the new content under a fresh node id. `OPENDIR` pins the sorted
   listing, child node ids, and offsets for that handle across refreshes; a fresh `OPENDIR`
-  observes the new snapshot, and `RELEASEDIR` drops the pinned stream.
+  observes the new snapshot, and `RELEASEDIR` drops the pinned stream. Writes mutate the live
+  provider state rather than an installed snapshot; a service publishes them by refreshing the
+  snapshot and emitting derived invalidations.
 - **Invalidation and staleness.** `Fuse.Op` validates and frames entry and inode invalidations as
   unique-0 `FUSE_NOTIFY_INVAL_ENTRY` (code 3, trailing NUL payload) or `FUSE_NOTIFY_INVAL_INODE`
   (code 2) messages. `Fuse.Session.notificationFrame` gates emission on an initialized session
@@ -179,7 +166,6 @@ snapshots, node bindings, and metadata but per-uid content can differ.
 The full guidance lives in `tests/dynamic/README.md`; the example's own reference is
 `examples/dynamic-projection/README.md`.
 
-## Privilege note for kernel passthrough
 ## Privilege note for kernel read and write passthrough
 
 `FUSE_DEV_IOC_BACKING_OPEN` and `FUSE_DEV_IOC_BACKING_CLOSE` require `CAP_SYS_ADMIN` in the
@@ -203,36 +189,26 @@ nix develop "path:$PWD" -c lake build
 Root checks:
 
 ```sh
-nix develop "path:$PWD" -c lake exe fuse-check                  # 96 wire-codec and kernel-ABI cases
-nix develop "path:$PWD" -c lake exe fuse-session-check          # 235 fake-kernel session cases
-nix develop "path:$PWD" -c lake env lean --run tests/FuseProjectionCheck.lean    # 298 cases
-nix develop "path:$PWD" -c lake env lean --run tests/FuseMemCheck.lean           # 1432 cases
+nix develop "path:$PWD" -c lake exe fuse-check                  # 652 wire-codec and kernel-ABI cases
+nix develop "path:$PWD" -c lake exe fuse-session-check          # 589 fake-kernel session cases
+nix develop "path:$PWD" -c lake env lean --run tests/FuseProjectionCheck.lean    # 674 cases
+nix develop "path:$PWD" -c lake env lean --run tests/FuseMemCheck.lean           # 8103 cases
 nix develop "path:$PWD" -c lake env lean --run tests/FuseDynamicCheck.lean       # 518 cases
 nix develop "path:$PWD" -c lake env lean --run tests/FuseNotificationCheck.lean  # 136 cases
-nix develop "path:$PWD" -c lake exe fuse-check                  # 631 wire-codec and kernel-ABI cases
-nix develop "path:$PWD" -c lake exe fuse-session-check          # 565 fake-kernel session cases
-nix develop "path:$PWD" -c lake env lean --run tests/FuseProjectionCheck.lean  # 674 cases
-nix develop "path:$PWD" -c lake env lean --run tests/FuseMemCheck.lean         # 8103 cases
 ```
 
 Package and composition checks:
 
 ```sh
-nix develop "path:$PWD" -c bash -c '(cd packages/leanin-fuse && lake build && lake exe leanin-fuse-check)'  # 266 cases
-nix develop "path:$PWD" -c bash -c '(cd packages/leanin-fuse-device && lake build)'
-nix develop "path:$PWD" -c bash tests/device/run.sh            # device 78 + shim 56 + pump 261 cases, plus mounted smoke
-nix develop "path:$PWD" -c bash tests/passthrough/run.sh --deterministic-only  # 649 passthrough cases
-nix develop "path:$PWD" -c bash tests/example/run.sh            # 950 cases + audit
-nix develop "path:$PWD" -c bash tests/mounted/run.sh            # host evidence + privileged NixOS VM
-nix develop "path:$PWD" -c bash tests/dynamic/run.sh            # 150 deterministic cases + live mounted dynamic driver
-nix develop "path:$PWD" -c bash tests/dynamic/BlockerCheck.sh   # 5 blocker-line probes after run.sh builds the server
-nix develop "path:$PWD" -c bash tests/dynamic-example/run.sh    # 577 deterministic example cases + 7 audit checks
 nix develop "path:$PWD" -c bash -c '(cd packages/leanin-fuse && lake build && lake exe leanin-fuse-check)'  # 407 cases
 nix develop "path:$PWD" -c bash -c '(cd packages/leanin-fuse-device && lake build)'
-nix develop "path:$PWD" -c bash tests/device/run.sh --deterministic-only       # 79 + 101 + 507 cases
-nix develop "path:$PWD" -c bash tests/passthrough/run.sh --deterministic-only  # 1058 cases
+nix develop "path:$PWD" -c bash tests/device/run.sh --deterministic-only       # 79 + 101 + 560 cases across PUMP1–PUMP24
+nix develop "path:$PWD" -c bash tests/passthrough/run.sh --deterministic-only  # 1108 cases
 nix develop "path:$PWD" -c bash tests/example/run.sh            # 866 cases + audit
 nix develop "path:$PWD" -c bash tests/writable-example/run.sh   # 384 cases + audit
+nix develop "path:$PWD" -c bash tests/dynamic-example/run.sh    # 577 deterministic example cases + 7 audit checks
+nix develop "path:$PWD" -c bash tests/dynamic/run.sh            # 150 deterministic cases + live mounted dynamic driver
+nix develop "path:$PWD" -c bash tests/integration/run.sh        # 38 integration cases (IN1–IN4) + pin/docs phases (IN5–IN6)
 ```
 
 Mounted checks (each builds and runs the host path; privileged passthrough needs `/dev/fuse`,

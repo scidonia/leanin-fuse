@@ -19,7 +19,7 @@ set -u
 
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 root="${LEANIN_FUSE_WORKTREE:-$(cd "$script_dir/../.." && pwd)}"
-base="7afe6c1aa8ce9d2bf63fa69aa817fd82cf85ec4d"
+base="6f29202a51a36c50854e838c79f494f60e66fe84"
 base_spec="${base}^{commit}"
 owned_prefix="tests/writable-mounted/"
 
@@ -86,18 +86,23 @@ is_owned_path() {
   case "$1" in
     "$owned_prefix"*) return 0 ;;
     ROADMAP.md|README.md|AGENTS.md) return 0 ;;
-    examples/writable-projection/README.md) return 0 ;;
-    examples/cached-projection/README.md) return 0 ;;
-    packages/leanin-fuse-device/README.md) return 0 ;;
-    tests/mounted/README.md) return 0 ;;
-    tests/device/docs_audit.sh) return 0 ;;
-    tests/device/docs.contract.md) return 0 ;;
-    tests/mounted/scope_audit.sh) return 0 ;;
-    tests/example/audit.sh) return 0 ;;
-    tests/writable-example/audit.sh) return 0 ;;
-    tests/writable-example/writable-projection.contract.md) return 0 ;;
-    tests/passthrough/PassthroughScopeCheck.sh) return 0 ;;
-    tests/passthrough/passthrough.contract.md) return 0 ;;
+    Fuse.lean|Fuse/*) return 0 ;;
+    packages/leanin-fuse/*) return 0 ;;
+    packages/leanin-fuse-device/LeanInFuseDevice.lean|\
+    packages/leanin-fuse-device/LeanInFuseDevice/*) return 0 ;;
+    packages/leanin-fuse-device/README.md|packages/leanin-fuse-device/c/*|\
+    packages/leanin-fuse-device/tests/*|packages/leanin-fuse-device/lakefile.lean) return 0 ;;
+    examples/cached-projection/*|examples/writable-projection/*) return 0 ;;
+    examples/dynamic-projection/DynamicProjection/Projector.lean|\
+    examples/dynamic-projection/DynamicProjection/Server.lean) return 0 ;;
+    tests/FuseCheck.lean|tests/FuseSessionCheck.lean|tests/FuseProjectionCheck.lean|\
+    tests/FuseMemCheck.lean|tests/FuseDynamicCheck.lean|\
+    tests/FuseNotificationCheck.lean) return 0 ;;
+    tests/abi/*|tests/session.contract.md|tests/wire.contract.md|\
+    tests/mem.contract.md|tests/write-model.contract.md) return 0 ;;
+    tests/device/*|tests/example/*|tests/passthrough/*|tests/mounted/*|\
+    tests/writable-example/*|tests/writable-mounted/*|tests/dynamic-example/*) return 0 ;;
+    tests/dynamic/DeterministicCheck.lean|tests/dynamic/README.md|tests/integration/*|tests/integration.contract.md) return 0 ;;
     *) return 1 ;;
   esac
 }
@@ -147,36 +152,44 @@ fi
 non_owned_paths=(
   Fuse Fuse.lean LICENSE NOTICE README.md AGENTS.md ROADMAP.md .gitignore
   flake.nix flake.lock lakefile.lean lake-manifest.json lean-toolchain
-  packages examples
-  tests/mounted tests/device tests/passthrough tests/example tests/writable-example
+  packages examples tests
+)
+own_excludes=(
+  ':(exclude)ROADMAP.md' ':(exclude)README.md' ':(exclude)AGENTS.md'
+  ':(exclude)Fuse'
+  ':(exclude)packages/leanin-fuse'
+  ':(exclude)packages/leanin-fuse-device/LeanInFuseDevice'
+  ':(exclude)packages/leanin-fuse-device/LeanInFuseDevice.lean'
+  ':(exclude)packages/leanin-fuse-device/README.md'
+  ':(exclude)packages/leanin-fuse-device/c'
+  ':(exclude)packages/leanin-fuse-device/tests'
+  ':(exclude)packages/leanin-fuse-device/lakefile.lean'
+  ':(exclude)examples/cached-projection'
+  ':(exclude)examples/writable-projection'
+  ':(exclude)examples/dynamic-projection/DynamicProjection/Projector.lean'
+  ':(exclude)examples/dynamic-projection/DynamicProjection/Server.lean'
+  ':(exclude)tests/writable-mounted'
+  ':(exclude)tests/device' ':(exclude)tests/example' ':(exclude)tests/passthrough'
+  ':(exclude)tests/mounted' ':(exclude)tests/writable-example'
+  ':(exclude)tests/dynamic-example'
+  ':(exclude)tests/dynamic/DeterministicCheck.lean'
+  ':(exclude)tests/dynamic/README.md'
+  ':(exclude)tests/integration.contract.md'
+  ':(exclude)tests/integration'
+  ':(exclude)tests/FuseCheck.lean' ':(exclude)tests/FuseSessionCheck.lean'
+  ':(exclude)tests/FuseProjectionCheck.lean' ':(exclude)tests/FuseMemCheck.lean'
+  ':(exclude)tests/FuseDynamicCheck.lean' ':(exclude)tests/FuseNotificationCheck.lean'
+  ':(exclude)tests/abi'
+  ':(exclude)tests/session.contract.md' ':(exclude)tests/wire.contract.md'
+  ':(exclude)tests/mem.contract.md' ':(exclude)tests/write-model.contract.md'
 )
 if [ "$base_ok" -eq 1 ]; then
   if git -C "$root" diff --exit-code "$base" -- "${non_owned_paths[@]}" \
-      ':(exclude)ROADMAP.md' ':(exclude)README.md' ':(exclude)AGENTS.md' \
-      ':(exclude)examples/writable-projection/README.md' \
-      ':(exclude)examples/cached-projection/README.md' \
-      ':(exclude)packages/leanin-fuse-device/README.md' \
-      ':(exclude)tests/mounted/README.md' \
-      ':(exclude)tests/device/docs_audit.sh' ':(exclude)tests/device/docs.contract.md' \
-      ':(exclude)tests/mounted/scope_audit.sh' \
-      ':(exclude)tests/example/audit.sh' ':(exclude)tests/writable-example/audit.sh' \
-      ':(exclude)tests/writable-example/writable-projection.contract.md' \
-      ':(exclude)tests/passthrough/PassthroughScopeCheck.sh' \
-      ':(exclude)tests/passthrough/passthrough.contract.md' >/dev/null 2>&1; then
+      "${own_excludes[@]}" >/dev/null 2>&1; then
     ok "non-owned-surfaces-unchanged"
   else
     changed_non_owned="$(git -C "$root" diff --name-only "$base" -- "${non_owned_paths[@]}" \
-      ':(exclude)ROADMAP.md' ':(exclude)README.md' ':(exclude)AGENTS.md' \
-      ':(exclude)examples/writable-projection/README.md' \
-      ':(exclude)examples/cached-projection/README.md' \
-      ':(exclude)packages/leanin-fuse-device/README.md' \
-      ':(exclude)tests/mounted/README.md' \
-      ':(exclude)tests/device/docs_audit.sh' ':(exclude)tests/device/docs.contract.md' \
-      ':(exclude)tests/mounted/scope_audit.sh' \
-      ':(exclude)tests/example/audit.sh' ':(exclude)tests/writable-example/audit.sh' \
-      ':(exclude)tests/writable-example/writable-projection.contract.md' \
-      ':(exclude)tests/passthrough/PassthroughScopeCheck.sh' \
-      ':(exclude)tests/passthrough/passthrough.contract.md' 2>/dev/null | head -n 10 | tr '\n' ' ')"
+      "${own_excludes[@]}" 2>/dev/null | head -n 10 | tr '\n' ' ')"
     bad "non-owned-surfaces-unchanged" "changed non-owned path(s): $changed_non_owned"
   fi
   if [ -z "$changed_file" ]; then
@@ -215,19 +228,21 @@ else
   ok "package-files-present"
   detail=""
   for line in \
-    'require leanin from git "https://github.com/scidonia/leanin" @ "v0.32.1"' \
+    'require leanin from git "https://github.com/scidonia/leanin" @ "v0.34.0"' \
     'require fuse from "../.."' \
+    'require «leanin-fuse» from "../../packages/leanin-fuse"' \
     'require «writable-projection» from "../../examples/writable-projection"' \
     'require «leanin-fuse-device» from "../../packages/leanin-fuse-device"'; do
     grep -qxF -- "$line" "$lakefile" || detail="${detail}${detail:+; }missing require: $line"
   done
   require_count="$(grep -c '^require ' "$lakefile" 2>/dev/null || true)"
-  [ "$require_count" = "4" ] || detail="${detail}${detail:+; }require count $require_count (expected 4)"
+  [ "$require_count" = "5" ] || detail="${detail}${detail:+; }require count $require_count (expected 5)"
   while IFS= read -r line; do
     [ -z "$line" ] && continue
     case "$line" in
-      'require leanin from git "https://github.com/scidonia/leanin" @ "v0.32.1"'|\
+      'require leanin from git "https://github.com/scidonia/leanin" @ "v0.34.0"'|\
       'require fuse from "../.."'|\
+      'require «leanin-fuse» from "../../packages/leanin-fuse"'|\
       'require «writable-projection» from "../../examples/writable-projection"'|\
       'require «leanin-fuse-device» from "../../packages/leanin-fuse-device"') ;;
       *) detail="${detail}${detail:+; }unexpected require: $line" ;;
@@ -247,14 +262,16 @@ else
     '"name": "«writable-mounted»"' \
     '"name": "leanin"' \
     '"name": "fuse"' \
+    '"name": "«leanin-fuse»"' \
     '"name": "«writable-projection»"' \
     '"name": "«leanin-fuse-device»"' \
     '"dir": "../.."' \
+    '"dir": "../../packages/leanin-fuse"' \
     '"dir": "../../examples/writable-projection"' \
     '"dir": "../../packages/leanin-fuse-device"' \
     '"url": "https://github.com/scidonia/leanin"' \
-    '"inputRev": "v0.32.1"' \
-    '"rev": "69a9c3a6415751ff5d0b8751c2cfabe79671caa0"'; do
+    '"inputRev": "v0.34.0"' \
+    '"rev": "49e73fd50da0d53ab2f9dbf07b659b24ef84397d"'; do
     grep -qF -- "$check" "$manifest" || detail="${detail}${detail:+; }manifest missing $check"
   done
   if [ -z "$detail" ]; then

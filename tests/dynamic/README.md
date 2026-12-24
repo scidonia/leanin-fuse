@@ -90,7 +90,7 @@ patterns section below gives the downstream-facing guidance.
   malformed or non-notification framing, and protocol errors remain fatal and abort with later
   queued frames dropped. `SourceFailure` carries `ioErrno (errno : Int32) (message : String)` for
   the libuv errno parsed from a LeanIn `IoSource` OS-failure report. The device pump contract
-  verifies this in PUMP10/PUMP11 (14 + 39 cases) and the adapter in PASS9/PASS10 (18 + 32 cases).
+  verifies this in PUMP23/PUMP24 (14 + 39 cases) and the adapter in PASS23/PASS24 (18 + 32 cases).
 - The pump encodes `EntryOut` and `AttrOut` replies with `Fuse.Session.zeroValidityPolicy`,
   setting `entryValid`, `entryValidNsec`, `attrValid`, and `attrValidNsec` to `0` while
   preserving all other fields. This is the kernel-visible staleness bound: even when a

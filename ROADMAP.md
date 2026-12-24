@@ -1,39 +1,38 @@
 # A FUSE driver for Lean — protocol core, model, and LeanIn adapter
 
-Status: roadmap P1–P7 and dynamic-filesystem items N1–N4 landed and are tagged `v0.2.0` (the
-filesystem remains read-only with no write support). Follow-up release DAG `dag/dynamic-example`
-(items E1–E2) added the dynamic cached-projection reference example and its reader-facing
-integration guidance and shipped as `v0.3.0`. The follow-up release DAG `dag/notify-enoent`
-(F1 code and F2 documentation, target v0.3.1) adds benign libuv `ENOENT` suppression for valid
-FUSE notification writes in the ordered writers and documents the refresh-concurrency and
-per-`UserScope` cache-root guidance. The pure `Fuse` library provides
-wire/session codecs, the projection and provider model, immutable per-scope dynamic snapshots,
-stable/retired node lifecycle, pinned handles and directory streams, and the in-memory reference
-filesystem (`Fuse.Wire`, `Fuse.Op`, `Fuse.Session`, `Fuse.Projection`, `Fuse.Provider`,
-`Fuse.Mem`); `packages/leanin-fuse` provides the transport-neutral adapter, fake device, and
-`LeanInFuse.Dynamic` state cell/refresher/sink integration; `packages/leanin-fuse-device` provides
-the native mount shim, LeanIn `IoSource` pump with dynamic invalidation emission and zero-validity
-replies, and kernel passthrough backing adapter; `examples/cached-projection` is the static
-consumer reference composition; `examples/dynamic-projection` is the dynamic refresh reference
-composition; `tests/mounted/` verifies the unprivileged host blocker and the privileged NixOS QEMU
-guest-root path; `tests/dynamic/` verifies deterministic dynamic contracts and the live mounted
-refresh path (see `tests/dynamic/README.md`); and `tests/dynamic-example/` verifies the dynamic
-example with 577 deterministic cases and 7 audit checks. This note records what the Linux FUSE
-kernel interface requires, the pure model and its verification, the LeanIn adapter shape, and the
-delivered roadmap.
-Status: roadmap P1–P7 and the follow-on write-support items U1, G1, A1, W1–W5, and D1 are landed.
+Status: roadmap P1–P7 and dynamic-filesystem items N1–N4 landed and are tagged `v0.2.0`.
+The dynamic-example delivery (E1–E2) added the dynamic cached-projection reference example and
+its reader-facing integration guidance and shipped as `v0.3.0`. The notification-`ENOENT`
+delivery (F1–F2) added benign libuv `ENOENT` suppression for valid FUSE notification writes in
+the ordered writers and documented the refresh-concurrency and per-`UserScope` cache-root
+guidance for `v0.3.1`. The write-support items U1 (LeanIn `v0.34.0` pin), G1 (easy library and
+adapter gaps), A1 (async pump handler and single-runtime execution), W1–W5 (core write
+protocol/session, writable pure provider and in-memory handler, adapter/device write path,
+writable cached-projection example, and mounted writable verification), and D1 (documentation)
+are landed, and the combined tree pins every LeanIn-dependent package and test at released tag
+`v0.34.0` (commit `49e73fd50da0d53ab2f9dbf07b659b24ef84397d`).
+
 The pure `Fuse` library provides wire/session codecs with read and core write operations, the
-projection and provider model with writable virtual entries and namespaces, and the in-memory
-reference filesystem (`Fuse.Wire`, `Fuse.Op`, `Fuse.Session`, `Fuse.Projection`, `Fuse.Provider`,
-`Fuse.Mem`); `packages/leanin-fuse` provides the transport-neutral adapter and fake device;
+projection and provider model with immutable per-scope dynamic snapshots, writable virtual
+entries and namespaces, stable/retired node lifecycle, pinned handles and directory streams, and
+the in-memory reference filesystem (`Fuse.Wire`, `Fuse.Op`, `Fuse.Session`, `Fuse.Projection`,
+`Fuse.Provider`, `Fuse.Mem`); `packages/leanin-fuse` provides the transport-neutral adapter, fake
+device, and `LeanInFuse.Dynamic` state cell/refresher/sink integration;
 `packages/leanin-fuse-device` provides the native read-only/writable mount shim, async LeanIn
-`IoSource` pump, and kernel passthrough backing adapter for read-intent and write-intent backing
-opens; `examples/cached-projection` and `examples/writable-projection` are the read-only and
-writable consumer reference compositions; `tests/mounted/` verifies the unprivileged host blocker
-and the privileged NixOS QEMU guest-root read passthrough path; and `tests/writable-mounted/`
-verifies the writable host and privileged VM path, including kernel read and write passthrough.
-This note records what the Linux FUSE kernel interface requires, the pure model and its
-verification, the LeanIn adapter shape, and the delivered roadmap.
+`IoSource` pump with dynamic invalidation emission and zero-validity replies, and kernel
+passthrough backing adapter for read-intent and write-intent backing opens;
+`examples/cached-projection`, `examples/dynamic-projection`, and
+`examples/writable-projection` are the read-only, dynamic-refresh, and writable consumer
+reference compositions; `tests/mounted/` verifies the read-only unprivileged host blocker and
+the privileged NixOS QEMU guest-root path; `tests/writable-mounted/` verifies the writable host
+and privileged VM path, including kernel read and write passthrough; `tests/dynamic/` verifies
+deterministic dynamic contracts and the live mounted refresh path (see
+`tests/dynamic/README.md`); `tests/dynamic-example/` verifies the dynamic example with 577
+deterministic cases and 7 audit checks; and `tests/integration/run.sh` verifies the combined
+dynamic and write-support tree with 38 integration cases (IN1–IN4) plus static pin and
+documentation/audit phases (IN5–IN6). This note records what the Linux FUSE kernel interface
+requires, the pure model and its verification, the LeanIn adapter shape, and the delivered
+roadmap.
 
 Core write support: `WRITE` (overwrite, zero-filled extension, append), `SETATTR` (size/truncate
 and timestamps), `CREATE`, `MKDIR`, `UNLINK`, `RMDIR`, `RENAME`, `RENAME2`, `FLUSH`, `FSYNC`,
@@ -57,7 +56,6 @@ composition, and mounted verification.
 References measured against:
 
 - LeanIn releases measured during exploration through `v0.29.2`; the delivered packages pin
-  `v0.34.0`.
   `v0.34.0` (commit `49e73fd50da0d53ab2f9dbf07b659b24ef84397d`).
 - Linux kernel header `linux/fuse.h` from version 6.18: `FUSE_KERNEL_VERSION 7`,
   `FUSE_KERNEL_MINOR_VERSION 45`, opcodes 1–53, and `FUSE_MIN_READ_BUFFER 8192`.
@@ -96,11 +94,11 @@ dynamic snapshots, node lifecycle, and invalidation framing), LeanIn adapter wit
 zero-validity staleness policy, kernel passthrough adapter, consumer reference composition,
 mounted host/VM verification, dynamic deterministic/mounted verification, and the dynamic
 reference example with its deterministic checks and audit. The v0.2.0 and v0.3.0 tags are cut;
-the follow-up `dag/notify-enoent` DAG (F1–F2) targets v0.3.1 and includes no write-support path.
-All P1–P7 items and the write-support additions U1, G1, A1, W1–W5, and D1 have landed: the pure
-core with core write operations, LeanIn adapter, native read-only/writable device shim and
-`IoSource` pump, kernel passthrough backing adapter, read-only and writable consumer reference
-compositions, and mounted read-only and writable host/VM verification.
+the notification-`ENOENT` delivery (F1–F2) landed for v0.3.1; and the write-support additions
+U1, G1, A1, W1–W5, and D1 have landed on the combined tree: the pure core with core write
+operations, LeanIn adapter, native read-only/writable device shim and `IoSource` pump, kernel
+passthrough backing adapter, read-only, dynamic, and writable consumer reference compositions,
+and mounted read-only and writable host/VM verification.
 
 ## 2. What Linux FUSE requires
 
@@ -390,10 +388,8 @@ per-`UserScope` provider-state versus coarser consumer cache-root guidance, targ
   deterministic protocol and adapter checks must not depend on a mount, and the mounted check
   must report the mount tool and negotiated protocol version.
 - **Linux-only scope.** LeanIn targets Linux; macOS/Windows FUSE is out of scope.
-- **LeanIn version pin.** The adapter packages pin released LeanIn tag `v0.34.0` rather than
-  depending on `main`; upstream `v0.34.0` is available for a later pin bump.
-- **LeanIn version pin.** All LeanIn-dependent packages pin released LeanIn tag `v0.34.0`
-  (commit `49e73fd50da0d53ab2f9dbf07b659b24ef84397d`) rather than depending on `main`.
+- **LeanIn version pin.** All LeanIn-dependent packages and tests pin released LeanIn tag
+  `v0.34.0` (commit `49e73fd50da0d53ab2f9dbf07b659b24ef84397d`) rather than depending on `main`.
 - **Write scope boundaries.** The pure model supports writable virtual entries and directories;
   backing entries stay read-only in `Fuse.Mem` and are writable only through the device package's
   kernel passthrough path. Extended POSIX operations remain `ENOSYS`, and write passthrough on a
@@ -406,7 +402,7 @@ This manifest covers the whole path from the pure model through the mounted user
 projection and dynamic-filesystem verification; all items P1–P7 and N1–N4 have landed, the
 dynamic-example E1–E2 delivery shipped as v0.3.0, and the JSON block below is the follow-up
 `dag/notify-enoent` manifest (F1–F2, target v0.3.1) whose F1 has landed. The real
-device pump uses LeanIn's generic `IoSource` support pinned at release/0.31.0 rather than a
+device pump uses LeanIn's generic `IoSource` support pinned at `v0.34.0` rather than a
 dedicated reader/writer-thread workaround. The JSON
 block is the plan of record:
 
@@ -1034,3 +1030,20 @@ the roadmap:
   ]
 }
 ```
+
+Combined dynamic and write-support delivery: the write-support branch was integrated with the
+main dynamic-filesystem and notification-`ENOENT` work on one tree, keeping both feature surfaces
+and test suites. Shared Provider, Mem, Projection, Wire/Op/Session, Pump, and Passthrough models
+reconcile snapshot-pinned reads with live writable mutations, write protocol requests and replies
+with notification framing, the async pump handler with dynamic emission and benign notification
+`ENOENT` suppression, and read passthrough with write-intent backing opens and userspace writes.
+Every LeanIn-dependent package and test pins `v0.34.0` (commit
+`49e73fd50da0d53ab2f9dbf07b659b24ef84397d`). The combined documented check commands and counts are
+the observed runs: root `fuse-check` 652, `fuse-session-check` 589, `FuseProjectionCheck` 674,
+`FuseMemCheck` 8103, `FuseDynamicCheck` 518, `FuseNotificationCheck` 136; `leanin-fuse-check` 407;
+device checks 79, shim contract 101, pump contract 560 across PUMP1–PUMP24; passthrough contract
+1108; cached-projection example 866; writable-projection example 384; dynamic-projection example
+577 plus 7 audit checks; and the combined integration runner 38 cases (IN1 10, IN2 10, IN3 9,
+IN4 9) plus IN5–IN6 static audit phases. The unprivileged-host `EPERM` blocker for kernel backing
+registration remains reported exactly, while privileged read and write passthrough are verified in
+the NixOS QEMU guest-root runs.

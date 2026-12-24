@@ -48,7 +48,6 @@ the outcome that must hold, and the requirement intent. Check groups use the sam
   `Service.new` with the valid config succeeds; `Service.stats` is all zero; `Service.close`
   succeeds twice without error; the package builds `CachedProjection` and the
   `cached-projection-check` executable using only `fuse` and LeanIn v0.34.0, with no additional
-  `cached-projection-check` executable using only `fuse` and LeanIn v0.34.0, with no additional
   module import.
 - **Why:** the example's configuration, cache path layout, and lifecycle entry points are the
   public surface every other composition behavior depends on.
@@ -692,59 +691,29 @@ final coverage and module set.
 - **Actor:** a caller invoking `tests/example/audit.sh` from the worktree inside the flake dev
   shell (or with git/grep/coreutils available).
 - **Boundary:** worktree Git state relative to base
-  `a4d164bd0813801ad49b166dcc1ce298289a488d`; permitted change prefixes (`examples/cached-projection/`,
-  `tests/example/`, `tests/device/`, `tests/passthrough/`, `tests/mounted/`,
-  `packages/leanin-fuse-device/`); unchanged non-owned surfaces; example `lakefile.lean` and
-  `lake-manifest.json`; owned Lean import/module set; forbidden mechanisms; absence of
+  `6f29202a51a36c50854e838c79f494f60e66fe84`; permitted change prefixes (`Fuse.lean`, `Fuse/`,
+  `examples/`, `packages/`, `tests/`, root `README.md`, `AGENTS.md`, `ROADMAP.md`); unchanged
+  non-owned surfaces; example `lakefile.lean` and `lake-manifest.json`; owned Lean import/module
+  set; forbidden mechanisms; absence of
   `CachedProjection.Bridge`/Bridge/`Runtime.Handle.submit`/`Sched.Executor`/`startCarriers` in
   example and check Lean sources with affirmative controls; direct `Service.handleRequestAsync`
   composition presence; read-only invariant anchors; `tests/example/run.sh` base byte equality;
   audit self-behavior.
-- **Given:** the worktree with the example changes present (Bridge.lean deleted, root module
-  import/doc updated, CP13–CP15 rewritten, audit rewritten); base
-  `a4d164bd0813801ad49b166dcc1ce298289a488d`; no fixture files. The audit
-  scans `*.lean` files under `examples/cached-projection/` (excluding `.lake`) and
-  `tests/example/*.lean`; README.md is not scanned.
+- **Given:** the worktree with the combined integration changes present (Bridge.lean deleted, root
+  module import/doc updated, CP13–CP15 rewritten, audit rewritten); base
+  `6f29202a51a36c50854e838c79f494f60e66fe84`; no fixture files. The audit scans `*.lean` files
+  under `examples/cached-projection/` (excluding `.lake`) and `tests/example/*.lean`; README.md is
+  not scanned.
 - **When:** run `bash tests/example/audit.sh` (no files written inside the worktree; temporary
-  comparison files under `mktemp -d` with EXIT trap cleanup). The script performs and reports
-  each check with a distinct label:
-  - **A1 owned paths and unchanged surfaces:** `git diff --name-only
-    1ed21d2d44b39bb5579e5238a89340243de336b8 -- . ':(exclude)examples/cached-projection'
-    ':(exclude)tests/example'` and the `--cached` form are empty; `git ls-files --others
-    --exclude-standard -- . ':(exclude)examples/cached-projection' ':(exclude)tests/example'` is
-    empty; `git diff --exit-code 1ed21d2d44b39bb5579e5238a89340243de336b8 -- Fuse packages
-    README.md ROADMAP.md AGENTS.md flake.nix lakefile.lean lean-toolchain lake-manifest.json tests
-    ':(exclude)tests/example'` exits `0`; every changed/added path shown by `git diff --name-only
-    1ed21d2` and non-ignored untracked files matches `^(examples/cached-projection/|tests/example/)`.
-  - **A2 package requirements:** `examples/cached-projection/lakefile.lean` has exactly two
-    `^require ` lines matching `require leanin from git "https://github.com/scidonia/leanin" @
-    "v0.34.0"` and `require fuse from "../.."` (no other `require`); `lake-manifest.json` has
-    exactly packages `fuse` (type `path`, dir `../..`), `leanin` (type `git`, url
-    `https://github.com/scidonia/leanin`, rev `49e73fd50da0d53ab2f9dbf07b659b24ef84397d`, inputRev
-    `v0.34.0`), and inherited `«leanin-core»` (dir `.lake/packages/leanin/leanin-core`); no other
-    package url/rev/path and no `leanin-fuse`/`LeanInFuseDevice`/`LeanInFuse` reference.
-  - **A3 imports:** every `^import ` line in `examples/cached-projection/**/*.lean` (excluding
-    `.lake` and `examples/cached-projection/lakefile.lean`) and `tests/example/*.lean` is one of
-    the allowed public modules (`Std`, `LeanIn`, `LeanIn.*`, `CachedProjection`,
-    `CachedProjection.*`, `Fuse`, `Fuse.*`); `examples/cached-projection/lakefile.lean` is the
-    S1-pinned Lake build file whose bytes are enforced by A5 and whose package requirements are
-    enforced by A2; no `LeanInFuse`/`LeanInFuseDevice`/P3/P4 module import;
-    `CachedProjection/Bridge.lean` has exactly the four imports `CachedProjection.Service`,
-    `LeanIn.Runtime.Basic`, `LeanIn.Sched.Executor`, `LeanIn.Task.Error`; `CachedProjection.lean`
-    imports `CachedProjection.Bridge` in addition to the S1 submodules.
-  - **A4 forbidden mechanisms in owned Lean sources:** over `examples/cached-projection/**/*.lean`
-    (excluding `.lake`) and `tests/example/*.lean`, a case-sensitive grep for
   comparison/control files under `mktemp -d` with an EXIT trap cleanup). The script performs and
-  reports these checks:
+  reports each check with a distinct label:
   - **A1 permitted change paths and unchanged surfaces:** `git diff --name-only BASE`,
     `git diff --cached --name-only BASE`, and `git ls-files --others --exclude-standard -- .`
-    paths all match the permitted change prefixes (`examples/cached-projection/*`, `tests/example/*`,
-    `tests/device/*`, `tests/passthrough/*`, `tests/mounted/*`,
-    `packages/leanin-fuse-device/*`); `git diff --exit-code BASE` and `--cached` over non-owned
-    surfaces (root `Fuse`, `Fuse.lean`, `LICENSE`, `NOTICE`, `README.md`, `ROADMAP.md`, `AGENTS.md`,
-    `.gitignore`, `flake.nix`, `flake.lock`, root Lake files, `lean-toolchain`, `examples` excluding
-    `examples/cached-projection`, `packages` excluding `packages/leanin-fuse-device`, `tests`
-    excluding `tests/example`, `tests/device`, `tests/passthrough`, `tests/mounted`) are empty.
+    paths all match the combined permitted prefixes (`Fuse.lean`, `Fuse/*`, `README.md`,
+    `AGENTS.md`, `ROADMAP.md`, `examples/*`, `packages/*`, `tests/*`); `git diff --exit-code BASE
+    -- . ':(exclude)Fuse.lean' ':(exclude)Fuse' ':(exclude)README.md' ':(exclude)ROADMAP.md'
+    ':(exclude)AGENTS.md' ':(exclude)examples' ':(exclude)packages' ':(exclude)tests'` and the
+    `--cached` form are empty.
   - **A2 package requirements:** exactly two `require` lines in
     `examples/cached-projection/lakefile.lean` (`require leanin from git
     "https://github.com/scidonia/leanin" @ "v0.34.0"` and `require fuse from "../.."`); manifest

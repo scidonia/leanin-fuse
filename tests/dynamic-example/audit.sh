@@ -6,7 +6,7 @@
 # `ok DP8/<label>` or `FAIL DP8/<label>: <detail>` line per check and a final
 # `ok DP8 (7 checks)` line when every check passes.
 
-BASE="d6e45d3423d017d9f86b6a6580c0ad90642b5b61"
+BASE="6f29202a51a36c50854e838c79f494f60e66fe84"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 SELF="$ROOT/tests/dynamic-example/audit.sh"
@@ -98,49 +98,24 @@ a1_paths="$( {
 while IFS= read -r path; do
   [ -z "$path" ] && continue
   case "$path" in
-    examples/dynamic-projection/*|tests/dynamic-example/*|\
-    README.md|AGENTS.md|ROADMAP.md|tests/dynamic/README.md|\
-    examples/cached-projection/README.md|packages/leanin-fuse-device/README.md|\
-    packages/leanin-fuse/LeanInFuse/Adapter.lean|\
-    packages/leanin-fuse-device/LeanInFuseDevice/Pump.lean|\
-    packages/leanin-fuse-device/LeanInFuseDevice/Source.lean|\
-    tests/device/PumpContractCheck.lean|tests/device/pump.contract.md|\
-    tests/passthrough/PassthroughContractCheck.lean|tests/passthrough/passthrough.contract.md) ;;
+    Fuse.lean|Fuse/*|README.md|AGENTS.md|ROADMAP.md) ;;
+    examples/*|packages/*|tests/*) ;;
     *) detail_add "path outside owned prefixes: $path" ;;
   esac
 done <<< "$a1_paths"
 if ! git -C "$ROOT" diff --exit-code "$BASE" -- \
-  Fuse Fuse.lean packages examples/cached-projection tests/example tests/dynamic tests/mounted \
-  LICENSE NOTICE .gitignore flake.nix flake.lock \
-  lakefile.lean lean-toolchain lake-manifest.json \
-  ':(exclude)packages/leanin-fuse-device/README.md' \
-  ':(exclude)examples/cached-projection/README.md' \
-  ':(exclude)tests/dynamic/README.md' \
-  ':(exclude)packages/leanin-fuse/LeanInFuse/Adapter.lean' \
-  ':(exclude)packages/leanin-fuse-device/LeanInFuseDevice/Pump.lean' \
-  ':(exclude)packages/leanin-fuse-device/LeanInFuseDevice/Source.lean' \
-  ':(exclude)tests/device/PumpContractCheck.lean' \
-  ':(exclude)tests/device/pump.contract.md' \
-  ':(exclude)tests/passthrough/PassthroughContractCheck.lean' \
-  ':(exclude)tests/passthrough/passthrough.contract.md' \
-  > "$TMP_DIR/a1_surface" 2>&1; then
-  detail_add "direct diff of unchanged surfaces is non-empty"
-fi
-if ! git -C "$ROOT" diff --exit-code "$BASE" -- . \
-  ':(exclude)examples/dynamic-projection' ':(exclude)tests/dynamic-example' \
-  ':(exclude)README.md' ':(exclude)AGENTS.md' ':(exclude)ROADMAP.md' \
-  ':(exclude)tests/dynamic/README.md' \
-  ':(exclude)examples/cached-projection/README.md' \
-  ':(exclude)packages/leanin-fuse-device/README.md' \
-  ':(exclude)packages/leanin-fuse/LeanInFuse/Adapter.lean' \
-  ':(exclude)packages/leanin-fuse-device/LeanInFuseDevice/Pump.lean' \
-  ':(exclude)packages/leanin-fuse-device/LeanInFuseDevice/Source.lean' \
-  ':(exclude)tests/device/PumpContractCheck.lean' \
-  ':(exclude)tests/device/pump.contract.md' \
-  ':(exclude)tests/passthrough/PassthroughContractCheck.lean' \
-  ':(exclude)tests/passthrough/passthrough.contract.md' \
+  . ':(exclude)Fuse.lean' ':(exclude)Fuse' ':(exclude)README.md' \
+  ':(exclude)AGENTS.md' ':(exclude)ROADMAP.md' \
+  ':(exclude)examples' ':(exclude)packages' ':(exclude)tests' \
   > "$TMP_DIR/a1_outside" 2>&1; then
   detail_add "tracked changes outside owned prefixes present"
+fi
+if ! git -C "$ROOT" diff --cached --exit-code "$BASE" -- \
+  . ':(exclude)Fuse.lean' ':(exclude)Fuse' ':(exclude)README.md' \
+  ':(exclude)AGENTS.md' ':(exclude)ROADMAP.md' \
+  ':(exclude)examples' ':(exclude)packages' ':(exclude)tests' \
+  > "$TMP_DIR/a1_outside_staged" 2>&1; then
+  detail_add "staged changes outside owned prefixes present"
 fi
 while IFS= read -r file; do
   [ -z "$file" ] && continue

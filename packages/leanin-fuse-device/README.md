@@ -8,13 +8,11 @@ write operations), and the kernel passthrough backing path: header-derived
 `FUSE_DEV_IOC_BACKING_OPEN`/`CLOSE` wrappers over the raw-fd ioctl hook, a per-node
 reference-counted backing-id adapter, a mixed backing/virtual request handler over `Fuse.Mem`,
 and dynamic snapshot invalidation emission with zero-validity reply bounding over
-`LeanInFuse.Dynamic`.
+`LeanInFuse.Dynamic`. It also provides write-intent and write-mode backing opens over the same
+passthrough path: `mountWritable` and the writable backing-open helper (`openWritable`) support
+privileged kernel write passthrough, while writable virtual writes and namespace mutations stay on
+the userspace `Fuse.Mem` path.
 There are no dedicated reader or writer threads: the C shim creates no threads and never enters
-reference-counted backing-id adapter, and a mixed backing/virtual request handler over `Fuse.Mem`
-with read-intent and write-intent backing opens. Writable mount and backing open helpers
-(`openWritable`) support privileged kernel write passthrough; writable virtual writes and
-namespace mutations stay on the userspace `Fuse.Mem` path. There are no dedicated reader or writer threads:
-the C shim creates no threads and never enters
 Lean from a foreign thread, and every concurrency step of the pump is a LeanIn task on the carrier
 loop. Request handlers are asynchronous over `LeanIn.Task.Async` and awaited directly on the pump's
 runtime: fast synchronous IO handlers adapt through `Pump.Handler.ofIO`, genuinely blocking
@@ -23,8 +21,6 @@ handlers or individual blocking calls run on a `LeanIn.Runtime.BlockingPool` thr
 in-flight handler observe interruption or stop cooperatively.
 
 The package requires the repository root `fuse` library by relative path and pins LeanIn to tag
-`v0.34.0` (commit `49e73fd50da0d53ab2f9dbf07b659b24ef84397d`, which contains the `IoSource`
-primitive). The C shim is built by Lake as the `extern_lib fuse_device_shim` from
 `v0.34.0` (commit `49e73fd50da0d53ab2f9dbf07b659b24ef84397d`, which contains the `IoSource` and
 blocking-pool primitives). The C shim is built by Lake as the `extern_lib fuse_device_shim` from
 `c/fuse_device_shim.c` against the active `<linux/fuse.h>`, so its ioctl numbers, passthrough
@@ -45,11 +41,9 @@ argument — come from the header rather than hardcoded constants.
 | `LeanInFuseDevice/Device.lean` | mounted and raw-descriptor session entry points for read-only and writable mounts |
 | `c/fuse_device_shim.c` | native read-only and writable mount/unmount, stop eventfd, descriptor and ioctl shim, header-derived passthrough ABI, `fuse_backing_map`/`uint32_t` argument buffers, and read-only and writable path open |
 | `tests/ShimCheck.lean`, `tests/shim_abi.c` | focused package check (`leanin-fuse-device-check`) and its header fixture |
-| `../../tests/device/` | shim, pump, and mounted-smoke behavior contracts, check executables, and `run.sh` |
-| `../../tests/passthrough/` | deterministic passthrough contract check and ABI fixture, mounted mixed-tree server and runners, and the scope audit script |
-| `../../tests/dynamic/` | deterministic dynamic contract checks, live mounted dynamic server and driver, blocker probe, and `README.md` describing dynamic snapshots, scope model, invalidation/staleness policy, and check commands/counts |
 | `../../tests/device/` | shim, pump, and mounted read-only/writable smoke behavior contracts, check executables, and `run.sh` |
 | `../../tests/passthrough/` | deterministic passthrough contract check and ABI fixture, mounted read-only and writable mixed-tree servers and runners (host and privileged VM), and the scope audit script |
+| `../../tests/dynamic/` | deterministic dynamic contract checks, live mounted dynamic server and driver, blocker probe, and `README.md` describing dynamic snapshots, scope model, invalidation/staleness policy, and check commands/counts |
 | `../../tests/writable-mounted/` | mounted writable production-composition suite over the writable example, with host and privileged NixOS VM evidence |
 
 ## Public API
@@ -274,8 +268,17 @@ unmounted checks and provides the kernel passthrough backing path:
   directory `sub`) and report `READY` with the mount tool, its version, the negotiated protocol,
   `flags2`, `maxStackDepth`, `passthrough=negotiated`, and mountpoint; the runner checks exact
   backing and virtual bytes, `readsBacking = 0`, virtual reads, metadata requests, releases,
-  closed registrations, and a clean unmount. `tests/passthrough/` also holds the deterministic
-  contract check, its independent header fixture, and the scope audit script.
+  closed registrations, and a clean unmount. Its writable mode (`--writable`) serves a writable
+  mixed tree with a writable backing entry and virtual files through the same handler: in the
+  privileged NixOS QEMU guest root a write-intent open registers a writable kernel backing
+  descriptor and kernel-mapped writes change the host-visible backing file bytes exactly, while
+  the unprivileged host reports the exact `BLOCKED phase=backing-open errno=1` line and continues
+  serving virtual writes. The mounted smokes in `tests/device/mounted-smoke.sh --writable` cover
+  writable `Fuse.Mem` create, overwrite, append, truncate, fsync, mkdir, rename, unlink, rmdir,
+  concurrent writers, and clean unmount. The server passes a handler-owned `Pump.BlockingRunner`
+  to `Passthrough.handlerWithStats` so adapter open, ioctl, and release run on the blocking pool
+  and shuts it down at teardown. `tests/passthrough/` also holds the deterministic contract check,
+  its independent header fixture, and the scope audit script.
 - **Dynamic refresh and invalidation.** `LeanInFuse.Dynamic` is not in this package; this package
   consumes `LeanInFuse.Dynamic` from `packages/leanin-fuse`. `Pump.Hooks.onPump` hands the live
   pump to a server that wires a `LeanInFuse.Dynamic.Refresher` over `Pump.toSink`. Each refresh
@@ -297,17 +300,6 @@ unmounted checks and provides the kernel passthrough backing path:
   deterministic check and audit in `../../tests/dynamic-example/`
   (`tests/dynamic-example/run.sh`, 577 cases plus 7 audit checks).
 
-  closed registrations, and a clean unmount. The writable mode (`--writable`) serves a writable
-  mixed tree with a writable backing entry and virtual files through the same handler; in the
-  privileged NixOS QEMU guest root a write-intent open registers a writable kernel backing
-  descriptor and kernel-mapped writes change the host-visible backing file bytes exactly, while
-  the unprivileged host reports the exact `BLOCKED phase=backing-open errno=1` line and continues
-  serving virtual writes. `tests/device/mounted-smoke.sh --writable` covers writable `Fuse.Mem`
-  create, overwrite, append, truncate, fsync, mkdir, rename, unlink, rmdir, concurrent writers, and
-  clean unmount. The server passes a handler-owned `Pump.BlockingRunner` to
-  `Passthrough.handlerWithStats` so adapter open, ioctl, and release run on the blocking pool and
-  shuts it down at teardown. `tests/passthrough/` also holds the deterministic contract check, its
-  independent header fixture, and the scope audit script.
 - **Host blocker semantics.** `FUSE_DEV_IOC_BACKING_OPEN` and `FUSE_DEV_IOC_BACKING_CLOSE`
   require `CAP_SYS_ADMIN` in the initial user namespace. An unprivileged host or user namespace
   therefore reports the exact `BLOCKED phase=backing-open errno=1 detail=...` line and exits
@@ -322,11 +314,9 @@ unmounted checks and provides the kernel passthrough backing path:
   QEMU VM running as guest root; unprivileged hosts report the exact `EPERM` blocker without
   masking it.
 
-The user-scoped static cached-projection composition lives in `examples/cached-projection`, and
-the dynamic refresh composition lives in `examples/dynamic-projection`; no cache backend is part
-of this package.
-The user-scoped cached-projection compositions live in `examples/cached-projection` (read-only)
-and `examples/writable-projection` (writable); no cache backend is part of this package.
+The user-scoped cached-projection compositions live in `examples/cached-projection` (read-only),
+`examples/dynamic-projection` (dynamic refresh), and `examples/writable-projection` (writable); no
+cache backend is part of this package.
 
 ## Build and checks
 
@@ -350,24 +340,17 @@ nix develop "path:$PWD" -c tests/device/run.sh
 nix develop "path:$PWD" -c tests/device/run.sh --deterministic-only
 ```
 
-`run.sh` runs, in order: package build, `leanin-fuse-device-check` (78 cases), the shim contract
-check (`leanin-fuse-shim-contract-check`, 56 cases), the pump contract check
-(`leanin-fuse-pump-contract-check`, 261 cases across groups PUMP1–PUMP11: PUMP10 has 14 cases
-and PUMP11 has 39), and the mounted smoke (`leanin-fuse-mounted-smoke` driven by
-`tests/device/mounted-smoke.sh`). Each step prints `ok <step>` or `FAIL <step>`, and the
-runner exits nonzero if any step fails. If `lake` is not on `PATH`, `run.sh` re-executes itself
-through `nix develop "path:<root>"`. `--deterministic-only` runs the four unmounted steps and
-prints an explicit skip line for the mounted smoke instead of reporting a mounted pass.
 `run.sh` runs, in order: package build, `leanin-fuse-device-check` (79 cases), the shim contract
 check (`leanin-fuse-shim-contract-check`, 101 cases), the pump contract check
-(`leanin-fuse-pump-contract-check`, 507 cases), the read-only mounted smoke
-(`leanin-fuse-mounted-smoke` driven by `tests/device/mounted-smoke.sh`), and the writable mounted
-smoke (`mounted-smoke.sh --writable`, which covers create, overwrite, append, truncate, fsync,
-mkdir, rename, unlink, rmdir, concurrent writers, and clean unmount). Each step prints
-`ok <step>` or `FAIL <step>`, and the runner exits nonzero if any step fails. If `lake` is not on
-`PATH`, `run.sh` re-executes itself through `nix develop "path:<root>"`. `--deterministic-only`
-runs the build and three unmounted check steps and prints explicit skip lines for both mounted
-smokes instead of reporting a mounted pass.
+(`leanin-fuse-pump-contract-check`, 560 cases across groups PUMP1–PUMP24: PUMP23 has 14 cases
+for benign notification-`ENOENT` suppression and PUMP24 has 39 for fatal write regressions), the
+read-only mounted smoke (`leanin-fuse-mounted-smoke` driven by `tests/device/mounted-smoke.sh`),
+and the writable mounted smoke (`mounted-smoke.sh --writable`, which covers create, overwrite,
+append, truncate, fsync, mkdir, rename, unlink, rmdir, concurrent writers, and clean unmount).
+Each step prints `ok <step>` or `FAIL <step>`, and the runner exits nonzero if any step fails. If
+`lake` is not on `PATH`, `run.sh` re-executes itself through `nix develop "path:<root>"`.
+`--deterministic-only` runs the build and three unmounted check steps and prints explicit skip
+lines for both mounted smokes instead of reporting a mounted pass.
 
 The passthrough runner builds the package and runs the deterministic passthrough contract check
 and the mounted mixed-tree passthrough check:
@@ -380,21 +363,16 @@ nix develop "path:$PWD" -c tests/passthrough/run.sh --writable-only
 nix develop "path:$PWD" -c tests/passthrough/run.sh --vm-only
 ```
 
-The default runs both steps and exits nonzero if either fails, including the exact mounted
-blocker on a host that refuses backing registration. `--deterministic-only` runs the contract
-check (649 cases: PASS1 92, PASS2 217, PASS3 67, PASS4 179, PASS8 44, PASS9 18, PASS10 32) and
-prints an explicit skip line for the mounted check; `--mounted-only` runs only the mounted step
-(building the server target and running `mounted-passthrough.sh`). Like the device runner,
-`run.sh` re-executes itself through `nix develop "path:<root>"` when `lake` is not on `PATH`.
 The default runs the deterministic contract check, the mounted read-only host check, the mounted
 writable host check, and the privileged writable VM harness, and exits nonzero if any step fails,
 including the exact mounted blocker on a host that refuses backing registration.
-`--deterministic-only` runs the contract check (1058 cases: PASS1 92, PASS2 217, PASS3 67, PASS4
+`--deterministic-only` runs the contract check (1108 cases: PASS1 92, PASS2 217, PASS3 67, PASS4
 179, PASS8 44, PASS9 67, PASS10 54, PASS11 41, PASS12 75, PASS13 71, PASS14 76, PASS15 54, PASS16
-21) and prints explicit skip lines for the mounted checks; `--mounted-only` runs only the mounted
-read-only host step; `--writable-only` runs only the mounted writable host step; `--vm-only` runs
-only the privileged writable VM harness. Like the device runner, `run.sh` re-executes itself
-through `nix develop "path:<root>"` when `lake` is not on `PATH`.
+21, PASS23 18, PASS24 32) and prints explicit skip lines for the mounted checks;
+`--mounted-only` runs only the mounted read-only host step; `--writable-only` runs only the mounted
+writable host step; `--vm-only` runs only the privileged writable VM harness. Like the device
+runner, `run.sh` re-executes itself through `nix develop "path:<root>"` when `lake` is not on
+`PATH`.
 
 `tests/passthrough/mounted-passthrough.sh` starts `leanin-fuse-mounted-passthrough` over a
 temporary mountpoint and host backing file, waits for the machine-readable `READY` report line,
@@ -414,16 +392,16 @@ serves the mixed tree, and exits `0` with `READY`, `STATS`, and `DONE` reporting
 `readsBacking=0` and the clean unmount.
 
 `tests/passthrough/PassthroughScopeCheck.sh` is a deterministic host-only scope and absence audit
-for the passthrough slice against its fixed base commit, run from the worktree root
-(`bash tests/passthrough/PassthroughScopeCheck.sh`). It verifies that changed paths stay inside
-`packages/leanin-fuse-device/` and `tests/passthrough/`, that the out-of-scope surfaces
-(`Fuse/`, `tests/device/`, `packages/leanin-fuse/`, root `README.md`, `ROADMAP.md`, `AGENTS.md`,
-`flake.nix`, and `docs/` when present) keep their base bytes, that `PassthroughContractCheck.lean`
-and `passthrough_abi.c` keep their earlier bytes and `passthrough.contract.md` preserves its
-earlier prefix plus the PASS5/PASS6/PASS7 headings, that only
-`packages/leanin-fuse-device/README.md` may change among README files, and that the scanned files
-contain no forbidden thread primitives, proof holes, container dependencies, or process
-vocabulary. It is scoped to that historical passthrough slice, not to later dynamic-path changes.
+for the combined tree against the integration base `6f29202a51a36c50854e838c79f494f60e66fe84`, run
+from the worktree root (`bash tests/passthrough/PassthroughScopeCheck.sh`). It verifies that
+changed paths stay inside the permitted change prefixes relative to the audit base (including
+`tests/passthrough/`, the package device writable-path files, the writable example, the writable
+test suites, the integration runner, and the documentation surfaces), that no out-of-scope path
+differs from base, that `passthrough_abi.c` remains byte-identical to base and
+`passthrough.contract.md` keeps its scenario headings, that README changes stay inside allowed
+README paths (with positive and negative controls), and that the scanned files contain no
+forbidden thread primitives, Bridge/control-executor/second-executor tokens, proof holes,
+container dependencies, or process vocabulary.
 
 The dynamic runner builds `leanin-fuse`, `leanin-fuse-device`, and the nested `tests/dynamic`
 mounted package, runs the deterministic dynamic contract check, and runs the live mounted dynamic
@@ -448,15 +426,6 @@ a refusal prints an exact `BLOCKED` line and exits nonzero rather than masking a
 unmounted `dynamic-projection-check` (groups DP1–DP8, 577 cases) with a temporary
 `DYNAMIC_PROJECTION_CACHE_ROOT`, runs the read-only audit (A1–A7), and cleans up on every exit
 path.
-run from the worktree root (`bash tests/passthrough/PassthroughScopeCheck.sh`). It verifies that
-changed paths stay inside the permitted change prefixes relative to the audit base (including
-`tests/passthrough/`, the package device writable-path files, the writable example, the writable
-test suites, and the D1 documentation surfaces), that no out-of-scope path differs from base, that
-`passthrough_abi.c` remains byte-identical to base and `passthrough.contract.md` keeps its
-PASS1–PASS21 scenario headings, that README changes stay inside allowed README paths (with positive
-and negative controls), and that the scanned files contain no forbidden thread primitives,
-Bridge/control-executor/second-executor tokens, proof holes, container dependencies, or process
-vocabulary.
 
 The behavior contracts live with their checks:
 
@@ -468,20 +437,10 @@ The behavior contracts live with their checks:
   `INIT` negotiation, complete reply per write and short-write abort, separate fuse/stop readiness
   with losing-wait withdrawal, bounded in-flight work, per-request tasks and reply correlation,
   interrupt handling, shutdown drain, the production `IoSource` bridge over real
-  pipe/socketpair/eventfd descriptors without a mount, notification-`ENOENT` suppression
-  continuing later frames (PUMP10, 14 cases), and fatal write regressions dropping later queued
-  frames (PUMP11, 39 cases).
-- `../../tests/device/mounted-smoke.contract.md` — the live read-only mount through `/dev/fuse`,
-  its `READY`/`DONE` report lines (mount tool `fusermount3`, its version, the negotiated FUSE
-  protocol version, mountpoint, clean-unmount status), `ls` and exact-byte `cat` over the
-  `Fuse.Mem` tree (`hello.txt`, `answer.txt`, `sub/nested.txt`), twelve concurrent readers,
-  read-only write refusal, SIGTERM stop and clean unmount, and the runner integration.
-- `../../tests/passthrough/passthrough.contract.md` — scenarios PASS1–PASS10 over the passthrough
-  pipe/socketpair/eventfd descriptors without a mount, async handlers awaited directly on the pump
-  runtime, `Handler.ofIO`/`Handler.ofBlockingIO`/`BlockingRunner` adapters, per-operation
-  `runBlocking`, cooperative `InterruptContext.awaitSignal`, the `v0.34.0` pin and no raw
-  `LeanIn.Task.Cancel`/`#311` dependency, and `Pump.Hooks.onStart` startup ordering and
-  `Error.startupFailed`.
+  pipe/socketpair/eventfd descriptors without a mount, async handlers and blocking-runner
+  adapters, `Pump.Hooks.onStart` startup lifecycle, write-request routing, notification-`ENOENT`
+  suppression continuing later frames (PUMP23, 14 cases), and fatal write regressions dropping
+  later queued frames (PUMP24, 39 cases).
 - `../../tests/device/mounted-smoke.contract.md` — the live read-only and writable mounts through
   `/dev/fuse`, their `READY`/`DONE` report lines (mount tool `fusermount3`, its version, the
   negotiated FUSE protocol version, mountpoint, `mode=writable` in writable mode, clean-unmount
@@ -489,20 +448,21 @@ The behavior contracts live with their checks:
   read-only write refusal, writable create/overwrite/append/truncate/fsync and namespace
   mutations (`mkdir`, `rename`, `unlink`, `rmdir`), eight concurrent writers, SIGTERM stop and
   clean unmount, and the runner integration.
-- `../../tests/passthrough/passthrough.contract.md` — scenarios PASS1–PASS21 over the passthrough
-  surfaces: header-derived passthrough constants and raw-fd ioctl wrappers against an independent
-  `<linux/fuse.h>` fixture (`tests/passthrough/passthrough_abi.c`), passthrough session
-  configuration and `INIT` negotiation propagation, backing-id open/reuse/release/reopen lifecycle,
-  adapter errors/rollback/`closeAll`/negotiation gating, mixed handler replies over `Fuse.Mem`
-  (backing `FOPEN_PASSTHROUGH` with kernel id, virtual plain open, metadata and virtual read
-  pass-through, backing read `ENOSYS`, rollback, release failure, statistics), the mounted
-  mixed-tree passthrough run with exact bytes and `readsBacking = 0`, the exact unprivileged-host
-  `BLOCKED phase=backing-open errno=1` path with deterministic checks green, the scope audit,
-  adapter notification-`ENOENT` suppression continuing later frames (PASS9, 18 cases), and fatal
-  adapter write regressions dropping later queued frames (PASS10, 32 cases).
-  `tests/passthrough/PassthroughContractCheck.lean` is the deterministic executable for
-  PASS1–PASS4, PASS3, PASS8, PASS9, and PASS10 (649 cases) with no mount, clock, sleep, timeout,
-  or network dependence; the mounted server and runners live beside it.
+- `../../tests/passthrough/passthrough.contract.md` — scenarios PASS1–PASS16 and PASS23–PASS24
+  over the passthrough surfaces: header-derived passthrough constants and raw-fd ioctl wrappers
+  against an independent `<linux/fuse.h>` fixture (`tests/passthrough/passthrough_abi.c`),
+  passthrough session configuration and `INIT` negotiation propagation, backing-id
+  open/reuse/release/reopen lifecycle, adapter errors/rollback/`closeAll`/negotiation gating,
+  mixed handler replies over `Fuse.Mem` (backing `FOPEN_PASSTHROUGH` with kernel id, virtual plain
+  open, metadata and virtual read pass-through, backing read `ENOSYS`, rollback, release failure,
+  statistics), the mounted mixed-tree passthrough run with exact bytes and `readsBacking = 0`, the
+  exact unprivileged-host `BLOCKED phase=backing-open errno=1` path with deterministic checks
+  green, the scope audit, transition write path and statistics (PASS10–PASS16), adapter
+  notification-`ENOENT` suppression continuing later frames (PASS23, 18 cases), and fatal adapter
+  write regressions dropping later queued frames (PASS24, 32 cases).
+  `tests/passthrough/PassthroughContractCheck.lean` is the deterministic executable for these
+  groups (1108 cases) with no mount, clock, sleep, timeout, or network dependence; the mounted
+  server and runners live beside it.
 - `../../tests/dynamic/adapter.contract.md` — DYNAD1–DYNAD10 behavioral scenarios for dynamic
   state-cell refresh, invalidation derivation, generation-checked fills, blocking-pool refresher,
   adapter/pump emission and suppressions, zero-validity replies, shutdown, and pinned directory
@@ -513,15 +473,6 @@ The behavior contracts live with their checks:
 - `../../tests/dynamic/mounted.contract.md` — DYNMNT1–DYNMNT8 behavioral scenarios for the live
   mounted dynamic server, blocker lines, refresh without remount, open-handle pinning, metadata
   versioning, cache fills, concurrent listings, and notification emission.
-  optional `BlockingRunner` offload for adapter registration and release (PASS9), the writable
-  backing groups PASS10–PASS16 (write-intent open registration, shared kernel id with read-intent
-  opens, refusal taxonomy, unnegotiated/`EPERM` rollback, writable virtual userspace delegation,
-  blocking-runner preservation, and additive writable-path Stats), and the writable mounted host,
-  unprivileged blocker/continuation, privileged VM, runner-mode, and scope-audit scenarios
-  PASS17–PASS21. The mounted read-only and writable servers/runners live beside the deterministic
-  check.
-  `tests/passthrough/PassthroughContractCheck.lean` is the deterministic executable for these
-  groups (1058 cases) with no mount, clock, sleep, timeout, or network dependence.
 
 The mounted smokes need `/dev/fuse` and `fusermount3`. `mounted-smoke.sh` re-executes the mount,
 clients, and server inside `unshare -Urm` when the caller is not root or lacks `CAP_SYS_ADMIN`;

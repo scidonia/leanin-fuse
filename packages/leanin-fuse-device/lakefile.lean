@@ -74,6 +74,16 @@ lean_exe «leanin-fuse-pump-contract-check» where
     "-lnetuv", "-luv"
   ]
 
+/-- The combined integration behavior contract check executable under `tests/integration/`. -/
+lean_exe «leanin-fuse-integration-check» where
+  root := `IntegrationCheck
+  srcDir := "../../tests/integration"
+  moreLinkArgs := #[
+    "-L", ".lake/packages/leanin/.lake/build/lib",
+    "-L", ".lake/packages/leanin/leanin-core/.lake/build/lib",
+    "-lnetuv", "-luv"
+  ]
+
 /-- The mounted read-only smoke server over `Fuse.Mem` under `tests/device/`. -/
 lean_exe «leanin-fuse-mounted-smoke» where
   root := `MountedSmoke

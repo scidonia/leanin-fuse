@@ -27,8 +27,8 @@ public package surface over deterministic fakes:
 - PASS4: mixed request replies over `Fuse.Mem` through async `Passthrough.handlerWithStats`/`handler`,
   including backing open rewrite, virtual files, metadata pass-through, backing-read `ENOSYS`,
   denied opens, rollback, release failure replies, statistics, and `errnoToFuse`;
-- PASS9: adapter notification `ENOENT` suppression continues later frames;
-- PASS10: fatal adapter write regressions — a non-notification `ENOENT` reply failure and a
+- PASS23: adapter notification `ENOENT` suppression continues later frames;
+- PASS24: fatal adapter write regressions — a non-notification `ENOENT` reply failure and a
   notification failure with a non-`ENOENT` error drop later queued frames.
 - PASS9: optional `Pump.BlockingRunner` offload of adapter registration and release through
   `Passthrough.handlerWithStats`/`handler`, with inline behavior when absent and preserved replies
@@ -2569,7 +2569,7 @@ private def notificationCount (inv : Fuse.Invalidation) (frames : List ByteArray
 
 private def pass23Group (sharedRoute : LeanIn.Task.Item → BaseIO Unit) :
     LeanIn.Task.Async CheckGroup := do
-  let name := "PASS9 adapter notification ENOENT suppression continues later frames"
+  let name := "PASS23 adapter notification ENOENT suppression continues later frames"
   let u0 : UInt64 := 0xC01
   let u1 : UInt64 := 0xC02
   let inv1 : Fuse.Invalidation := .inode 81 0 0

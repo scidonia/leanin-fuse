@@ -21,8 +21,6 @@ the cached-projection service.
 | --- | --- |
 | `lakefile.lean` | nested package `mounted-projection` requiring root `fuse`, `cached-projection`, and `leanin-fuse-device` by relative path and LeanIn `v0.34.0`; builds `MountedProjection` and the default `leanin-fuse-mounted-projection` executable |
 | `lean-toolchain`, `lake-manifest.json` | pinned Lean `v4.35.0` and manifest with LeanIn `v0.34.0` |
-| `lakefile.lean` | nested package `mounted-projection` requiring root `fuse`, `cached-projection`, and `leanin-fuse-device` by relative path and LeanIn `v0.34.0`; builds `MountedProjection` and the default `leanin-fuse-mounted-projection` executable |
-| `lean-toolchain`, `lake-manifest.json` | pinned Lean `v4.35.0` and manifest with LeanIn `v0.34.0` |
 | `MountedProjection.lean` | root module importing the submodules below |
 | `MountedProjection/Fixture.lean` | deterministic fixture tree, backing id bindings, fetcher, and metadata source |
 | `MountedProjection/Platform.lean` | per-user-scope `Backing.Adapter` registry, backing file open, ioctl transport, negotiation propagation, close-all, and aggregated counters |
@@ -327,13 +325,11 @@ public primitives without modifying the library or example packages:
 
 `scope_audit.sh` is read-only and runs from the worktree root (`bash tests/mounted/scope_audit.sh`).
 Static mode (44 checks) verifies that base revision
-`a4d164bd0813801ad49b166dcc1ce298289a488d` is reachable, every changed or untracked path
-relative to base is inside the permitted change prefixes (the read-only suite's package,
-example, and test surfaces, plus the landed write-support surfaces `Fuse/`,
-`packages/leanin-fuse/`, `examples/writable-projection/`, `tests/writable-example/`,
-`tests/writable-mounted/`, root write-model check files, and the D1 documentation and audit
-files), remaining shared surfaces (`Fuse.lean`, root `packages/` outside permitted prefixes,
-root `examples/` outside permitted prefixes, root `tests/` outside permitted prefixes, flake
+`6f29202a51a36c50854e838c79f494f60e66fe84` (the main v0.3.1 integration base) is reachable,
+every changed or untracked path relative to base is inside the combined permitted change
+prefixes (the core `Fuse/` modules, package and example surfaces, the write-support example and
+test suites, the dynamic and integration surfaces, and the documentation and audit files),
+remaining shared surfaces (`Fuse.lean`, unchanged paths outside the permitted prefixes, flake
 files, Lake files, LICENSE/NOTICE, and toolchain) are byte-unchanged, the nested
 VM flake ref and lock equal the root nixpkgs rev, and symmetric detectors with affirmative
 controls confirm no server/package thread mechanisms, no `memHandler`/`Passthrough.handlerWithStats`

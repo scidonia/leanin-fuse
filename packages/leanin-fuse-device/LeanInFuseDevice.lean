@@ -16,7 +16,7 @@ The root module of the `leanin-fuse-device` package. It exposes:
   read-only and writable backing path open helpers (`openReadOnly`/`openWritable`), and
   header-derived ioctl/ABI constants;
 - `LeanInFuseDevice.Source`: the generic pollable-descriptor boundary, its production adapter over
-  LeanIn `IoSource` at tag `v0.32.1`, and the withdrawable readiness-wait bridge;
+  LeanIn `IoSource` at tag `v0.34.0`, and the withdrawable readiness-wait bridge;
 - `LeanInFuseDevice.ScriptedSource`: the deterministic in-memory source with injectable readiness
   and scripted read/write outcomes for unmounted checks;
 - `LeanInFuseDevice.Backing`: the raw-fd `FUSE_DEV_IOC_BACKING_OPEN`/`CLOSE` wrappers over an

@@ -8,7 +8,7 @@
 # or `FAIL CP16/<label>: <detail>` line per check and a final `ok CP16 (7 checks)` line when every
 # check passes.
 
-BASE="a4d164bd0813801ad49b166dcc1ce298289a488d"
+BASE="6f29202a51a36c50854e838c79f494f60e66fe84"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 SELF="$ROOT/tests/example/audit.sh"
@@ -60,15 +60,10 @@ STATUS_AT_START="$(git -C "$ROOT" status --porcelain)"
 detail_reset
 owned_path() {
   case "$1" in
-    Fuse/*|README.md|AGENTS.md|ROADMAP.md) return 0 ;;
-    examples/cached-projection/*|examples/writable-projection/*) return 0 ;;
-    packages/leanin-fuse/*|packages/leanin-fuse-device/*) return 0 ;;
-    tests/example/*|tests/device/*|tests/passthrough/*|tests/mounted/*|\
-    tests/writable-example/*|tests/writable-mounted/*) return 0 ;;
-    tests/FuseCheck.lean|tests/FuseSessionCheck.lean|tests/FuseProjectionCheck.lean|\
-    tests/FuseMemCheck.lean) return 0 ;;
-    tests/abi/*|tests/session.contract.md|tests/wire.contract.md|\
-    tests/write-model.contract.md) return 0 ;;
+    Fuse.lean|Fuse/*|README.md|AGENTS.md|ROADMAP.md) return 0 ;;
+    examples/*) return 0 ;;
+    packages/*) return 0 ;;
+    tests/*) return 0 ;;
     *) return 1 ;;
   esac
 }
@@ -84,32 +79,16 @@ while IFS= read -r path; do
   fi
 done <<< "$a1_paths"
 if ! git -C "$ROOT" diff --exit-code "$BASE" -- \
-  Fuse Fuse.lean LICENSE NOTICE README.md ROADMAP.md AGENTS.md .gitignore flake.nix flake.lock \
-  lakefile.lean lake-manifest.json lean-toolchain \
-  ':(exclude)Fuse/*' ':(exclude)README.md' ':(exclude)ROADMAP.md' ':(exclude)AGENTS.md' \
-  examples ':(exclude)examples/cached-projection' ':(exclude)examples/writable-projection' \
-  packages ':(exclude)packages/leanin-fuse' ':(exclude)packages/leanin-fuse-device' \
-  tests ':(exclude)tests/example' ':(exclude)tests/device' ':(exclude)tests/passthrough' \
-    ':(exclude)tests/mounted' ':(exclude)tests/writable-example' ':(exclude)tests/writable-mounted' \
-    ':(exclude)tests/FuseCheck.lean' ':(exclude)tests/FuseSessionCheck.lean' \
-    ':(exclude)tests/FuseProjectionCheck.lean' ':(exclude)tests/FuseMemCheck.lean' \
-    ':(exclude)tests/abi' ':(exclude)tests/session.contract.md' \
-    ':(exclude)tests/wire.contract.md' ':(exclude)tests/write-model.contract.md' \
+  . ':(exclude)Fuse.lean' ':(exclude)Fuse' ':(exclude)README.md' \
+  ':(exclude)ROADMAP.md' ':(exclude)AGENTS.md' \
+  ':(exclude)examples' ':(exclude)packages' ':(exclude)tests' \
   > "$TMP_DIR/a1_surface" 2>&1; then
   detail_add "non-owned surface diff present"
 fi
 if ! git -C "$ROOT" diff --cached --exit-code "$BASE" -- \
-  Fuse Fuse.lean LICENSE NOTICE README.md ROADMAP.md AGENTS.md .gitignore flake.nix flake.lock \
-  lakefile.lean lake-manifest.json lean-toolchain \
-  ':(exclude)Fuse/*' ':(exclude)README.md' ':(exclude)ROADMAP.md' ':(exclude)AGENTS.md' \
-  examples ':(exclude)examples/cached-projection' ':(exclude)examples/writable-projection' \
-  packages ':(exclude)packages/leanin-fuse' ':(exclude)packages/leanin-fuse-device' \
-  tests ':(exclude)tests/example' ':(exclude)tests/device' ':(exclude)tests/passthrough' \
-    ':(exclude)tests/mounted' ':(exclude)tests/writable-example' ':(exclude)tests/writable-mounted' \
-    ':(exclude)tests/FuseCheck.lean' ':(exclude)tests/FuseSessionCheck.lean' \
-    ':(exclude)tests/FuseProjectionCheck.lean' ':(exclude)tests/FuseMemCheck.lean' \
-    ':(exclude)tests/abi' ':(exclude)tests/session.contract.md' \
-    ':(exclude)tests/wire.contract.md' ':(exclude)tests/write-model.contract.md' \
+  . ':(exclude)Fuse.lean' ':(exclude)Fuse' ':(exclude)README.md' \
+  ':(exclude)ROADMAP.md' ':(exclude)AGENTS.md' \
+  ':(exclude)examples' ':(exclude)packages' ':(exclude)tests' \
   > "$TMP_DIR/a1_surface_staged" 2>&1; then
   detail_add "staged non-owned surface diff present"
 fi

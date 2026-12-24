@@ -14,7 +14,7 @@ set -u
 
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 root="${LEANIN_FUSE_WORKTREE:-$(cd "$script_dir/../.." && pwd)}"
-base="a4d164bd0813801ad49b166dcc1ce298289a488d"
+base="6f29202a51a36c50854e838c79f494f60e66fe84"
 base_spec="${base}^{commit}"
 
 mode="static"
@@ -78,7 +78,7 @@ kv_value() {
 }
 is_owned_path() {
   case "$1" in
-    Fuse/*) return 0 ;;
+    Fuse.lean|Fuse/*) return 0 ;;
     README.md|AGENTS.md|ROADMAP.md) return 0 ;;
     packages/leanin-fuse/*) return 0 ;;
     packages/leanin-fuse-device/LeanInFuseDevice.lean) return 0 ;;
@@ -86,18 +86,24 @@ is_owned_path() {
     packages/leanin-fuse-device/README.md) return 0 ;;
     packages/leanin-fuse-device/c/*) return 0 ;;
     packages/leanin-fuse-device/tests/*) return 0 ;;
+    packages/leanin-fuse-device/lakefile.lean) return 0 ;;
     examples/cached-projection/*) return 0 ;;
     examples/writable-projection/*) return 0 ;;
+    examples/dynamic-projection/DynamicProjection/Projector.lean|\
+    examples/dynamic-projection/DynamicProjection/Server.lean) return 0 ;;
     tests/FuseCheck.lean|tests/FuseSessionCheck.lean|tests/FuseProjectionCheck.lean|\
-    tests/FuseMemCheck.lean) return 0 ;;
+    tests/FuseMemCheck.lean|tests/FuseDynamicCheck.lean|tests/FuseNotificationCheck.lean) return 0 ;;
     tests/abi/*|tests/session.contract.md|tests/wire.contract.md|\
-    tests/write-model.contract.md) return 0 ;;
+    tests/mem.contract.md|tests/write-model.contract.md) return 0 ;;
     tests/example/*) return 0 ;;
     tests/device/*) return 0 ;;
     tests/passthrough/*) return 0 ;;
     tests/mounted/*) return 0 ;;
     tests/writable-example/*) return 0 ;;
     tests/writable-mounted/*) return 0 ;;
+    tests/dynamic-example/*) return 0 ;;
+    tests/dynamic/DeterministicCheck.lean|tests/dynamic/README.md) return 0 ;;
+    tests/integration/*|tests/integration.contract.md) return 0 ;;
     *) return 1 ;;
   esac
 }
@@ -156,15 +162,21 @@ owned_excludes=(
   ':(exclude)packages/leanin-fuse-device/README.md'
   ':(exclude)packages/leanin-fuse-device/c'
   ':(exclude)packages/leanin-fuse-device/tests'
+  ':(exclude)packages/leanin-fuse-device/lakefile.lean'
   ':(exclude)examples/cached-projection'
   ':(exclude)examples/writable-projection'
+  ':(exclude)examples/dynamic-projection/DynamicProjection/Projector.lean'
+  ':(exclude)examples/dynamic-projection/DynamicProjection/Server.lean'
   ':(exclude)tests/FuseCheck.lean'
   ':(exclude)tests/FuseSessionCheck.lean'
   ':(exclude)tests/FuseProjectionCheck.lean'
   ':(exclude)tests/FuseMemCheck.lean'
+  ':(exclude)tests/FuseDynamicCheck.lean'
+  ':(exclude)tests/FuseNotificationCheck.lean'
   ':(exclude)tests/abi'
   ':(exclude)tests/session.contract.md'
   ':(exclude)tests/wire.contract.md'
+  ':(exclude)tests/mem.contract.md'
   ':(exclude)tests/write-model.contract.md'
   ':(exclude)tests/example'
   ':(exclude)tests/device'
@@ -172,6 +184,11 @@ owned_excludes=(
   ':(exclude)tests/mounted'
   ':(exclude)tests/writable-example'
   ':(exclude)tests/writable-mounted'
+  ':(exclude)tests/dynamic-example'
+  ':(exclude)tests/dynamic/DeterministicCheck.lean'
+  ':(exclude)tests/dynamic/README.md'
+  ':(exclude)tests/integration.contract.md'
+  ':(exclude)tests/integration'
 )
 if [ "$base_ok" -eq 1 ]; then
   if git -C "$root" diff --exit-code "$base" -- "${shared_paths[@]}" "${owned_excludes[@]}" >/dev/null 2>&1; then

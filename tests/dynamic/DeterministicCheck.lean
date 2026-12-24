@@ -197,6 +197,7 @@ private def handleContent? (handle : Handle) : Option (UInt64 × ByteArray) :=
   match handle.payload with
   | .virtual content => some (content.version, content.data)
   | .passthrough _ => none
+  | .writableVirtual _ => none
 
 private def openContent? (result : Fuse.Mem.OpenResult) : Option (UInt64 × ByteArray) :=
   match result.outcome with
@@ -759,7 +760,7 @@ private def dyns8Program (sharedRoute : LeanIn.Task.Item → BaseIO Unit) :
         if n + 1 == 2 then
           let _ ← LeanIn.Task.Join.resolveFirst? enteredJoin sharedRoute ()
           pure ()
-        joinWaitIO releaseJoin
+        let _ ← awaitJoin releaseJoin
         match request.body with
         | .lookup _ => pure (.ok (.entry entryWithValid))
         | .getattr _ => pure (.ok (.attr attrWithValid))

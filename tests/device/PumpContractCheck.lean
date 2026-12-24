@@ -11,8 +11,7 @@ import LeanInFuseDevice
 # `leanin-fuse-pump-contract-check`
 
 Executable behavior contract for the device pump, its generic `Source` boundary, the deterministic
-`ScriptedSource`, and the real LeanIn `IoSource` bridge. Groups PUMP1 through PUMP11 exercise the
-`ScriptedSource`, and the real LeanIn `IoSource` bridge. Groups PUMP1 through PUMP22 exercise the
+`ScriptedSource`, and the real LeanIn `IoSource` bridge. Groups PUMP1 through PUMP24 exercise the
 public `LeanInFuseDevice` API:
 
 - PUMP1: invalid configuration refused before source or handler contact;
@@ -3263,6 +3262,7 @@ private def pump18Group (sharedRoute : LeanIn.Task.Item → BaseIO Unit) :
       uid := 1000, gid := 1000, rdev := 0, blksize := 4096, flags := 0 }
   let attrOut : Fuse.AttrOut :=
     { attrValid := 7, attrValidNsec := 0, dummy := 0, attr := attrTrunc }
+  let attrOutBounded : Fuse.AttrOut := { attrOut with attrValid := 0 }
   let observations ← LeanIn.Task.Async.ofIO (Std.Mutex.new ([] : List RequestObservation))
   let handler : Pump.Handler :=
     { handle := fun request _ctx => do
@@ -3325,12 +3325,12 @@ private def pump18Group (sharedRoute : LeanIn.Task.Item → BaseIO Unit) :
             (describeReplyFrames frames)
         , checkCond "every success reply carries error 0" (framesSuccessOk frames)
             (describeReplyFrames frames)
-        , checkEq "U1 attr payload decodes to typed attr reply"
-            (some attrOut) (decodeAttrOutOf u1Frame)
+        , checkEq "U1 attr payload decodes to typed bounded attr reply"
+            (some attrOutBounded) (decodeAttrOutOf u1Frame)
         , checkEq "U1 attr reply frame length is outHeaderSize + attrOutSize"
             (some (Fuse.outHeaderSize + Fuse.attrOutSize)) (some u1Frame.size)
         , checkOptBytes "U1 attr reply frame equals Fuse.encodeReply byte-for-byte"
-            (some (Fuse.encodeReply u1 (.ok (.attr attrOut)))) (some u1Frame)
+            (some (Fuse.encodeReply u1 (.ok (.attr attrOutBounded)))) (some u1Frame)
         , checkEq "U2 empty reply frame length is outHeaderSize"
             (some Fuse.outHeaderSize) (some u2Frame.size)
         , checkOptBytes "U2 flush reply frame equals Fuse.encodeReply byte-for-byte"
@@ -3393,6 +3393,8 @@ private def pump19Group (sharedRoute : LeanIn.Task.Item → BaseIO Unit) :
   let entryOut2 : Fuse.EntryOut :=
     { nodeid := 0x202, generation := 0, entryValid := 3, attrValid := 4,
       entryValidNsec := 0, attrValidNsec := 0, attr := attr2 }
+  let entryOut1Bounded : Fuse.EntryOut := { entryOut1 with entryValid := 0, attrValid := 0 }
+  let entryOut2Bounded : Fuse.EntryOut := { entryOut2 with entryValid := 0, attrValid := 0 }
   let observations ← LeanIn.Task.Async.ofIO (Std.Mutex.new ([] : List RequestObservation))
   let handler : Pump.Handler :=
     { handle := fun request _ctx => do
@@ -3481,22 +3483,22 @@ private def pump19Group (sharedRoute : LeanIn.Task.Item → BaseIO Unit) :
             (describeReplyFrames frames)
         , checkCond "every success reply carries error 0" (framesSuccessOk frames)
             (describeReplyFrames frames)
-        , checkEq "U1 create entry payload decodes to entryOut1"
-            (some entryOut1) (decodeEntryOutOf u1Frame)
+        , checkEq "U1 create entry payload decodes to entryOut1 with zero validity"
+            (some entryOut1Bounded) (decodeEntryOutOf u1Frame)
         , checkEq "U1 create open payload decodes to openOut1"
             (some openOut1) (decodeCreateOpenOutOf u1Frame)
         , checkEq "U1 create reply frame length is outHeaderSize + entryOutSize + openOutSize"
             (some (Fuse.outHeaderSize + Fuse.entryOutSize + Fuse.openOutSize))
             (some u1Frame.size)
         , checkOptBytes "U1 create reply frame equals Fuse.encodeReply byte-for-byte"
-            (some (Fuse.encodeReply u1 (.ok (.create entryOut1 openOut1))))
+            (some (Fuse.encodeReply u1 (.ok (.create entryOut1Bounded openOut1))))
             (some u1Frame)
-        , checkEq "U2 mkdir entry payload decodes to entryOut2"
-            (some entryOut2) (decodeEntryOutOf u2Frame)
+        , checkEq "U2 mkdir entry payload decodes to entryOut2 with zero validity"
+            (some entryOut2Bounded) (decodeEntryOutOf u2Frame)
         , checkEq "U2 mkdir reply frame length is outHeaderSize + entryOutSize"
             (some (Fuse.outHeaderSize + Fuse.entryOutSize)) (some u2Frame.size)
         , checkOptBytes "U2 mkdir reply frame equals Fuse.encodeReply byte-for-byte"
-            (some (Fuse.encodeReply u2 (.ok (.entry entryOut2)))) (some u2Frame)
+            (some (Fuse.encodeReply u2 (.ok (.entry entryOut2Bounded)))) (some u2Frame)
         , checkEq "U3 unlink reply frame length is outHeaderSize"
             (some Fuse.outHeaderSize) (some u3Frame.size)
         , checkOptBytes "U3 unlink reply frame equals Fuse.encodeReply byte-for-byte"
