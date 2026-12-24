@@ -378,6 +378,33 @@ the plan of record for the active work:
           "to": "The complete user-scoped cached read-only projection is verified on a mounted FUSE filesystem: multiple users observe changing permissions on reopen, backing files use kernel passthrough while virtual .metadata.json and shadowed/remapped entries stay in userspace, cache misses through the reference composition work, concurrent opens and error paths behave, shutdown/unmount is clean, and control-plane latency/throughput is measured; no fallback device workaround remains."
         }
       ]
+    },
+    {
+      "revision": 3,
+      "source": "#proposal",
+      "reason": "D1 docs must cover ROADMAP status and module descriptions for write support",
+      "changes": [
+        {
+          "item": "D1",
+          "field": "ownedPaths",
+          "kind": "scope",
+          "from": [
+            "README.md",
+            "AGENTS.md",
+            "examples/cached-projection/README.md",
+            "packages/leanin-fuse-device/README.md",
+            "tests/mounted/README.md"
+          ],
+          "to": [
+            "README.md",
+            "AGENTS.md",
+            "ROADMAP.md",
+            "examples/cached-projection/README.md",
+            "packages/leanin-fuse-device/README.md",
+            "tests/mounted/README.md"
+          ]
+        }
+      ]
     }
   ],
   "collector": "dag/write-support",
@@ -819,6 +846,7 @@ the plan of record for the active work:
       "ownedPaths": [
         "README.md",
         "AGENTS.md",
+        "ROADMAP.md",
         "examples/cached-projection/README.md",
         "packages/leanin-fuse-device/README.md",
         "tests/mounted/README.md"
