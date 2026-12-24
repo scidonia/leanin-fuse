@@ -17,8 +17,9 @@ authorization path: `HandleTable.openNodeWritable` accepts writable virtual node
 and yields a `.writable content append` outcome with a `.writableVirtual append` handle payload;
 directories and backing or non-writable virtual nodes are denied with `.isdir` or `.rofs`.
 
-`VirtualContent` carries versioned bytes and pure `truncated`, `written`, and `appended` mutation
-helpers with byte-exact overwrite, zero-filled gap, append, no-op, and overflow semantics and
+`VirtualContent` carries versioned bytes and pure `truncated`, `written`, `appended`,
+`allocated`, `punched`, and `zeroed` mutation helpers with byte-exact overwrite, zero-filled gap
+and extension, append, clipped zero-punch, whole-range zeroing, no-op, and overflow semantics and
 deterministic version increments. The POSIX open-flag write-intent predicate
 (`isWriteIntentOpen`) is modeled here.
 
@@ -135,6 +136,58 @@ def VirtualContent.appended (content : VirtualContent) (bytes : ByteArray) :
     .ok content
   else
     content.written content.size bytes
+
+/-- Grow the content to at least `size` bytes with zero fill, bumping the version by one only
+when the content actually grows; a size at or below the current size returns the content
+unchanged. -/
+def VirtualContent.allocated (content : VirtualContent) (size : UInt64) : VirtualContent :=
+  if size.toNat ≤ content.data.size then
+    content
+  else
+    { version := content.version + 1
+      data :=
+        content.data ++
+          ByteArray.mk (Array.replicate (size.toNat - content.data.size) (0 : UInt8)) }
+
+/-- Zero the bytes of the bounded range `[offset, min(offset + length, size))` without changing
+the content's size, bumping the version by one. An empty range or a range starting at or past
+the end returns the content unchanged with no version bump. -/
+def VirtualContent.punched (content : VirtualContent) (offset length : UInt64) :
+    VirtualContent :=
+  let start := offset.toNat
+  let total := content.data.size
+  let n := min length.toNat (if start ≥ total then 0 else total - start)
+  if n == 0 then
+    content
+  else
+    let data :=
+      ((content.data.extract 0 start).append
+        (ByteArray.mk (Array.replicate n (0 : UInt8)))).append
+        (content.data.extract (start + n) total)
+    { version := content.version + 1, data := data }
+
+/-- Zero the byte range `[offset, offset + length)`, extending the content with zero bytes when
+the range reaches past the end, and bumping the version by one. An empty range returns the
+content unchanged with no version bump. The caller bounds `offset + length` to `UInt64` range. -/
+def VirtualContent.zeroed (content : VirtualContent) (offset length : UInt64) :
+    VirtualContent :=
+  if length == 0 then
+    content
+  else
+    let start := offset.toNat
+    let finish := start + length.toNat
+    let total := content.data.size
+    let padded :=
+      if finish ≤ total then
+        content.data
+      else
+        content.data ++
+          ByteArray.mk (Array.replicate (finish - total) (0 : UInt8))
+    let data :=
+      ((padded.extract 0 start).append
+        (ByteArray.mk (Array.replicate length.toNat (0 : UInt8)))).append
+        (padded.extract finish padded.size)
+    { version := content.version + 1, data := data }
 
 /-- The kind of a projected node. A backing node carries the kernel backing id; a virtual node
 carries its versioned content. -/

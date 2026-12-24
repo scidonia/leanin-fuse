@@ -13584,6 +13584,1540 @@ def mem20Group : CheckGroup :=
           symRun.mem symStatx.mem ]
   { name := "MEM20", cases := cases }
 
+-- Fallocate and copy request helpers
+
+def fallocateRequest (unique fh offset length : UInt64) (mode : UInt32)
+    (uid gid : UInt32) : Request :=
+  { header := memHeader unique 0 uid gid,
+    body := .fallocate
+      { fh := fh, offset := offset, length := length, mode := mode, padding := 0 } }
+
+def copyFileRangeRequest (unique fhIn offIn nodeidOut fhOut offOut len : UInt64)
+    (flags : UInt64) (uid gid : UInt32) : Request :=
+  { header := memHeader unique 0 uid gid,
+    body := .copyFileRange
+      { fhIn := fhIn, offIn := offIn, nodeidOut := nodeidOut, fhOut := fhOut,
+        offOut := offOut, len := len, flags := flags } }
+
+def linkExtRequest (unique nodeid oldnodeid : UInt64) (uid gid : UInt32)
+    (name : ByteArray) : Request :=
+  { header := memHeader unique nodeid uid gid,
+    body := RequestBody.link { oldnodeid := oldnodeid } name }
+
+def okWriteChecks (label : String) (expectedSize : UInt32)
+    (result : Except Errno Reply) : List CheckCase :=
+  match result with
+  | .ok reply =>
+    [ checkEq s!"{label} write reply binds size and padding"
+        (Reply.write { size := expectedSize, padding := 0 }) reply ]
+  | .error errno =>
+    [ failCase s!"{label} write reply"
+        s!"expected write size {expectedSize}, observed error {repr errno}" ]
+
+def storedEntryChecks (label : String) (state : Fuse.Mem.State) (path : Path)
+    (expectedKind : NodeKind) (expectedAttr : NodeAttr) (expectedPolicy : OpenPolicy)
+    (expectedWritable : Bool) : List CheckCase :=
+  match Fuse.Provider.findEntry? state.provider path with
+  | some entry =>
+    [ checkEq s!"{label} stored path" path entry.path
+    , checkEq s!"{label} stored kind" expectedKind entry.kind
+    , checkEq s!"{label} stored attr" expectedAttr entry.attr
+    , checkEq s!"{label} stored openPolicy" expectedPolicy entry.openPolicy
+    , checkEq s!"{label} stored contentVersion" (0 : UInt64) entry.contentVersion
+    , checkEq s!"{label} stored writable" expectedWritable entry.writable ]
+  | none =>
+    [ failCase s!"{label} stored entry"
+        s!"expected entry at {repr path}, observed none" ]
+
+-- WM24 -----------------------------------------------------------------------------------------
+
+def wm24Group : CheckGroup :=
+  let uid : UInt32 := 1000
+  let gid : UInt32 := 2000
+  let maxU64 : UInt64 := 18446744073709551615
+  let dataAttr : NodeAttr :=
+    { ino := 10, size := 0, mode := 0o755, nlink := 2, uid := 1000, gid := 2000,
+      mtime := 1, mtimeNsec := 0 }
+  let fAttr : NodeAttr :=
+    { ino := 20, size := 5, mode := 0o644, nlink := 1, uid := 1000, gid := 2000,
+      mtime := 10, mtimeNsec := 0 }
+  let fContent : VirtualContent := { version := 1, data := bytesOf [1, 2, 3, 4, 5] }
+  let gAttr : NodeAttr :=
+    { ino := 21, size := 2, mode := 0o644, nlink := 1, uid := 1000, gid := 2000,
+      mtime := 11, mtimeNsec := 0 }
+  let gContent : VirtualContent := { version := 1, data := bytesOf [1, 2] }
+  let state : Fuse.Mem.State :=
+    let s0 := Fuse.Mem.empty
+    let s1 := Fuse.Mem.putBaseEntry s0
+      { path := ["data"], kind := .directory, attr := dataAttr,
+        openPolicy := .mode, writable := true }
+    let s2 := Fuse.Mem.putBaseEntry s1
+      { path := ["data", "f"], kind := .virtual fContent, attr := fAttr,
+        openPolicy := .mode, writable := true }
+    Fuse.Mem.putBaseEntry s2
+      { path := ["data", "g"], kind := .virtual gContent, attr := gAttr,
+        openPolicy := .mode, writable := true }
+  let initRun := driveInit (initRequest 1)
+  let run2 := driveRequest initRun.session state (lookupRequest 2 1 uid gid "data")
+  let run3 := driveRequest run2.session run2.mem (lookupRequest 3 2 uid gid "f")
+  let run4 := driveRequest run3.session run3.mem (lookupRequest 4 2 uid gid "g")
+  let run5 := driveRequest run4.session run4.mem
+    (linkExtRequest 5 2 4 uid gid "g2".toUTF8)
+  let run6 := driveRequest run5.session run5.mem (openFlagsRequest 6 3 0x1 uid gid)
+  let run7 := driveRequest run6.session run6.mem (openFlagsRequest 7 3 0x0 uid gid)
+  let run8 := driveRequest run7.session run7.mem (openFlagsRequest 8 4 0x1 uid gid)
+  let r10 := driveRequest run8.session run8.mem
+    (fallocateRequest 10 1 5 3 0 uid gid)
+  let r11 := driveRequest r10.session r10.mem (readRequest 11 1 0 16 uid gid)
+  let r12 := driveRequest r11.session r11.mem (readRequest 12 2 0 16 uid gid)
+  let r13 := driveRequest r12.session r12.mem
+    (fallocateRequest 13 1 2 2 0 uid gid)
+  let r14 := driveRequest r13.session r13.mem
+    (fallocateRequest 14 1 8 4 1 uid gid)
+  let r15 := driveRequest r14.session r14.mem
+    (fallocateRequest 15 1 2 2 3 uid gid)
+  let r16 := driveRequest r15.session r15.mem
+    (fallocateRequest 16 1 8 4 3 uid gid)
+  let r17 := driveRequest r16.session r16.mem
+    (fallocateRequest 17 1 7 10 3 uid gid)
+  let r18 := driveRequest r17.session r17.mem
+    (fallocateRequest 18 1 0 2 16 uid gid)
+  let r19 := driveRequest r18.session r18.mem
+    (fallocateRequest 19 1 7 3 16 uid gid)
+  let r20 := driveRequest r19.session r19.mem
+    (fallocateRequest 20 1 8 4 17 uid gid)
+  let r21 := driveRequest r20.session r20.mem
+    (fallocateRequest 21 1 10 5 17 uid gid)
+  let r22 := driveRequest r21.session r21.mem
+    (fallocateRequest 22 1 maxU64 2 0 uid gid)
+  let r23 := driveRequest r22.session r22.mem
+    (fallocateRequest 23 1 maxU64 2 1 uid gid)
+  let r24 := driveRequest r23.session r23.mem
+    (fallocateRequest 24 1 maxU64 0 0 uid gid)
+  let r25 := driveRequest r24.session r24.mem
+    (fallocateRequest 25 1 8 0 0 uid gid)
+  let r26 := driveRequest r25.session r25.mem
+    (writeRequest 26 1 10 2 (bytesOf [7, 8]) uid gid)
+  let r27 := driveRequest r26.session r26.mem (readRequest 27 1 0 16 uid gid)
+  let r28 := driveRequest r27.session r27.mem (readRequest 28 2 0 16 uid gid)
+  let r29 := driveRequest r28.session r28.mem
+    (fallocateRequest 29 3 2 2 0 uid gid)
+  let r30 := driveRequest r29.session r29.mem
+    (fallocateRequest 30 3 0 1 3 uid gid)
+  let r31 := driveRequest r30.session r30.mem (openFlagsRequest 31 4 0x0 uid gid)
+  let r32 := driveRequest r31.session r31.mem (readRequest 32 4 0 16 uid gid)
+  let r33 := driveRequest r32.session r32.mem
+    (fallocateRequest 33 2 0 1 0 uid gid)
+  let r34 := driveRequest r33.session r33.mem (readRequest 34 2 0 16 uid gid)
+  let fContent8 : VirtualContent := { version := 2, data := bytesOf [1, 2, 3, 4, 5, 0, 0, 0] }
+  let fContentPunched : VirtualContent :=
+    { version := 3, data := bytesOf [1, 2, 0, 0, 5, 0, 0, 0] }
+  let fContentPunchedAgain : VirtualContent :=
+    { version := 4, data := bytesOf [1, 2, 0, 0, 5, 0, 0, 0] }
+  let fContentZeroed : VirtualContent :=
+    { version := 5, data := bytesOf [0, 0, 0, 0, 5, 0, 0, 0] }
+  let fContentExtended : VirtualContent :=
+    { version := 6, data := bytesOf [0, 0, 0, 0, 5, 0, 0, 0, 0, 0] }
+  let fContentZeroKeep : VirtualContent :=
+    { version := 7, data := bytesOf [0, 0, 0, 0, 5, 0, 0, 0, 0, 0] }
+  let fContentWritten : VirtualContent :=
+    { version := 8, data := bytesOf [0, 0, 0, 0, 5, 0, 0, 0, 0, 0, 7, 8] }
+  let gContentAlloc : VirtualContent := { version := 2, data := bytesOf [1, 2, 0, 0] }
+  let gContentPunch : VirtualContent := { version := 3, data := bytesOf [0, 2, 0, 0] }
+  let gLinkedAttr : NodeAttr := { gAttr with nlink := 2, ctime := 1 }
+  let cases : List CheckCase :=
+    r10.checks
+    ++ okEmptyChecks "WM24 allocate fh 1 extends content" r10.result
+    ++ outHeaderChecks "WM24 allocate fh 1 extends content" 10 Fuse.outHeaderSize
+        r10.result
+    ++ [ checkEq "WM24 allocate fh 1 clock binds 2" (2 : UInt64) r10.mem.clock ]
+    ++ storedEntryChecks "WM24 allocate fh 1" r10.mem ["data", "f"]
+        (NodeKind.virtual fContent8) { fAttr with size := 8, mtime := 2, ctime := 2 }
+        OpenPolicy.mode true
+    ++ initRun.checks ++ run2.checks ++ run3.checks ++ run4.checks ++ run5.checks
+    ++ run6.checks ++ run7.checks ++ run8.checks
+    ++ [ checkEq "WM24 setup data nodeid binds 2" (2 : UInt64) (entryNodeIdOf run2.result)
+       , checkEq "WM24 setup f nodeid binds 3" (3 : UInt64) (entryNodeIdOf run3.result)
+       , checkEq "WM24 setup g nodeid binds 4" (4 : UInt64) (entryNodeIdOf run4.result)
+       , checkEq "WM24 setup link returns entry on shared node 4"
+           (some (4 : UInt64)) (replyEntry? run5.result |>.map (fun entry => entry.nodeid))
+       , checkEq "WM24 setup nlink binds 2" (2 : UInt32)
+           (Fuse.Provider.findEntry? run5.mem.provider ["data", "g2"] |>.map
+             (fun entry => entry.attr.nlink) |>.getD 0)
+       , checkEq "WM24 setup clock binds 1" (1 : UInt64) run5.mem.clock
+       , checkEq "WM24 setup g2 binding binds 4" (some (4 : NodeId))
+           (Fuse.Mem.nodeId? run5.mem ["data", "g2"])
+       , checkEq "WM24 setup fh 1 binds writable f"
+           (some { fh := 1, nodeId := 3, payload := .writableVirtual false })
+           (run6.mem.handles.findHandle? 1)
+       , checkEq "WM24 setup fh 2 binds pinned f snapshot"
+           (some { fh := 2, nodeId := 3, payload := .virtual fContent })
+           (run7.mem.handles.findHandle? 2)
+       , checkEq "WM24 setup fh 3 binds writable g"
+           (some { fh := 3, nodeId := 4, payload := .writableVirtual false })
+           (run8.mem.handles.findHandle? 3)
+       , checkEq "WM24 setup nextFh binds 4" (4 : UInt64) run8.mem.handles.nextFh
+       , checkEq "WM24 setup nextNodeId binds 5" (5 : NodeId) run8.mem.nextNodeId ]
+    ++ storedEntryChecks "WM24 setup linked g" run8.mem ["data", "g"]
+        (NodeKind.virtual gContent) gLinkedAttr OpenPolicy.mode true
+    ++ storedEntryChecks "WM24 setup linked g2" run8.mem ["data", "g2"]
+        (NodeKind.virtual gContent) gLinkedAttr OpenPolicy.mode true
+    ++ r11.checks
+    ++ okDataChecks "WM24 read live fh 1" r11.result (fun bytes =>
+        [ checkBytesEq "WM24 read live fh 1 binds allocated bytes"
+            (bytesOf [1, 2, 3, 4, 5, 0, 0, 0]) bytes ])
+    ++ outHeaderChecks "WM24 read live fh 1" 11 (Fuse.outHeaderSize + 8) r11.result
+    ++ [ checkEq "WM24 read live fh 1 leaves state unchanged" r10.mem r11.mem ]
+    ++ r12.checks
+    ++ okDataChecks "WM24 read pinned fh 2" r12.result (fun bytes =>
+        [ checkBytesEq "WM24 read pinned fh 2 binds old bytes"
+            (bytesOf [1, 2, 3, 4, 5]) bytes ])
+    ++ outHeaderChecks "WM24 read pinned fh 2" 12 (Fuse.outHeaderSize + 5) r12.result
+    ++ [ checkEq "WM24 read pinned fh 2 leaves state unchanged" r11.mem r12.mem ]
+    ++ r13.checks
+    ++ okEmptyChecks "WM24 allocate within size is no-op" r13.result
+    ++ outHeaderChecks "WM24 allocate within size is no-op" 13 Fuse.outHeaderSize
+        r13.result
+    ++ [ checkEq "WM24 allocate within size leaves state unchanged" r12.mem r13.mem ]
+    ++ r14.checks
+    ++ okEmptyChecks "WM24 keep-size is no-op" r14.result
+    ++ outHeaderChecks "WM24 keep-size is no-op" 14 Fuse.outHeaderSize r14.result
+    ++ [ checkEq "WM24 keep-size leaves state unchanged" r13.mem r14.mem ]
+    ++ r15.checks
+    ++ okEmptyChecks "WM24 punch-hole zeroes range" r15.result
+    ++ outHeaderChecks "WM24 punch-hole zeroes range" 15 Fuse.outHeaderSize r15.result
+    ++ [ checkEq "WM24 punch-hole clock binds 3" (3 : UInt64) r15.mem.clock ]
+    ++ storedEntryChecks "WM24 punch-hole" r15.mem ["data", "f"]
+        (NodeKind.virtual fContentPunched) { fAttr with size := 8, mtime := 3, ctime := 3 }
+        OpenPolicy.mode true
+    ++ r16.checks
+    ++ okEmptyChecks "WM24 punch-hole at EOF is no-op" r16.result
+    ++ outHeaderChecks "WM24 punch-hole at EOF is no-op" 16 Fuse.outHeaderSize
+        r16.result
+    ++ [ checkEq "WM24 punch-hole at EOF leaves state unchanged" r15.mem r16.mem ]
+    ++ r17.checks
+    ++ okEmptyChecks "WM24 overlapping punch-hole bumps version" r17.result
+    ++ outHeaderChecks "WM24 overlapping punch-hole bumps version" 17
+        Fuse.outHeaderSize r17.result
+    ++ [ checkEq "WM24 overlapping punch-hole clock binds 4" (4 : UInt64)
+          r17.mem.clock ]
+    ++ storedEntryChecks "WM24 overlapping punch-hole" r17.mem ["data", "f"]
+        (NodeKind.virtual fContentPunchedAgain)
+        { fAttr with size := 8, mtime := 4, ctime := 4 } OpenPolicy.mode true
+    ++ r18.checks
+    ++ okEmptyChecks "WM24 zero-range zeroes range" r18.result
+    ++ outHeaderChecks "WM24 zero-range zeroes range" 18 Fuse.outHeaderSize r18.result
+    ++ [ checkEq "WM24 zero-range clock binds 5" (5 : UInt64) r18.mem.clock ]
+    ++ storedEntryChecks "WM24 zero-range" r18.mem ["data", "f"]
+        (NodeKind.virtual fContentZeroed) { fAttr with size := 8, mtime := 5, ctime := 5 }
+        OpenPolicy.mode true
+    ++ r19.checks
+    ++ okEmptyChecks "WM24 zero-range extends content" r19.result
+    ++ outHeaderChecks "WM24 zero-range extends content" 19 Fuse.outHeaderSize
+        r19.result
+    ++ [ checkEq "WM24 zero-range extends clock binds 6" (6 : UInt64) r19.mem.clock ]
+    ++ storedEntryChecks "WM24 zero-range extended" r19.mem ["data", "f"]
+        (NodeKind.virtual fContentExtended) { fAttr with size := 10, mtime := 6, ctime := 6 }
+        OpenPolicy.mode true
+    ++ r20.checks
+    ++ okEmptyChecks "WM24 zero-range keep-size zeroes in-size" r20.result
+    ++ outHeaderChecks "WM24 zero-range keep-size zeroes in-size" 20
+        Fuse.outHeaderSize r20.result
+    ++ [ checkEq "WM24 zero-range keep-size clock binds 7" (7 : UInt64)
+          r20.mem.clock ]
+    ++ storedEntryChecks "WM24 zero-range keep-size" r20.mem ["data", "f"]
+        (NodeKind.virtual fContentZeroKeep)
+        { fAttr with size := 10, mtime := 7, ctime := 7 } OpenPolicy.mode true
+    ++ r21.checks
+    ++ okEmptyChecks "WM24 zero-range keep-size at EOF is no-op" r21.result
+    ++ outHeaderChecks "WM24 zero-range keep-size at EOF is no-op" 21
+        Fuse.outHeaderSize r21.result
+    ++ [ checkEq "WM24 zero-range keep-size at EOF leaves state unchanged"
+          r20.mem r21.mem ]
+    ++ r22.checks
+    ++ errorReplyChecks "WM24 allocate overflow refuses fbig" .fbig r22.result
+    ++ outHeaderChecks "WM24 allocate overflow refuses fbig" 22 Fuse.outHeaderSize
+        r22.result
+    ++ [ checkEq "WM24 allocate overflow leaves state unchanged" r21.mem r22.mem ]
+    ++ r23.checks
+    ++ errorReplyChecks "WM24 keep-size overflow refuses fbig" .fbig r23.result
+    ++ outHeaderChecks "WM24 keep-size overflow refuses fbig" 23 Fuse.outHeaderSize
+        r23.result
+    ++ [ checkEq "WM24 keep-size overflow leaves state unchanged" r22.mem r23.mem ]
+    ++ r24.checks
+    ++ okEmptyChecks "WM24 zero length at max offset is no-op" r24.result
+    ++ outHeaderChecks "WM24 zero length at max offset is no-op" 24 Fuse.outHeaderSize
+        r24.result
+    ++ [ checkEq "WM24 zero length at max offset leaves state unchanged"
+          r23.mem r24.mem ]
+    ++ r25.checks
+    ++ okEmptyChecks "WM24 zero length within size is no-op" r25.result
+    ++ outHeaderChecks "WM24 zero length within size is no-op" 25 Fuse.outHeaderSize
+        r25.result
+    ++ [ checkEq "WM24 zero length within size leaves state unchanged"
+          r24.mem r25.mem ]
+    ++ r26.checks
+    ++ okWriteChecks "WM24 write fh 1 past end" 2 r26.result
+    ++ outHeaderChecks "WM24 write fh 1 past end" 26
+        (Fuse.outHeaderSize + Fuse.writeOutSize) r26.result
+    ++ [ checkEq "WM24 write fh 1 clock binds 8" (8 : UInt64) r26.mem.clock ]
+    ++ storedEntryChecks "WM24 write fh 1" r26.mem ["data", "f"]
+        (NodeKind.virtual fContentWritten)
+        { fAttr with size := 12, mtime := 8, ctime := 8 } OpenPolicy.mode true
+    ++ r27.checks
+    ++ okDataChecks "WM24 read fh 1 after write" r27.result (fun bytes =>
+        [ checkBytesEq "WM24 read fh 1 after write binds written bytes"
+            (bytesOf [0, 0, 0, 0, 5, 0, 0, 0, 0, 0, 7, 8]) bytes ])
+    ++ outHeaderChecks "WM24 read fh 1 after write" 27
+        (Fuse.outHeaderSize + 12) r27.result
+    ++ [ checkEq "WM24 read fh 1 after write leaves state unchanged" r26.mem r27.mem ]
+    ++ r28.checks
+    ++ okDataChecks "WM24 read pinned fh 2 after write" r28.result (fun bytes =>
+        [ checkBytesEq "WM24 read pinned fh 2 after write still old bytes"
+            (bytesOf [1, 2, 3, 4, 5]) bytes ])
+    ++ outHeaderChecks "WM24 read pinned fh 2 after write" 28
+        (Fuse.outHeaderSize + 5) r28.result
+    ++ [ checkEq "WM24 read pinned fh 2 after write leaves state unchanged"
+          r27.mem r28.mem ]
+    ++ r29.checks
+    ++ okEmptyChecks "WM24 allocate group member fh 3" r29.result
+    ++ outHeaderChecks "WM24 allocate group member fh 3" 29 Fuse.outHeaderSize
+        r29.result
+    ++ [ checkEq "WM24 allocate group member clock binds 9" (9 : UInt64)
+          r29.mem.clock ]
+    ++ storedEntryChecks "WM24 allocate group member g" r29.mem ["data", "g"]
+        (NodeKind.virtual gContentAlloc)
+        { gAttr with nlink := 2, size := 4, mtime := 9, ctime := 9 }
+        OpenPolicy.mode true
+    ++ storedEntryChecks "WM24 allocate group member g2" r29.mem ["data", "g2"]
+        (NodeKind.virtual gContentAlloc)
+        { gAttr with nlink := 2, size := 4, mtime := 9, ctime := 9 }
+        OpenPolicy.mode true
+    ++ r30.checks
+    ++ okEmptyChecks "WM24 punch group member fh 3" r30.result
+    ++ outHeaderChecks "WM24 punch group member fh 3" 30 Fuse.outHeaderSize
+        r30.result
+    ++ [ checkEq "WM24 punch group member clock binds 10" (10 : UInt64)
+          r30.mem.clock ]
+    ++ storedEntryChecks "WM24 punch group member g" r30.mem ["data", "g"]
+        (NodeKind.virtual gContentPunch)
+        { gAttr with nlink := 2, size := 4, mtime := 10, ctime := 10 }
+        OpenPolicy.mode true
+    ++ storedEntryChecks "WM24 punch group member g2" r30.mem ["data", "g2"]
+        (NodeKind.virtual gContentPunch)
+        { gAttr with nlink := 2, size := 4, mtime := 10, ctime := 10 }
+        OpenPolicy.mode true
+    ++ r31.checks
+    ++ okOpenChecks "WM24 fresh read open shared node" r31.result (fun out =>
+        [ checkEq "WM24 fresh read open shared node fh binds 4" (4 : UInt64) out.fh ])
+    ++ outHeaderChecks "WM24 fresh read open shared node" 31
+        (Fuse.outHeaderSize + Fuse.openOutSize) r31.result
+    ++ [ checkEq "WM24 fresh read open shared node handle binds snapshot"
+          (some { fh := 4, nodeId := 4, payload := .virtual gContentPunch })
+          (r31.mem.handles.findHandle? 4)
+       , checkEq "WM24 fresh read open shared node nextFh binds 5" (5 : UInt64)
+          r31.mem.handles.nextFh ]
+    ++ r32.checks
+    ++ okDataChecks "WM24 read fresh group handle" r32.result (fun bytes =>
+        [ checkBytesEq "WM24 read fresh group handle binds punched bytes"
+            (bytesOf [0, 2, 0, 0]) bytes ])
+    ++ outHeaderChecks "WM24 read fresh group handle" 32
+        (Fuse.outHeaderSize + 4) r32.result
+    ++ [ checkEq "WM24 read fresh group handle leaves state unchanged" r31.mem
+          r32.mem ]
+    ++ r33.checks
+    ++ errorReplyChecks "WM24 snapshot handle fallocate refuses badf" .badf r33.result
+    ++ outHeaderChecks "WM24 snapshot handle fallocate refuses badf" 33
+        Fuse.outHeaderSize r33.result
+    ++ [ checkEq "WM24 snapshot handle fallocate leaves state unchanged"
+          r32.mem r33.mem ]
+    ++ r34.checks
+    ++ okDataChecks "WM24 read pinned fh 2 at end" r34.result (fun bytes =>
+        [ checkBytesEq "WM24 read pinned fh 2 at end still old bytes"
+            (bytesOf [1, 2, 3, 4, 5]) bytes ])
+    ++ outHeaderChecks "WM24 read pinned fh 2 at end" 34
+        (Fuse.outHeaderSize + 5) r34.result
+    ++ [ checkEq "WM24 read pinned fh 2 at end leaves state unchanged" r33.mem
+          r34.mem ]
+  { name := "WM24", cases := cases }
+
+-- WM25 -----------------------------------------------------------------------------------------
+
+def wm25Group : CheckGroup :=
+  let uid : UInt32 := 1000
+  let gid : UInt32 := 2000
+  let groupUid : UInt32 := 1500
+  let otherGid : UInt32 := 3000
+  let maxU64 : UInt64 := 18446744073709551615
+  let dataAttr : NodeAttr :=
+    { ino := 10, size := 0, mode := 0o755, nlink := 2, uid := 1000, gid := 2000,
+      mtime := 1, mtimeNsec := 0 }
+  let fAttr : NodeAttr :=
+    { ino := 20, size := 3, mode := 0o644, nlink := 1, uid := 1000, gid := 2000,
+      mtime := 10, mtimeNsec := 0 }
+  let fContent : VirtualContent := { version := 1, data := bytesOf [1, 2, 3] }
+  let bAttr : NodeAttr :=
+    { ino := 21, size := 50, mode := 0o644, nlink := 1, uid := 1000, gid := 2000,
+      mtime := 11, mtimeNsec := 0 }
+  let targetAttr : NodeAttr :=
+    { ino := 22, size := 1, mode := 0o644, nlink := 1, uid := 1000, gid := 2000,
+      mtime := 12, mtimeNsec := 0 }
+  let targetContent : VirtualContent := { version := 1, data := bytesOf [1] }
+  let targetRoAttr : NodeAttr :=
+    { ino := 22, size := 1, mode := 0o777, nlink := 1, uid := 1000, gid := 2000,
+      mtime := 12, mtimeNsec := 0 }
+  let polAttr : NodeAttr :=
+    { ino := 23, size := 1, mode := 0o644, nlink := 1, uid := 1000, gid := 2000,
+      mtime := 13, mtimeNsec := 0 }
+  let polContent : VirtualContent := { version := 1, data := bytesOf [1] }
+  let ownerwAttr : NodeAttr :=
+    { ino := 24, size := 1, mode := 0o200, nlink := 1, uid := 1000, gid := 2000,
+      mtime := 14, mtimeNsec := 0 }
+  let ownerwContent : VirtualContent := { version := 1, data := bytesOf [1] }
+  let groupwAttr : NodeAttr :=
+    { ino := 25, size := 1, mode := 0o020, nlink := 1, uid := 1000, gid := 2000,
+      mtime := 15, mtimeNsec := 0 }
+  let groupwContent : VirtualContent := { version := 1, data := bytesOf [1] }
+  let otherwAttr : NodeAttr :=
+    { ino := 26, size := 1, mode := 0o002, nlink := 1, uid := 1000, gid := 2000,
+      mtime := 16, mtimeNsec := 0 }
+  let otherwContent : VirtualContent := { version := 1, data := bytesOf [1] }
+  let removedAttr : NodeAttr :=
+    { ino := 27, size := 1, mode := 0o644, nlink := 1, uid := 1000, gid := 2000,
+      mtime := 17, mtimeNsec := 0 }
+  let removedContent : VirtualContent := { version := 1, data := bytesOf [1] }
+  let backtAttr : NodeAttr :=
+    { ino := 28, size := 1, mode := 0o644, nlink := 1, uid := 1000, gid := 2000,
+      mtime := 18, mtimeNsec := 0 }
+  let backtContent : VirtualContent := { version := 1, data := bytesOf [1] }
+  let backAttr : NodeAttr :=
+    { ino := 28, size := 1, mode := 0o644, nlink := 1, uid := 1000, gid := 2000,
+      mtime := 18, mtimeNsec := 0 }
+  let dirtAttr : NodeAttr :=
+    { ino := 29, size := 1, mode := 0o644, nlink := 1, uid := 1000, gid := 2000,
+      mtime := 19, mtimeNsec := 0 }
+  let dirtContent : VirtualContent := { version := 1, data := bytesOf [1] }
+  let dirtDirAttr : NodeAttr :=
+    { ino := 29, size := 0, mode := 0o755, nlink := 2, uid := 1000, gid := 2000,
+      mtime := 19, mtimeNsec := 0 }
+  let state : Fuse.Mem.State :=
+    let s0 := Fuse.Mem.empty
+    let s1 := Fuse.Mem.putBaseEntry s0
+      { path := ["data"], kind := .directory, attr := dataAttr,
+        openPolicy := .mode, writable := true }
+    let s2 := Fuse.Mem.putBaseEntry s1
+      { path := ["data", "f"], kind := .virtual fContent, attr := fAttr,
+        openPolicy := .mode, writable := true }
+    let s3 := Fuse.Mem.putBaseEntry s2
+      { path := ["data", "b"], kind := .backing 9, attr := bAttr,
+        openPolicy := .mode, writable := false }
+    let s4 := Fuse.Mem.putBaseEntry s3
+      { path := ["data", "target"], kind := .virtual targetContent, attr := targetAttr,
+        openPolicy := .mode, writable := true }
+    let s5 := Fuse.Mem.putBaseEntry s4
+      { path := ["data", "pol"], kind := .virtual polContent, attr := polAttr,
+        openPolicy := .allow, writable := true }
+    let s6 := Fuse.Mem.putBaseEntry s5
+      { path := ["data", "ownerw"], kind := .virtual ownerwContent, attr := ownerwAttr,
+        openPolicy := .mode, writable := true }
+    let s7 := Fuse.Mem.putBaseEntry s6
+      { path := ["data", "groupw"], kind := .virtual groupwContent, attr := groupwAttr,
+        openPolicy := .mode, writable := true }
+    let s8 := Fuse.Mem.putBaseEntry s7
+      { path := ["data", "otherw"], kind := .virtual otherwContent, attr := otherwAttr,
+        openPolicy := .mode, writable := true }
+    let s9 := Fuse.Mem.putBaseEntry s8
+      { path := ["data", "removed"], kind := .virtual removedContent,
+        attr := removedAttr, openPolicy := .mode, writable := true }
+    let s10 := Fuse.Mem.putBaseEntry s9
+      { path := ["data", "backt"], kind := .virtual backtContent, attr := backtAttr,
+        openPolicy := .mode, writable := true }
+    Fuse.Mem.putBaseEntry s10
+      { path := ["data", "dirt"], kind := .virtual dirtContent, attr := dirtAttr,
+        openPolicy := .mode, writable := true }
+  let initRun := driveInit (initRequest 1)
+  let run2 := driveRequest initRun.session state (lookupRequest 2 1 uid gid "data")
+  let run3 := driveRequest run2.session run2.mem (lookupRequest 3 2 uid gid "f")
+  let run4 := driveRequest run3.session run3.mem (lookupRequest 4 2 uid gid "b")
+  let run5 := driveRequest run4.session run4.mem (lookupRequest 5 2 uid gid "target")
+  let run6 := driveRequest run5.session run5.mem (lookupRequest 6 2 uid gid "pol")
+  let run7 := driveRequest run6.session run6.mem (lookupRequest 7 2 uid gid "ownerw")
+  let run8 := driveRequest run7.session run7.mem (lookupRequest 8 2 uid gid "groupw")
+  let run9 := driveRequest run8.session run8.mem (lookupRequest 9 2 uid gid "otherw")
+  let run10 := driveRequest run9.session run9.mem (lookupRequest 10 2 uid gid "removed")
+  let run11 := driveRequest run10.session run10.mem (lookupRequest 11 2 uid gid "backt")
+  let run12 := driveRequest run11.session run11.mem (lookupRequest 12 2 uid gid "dirt")
+  let op20 := driveRequest run12.session run12.mem (openFlagsRequest 20 3 0x1 uid gid)
+  let op21 := driveRequest op20.session op20.mem (openFlagsRequest 21 3 0x0 uid gid)
+  let op22 := driveRequest op21.session op21.mem (openFlagsRequest 22 4 0x0 uid gid)
+  let op23 := driveRequest op22.session op22.mem (openFlagsRequest 23 5 0x1 uid gid)
+  let op24 := driveRequest op23.session op23.mem (openFlagsRequest 24 6 0x1 uid gid)
+  let op25 := driveRequest op24.session op24.mem (openFlagsRequest 25 7 0x1 uid gid)
+  let op26 := driveRequest op25.session op25.mem
+    (openFlagsRequest 26 8 0x1 groupUid gid)
+  let op27 := driveRequest op26.session op26.mem
+    (openFlagsRequest 27 9 0x1 groupUid otherGid)
+  let op28 := driveRequest op27.session op27.mem (openFlagsRequest 28 10 0x1 uid gid)
+  let op29 := driveRequest op28.session op28.mem (openFlagsRequest 29 11 0x1 uid gid)
+  let op30 := driveRequest op29.session op29.mem (openFlagsRequest 30 12 0x1 uid gid)
+  let unlinkRemoved := driveRequest op30.session op30.mem
+    (unlinkRequest 31 2 uid gid "removed".toUTF8)
+  let setupState : Fuse.Mem.State :=
+    let s1 := Fuse.Mem.putBaseEntry unlinkRemoved.mem
+      { path := ["data", "target"], kind := .virtual targetContent, attr := targetRoAttr,
+        openPolicy := .allow, writable := false }
+    let s2 := Fuse.Mem.putBaseEntry s1
+      { path := ["data", "backt"], kind := .backing 9, attr := backAttr,
+        openPolicy := .mode, writable := true }
+    Fuse.Mem.putBaseEntry s2
+      { path := ["data", "dirt"], kind := .directory, attr := dirtDirAttr,
+        openPolicy := .mode, writable := true }
+  let refusalChecks (label : String) (unique : UInt64) (expected : Errno)
+      (prior : Fuse.Mem.State) (run : KernelRun) : List CheckCase :=
+    run.checks
+    ++ errorReplyChecks label expected run.result
+    ++ outHeaderChecks label unique Fuse.outHeaderSize run.result
+    ++ [ checkEq s!"{label} leaves state unchanged" prior run.mem ]
+  let emptyNoopChecks (label : String) (unique : UInt64)
+      (prior : Fuse.Mem.State) (run : KernelRun) : List CheckCase :=
+    run.checks
+    ++ okEmptyChecks label run.result
+    ++ outHeaderChecks label unique Fuse.outHeaderSize run.result
+    ++ [ checkEq s!"{label} leaves state unchanged" prior run.mem ]
+  let sess := unlinkRemoved.session
+  let r40 := driveRequest sess setupState (fallocateRequest 40 1 2 2 0 uid gid)
+  let s1 := r40.mem
+  let s1DenyPerm := Fuse.Mem.putPolicy s1 ["data", "pol"] (.deny .perm)
+  let s1DenyAcces := Fuse.Mem.putPolicy s1 ["data", "pol"] (.deny .acces)
+  let r41 := driveRequest sess s1 (fallocateRequest 41 99 0 1 0x2 uid gid)
+  let r42 := driveRequest sess s1 (fallocateRequest 42 3 0 1 0x2 uid gid)
+  let r43 := driveRequest sess s1 (fallocateRequest 43 2 0 1 0x2 uid gid)
+  let r44 := driveRequest sess s1DenyPerm
+    (fallocateRequest 44 5 0 1 0x2 uid gid)
+  let r45 := driveRequest sess s1DenyPerm
+    (fallocateRequest 45 5 0 1 0x8 uid gid)
+  let r46 := driveRequest sess s1DenyPerm
+    (fallocateRequest 46 5 0 1 0x20 uid gid)
+  let r47 := driveRequest sess s1DenyPerm
+    (fallocateRequest 47 5 0 1 0x40 uid gid)
+  let r48 := driveRequest sess s1DenyPerm
+    (fallocateRequest 48 5 0 1 0x80 uid gid)
+  let r49 := driveRequest sess s1DenyPerm
+    (fallocateRequest 49 5 0 1 0x80000000 uid gid)
+  let r50 := driveRequest sess s1DenyPerm
+    (fallocateRequest 50 5 0 1 0x12 uid gid)
+  let r51 := driveRequest sess s1DenyPerm
+    (fallocateRequest 51 5 0 1 0x13 uid gid)
+  let r52 := driveRequest sess s1 (fallocateRequest 52 4 0 1 0x2 uid gid)
+  let r53 := driveRequest sess s1DenyPerm
+    (fallocateRequest 53 5 0 0 0x2 uid gid)
+  let r54 := driveRequest sess s1DenyPerm
+    (fallocateRequest 54 5 0 0 0x8 uid gid)
+  let r55 := driveRequest sess s1 (fallocateRequest 55 4 0 1 0 uid gid)
+  let r56 := driveRequest sess s1 (fallocateRequest 56 9 0 1 0 uid gid)
+  let r57 := driveRequest sess s1 (fallocateRequest 57 10 0 1 0 uid gid)
+  let r58 := driveRequest sess s1 (fallocateRequest 58 11 0 1 0 uid gid)
+  let r59 := driveRequest sess s1DenyPerm
+    (fallocateRequest 59 5 0 1 0 uid gid)
+  let r60 := driveRequest sess s1DenyAcces
+    (fallocateRequest 60 5 0 1 0 uid gid)
+  let r61 := driveRequest sess s1 (fallocateRequest 61 6 0 2 0 uid gid)
+  let s2 := r61.mem
+  let r62 := driveRequest sess s2 (fallocateRequest 62 6 0 1 0 groupUid gid)
+  let r63 := driveRequest sess s2 (fallocateRequest 63 6 0 1 0 groupUid otherGid)
+  let r64 := driveRequest sess s2 (fallocateRequest 64 7 0 2 0 groupUid gid)
+  let s3 := r64.mem
+  let r65 := driveRequest sess s3 (fallocateRequest 65 7 0 1 0 uid gid)
+  let r66 := driveRequest sess s3 (fallocateRequest 66 7 0 1 0 groupUid otherGid)
+  let r67 := driveRequest sess s3 (fallocateRequest 67 8 0 2 0 groupUid otherGid)
+  let s4 := r67.mem
+  let s4Allow := Fuse.Mem.putPolicy s4 ["data", "pol"] (.allow)
+  let r68 := driveRequest sess s4 (fallocateRequest 68 8 0 1 0 uid gid)
+  let r69 := driveRequest sess s4 (fallocateRequest 69 8 0 1 0 groupUid gid)
+  let r70 := driveRequest sess s4Allow (fallocateRequest 70 5 0 2 0 uid gid)
+  let s5 := r70.mem
+  let r71 := driveRequest sess s5 (fallocateRequest 71 1 maxU64 2 0 uid gid)
+  let r72 := driveRequest sess s5 (fallocateRequest 72 1 maxU64 2 1 uid gid)
+  let r73 := driveRequest sess s5 (fallocateRequest 73 1 maxU64 2 3 uid gid)
+  let r74 := driveRequest sess s5 (fallocateRequest 74 1 maxU64 0 0 uid gid)
+  let cases : List CheckCase :=
+    r40.checks
+    ++ okEmptyChecks "WM25 first allocate fh 1" r40.result
+    ++ outHeaderChecks "WM25 first allocate fh 1" 40 Fuse.outHeaderSize r40.result
+    ++ [ checkEq "WM25 first allocate clock binds 1" (1 : UInt64) r40.mem.clock ]
+    ++ storedEntryChecks "WM25 first allocate f" r40.mem ["data", "f"]
+        (NodeKind.virtual { version := 2, data := bytesOf [1, 2, 3, 0] })
+        { fAttr with size := 4, mtime := 1, ctime := 1 } OpenPolicy.mode true
+    ++ initRun.checks ++ run2.checks ++ run3.checks ++ run4.checks ++ run5.checks
+    ++ run6.checks ++ run7.checks ++ run8.checks ++ run9.checks ++ run10.checks
+    ++ run11.checks ++ run12.checks ++ op20.checks ++ op21.checks ++ op22.checks
+    ++ op23.checks ++ op24.checks ++ op25.checks ++ op26.checks ++ op27.checks
+    ++ op28.checks ++ op29.checks ++ op30.checks ++ unlinkRemoved.checks
+    ++ [ checkEq "WM25 setup data nodeid binds 2" (2 : UInt64) (entryNodeIdOf run2.result)
+       , checkEq "WM25 setup f nodeid binds 3" (3 : UInt64) (entryNodeIdOf run3.result)
+       , checkEq "WM25 setup target nodeid binds 5" (5 : UInt64)
+           (entryNodeIdOf run5.result)
+       , checkEq "WM25 setup fh 1 binds writable f"
+           (some { fh := 1, nodeId := 3, payload := .writableVirtual false })
+           (op20.mem.handles.findHandle? 1)
+       , checkEq "WM25 setup fh 2 binds pinned f snapshot"
+           (some { fh := 2, nodeId := 3, payload := .virtual fContent })
+           (op21.mem.handles.findHandle? 2)
+       , checkEq "WM25 setup fh 3 binds passthrough b"
+           (some { fh := 3, nodeId := 4, payload := .passthrough 9 })
+           (op22.mem.handles.findHandle? 3)
+       , checkEq "WM25 setup fh 4 binds writable target"
+           (some { fh := 4, nodeId := 5, payload := .writableVirtual false })
+           (op23.mem.handles.findHandle? 4)
+       , checkEq "WM25 setup fh 5 binds writable pol"
+           (some { fh := 5, nodeId := 6, payload := .writableVirtual false })
+           (op24.mem.handles.findHandle? 5)
+       , checkEq "WM25 setup fh 6 binds writable ownerw"
+           (some { fh := 6, nodeId := 7, payload := .writableVirtual false })
+           (op25.mem.handles.findHandle? 6)
+       , checkEq "WM25 setup fh 7 binds writable groupw"
+           (some { fh := 7, nodeId := 8, payload := .writableVirtual false })
+           (op26.mem.handles.findHandle? 7)
+       , checkEq "WM25 setup fh 8 binds writable otherw"
+           (some { fh := 8, nodeId := 9, payload := .writableVirtual false })
+           (op27.mem.handles.findHandle? 8)
+       , checkEq "WM25 setup fh 9 binds writable removed"
+           (some { fh := 9, nodeId := 10, payload := .writableVirtual false })
+           (op28.mem.handles.findHandle? 9)
+       , checkEq "WM25 setup fh 10 binds writable backt"
+           (some { fh := 10, nodeId := 11, payload := .writableVirtual false })
+           (op29.mem.handles.findHandle? 10)
+       , checkEq "WM25 setup fh 11 binds writable dirt"
+           (some { fh := 11, nodeId := 12, payload := .writableVirtual false })
+           (op30.mem.handles.findHandle? 11)
+       , checkEq "WM25 setup nextFh binds 12" (12 : UInt64) op30.mem.handles.nextFh
+       , checkEq "WM25 setup nextNodeId binds 13" (13 : NodeId) op30.mem.nextNodeId
+       , checkEq "WM25 setup removed unlink returns empty"
+           (some Reply.empty) (match unlinkRemoved.result with
+             | .ok reply => some reply | .error _ => none)
+       , checkEq "WM25 setup removed entry absent" (none : Option Entry)
+           (Fuse.Provider.findEntry? unlinkRemoved.mem.provider ["data", "removed"])
+       , checkEq "WM25 setup removed binding retained" (some (10 : NodeId))
+           (Fuse.Mem.nodeId? unlinkRemoved.mem ["data", "removed"])
+       , checkEq "WM25 setup clock binds 0" (0 : UInt64) unlinkRemoved.mem.clock ]
+    ++ refusalChecks "WM25 unknown handle before mode" 41 .badf s1 r41
+    ++ refusalChecks "WM25 passthrough handle before mode" 42 .nosys s1 r42
+    ++ refusalChecks "WM25 snapshot handle before mode" 43 .badf s1 r43
+    ++ refusalChecks "WM25 deny policy mode inval before auth" 44 .inval
+        s1DenyPerm r44
+    ++ refusalChecks "WM25 mode 0x8 notsupp" 45 .notsupp s1DenyPerm r45
+    ++ refusalChecks "WM25 mode 0x20 notsupp" 46 .notsupp s1DenyPerm r46
+    ++ refusalChecks "WM25 mode 0x40 notsupp" 47 .notsupp s1DenyPerm r47
+    ++ refusalChecks "WM25 mode 0x80 notsupp" 48 .notsupp s1DenyPerm r48
+    ++ refusalChecks "WM25 mode 0x80000000 notsupp" 49 .notsupp s1DenyPerm r49
+    ++ refusalChecks "WM25 punch without keep-size inval" 50 .inval s1DenyPerm r50
+    ++ refusalChecks "WM25 punch with zero-range notsupp" 51 .notsupp
+        s1DenyPerm r51
+    ++ refusalChecks "WM25 mode inval before target writability" 52 .inval s1 r52
+    ++ refusalChecks "WM25 mode inval before zero length" 53 .inval s1DenyPerm r53
+    ++ refusalChecks "WM25 mode notsupp before zero length" 54 .notsupp
+        s1DenyPerm r54
+    ++ refusalChecks "WM25 non-writable target rofs" 55 .rofs s1 r55
+    ++ refusalChecks "WM25 removed binding badf" 56 .badf s1 r56
+    ++ refusalChecks "WM25 backing replacement rofs" 57 .rofs s1 r57
+    ++ refusalChecks "WM25 directory replacement rofs" 58 .rofs s1 r58
+    ++ refusalChecks "WM25 deny perm policy refuses perm" 59 .perm
+        s1DenyPerm r59
+    ++ refusalChecks "WM25 deny acces policy refuses acces" 60 .acces
+        s1DenyAcces r60
+    ++ r61.checks
+    ++ okEmptyChecks "WM25 ownerw as owner accepted" r61.result
+    ++ outHeaderChecks "WM25 ownerw as owner accepted" 61 Fuse.outHeaderSize
+        r61.result
+    ++ [ checkEq "WM25 ownerw as owner clock binds 2" (2 : UInt64) r61.mem.clock ]
+    ++ storedEntryChecks "WM25 ownerw as owner" r61.mem ["data", "ownerw"]
+        (NodeKind.virtual { version := 2, data := bytesOf [1, 0] })
+        { ownerwAttr with size := 2, mtime := 2, ctime := 2 } OpenPolicy.mode true
+    ++ refusalChecks "WM25 ownerw as group refuses acces" 62 .acces s2 r62
+    ++ refusalChecks "WM25 ownerw as other refuses acces" 63 .acces s2 r63
+    ++ r64.checks
+    ++ okEmptyChecks "WM25 groupw as group accepted" r64.result
+    ++ outHeaderChecks "WM25 groupw as group accepted" 64 Fuse.outHeaderSize
+        r64.result
+    ++ [ checkEq "WM25 groupw as group clock binds 3" (3 : UInt64) r64.mem.clock ]
+    ++ storedEntryChecks "WM25 groupw as group" r64.mem ["data", "groupw"]
+        (NodeKind.virtual { version := 2, data := bytesOf [1, 0] })
+        { groupwAttr with size := 2, mtime := 3, ctime := 3 } OpenPolicy.mode true
+    ++ refusalChecks "WM25 groupw as owner refuses acces" 65 .acces s3 r65
+    ++ refusalChecks "WM25 groupw as other refuses acces" 66 .acces s3 r66
+    ++ r67.checks
+    ++ okEmptyChecks "WM25 otherw as other accepted" r67.result
+    ++ outHeaderChecks "WM25 otherw as other accepted" 67 Fuse.outHeaderSize
+        r67.result
+    ++ [ checkEq "WM25 otherw as other clock binds 4" (4 : UInt64) r67.mem.clock ]
+    ++ storedEntryChecks "WM25 otherw as other" r67.mem ["data", "otherw"]
+        (NodeKind.virtual { version := 2, data := bytesOf [1, 0] })
+        { otherwAttr with size := 2, mtime := 4, ctime := 4 } OpenPolicy.mode true
+    ++ refusalChecks "WM25 otherw as owner refuses acces" 68 .acces s4 r68
+    ++ refusalChecks "WM25 otherw as group refuses acces" 69 .acces s4 r69
+    ++ r70.checks
+    ++ okEmptyChecks "WM25 pol allow accepted" r70.result
+    ++ outHeaderChecks "WM25 pol allow accepted" 70 Fuse.outHeaderSize r70.result
+    ++ [ checkEq "WM25 pol allow clock binds 5" (5 : UInt64) r70.mem.clock ]
+    ++ storedEntryChecks "WM25 pol allow" r70.mem ["data", "pol"]
+        (NodeKind.virtual { version := 2, data := bytesOf [1, 0] })
+        { polAttr with size := 2, mtime := 5, ctime := 5 } OpenPolicy.allow true
+    ++ refusalChecks "WM25 overflow mode 0 refuses fbig" 71 .fbig s5 r71
+    ++ refusalChecks "WM25 overflow mode 1 refuses fbig" 72 .fbig s5 r72
+    ++ refusalChecks "WM25 overflow mode 3 refuses fbig" 73 .fbig s5 r73
+    ++ emptyNoopChecks "WM25 zero length at max offset accepted no-op" 74 s5 r74
+  { name := "WM25", cases := cases }
+
+-- WM26 -----------------------------------------------------------------------------------------
+
+def wm26Group : CheckGroup :=
+  let uid : UInt32 := 1000
+  let gid : UInt32 := 2000
+  let maxU64 : UInt64 := 18446744073709551615
+  let dataAttr : NodeAttr :=
+    { ino := 10, size := 0, mode := 0o755, nlink := 2, uid := 1000, gid := 2000,
+      mtime := 1, mtimeNsec := 0 }
+  let srcAttr : NodeAttr :=
+    { ino := 20, size := 5, mode := 0o644, nlink := 1, uid := 1000, gid := 2000,
+      mtime := 10, mtimeNsec := 0 }
+  let srcContent : VirtualContent := { version := 1, data := bytesOf [10, 20, 30, 40, 50] }
+  let dstAttr : NodeAttr :=
+    { ino := 21, size := 3, mode := 0o644, nlink := 1, uid := 1000, gid := 2000,
+      mtime := 11, mtimeNsec := 0 }
+  let dstContent : VirtualContent := { version := 1, data := bytesOf [1, 2, 3] }
+  let overlapAttr : NodeAttr :=
+    { ino := 22, size := 5, mode := 0o644, nlink := 1, uid := 1000, gid := 2000,
+      mtime := 12, mtimeNsec := 0 }
+  let overlapContent : VirtualContent := { version := 1, data := bytesOf [1, 2, 3, 4, 5] }
+  let g1Attr : NodeAttr :=
+    { ino := 23, size := 2, mode := 0o644, nlink := 1, uid := 1000, gid := 2000,
+      mtime := 13, mtimeNsec := 0 }
+  let g1Content : VirtualContent := { version := 1, data := bytesOf [1, 2] }
+  let state : Fuse.Mem.State :=
+    let s0 := Fuse.Mem.empty
+    let s1 := Fuse.Mem.putBaseEntry s0
+      { path := ["data"], kind := .directory, attr := dataAttr,
+        openPolicy := .mode, writable := true }
+    let s2 := Fuse.Mem.putBaseEntry s1
+      { path := ["data", "src"], kind := .virtual srcContent, attr := srcAttr,
+        openPolicy := .mode, writable := true }
+    let s3 := Fuse.Mem.putBaseEntry s2
+      { path := ["data", "dst"], kind := .virtual dstContent, attr := dstAttr,
+        openPolicy := .mode, writable := true }
+    let s4 := Fuse.Mem.putBaseEntry s3
+      { path := ["data", "overlap"], kind := .virtual overlapContent,
+        attr := overlapAttr, openPolicy := .mode, writable := true }
+    Fuse.Mem.putBaseEntry s4
+      { path := ["data", "g1"], kind := .virtual g1Content, attr := g1Attr,
+        openPolicy := .mode, writable := true }
+  let initRun := driveInit (initRequest 1)
+  let run2 := driveRequest initRun.session state (lookupRequest 2 1 uid gid "data")
+  let run3 := driveRequest run2.session run2.mem (lookupRequest 3 2 uid gid "src")
+  let run4 := driveRequest run3.session run3.mem (lookupRequest 4 2 uid gid "dst")
+  let run5 := driveRequest run4.session run4.mem (lookupRequest 5 2 uid gid "overlap")
+  let run6 := driveRequest run5.session run5.mem (lookupRequest 6 2 uid gid "g1")
+  let linkRun := driveRequest run6.session run6.mem
+    (linkExtRequest 7 2 6 uid gid "g2".toUTF8)
+  let op8 := driveRequest linkRun.session linkRun.mem (openFlagsRequest 8 3 0x0 uid gid)
+  let op9 := driveRequest op8.session op8.mem (openFlagsRequest 9 4 0x1 uid gid)
+  let op10 := driveRequest op9.session op9.mem (openFlagsRequest 10 3 0x1 uid gid)
+  let op11 := driveRequest op10.session op10.mem (openFlagsRequest 11 4 0x0 uid gid)
+  let op12 := driveRequest op11.session op11.mem (openFlagsRequest 12 5 0x1 uid gid)
+  let op13 := driveRequest op12.session op12.mem (openFlagsRequest 13 6 0x1 uid gid)
+  let r20 := driveRequest op13.session op13.mem
+    (copyFileRangeRequest 20 1 1 4 2 2 3 0 uid gid)
+  let r21 := driveRequest r20.session r20.mem (readRequest 21 2 0 16 uid gid)
+  let r22 := driveRequest r21.session r21.mem (readRequest 22 4 0 16 uid gid)
+  let r23 := driveRequest r22.session r22.mem (openFlagsRequest 23 4 0x0 uid gid)
+  let r24 := driveRequest r23.session r23.mem (readRequest 24 7 0 16 uid gid)
+  let r25 := driveRequest r24.session r24.mem
+    (copyFileRangeRequest 25 3 0 4 2 0 2 0 uid gid)
+  let r26 := driveRequest r25.session r25.mem
+    (copyFileRangeRequest 26 1 5 4 2 0 3 0 uid gid)
+  let r27 := driveRequest r26.session r26.mem
+    (copyFileRangeRequest 27 1 10 4 2 0 3 0 uid gid)
+  let r28 := driveRequest r27.session r27.mem
+    (copyFileRangeRequest 28 1 0 4 2 0 0 0 uid gid)
+  let r29 := driveRequest r28.session r28.mem
+    (copyFileRangeRequest 29 1 5 4 2 maxU64 1 0 uid gid)
+  let r30 := driveRequest r29.session r29.mem
+    (copyFileRangeRequest 30 1 0 4 2 maxU64 2 0 uid gid)
+  let r31 := driveRequest r30.session r30.mem
+    (copyFileRangeRequest 31 1 0 4 2 8 2 0 uid gid)
+  let r32 := driveRequest r31.session r31.mem (readRequest 32 2 0 16 uid gid)
+  let r33 := driveRequest r32.session r32.mem
+    (writeRequest 33 3 0 1 (bytesOf [99]) uid gid)
+  let r34 := driveRequest r33.session r33.mem
+    (copyFileRangeRequest 34 3 0 4 2 0 1 0 uid gid)
+  let r35 := driveRequest r34.session r34.mem
+    (copyFileRangeRequest 35 5 1 5 5 0 4 0 uid gid)
+  let r36 := driveRequest r35.session r35.mem (readRequest 36 5 0 16 uid gid)
+  let r37 := driveRequest r36.session r36.mem
+    (copyFileRangeRequest 37 1 0 6 6 1 2 0 uid gid)
+  let r38 := driveRequest r37.session r37.mem (openFlagsRequest 38 6 0x0 uid gid)
+  let r39 := driveRequest r38.session r38.mem (readRequest 39 8 0 16 uid gid)
+  let dstContent2 : VirtualContent :=
+    { version := 2, data := bytesOf [1, 2, 20, 30, 40] }
+  let dstContent3 : VirtualContent :=
+    { version := 3, data := bytesOf [10, 20, 20, 30, 40] }
+  let dstContent4 : VirtualContent :=
+    { version := 4, data := bytesOf [10, 20, 20, 30, 40, 0, 0, 0, 10, 20] }
+  let dstContent5 : VirtualContent :=
+    { version := 5, data := bytesOf [99, 20, 20, 30, 40, 0, 0, 0, 10, 20] }
+  let overlapContent2 : VirtualContent :=
+    { version := 2, data := bytesOf [2, 3, 4, 5, 5] }
+  let gContent2 : VirtualContent := { version := 2, data := bytesOf [1, 10, 20] }
+  let cases : List CheckCase :=
+    r20.checks
+    ++ okWriteChecks "WM26 snapshot source copy" 3 r20.result
+    ++ outHeaderChecks "WM26 snapshot source copy" 20
+        (Fuse.outHeaderSize + Fuse.writeOutSize) r20.result
+    ++ [ checkEq "WM26 snapshot source copy clock binds 2" (2 : UInt64)
+          r20.mem.clock ]
+    ++ storedEntryChecks "WM26 snapshot source copy" r20.mem ["data", "dst"]
+        (NodeKind.virtual dstContent2)
+        { dstAttr with size := 5, mtime := 2, ctime := 2 } OpenPolicy.mode true
+    ++ initRun.checks ++ run2.checks ++ run3.checks ++ run4.checks ++ run5.checks
+    ++ run6.checks ++ linkRun.checks ++ op8.checks ++ op9.checks ++ op10.checks
+    ++ op11.checks ++ op12.checks ++ op13.checks
+    ++ [ checkEq "WM26 setup data nodeid binds 2" (2 : UInt64)
+          (entryNodeIdOf run2.result)
+       , checkEq "WM26 setup src nodeid binds 3" (3 : UInt64)
+          (entryNodeIdOf run3.result)
+       , checkEq "WM26 setup dst nodeid binds 4" (4 : UInt64)
+          (entryNodeIdOf run4.result)
+       , checkEq "WM26 setup overlap nodeid binds 5" (5 : UInt64)
+          (entryNodeIdOf run5.result)
+       , checkEq "WM26 setup g1 nodeid binds 6" (6 : UInt64)
+          (entryNodeIdOf run6.result)
+       , checkEq "WM26 setup link returns entry on shared node 6"
+          (some (6 : UInt64)) (replyEntry? linkRun.result |>.map (fun entry => entry.nodeid))
+       , checkEq "WM26 setup clock binds 1" (1 : UInt64) linkRun.mem.clock
+       , checkEq "WM26 setup g2 binding binds 6" (some (6 : NodeId))
+          (Fuse.Mem.nodeId? linkRun.mem ["data", "g2"])
+       , checkEq "WM26 setup fh 1 binds pinned src snapshot"
+          (some { fh := 1, nodeId := 3, payload := .virtual srcContent })
+          (op8.mem.handles.findHandle? 1)
+       , checkEq "WM26 setup fh 2 binds writable dst"
+          (some { fh := 2, nodeId := 4, payload := .writableVirtual false })
+          (op9.mem.handles.findHandle? 2)
+       , checkEq "WM26 setup fh 3 binds writable src"
+          (some { fh := 3, nodeId := 3, payload := .writableVirtual false })
+          (op10.mem.handles.findHandle? 3)
+       , checkEq "WM26 setup fh 4 binds pinned dst snapshot"
+          (some { fh := 4, nodeId := 4, payload := .virtual dstContent })
+          (op11.mem.handles.findHandle? 4)
+       , checkEq "WM26 setup fh 5 binds writable overlap"
+          (some { fh := 5, nodeId := 5, payload := .writableVirtual false })
+          (op12.mem.handles.findHandle? 5)
+       , checkEq "WM26 setup fh 6 binds writable g1"
+          (some { fh := 6, nodeId := 6, payload := .writableVirtual false })
+          (op13.mem.handles.findHandle? 6)
+       , checkEq "WM26 setup nextFh binds 7" (7 : UInt64) op13.mem.handles.nextFh
+       , checkEq "WM26 setup nextNodeId binds 7" (7 : NodeId) op13.mem.nextNodeId ]
+    ++ storedEntryChecks "WM26 setup linked g1" op13.mem ["data", "g1"]
+        (NodeKind.virtual g1Content) { g1Attr with nlink := 2, ctime := 1 }
+        OpenPolicy.mode true
+    ++ storedEntryChecks "WM26 setup linked g2" op13.mem ["data", "g2"]
+        (NodeKind.virtual g1Content) { g1Attr with nlink := 2, ctime := 1 }
+        OpenPolicy.mode true
+    ++ r21.checks
+    ++ okDataChecks "WM26 read dst after snapshot copy" r21.result (fun bytes =>
+        [ checkBytesEq "WM26 read dst after snapshot copy binds copied bytes"
+            (bytesOf [1, 2, 20, 30, 40]) bytes ])
+    ++ outHeaderChecks "WM26 read dst after snapshot copy" 21
+        (Fuse.outHeaderSize + 5) r21.result
+    ++ [ checkEq "WM26 read dst after snapshot copy leaves state unchanged"
+          r20.mem r21.mem ]
+    ++ r22.checks
+    ++ okDataChecks "WM26 read pinned dst snapshot" r22.result (fun bytes =>
+        [ checkBytesEq "WM26 read pinned dst snapshot binds old bytes"
+            (bytesOf [1, 2, 3]) bytes ])
+    ++ outHeaderChecks "WM26 read pinned dst snapshot" 22
+        (Fuse.outHeaderSize + 3) r22.result
+    ++ [ checkEq "WM26 read pinned dst snapshot leaves state unchanged"
+          r21.mem r22.mem ]
+    ++ r23.checks
+    ++ okOpenChecks "WM26 fresh read open dst" r23.result (fun out =>
+        [ checkEq "WM26 fresh read open dst fh binds 7" (7 : UInt64) out.fh ])
+    ++ outHeaderChecks "WM26 fresh read open dst" 23
+        (Fuse.outHeaderSize + Fuse.openOutSize) r23.result
+    ++ [ checkEq "WM26 fresh read open dst handle binds new content"
+          (some { fh := 7, nodeId := 4, payload := .virtual dstContent2 })
+          (r23.mem.handles.findHandle? 7)
+       , checkEq "WM26 fresh read open dst nextFh binds 8" (8 : UInt64)
+          r23.mem.handles.nextFh ]
+    ++ r24.checks
+    ++ okDataChecks "WM26 read fresh dst handle" r24.result (fun bytes =>
+        [ checkBytesEq "WM26 read fresh dst handle binds copied bytes"
+            (bytesOf [1, 2, 20, 30, 40]) bytes ])
+    ++ outHeaderChecks "WM26 read fresh dst handle" 24
+        (Fuse.outHeaderSize + 5) r24.result
+    ++ [ checkEq "WM26 read fresh dst handle leaves state unchanged" r23.mem
+          r24.mem ]
+    ++ r25.checks
+    ++ okWriteChecks "WM26 live source copy" 2 r25.result
+    ++ outHeaderChecks "WM26 live source copy" 25
+        (Fuse.outHeaderSize + Fuse.writeOutSize) r25.result
+    ++ [ checkEq "WM26 live source copy clock binds 3" (3 : UInt64) r25.mem.clock ]
+    ++ storedEntryChecks "WM26 live source copy dst" r25.mem ["data", "dst"]
+        (NodeKind.virtual dstContent3)
+        { dstAttr with size := 5, mtime := 3, ctime := 3 } OpenPolicy.mode true
+    ++ storedEntryChecks "WM26 live source copy source unchanged"
+        r25.mem ["data", "src"] (NodeKind.virtual srcContent) srcAttr
+        OpenPolicy.mode true
+    ++ r26.checks
+    ++ okWriteChecks "WM26 copy at EOF is zero write" 0 r26.result
+    ++ outHeaderChecks "WM26 copy at EOF is zero write" 26
+        (Fuse.outHeaderSize + Fuse.writeOutSize) r26.result
+    ++ [ checkEq "WM26 copy at EOF leaves state unchanged" r25.mem r26.mem ]
+    ++ r27.checks
+    ++ okWriteChecks "WM26 copy past EOF is zero write" 0 r27.result
+    ++ outHeaderChecks "WM26 copy past EOF is zero write" 27
+        (Fuse.outHeaderSize + Fuse.writeOutSize) r27.result
+    ++ [ checkEq "WM26 copy past EOF leaves state unchanged" r26.mem r27.mem ]
+    ++ r28.checks
+    ++ okWriteChecks "WM26 copy zero length is zero write" 0 r28.result
+    ++ outHeaderChecks "WM26 copy zero length is zero write" 28
+        (Fuse.outHeaderSize + Fuse.writeOutSize) r28.result
+    ++ [ checkEq "WM26 copy zero length leaves state unchanged" r27.mem r28.mem ]
+    ++ r29.checks
+    ++ okWriteChecks "WM26 EOF copy precedes overflow" 0 r29.result
+    ++ outHeaderChecks "WM26 EOF copy precedes overflow" 29
+        (Fuse.outHeaderSize + Fuse.writeOutSize) r29.result
+    ++ [ checkEq "WM26 EOF copy precedes overflow leaves state unchanged"
+          r28.mem r29.mem ]
+    ++ r30.checks
+    ++ errorReplyChecks "WM26 destination overflow refuses fbig" .fbig r30.result
+    ++ outHeaderChecks "WM26 destination overflow refuses fbig" 30
+        Fuse.outHeaderSize r30.result
+    ++ [ checkEq "WM26 destination overflow leaves state unchanged" r29.mem
+          r30.mem ]
+    ++ r31.checks
+    ++ okWriteChecks "WM26 gap extension copy" 2 r31.result
+    ++ outHeaderChecks "WM26 gap extension copy" 31
+        (Fuse.outHeaderSize + Fuse.writeOutSize) r31.result
+    ++ [ checkEq "WM26 gap extension copy clock binds 4" (4 : UInt64)
+          r31.mem.clock ]
+    ++ storedEntryChecks "WM26 gap extension copy dst" r31.mem ["data", "dst"]
+        (NodeKind.virtual dstContent4)
+        { dstAttr with size := 10, mtime := 4, ctime := 4 } OpenPolicy.mode true
+    ++ r32.checks
+    ++ okDataChecks "WM26 read extended dst" r32.result (fun bytes =>
+        [ checkBytesEq "WM26 read extended dst binds ten bytes"
+            (bytesOf [10, 20, 20, 30, 40, 0, 0, 0, 10, 20]) bytes ])
+    ++ outHeaderChecks "WM26 read extended dst" 32 (Fuse.outHeaderSize + 10)
+        r32.result
+    ++ [ checkEq "WM26 read extended dst leaves state unchanged" r31.mem r32.mem ]
+    ++ r33.checks
+    ++ okWriteChecks "WM26 write live source" 1 r33.result
+    ++ outHeaderChecks "WM26 write live source" 33
+        (Fuse.outHeaderSize + Fuse.writeOutSize) r33.result
+    ++ [ checkEq "WM26 write live source clock binds 5" (5 : UInt64) r33.mem.clock ]
+    ++ storedEntryChecks "WM26 write live source" r33.mem ["data", "src"]
+        (NodeKind.virtual { version := 2, data := bytesOf [99, 20, 30, 40, 50] })
+        { srcAttr with mtime := 5, ctime := 5 } OpenPolicy.mode true
+    ++ r34.checks
+    ++ okWriteChecks "WM26 copy fresh live source byte" 1 r34.result
+    ++ outHeaderChecks "WM26 copy fresh live source byte" 34
+        (Fuse.outHeaderSize + Fuse.writeOutSize) r34.result
+    ++ [ checkEq "WM26 copy fresh live source byte clock binds 6" (6 : UInt64)
+          r34.mem.clock ]
+    ++ storedEntryChecks "WM26 copy fresh live source byte dst" r34.mem
+        ["data", "dst"] (NodeKind.virtual dstContent5)
+        { dstAttr with size := 10, mtime := 6, ctime := 6 } OpenPolicy.mode true
+    ++ r35.checks
+    ++ okWriteChecks "WM26 same-handle overlap copy" 4 r35.result
+    ++ outHeaderChecks "WM26 same-handle overlap copy" 35
+        (Fuse.outHeaderSize + Fuse.writeOutSize) r35.result
+    ++ [ checkEq "WM26 same-handle overlap copy clock binds 7" (7 : UInt64)
+          r35.mem.clock ]
+    ++ storedEntryChecks "WM26 same-handle overlap copy" r35.mem
+        ["data", "overlap"] (NodeKind.virtual overlapContent2)
+        { overlapAttr with mtime := 7, ctime := 7 } OpenPolicy.mode true
+    ++ r36.checks
+    ++ okDataChecks "WM26 read overlap result" r36.result (fun bytes =>
+        [ checkBytesEq "WM26 read overlap result binds captured bytes"
+            (bytesOf [2, 3, 4, 5, 5]) bytes ])
+    ++ outHeaderChecks "WM26 read overlap result" 36 (Fuse.outHeaderSize + 5)
+        r36.result
+    ++ [ checkEq "WM26 read overlap result leaves state unchanged" r35.mem
+          r36.mem ]
+    ++ r37.checks
+    ++ okWriteChecks "WM26 hard-link destination copy" 2 r37.result
+    ++ outHeaderChecks "WM26 hard-link destination copy" 37
+        (Fuse.outHeaderSize + Fuse.writeOutSize) r37.result
+    ++ [ checkEq "WM26 hard-link destination copy clock binds 8" (8 : UInt64)
+          r37.mem.clock ]
+    ++ storedEntryChecks "WM26 hard-link destination g1" r37.mem ["data", "g1"]
+        (NodeKind.virtual gContent2)
+        { g1Attr with nlink := 2, size := 3, mtime := 8, ctime := 8 }
+        OpenPolicy.mode true
+    ++ storedEntryChecks "WM26 hard-link destination g2" r37.mem ["data", "g2"]
+        (NodeKind.virtual gContent2)
+        { g1Attr with nlink := 2, size := 3, mtime := 8, ctime := 8 }
+        OpenPolicy.mode true
+    ++ r38.checks
+    ++ okOpenChecks "WM26 fresh read open shared g node" r38.result (fun out =>
+        [ checkEq "WM26 fresh read open shared g node fh binds 8" (8 : UInt64)
+            out.fh ])
+    ++ outHeaderChecks "WM26 fresh read open shared g node" 38
+        (Fuse.outHeaderSize + Fuse.openOutSize) r38.result
+    ++ [ checkEq "WM26 fresh read open shared g node handle binds content"
+          (some { fh := 8, nodeId := 6, payload := .virtual gContent2 })
+          (r38.mem.handles.findHandle? 8)
+       , checkEq "WM26 fresh read open shared g node nextFh binds 9" (9 : UInt64)
+          r38.mem.handles.nextFh ]
+    ++ r39.checks
+    ++ okDataChecks "WM26 read shared g node" r39.result (fun bytes =>
+        [ checkBytesEq "WM26 read shared g node binds copied bytes"
+            (bytesOf [1, 10, 20]) bytes ])
+    ++ outHeaderChecks "WM26 read shared g node" 39 (Fuse.outHeaderSize + 3)
+        r39.result
+    ++ [ checkEq "WM26 read shared g node leaves state unchanged" r38.mem r39.mem ]
+  { name := "WM26", cases := cases }
+
+-- WM27 -----------------------------------------------------------------------------------------
+
+def wm27Group : CheckGroup :=
+  let uid : UInt32 := 1000
+  let gid : UInt32 := 2000
+  let maxU64 : UInt64 := 18446744073709551615
+  let dataAttr : NodeAttr :=
+    { ino := 10, size := 0, mode := 0o755, nlink := 2, uid := 1000, gid := 2000,
+      mtime := 1, mtimeNsec := 0 }
+  let srcAttr : NodeAttr :=
+    { ino := 20, size := 3, mode := 0o644, nlink := 1, uid := 1000, gid := 2000,
+      mtime := 10, mtimeNsec := 0 }
+  let srcContent : VirtualContent := { version := 1, data := bytesOf [10, 20, 30] }
+  let dstAttr : NodeAttr :=
+    { ino := 21, size := 2, mode := 0o644, nlink := 1, uid := 1000, gid := 2000,
+      mtime := 11, mtimeNsec := 0 }
+  let dstContent : VirtualContent := { version := 1, data := bytesOf [1, 2] }
+  let roAttr : NodeAttr :=
+    { ino := 22, size := 1, mode := 0o777, nlink := 1, uid := 1000, gid := 2000,
+      mtime := 12, mtimeNsec := 0 }
+  let roContent : VirtualContent := { version := 1, data := bytesOf [3] }
+  let bAttr : NodeAttr :=
+    { ino := 23, size := 40, mode := 0o644, nlink := 1, uid := 1000, gid := 2000,
+      mtime := 13, mtimeNsec := 0 }
+  let targetAttr : NodeAttr :=
+    { ino := 24, size := 1, mode := 0o644, nlink := 1, uid := 1000, gid := 2000,
+      mtime := 14, mtimeNsec := 0 }
+  let targetContent : VirtualContent := { version := 1, data := bytesOf [1] }
+  let targetRoAttr : NodeAttr :=
+    { ino := 24, size := 1, mode := 0o777, nlink := 1, uid := 1000, gid := 2000,
+      mtime := 14, mtimeNsec := 0 }
+  let targetDirAttr : NodeAttr :=
+    { ino := 24, size := 0, mode := 0o755, nlink := 2, uid := 1000, gid := 2000,
+      mtime := 14, mtimeNsec := 0 }
+  let removedAttr : NodeAttr :=
+    { ino := 25, size := 1, mode := 0o644, nlink := 1, uid := 1000, gid := 2000,
+      mtime := 15, mtimeNsec := 0 }
+  let removedContent : VirtualContent := { version := 1, data := bytesOf [1] }
+  let src2Attr : NodeAttr :=
+    { ino := 26, size := 3, mode := 0o644, nlink := 1, uid := 1000, gid := 2000,
+      mtime := 16, mtimeNsec := 0 }
+  let src2Content : VirtualContent := { version := 1, data := bytesOf [10, 20, 30] }
+  let state : Fuse.Mem.State :=
+    let s0 := Fuse.Mem.empty
+    let s1 := Fuse.Mem.putBaseEntry s0
+      { path := ["data"], kind := .directory, attr := dataAttr,
+        openPolicy := .mode, writable := true }
+    let s2 := Fuse.Mem.putBaseEntry s1
+      { path := ["data", "src"], kind := .virtual srcContent, attr := srcAttr,
+        openPolicy := .mode, writable := true }
+    let s3 := Fuse.Mem.putBaseEntry s2
+      { path := ["data", "dst"], kind := .virtual dstContent, attr := dstAttr,
+        openPolicy := .mode, writable := true }
+    let s4 := Fuse.Mem.putBaseEntry s3
+      { path := ["data", "ro"], kind := .virtual roContent, attr := roAttr,
+        openPolicy := .allow, writable := false }
+    let s5 := Fuse.Mem.putBaseEntry s4
+      { path := ["data", "b"], kind := .backing 42, attr := bAttr,
+        openPolicy := .mode, writable := false }
+    let s6 := Fuse.Mem.putBaseEntry s5
+      { path := ["data", "target"], kind := .virtual targetContent,
+        attr := targetAttr, openPolicy := .mode, writable := true }
+    let s7 := Fuse.Mem.putBaseEntry s6
+      { path := ["data", "removed"], kind := .virtual removedContent,
+        attr := removedAttr, openPolicy := .mode, writable := true }
+    Fuse.Mem.putBaseEntry s7
+      { path := ["data", "src2"], kind := .virtual src2Content, attr := src2Attr,
+        openPolicy := .mode, writable := true }
+  let initRun := driveInit (initRequest 1)
+  let run2 := driveRequest initRun.session state (lookupRequest 2 1 uid gid "data")
+  let run3 := driveRequest run2.session run2.mem (lookupRequest 3 2 uid gid "src")
+  let run4 := driveRequest run3.session run3.mem (lookupRequest 4 2 uid gid "dst")
+  let run5 := driveRequest run4.session run4.mem (lookupRequest 5 2 uid gid "b")
+  let run6 := driveRequest run5.session run5.mem (lookupRequest 6 2 uid gid "target")
+  let run7 := driveRequest run6.session run6.mem (lookupRequest 7 2 uid gid "removed")
+  let run8 := driveRequest run7.session run7.mem (lookupRequest 8 2 uid gid "src2")
+  let op9 := driveRequest run8.session run8.mem (openFlagsRequest 9 3 0x0 uid gid)
+  let op10 := driveRequest op9.session op9.mem (openFlagsRequest 10 4 0x1 uid gid)
+  let op11 := driveRequest op10.session op10.mem (openFlagsRequest 11 5 0x0 uid gid)
+  let op12 := driveRequest op11.session op11.mem (openFlagsRequest 12 3 0x1 uid gid)
+  let op13 := driveRequest op12.session op12.mem (openFlagsRequest 13 4 0x0 uid gid)
+  let op14 := driveRequest op13.session op13.mem (openFlagsRequest 14 6 0x1 uid gid)
+  let op15 := driveRequest op14.session op14.mem (openFlagsRequest 15 7 0x1 uid gid)
+  let op16 := driveRequest op15.session op15.mem (openFlagsRequest 16 8 0x1 uid gid)
+  let unlinkRun := driveRequest op16.session op16.mem
+    (unlinkRequest 17 2 uid gid "removed".toUTF8)
+  let stateS0 : Fuse.Mem.State := unlinkRun.mem
+  let r20 := driveRequest unlinkRun.session stateS0
+    (copyFileRangeRequest 20 1 0 4 2 0 1 0 uid gid)
+  let stateS1 : Fuse.Mem.State := r20.mem
+  let sess := r20.session
+  let targetRoEntry : Provider.Entry :=
+    { path := ["data", "target"], kind := .virtual targetContent, attr := targetRoAttr,
+      openPolicy := .allow, writable := false }
+  let targetBackEntry : Provider.Entry :=
+    { path := ["data", "target"], kind := .backing 9,
+      attr := { targetAttr with size := 40 }, openPolicy := .mode, writable := true }
+  let targetDirEntry : Provider.Entry :=
+    { path := ["data", "target"], kind := .directory, attr := targetDirAttr,
+      openPolicy := .mode, writable := true }
+  let src2RoEntry : Provider.Entry :=
+    { path := ["data", "src2"], kind := .virtual src2Content,
+      attr := { src2Attr with mode := 0o777 }, openPolicy := .allow, writable := false }
+  let src2BackEntry : Provider.Entry :=
+    { path := ["data", "src2"], kind := .backing 9,
+      attr := { src2Attr with size := 40 }, openPolicy := .mode, writable := false }
+  let sTargetRo := Fuse.Mem.putBaseEntry stateS1 targetRoEntry
+  let sTargetBack := Fuse.Mem.putBaseEntry stateS1 targetBackEntry
+  let sTargetDir := Fuse.Mem.putBaseEntry stateS1 targetDirEntry
+  let sSrc2Ro := Fuse.Mem.putBaseEntry stateS1 src2RoEntry
+  let sSrc2Back := Fuse.Mem.putBaseEntry stateS1 src2BackEntry
+  let src2RemovedRun := driveRequest sess stateS1
+    (unlinkRequest 18 2 uid gid "src2".toUTF8)
+  let sSrc2Removed : Fuse.Mem.State := src2RemovedRun.mem
+  let sCombined := Fuse.Mem.putBaseEntry sSrc2Removed targetRoEntry
+  let refusalChecks (label : String) (unique : UInt64) (expected : Errno)
+      (prior : Fuse.Mem.State) (run : KernelRun) : List CheckCase :=
+    run.checks
+    ++ errorReplyChecks label expected run.result
+    ++ outHeaderChecks label unique Fuse.outHeaderSize run.result
+    ++ [ checkEq s!"{label} leaves state unchanged" prior run.mem ]
+  let zeroWriteChecks (label : String) (unique : UInt64)
+      (prior : Fuse.Mem.State) (run : KernelRun) : List CheckCase :=
+    run.checks
+    ++ okWriteChecks label 0 run.result
+    ++ outHeaderChecks label unique (Fuse.outHeaderSize + Fuse.writeOutSize)
+        run.result
+    ++ [ checkEq s!"{label} leaves state unchanged" prior run.mem ]
+  let r30 := driveRequest sess stateS1
+    (copyFileRangeRequest 30 1 0 4 2 0 1 1 uid gid)
+  let r31 := driveRequest sess stateS1
+    (copyFileRangeRequest 31 1 0 4 2 0 1 2 uid gid)
+  let r32 := driveRequest sess stateS1
+    (copyFileRangeRequest 32 99 0 4 99 0 1 1 uid gid)
+  let r33 := driveRequest sess stateS1
+    (copyFileRangeRequest 33 99 0 4 2 0 1 0 uid gid)
+  let r34 := driveRequest sess stateS1
+    (copyFileRangeRequest 34 3 0 4 2 0 1 0 uid gid)
+  let r35 := driveRequest sess sSrc2Ro
+    (copyFileRangeRequest 35 8 0 4 2 0 1 0 uid gid)
+  let r36 := driveRequest sess sSrc2Back
+    (copyFileRangeRequest 36 8 0 4 2 0 1 0 uid gid)
+  let r37 := driveRequest sess sSrc2Removed
+    (copyFileRangeRequest 37 8 0 4 2 0 1 0 uid gid)
+  let r38 := driveRequest sess stateS1
+    (copyFileRangeRequest 38 1 0 4 99 0 1 0 uid gid)
+  let r39 := driveRequest sess stateS1
+    (copyFileRangeRequest 39 1 0 4 3 0 1 0 uid gid)
+  let r40 := driveRequest sess stateS1
+    (copyFileRangeRequest 40 1 0 4 5 0 1 0 uid gid)
+  let r41 := driveRequest sess stateS1
+    (copyFileRangeRequest 41 1 0 999 99 0 1 0 uid gid)
+  let r42 := driveRequest sess stateS1
+    (copyFileRangeRequest 42 1 0 999 3 0 1 0 uid gid)
+  let r43 := driveRequest sess stateS1
+    (copyFileRangeRequest 43 1 0 999 5 0 1 0 uid gid)
+  let r44 := driveRequest sess stateS1
+    (copyFileRangeRequest 44 1 0 999 2 0 1 0 uid gid)
+  let r45 := driveRequest sess stateS1
+    (copyFileRangeRequest 45 1 0 999 2 0 0 0 uid gid)
+  let r46 := driveRequest sess sCombined
+    (copyFileRangeRequest 46 8 0 6 6 0 1 0 uid gid)
+  let r47 := driveRequest sess stateS1
+    (copyFileRangeRequest 47 1 0 7 7 0 1 0 uid gid)
+  let r48 := driveRequest sess sTargetRo
+    (copyFileRangeRequest 48 1 0 6 6 0 1 0 uid gid)
+  let r49 := driveRequest sess sTargetBack
+    (copyFileRangeRequest 49 1 0 6 6 0 1 0 uid gid)
+  let r50 := driveRequest sess sTargetDir
+    (copyFileRangeRequest 50 1 0 6 6 0 1 0 uid gid)
+  let r51 := driveRequest sess stateS1
+    (copyFileRangeRequest 51 1 3 4 2 0 3 0 uid gid)
+  let r52 := driveRequest sess stateS1
+    (copyFileRangeRequest 52 1 0 4 2 0 0 0 uid gid)
+  let r53 := driveRequest sess stateS1
+    (copyFileRangeRequest 53 1 3 4 2 maxU64 1 0 uid gid)
+  let r54 := driveRequest sess stateS1
+    (copyFileRangeRequest 54 1 0 4 2 maxU64 1 0 uid gid)
+  let cases : List CheckCase :=
+    r20.checks
+    ++ okWriteChecks "WM27 positive control copy" 1 r20.result
+    ++ outHeaderChecks "WM27 positive control copy" 20
+        (Fuse.outHeaderSize + Fuse.writeOutSize) r20.result
+    ++ [ checkEq "WM27 positive control copy clock binds 1" (1 : UInt64)
+          r20.mem.clock ]
+    ++ storedEntryChecks "WM27 positive control copy" r20.mem ["data", "dst"]
+        (NodeKind.virtual { version := 2, data := bytesOf [10, 2] })
+        { dstAttr with mtime := 1, ctime := 1 } OpenPolicy.mode true
+    ++ initRun.checks ++ run2.checks ++ run3.checks ++ run4.checks ++ run5.checks
+    ++ run6.checks ++ run7.checks ++ run8.checks ++ op9.checks ++ op10.checks
+    ++ op11.checks ++ op12.checks ++ op13.checks ++ op14.checks ++ op15.checks
+    ++ op16.checks ++ unlinkRun.checks
+    ++ [ checkEq "WM27 setup data nodeid binds 2" (2 : UInt64)
+          (entryNodeIdOf run2.result)
+       , checkEq "WM27 setup src nodeid binds 3" (3 : UInt64)
+          (entryNodeIdOf run3.result)
+       , checkEq "WM27 setup dst nodeid binds 4" (4 : UInt64)
+          (entryNodeIdOf run4.result)
+       , checkEq "WM27 setup b nodeid binds 5" (5 : UInt64)
+          (entryNodeIdOf run5.result)
+       , checkEq "WM27 setup target nodeid binds 6" (6 : UInt64)
+          (entryNodeIdOf run6.result)
+       , checkEq "WM27 setup removed nodeid binds 7" (7 : UInt64)
+          (entryNodeIdOf run7.result)
+       , checkEq "WM27 setup src2 nodeid binds 8" (8 : UInt64)
+          (entryNodeIdOf run8.result)
+       , checkEq "WM27 setup fh 1 binds pinned src snapshot"
+          (some { fh := 1, nodeId := 3, payload := .virtual srcContent })
+          (op9.mem.handles.findHandle? 1)
+       , checkEq "WM27 setup fh 2 binds writable dst"
+          (some { fh := 2, nodeId := 4, payload := .writableVirtual false })
+          (op10.mem.handles.findHandle? 2)
+       , checkEq "WM27 setup fh 3 binds passthrough b"
+          (some { fh := 3, nodeId := 5, payload := .passthrough 42 })
+          (op11.mem.handles.findHandle? 3)
+       , checkEq "WM27 setup fh 4 binds writable src"
+          (some { fh := 4, nodeId := 3, payload := .writableVirtual false })
+          (op12.mem.handles.findHandle? 4)
+       , checkEq "WM27 setup fh 5 binds pinned dst snapshot"
+          (some { fh := 5, nodeId := 4, payload := .virtual dstContent })
+          (op13.mem.handles.findHandle? 5)
+       , checkEq "WM27 setup fh 6 binds writable target"
+          (some { fh := 6, nodeId := 6, payload := .writableVirtual false })
+          (op14.mem.handles.findHandle? 6)
+       , checkEq "WM27 setup fh 7 binds writable removed"
+          (some { fh := 7, nodeId := 7, payload := .writableVirtual false })
+          (op15.mem.handles.findHandle? 7)
+       , checkEq "WM27 setup fh 8 binds writable src2"
+          (some { fh := 8, nodeId := 8, payload := .writableVirtual false })
+          (op16.mem.handles.findHandle? 8)
+       , checkEq "WM27 setup nextFh binds 9" (9 : UInt64) op16.mem.handles.nextFh
+       , checkEq "WM27 setup nextNodeId binds 9" (9 : NodeId) op16.mem.nextNodeId
+       , checkEq "WM27 setup removed unlink returns empty"
+          (some Reply.empty) (match unlinkRun.result with
+            | .ok reply => some reply | .error _ => none)
+       , checkEq "WM27 setup removed entry absent" (none : Option Entry)
+          (Fuse.Provider.findEntry? unlinkRun.mem.provider ["data", "removed"])
+       , checkEq "WM27 setup removed binding retained" (some (7 : NodeId))
+          (Fuse.Mem.nodeId? unlinkRun.mem ["data", "removed"])
+       , checkEq "WM27 setup clock binds 0" (0 : UInt64) unlinkRun.mem.clock ]
+    ++ refusalChecks "WM27 flags 1 refuses inval" 30 .inval stateS1 r30
+    ++ refusalChecks "WM27 flags 2 refuses inval" 31 .inval stateS1 r31
+    ++ refusalChecks "WM27 flags inval precedes unknown handles" 32 .inval
+        stateS1 r32
+    ++ refusalChecks "WM27 unknown source handle badf" 33 .badf stateS1 r33
+    ++ refusalChecks "WM27 passthrough source nosys" 34 .nosys stateS1 r34
+    ++ refusalChecks "WM27 non-writable live source badf" 35 .badf sSrc2Ro r35
+    ++ refusalChecks "WM27 backing live source badf" 36 .badf sSrc2Back r36
+    ++ refusalChecks "WM27 removed live source badf" 37 .badf sSrc2Removed r37
+    ++ refusalChecks "WM27 unknown destination handle badf" 38 .badf stateS1 r38
+    ++ refusalChecks "WM27 passthrough destination nosys" 39 .nosys stateS1 r39
+    ++ refusalChecks "WM27 snapshot destination badf" 40 .badf stateS1 r40
+    ++ refusalChecks "WM27 unknown destination precedes nodeid" 41 .badf
+        stateS1 r41
+    ++ refusalChecks "WM27 passthrough destination precedes nodeid" 42 .nosys
+        stateS1 r42
+    ++ refusalChecks "WM27 snapshot destination precedes nodeid" 43 .badf
+        stateS1 r43
+    ++ refusalChecks "WM27 destination nodeid mismatch inval" 44 .inval
+        stateS1 r44
+    ++ refusalChecks "WM27 nodeid mismatch precedes zero length" 45 .inval
+        stateS1 r45
+    ++ refusalChecks "WM27 source data error precedes destination entry" 46 .badf
+        sCombined r46
+    ++ refusalChecks "WM27 removed destination badf" 47 .badf stateS1 r47
+    ++ refusalChecks "WM27 non-writable destination rofs" 48 .rofs sTargetRo r48
+    ++ refusalChecks "WM27 backing destination rofs" 49 .rofs sTargetBack r49
+    ++ refusalChecks "WM27 directory destination rofs" 50 .rofs sTargetDir r50
+    ++ zeroWriteChecks "WM27 source at EOF is zero write" 51 stateS1 r51
+    ++ zeroWriteChecks "WM27 zero length is zero write" 52 stateS1 r52
+    ++ zeroWriteChecks "WM27 EOF copy precedes overflow" 53 stateS1 r53
+    ++ refusalChecks "WM27 destination overflow refuses fbig" 54 .fbig stateS1 r54
+  { name := "WM27", cases := cases }
+
+-- WM28 -----------------------------------------------------------------------------------------
+
+def wm28Group : CheckGroup :=
+  let uid : UInt32 := 1000
+  let gid : UInt32 := 2000
+  let groupUid : UInt32 := 1500
+  let otherGid : UInt32 := 3000
+  let dataAttr : NodeAttr :=
+    { ino := 10, size := 0, mode := 0o755, nlink := 2, uid := 1000, gid := 2000,
+      mtime := 1, mtimeNsec := 0 }
+  let srcAttr : NodeAttr :=
+    { ino := 20, size := 3, mode := 0o644, nlink := 1, uid := 1000, gid := 2000,
+      mtime := 10, mtimeNsec := 0 }
+  let srcContent : VirtualContent := { version := 1, data := bytesOf [10, 20, 30] }
+  let denyAttr : NodeAttr :=
+    { ino := 21, size := 2, mode := 0o644, nlink := 1, uid := 1000, gid := 2000,
+      mtime := 13, mtimeNsec := 0 }
+  let denyContent : VirtualContent := { version := 1, data := bytesOf [1, 2] }
+  let denyaccAttr : NodeAttr :=
+    { ino := 22, size := 2, mode := 0o644, nlink := 1, uid := 1000, gid := 2000,
+      mtime := 14, mtimeNsec := 0 }
+  let denyaccContent : VirtualContent := { version := 1, data := bytesOf [1, 2] }
+  let ownerwAttr : NodeAttr :=
+    { ino := 23, size := 2, mode := 0o200, nlink := 1, uid := 1000, gid := 2000,
+      mtime := 15, mtimeNsec := 0 }
+  let ownerwContent : VirtualContent := { version := 1, data := bytesOf [1, 2] }
+  let groupwAttr : NodeAttr :=
+    { ino := 24, size := 2, mode := 0o020, nlink := 1, uid := 1000, gid := 2000,
+      mtime := 16, mtimeNsec := 0 }
+  let groupwContent : VirtualContent := { version := 1, data := bytesOf [1, 2] }
+  let otherwAttr : NodeAttr :=
+    { ino := 25, size := 2, mode := 0o002, nlink := 1, uid := 1000, gid := 2000,
+      mtime := 17, mtimeNsec := 0 }
+  let otherwContent : VirtualContent := { version := 1, data := bytesOf [1, 2] }
+  let allowAttr : NodeAttr :=
+    { ino := 26, size := 2, mode := 0, nlink := 1, uid := 1000, gid := 2000,
+      mtime := 18, mtimeNsec := 0 }
+  let allowContent : VirtualContent := { version := 1, data := bytesOf [1, 2] }
+  let state : Fuse.Mem.State :=
+    let s0 := Fuse.Mem.empty
+    let s1 := Fuse.Mem.putBaseEntry s0
+      { path := ["data"], kind := .directory, attr := dataAttr,
+        openPolicy := .mode, writable := true }
+    let s2 := Fuse.Mem.putBaseEntry s1
+      { path := ["data", "src"], kind := .virtual srcContent, attr := srcAttr,
+        openPolicy := .mode, writable := true }
+    let s3 := Fuse.Mem.putBaseEntry s2
+      { path := ["data", "deny"], kind := .virtual denyContent, attr := denyAttr,
+        openPolicy := .allow, writable := true }
+    let s4 := Fuse.Mem.putBaseEntry s3
+      { path := ["data", "denyacc"], kind := .virtual denyaccContent,
+        attr := denyaccAttr, openPolicy := .allow, writable := true }
+    let s5 := Fuse.Mem.putBaseEntry s4
+      { path := ["data", "ownerw"], kind := .virtual ownerwContent,
+        attr := ownerwAttr, openPolicy := .mode, writable := true }
+    let s6 := Fuse.Mem.putBaseEntry s5
+      { path := ["data", "groupw"], kind := .virtual groupwContent,
+        attr := groupwAttr, openPolicy := .mode, writable := true }
+    let s7 := Fuse.Mem.putBaseEntry s6
+      { path := ["data", "otherw"], kind := .virtual otherwContent,
+        attr := otherwAttr, openPolicy := .mode, writable := true }
+    Fuse.Mem.putBaseEntry s7
+      { path := ["data", "allow"], kind := .virtual allowContent, attr := allowAttr,
+        openPolicy := .allow, writable := true }
+  let initRun := driveInit (initRequest 1)
+  let run2 := driveRequest initRun.session state (lookupRequest 2 1 uid gid "data")
+  let run3 := driveRequest run2.session run2.mem (lookupRequest 3 2 uid gid "src")
+  let run4 := driveRequest run3.session run3.mem (lookupRequest 4 2 uid gid "deny")
+  let run5 := driveRequest run4.session run4.mem (lookupRequest 5 2 uid gid "denyacc")
+  let run6 := driveRequest run5.session run5.mem (lookupRequest 6 2 uid gid "ownerw")
+  let run7 := driveRequest run6.session run6.mem (lookupRequest 7 2 uid gid "groupw")
+  let run8 := driveRequest run7.session run7.mem (lookupRequest 8 2 uid gid "otherw")
+  let run9 := driveRequest run8.session run8.mem (lookupRequest 9 2 uid gid "allow")
+  let op10 := driveRequest run9.session run9.mem (openFlagsRequest 10 3 0x0 uid gid)
+  let op11 := driveRequest op10.session op10.mem (openFlagsRequest 11 4 0x1 uid gid)
+  let op12 := driveRequest op11.session op11.mem (openFlagsRequest 12 5 0x1 uid gid)
+  let op13 := driveRequest op12.session op12.mem (openFlagsRequest 13 6 0x1 uid gid)
+  let op14 := driveRequest op13.session op13.mem
+    (openFlagsRequest 14 7 0x1 groupUid gid)
+  let op15 := driveRequest op14.session op14.mem
+    (openFlagsRequest 15 8 0x1 groupUid otherGid)
+  let op16 := driveRequest op15.session op15.mem (openFlagsRequest 16 9 0x1 uid gid)
+  let stateS0 : Fuse.Mem.State := op16.mem
+  let sess := op16.session
+  let sDenyPerm := Fuse.Mem.putPolicy stateS0 ["data", "deny"] (.deny .perm)
+  let sDenyAcces := Fuse.Mem.putPolicy stateS0 ["data", "denyacc"] (.deny .acces)
+  let refusalChecks (label : String) (unique : UInt64) (expected : Errno)
+      (prior : Fuse.Mem.State) (run : KernelRun) : List CheckCase :=
+    run.checks
+    ++ errorReplyChecks label expected run.result
+    ++ outHeaderChecks label unique Fuse.outHeaderSize run.result
+    ++ [ checkEq s!"{label} leaves state unchanged" prior run.mem ]
+  let r20 := driveRequest sess sDenyPerm
+    (copyFileRangeRequest 20 1 0 4 2 0 1 0 uid gid)
+  let r21 := driveRequest sess sDenyPerm
+    (copyFileRangeRequest 21 1 0 4 2 0 0 0 uid gid)
+  let r22 := driveRequest sess sDenyPerm
+    (copyFileRangeRequest 22 1 3 4 2 0 1 0 uid gid)
+  let r23 := driveRequest sess sDenyAcces
+    (copyFileRangeRequest 23 1 0 5 3 0 1 0 uid gid)
+  let r24 := driveRequest sess sDenyAcces
+    (copyFileRangeRequest 24 1 0 5 3 0 0 0 uid gid)
+  let r25 := driveRequest sess sDenyAcces
+    (copyFileRangeRequest 25 1 3 5 3 0 1 0 uid gid)
+  let r30 := driveRequest sess stateS0
+    (copyFileRangeRequest 30 1 0 6 4 0 1 0 uid gid)
+  let s1 := r30.mem
+  let r31 := driveRequest sess s1
+    (copyFileRangeRequest 31 1 0 6 4 0 1 0 groupUid gid)
+  let r32 := driveRequest sess s1
+    (copyFileRangeRequest 32 1 0 6 4 0 1 0 groupUid otherGid)
+  let r33 := driveRequest sess s1
+    (copyFileRangeRequest 33 1 0 7 5 0 1 0 groupUid gid)
+  let s2 := r33.mem
+  let r34 := driveRequest sess s2
+    (copyFileRangeRequest 34 1 0 7 5 0 1 0 uid gid)
+  let r35 := driveRequest sess s2
+    (copyFileRangeRequest 35 1 0 7 5 0 1 0 groupUid otherGid)
+  let r36 := driveRequest sess s2
+    (copyFileRangeRequest 36 1 0 8 6 0 1 0 groupUid otherGid)
+  let s3 := r36.mem
+  let r37 := driveRequest sess s3
+    (copyFileRangeRequest 37 1 0 8 6 0 1 0 uid gid)
+  let r38 := driveRequest sess s3
+    (copyFileRangeRequest 38 1 0 8 6 0 1 0 groupUid gid)
+  let r39 := driveRequest sess s3
+    (copyFileRangeRequest 39 1 0 9 7 0 1 0 uid gid)
+  let s4 := r39.mem
+  let r40 := driveRequest sess s4
+    (copyFileRangeRequest 40 1 0 9 7 0 1 0 groupUid gid)
+  let s5 := r40.mem
+  let r41 := driveRequest sess s5
+    (copyFileRangeRequest 41 1 0 9 7 0 1 0 groupUid otherGid)
+  let cases : List CheckCase :=
+    r20.checks
+    ++ errorReplyChecks "WM28 deny perm precedes copy" .perm r20.result
+    ++ outHeaderChecks "WM28 deny perm precedes copy" 20 Fuse.outHeaderSize
+        r20.result
+    ++ [ checkEq "WM28 deny perm leaves state unchanged" sDenyPerm r20.mem ]
+    ++ r21.checks
+    ++ errorReplyChecks "WM28 deny perm precedes zero length" .perm r21.result
+    ++ outHeaderChecks "WM28 deny perm precedes zero length" 21 Fuse.outHeaderSize
+        r21.result
+    ++ [ checkEq "WM28 deny perm zero length leaves state unchanged" sDenyPerm
+          r21.mem ]
+    ++ r22.checks
+    ++ errorReplyChecks "WM28 deny perm precedes EOF" .perm r22.result
+    ++ outHeaderChecks "WM28 deny perm precedes EOF" 22 Fuse.outHeaderSize
+        r22.result
+    ++ [ checkEq "WM28 deny perm EOF leaves state unchanged" sDenyPerm r22.mem ]
+    ++ r23.checks
+    ++ errorReplyChecks "WM28 deny acces precedes copy" .acces r23.result
+    ++ outHeaderChecks "WM28 deny acces precedes copy" 23 Fuse.outHeaderSize
+        r23.result
+    ++ [ checkEq "WM28 deny acces leaves state unchanged" sDenyAcces r23.mem ]
+    ++ r24.checks
+    ++ errorReplyChecks "WM28 deny acces precedes zero length" .acces r24.result
+    ++ outHeaderChecks "WM28 deny acces precedes zero length" 24 Fuse.outHeaderSize
+        r24.result
+    ++ [ checkEq "WM28 deny acces zero length leaves state unchanged"
+          sDenyAcces r24.mem ]
+    ++ r25.checks
+    ++ errorReplyChecks "WM28 deny acces precedes EOF" .acces r25.result
+    ++ outHeaderChecks "WM28 deny acces precedes EOF" 25 Fuse.outHeaderSize
+        r25.result
+    ++ [ checkEq "WM28 deny acces EOF leaves state unchanged" sDenyAcces r25.mem ]
+    ++ initRun.checks ++ run2.checks ++ run3.checks ++ run4.checks ++ run5.checks
+    ++ run6.checks ++ run7.checks ++ run8.checks ++ run9.checks ++ op10.checks
+    ++ op11.checks ++ op12.checks ++ op13.checks ++ op14.checks ++ op15.checks
+    ++ op16.checks
+    ++ [ checkEq "WM28 setup data nodeid binds 2" (2 : UInt64)
+          (entryNodeIdOf run2.result)
+       , checkEq "WM28 setup src nodeid binds 3" (3 : UInt64)
+          (entryNodeIdOf run3.result)
+       , checkEq "WM28 setup deny nodeid binds 4" (4 : UInt64)
+          (entryNodeIdOf run4.result)
+       , checkEq "WM28 setup denyacc nodeid binds 5" (5 : UInt64)
+          (entryNodeIdOf run5.result)
+       , checkEq "WM28 setup ownerw nodeid binds 6" (6 : UInt64)
+          (entryNodeIdOf run6.result)
+       , checkEq "WM28 setup groupw nodeid binds 7" (7 : UInt64)
+          (entryNodeIdOf run7.result)
+       , checkEq "WM28 setup otherw nodeid binds 8" (8 : UInt64)
+          (entryNodeIdOf run8.result)
+       , checkEq "WM28 setup allow nodeid binds 9" (9 : UInt64)
+          (entryNodeIdOf run9.result)
+       , checkEq "WM28 setup fh 1 binds pinned src snapshot"
+          (some { fh := 1, nodeId := 3, payload := .virtual srcContent })
+          (op10.mem.handles.findHandle? 1)
+       , checkEq "WM28 setup fh 2 binds writable deny"
+          (some { fh := 2, nodeId := 4, payload := .writableVirtual false })
+          (op11.mem.handles.findHandle? 2)
+       , checkEq "WM28 setup fh 3 binds writable denyacc"
+          (some { fh := 3, nodeId := 5, payload := .writableVirtual false })
+          (op12.mem.handles.findHandle? 3)
+       , checkEq "WM28 setup fh 4 binds writable ownerw"
+          (some { fh := 4, nodeId := 6, payload := .writableVirtual false })
+          (op13.mem.handles.findHandle? 4)
+       , checkEq "WM28 setup fh 5 binds writable groupw"
+          (some { fh := 5, nodeId := 7, payload := .writableVirtual false })
+          (op14.mem.handles.findHandle? 5)
+       , checkEq "WM28 setup fh 6 binds writable otherw"
+          (some { fh := 6, nodeId := 8, payload := .writableVirtual false })
+          (op15.mem.handles.findHandle? 6)
+       , checkEq "WM28 setup fh 7 binds writable allow"
+          (some { fh := 7, nodeId := 9, payload := .writableVirtual false })
+          (op16.mem.handles.findHandle? 7)
+       , checkEq "WM28 setup nextFh binds 8" (8 : UInt64) op16.mem.handles.nextFh
+       , checkEq "WM28 setup nextNodeId binds 10" (10 : NodeId)
+          op16.mem.nextNodeId
+       , checkEq "WM28 setup clock binds 0" (0 : UInt64) op16.mem.clock ]
+    ++ r30.checks
+    ++ okWriteChecks "WM28 ownerw as owner accepted" 1 r30.result
+    ++ outHeaderChecks "WM28 ownerw as owner accepted" 30
+        (Fuse.outHeaderSize + Fuse.writeOutSize) r30.result
+    ++ [ checkEq "WM28 ownerw as owner clock binds 1" (1 : UInt64) r30.mem.clock ]
+    ++ storedEntryChecks "WM28 ownerw as owner" r30.mem ["data", "ownerw"]
+        (NodeKind.virtual { version := 2, data := bytesOf [10, 2] })
+        { ownerwAttr with mtime := 1, ctime := 1 } OpenPolicy.mode true
+    ++ refusalChecks "WM28 ownerw as group refuses acces" 31 .acces s1 r31
+    ++ refusalChecks "WM28 ownerw as other refuses acces" 32 .acces s1 r32
+    ++ r33.checks
+    ++ okWriteChecks "WM28 groupw as group accepted" 1 r33.result
+    ++ outHeaderChecks "WM28 groupw as group accepted" 33
+        (Fuse.outHeaderSize + Fuse.writeOutSize) r33.result
+    ++ [ checkEq "WM28 groupw as group clock binds 2" (2 : UInt64) r33.mem.clock ]
+    ++ storedEntryChecks "WM28 groupw as group" r33.mem ["data", "groupw"]
+        (NodeKind.virtual { version := 2, data := bytesOf [10, 2] })
+        { groupwAttr with mtime := 2, ctime := 2 } OpenPolicy.mode true
+    ++ refusalChecks "WM28 groupw as owner refuses acces" 34 .acces s2 r34
+    ++ refusalChecks "WM28 groupw as other refuses acces" 35 .acces s2 r35
+    ++ r36.checks
+    ++ okWriteChecks "WM28 otherw as other accepted" 1 r36.result
+    ++ outHeaderChecks "WM28 otherw as other accepted" 36
+        (Fuse.outHeaderSize + Fuse.writeOutSize) r36.result
+    ++ [ checkEq "WM28 otherw as other clock binds 3" (3 : UInt64) r36.mem.clock ]
+    ++ storedEntryChecks "WM28 otherw as other" r36.mem ["data", "otherw"]
+        (NodeKind.virtual { version := 2, data := bytesOf [10, 2] })
+        { otherwAttr with mtime := 3, ctime := 3 } OpenPolicy.mode true
+    ++ refusalChecks "WM28 otherw as owner refuses acces" 37 .acces s3 r37
+    ++ refusalChecks "WM28 otherw as group refuses acces" 38 .acces s3 r38
+    ++ r39.checks
+    ++ okWriteChecks "WM28 allow as owner accepted" 1 r39.result
+    ++ outHeaderChecks "WM28 allow as owner accepted" 39
+        (Fuse.outHeaderSize + Fuse.writeOutSize) r39.result
+    ++ [ checkEq "WM28 allow as owner clock binds 4" (4 : UInt64) r39.mem.clock ]
+    ++ storedEntryChecks "WM28 allow as owner" r39.mem ["data", "allow"]
+        (NodeKind.virtual { version := 2, data := bytesOf [10, 2] })
+        { allowAttr with mtime := 4, ctime := 4 } OpenPolicy.allow true
+    ++ r40.checks
+    ++ okWriteChecks "WM28 allow as group accepted" 1 r40.result
+    ++ outHeaderChecks "WM28 allow as group accepted" 40
+        (Fuse.outHeaderSize + Fuse.writeOutSize) r40.result
+    ++ [ checkEq "WM28 allow as group clock binds 5" (5 : UInt64) r40.mem.clock ]
+    ++ storedEntryChecks "WM28 allow as group" r40.mem ["data", "allow"]
+        (NodeKind.virtual { version := 3, data := bytesOf [10, 2] })
+        { allowAttr with mtime := 5, ctime := 5 } OpenPolicy.allow true
+    ++ r41.checks
+    ++ okWriteChecks "WM28 allow as other accepted" 1 r41.result
+    ++ outHeaderChecks "WM28 allow as other accepted" 41
+        (Fuse.outHeaderSize + Fuse.writeOutSize) r41.result
+    ++ [ checkEq "WM28 allow as other clock binds 6" (6 : UInt64) r41.mem.clock ]
+    ++ storedEntryChecks "WM28 allow as other" r41.mem ["data", "allow"]
+        (NodeKind.virtual { version := 4, data := bytesOf [10, 2] })
+        { allowAttr with mtime := 6, ctime := 6 } OpenPolicy.allow true
+  { name := "WM28", cases := cases }
+
 def main : IO Unit := do
   let groups :=
     [ mem1Group, mem2Group, mem3Group, mem4Group, mem5Group, mem6Group,
@@ -13594,7 +15128,7 @@ def main : IO Unit := do
       wm13Group, mem14Group, wm14Group, wm15Group, wm16Group, wm17aGroup,
       wm17bGroup, wm18Group, wm19Group, wm20Group, mem15Group, mem16Group,
       wm21Group, wm22Group, wm23Group, mem17Group, mem18Group, mem19Group,
-      mem20Group ]
+      mem20Group, wm24Group, wm25Group, wm26Group, wm27Group, wm28Group ]
   let ok ← runGroups groups
   if !ok then IO.Process.exit 1
 

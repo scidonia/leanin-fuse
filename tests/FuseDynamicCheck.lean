@@ -3427,10 +3427,335 @@ def dyn16Group : CheckGroup :=
     ++ lseekOk "DYN16 fresh live handle seek end 0" 26 stateWriteOpen 4 0 2 4
   { name := "DYN16", cases := cases }
 
+-- Fallocate and copy request helpers
+
+def openExtFlagsRequest (unique nodeid : UInt64) (flags : UInt32)
+    (uid gid : UInt32) : Request :=
+  { header := memHeader unique nodeid uid gid,
+    body := .open { flags := flags, openFlags := 0 } }
+
+def fallocateRequest (unique fh offset length : UInt64) (mode : UInt32)
+    (uid gid : UInt32) : Request :=
+  { header := memHeader unique 0 uid gid,
+    body := .fallocate
+      { fh := fh, offset := offset, length := length, mode := mode, padding := 0 } }
+
+def copyFileRangeRequest (unique fhIn offIn nodeidOut fhOut offOut len : UInt64)
+    (flags : UInt64) (uid gid : UInt32) : Request :=
+  { header := memHeader unique 0 uid gid,
+    body := .copyFileRange
+      { fhIn := fhIn, offIn := offIn, nodeidOut := nodeidOut, fhOut := fhOut,
+        offOut := offOut, len := len, flags := flags } }
+
+def okWriteChecks (label : String) (expectedSize : UInt32)
+    (result : Except Errno Reply) : List CheckCase :=
+  match result with
+  | .ok reply =>
+    [ checkEq s!"{label} write reply binds size and padding"
+        (Reply.write { size := expectedSize, padding := 0 }) reply ]
+  | .error errno =>
+    [ failCase s!"{label} write reply"
+        s!"expected write size {expectedSize}, observed error {repr errno}" ]
+
+def storedEntryChecks (label : String) (state : Fuse.Mem.State) (path : Path)
+    (expectedKind : NodeKind) (expectedAttr : NodeAttr) (expectedPolicy : OpenPolicy)
+    (expectedWritable : Bool) : List CheckCase :=
+  match Fuse.Provider.findEntry? state.provider path with
+  | some entry =>
+    [ checkEq s!"{label} stored path" path entry.path
+    , checkEq s!"{label} stored kind" expectedKind entry.kind
+    , checkEq s!"{label} stored attr" expectedAttr entry.attr
+    , checkEq s!"{label} stored openPolicy" expectedPolicy entry.openPolicy
+    , checkEq s!"{label} stored contentVersion" (0 : UInt64) entry.contentVersion
+    , checkEq s!"{label} stored writable" expectedWritable entry.writable ]
+  | none =>
+    [ failCase s!"{label} stored entry"
+        s!"expected entry at {repr path}, observed none" ]
+
+-- DYN17 ----------------------------------------------------------------------------------------
+
+def dyn17Group : CheckGroup :=
+  let scopeA : UserScope := { uid := 1000, gid := 2000 }
+  let uid : UInt32 := 1000
+  let gid : UInt32 := 2000
+  let dataAttr : NodeAttr :=
+    { ino := 10, size := 0, mode := 0o755, nlink := 2, uid := 1000, gid := 2000,
+      mtime := 1, mtimeNsec := 0 }
+  let fAttr : NodeAttr :=
+    { ino := 20, size := 3, mode := 0o644, nlink := 1, uid := 1000, gid := 2000,
+      mtime := 10, mtimeNsec := 0 }
+  let fContent : VirtualContent := { version := 1, data := bytesOf [1, 2, 3] }
+  let sAttr : NodeAttr :=
+    { ino := 21, size := 2, mode := 0o644, nlink := 1, uid := 1000, gid := 2000,
+      mtime := 11, mtimeNsec := 0 }
+  let sContent : VirtualContent := { version := 1, data := bytesOf [7, 8] }
+  let state0 : Fuse.Mem.State :=
+    let s0 := Fuse.Mem.empty
+    let s1 := Fuse.Mem.putBaseEntry s0
+      { path := ["data"], kind := .directory, attr := dataAttr,
+        openPolicy := .mode, writable := true }
+    let s2 := Fuse.Mem.putBaseEntry s1
+      { path := ["data", "f"], kind := .virtual fContent, attr := fAttr,
+        openPolicy := .mode, writable := true }
+    Fuse.Mem.putBaseEntry s2
+      { path := ["data", "s"], kind := .virtual sContent, attr := sAttr,
+        openPolicy := .mode, writable := true }
+  let initRun := driveInit (initRequest 1)
+  let run2 := driveRequest initRun.session state0 (lookupRequest 2 1 uid gid "data")
+  let run3 := driveRequest run2.session run2.mem (lookupRequest 3 2 uid gid "f")
+  let run4 := driveRequest run3.session run3.mem (lookupRequest 4 2 uid gid "s")
+  let snapA := Fuse.Provider.Snapshot.ofState run4.mem.provider scopeA 2
+  let stateA := Fuse.Mem.installSnapshot run4.mem snapA
+  let op5 := driveRequest run4.session stateA (openExtFlagsRequest 5 3 0x1 uid gid)
+  let op6 := driveRequest op5.session op5.mem (openExtFlagsRequest 6 3 0x0 uid gid)
+  let op7 := driveRequest op6.session op6.mem (openExtFlagsRequest 7 4 0x0 uid gid)
+  let r10 := driveRequest op7.session op7.mem (fallocateRequest 10 1 2 2 0 uid gid)
+  let (snapAOld?, _) := Fuse.Provider.Snapshot.lookup snapA ["data", "f"]
+  let r11 := driveRequest r10.session r10.mem (getattrRequest 11 3 uid gid)
+  let r12 := driveRequest r11.session r11.mem (readRequest 12 2 0 16 uid gid)
+  let r13 := driveRequest r12.session r12.mem (readRequest 13 1 0 16 uid gid)
+  let r14 := driveRequest r13.session r13.mem
+    (copyFileRangeRequest 14 3 0 3 1 1 2 0 uid gid)
+  let (snapAAfterCopy?, _) := Fuse.Provider.Snapshot.lookup snapA ["data", "f"]
+  let r15 := driveRequest r14.session r14.mem (readRequest 15 2 0 16 uid gid)
+  let (stateR, report) := Fuse.Mem.refreshSnapshot r15.mem scopeA
+    r15.mem.provider
+  let snap3 : Fuse.Provider.Snapshot :=
+    (Fuse.Mem.snapshotFor? stateR scopeA).getD snapA
+  let (snap3Entry?, _) := Fuse.Provider.Snapshot.lookup snap3 ["data", "f"]
+  let (snapAOldPost?, _) := Fuse.Provider.Snapshot.lookup snapA ["data", "f"]
+  let r16 := driveRequest r14.session stateR (readRequest 16 2 0 16 uid gid)
+  let r17 := driveRequest r16.session r16.mem
+    (fallocateRequest 17 1 0 1 0 uid gid)
+  let r18 := driveRequest r17.session r17.mem
+    (copyFileRangeRequest 18 3 0 3 1 0 1 0 uid gid)
+  let r19 := driveRequest r18.session r18.mem (lookupRequest 19 2 uid gid "f")
+  let r20 := driveRequest r19.session r19.mem (openExtFlagsRequest 20 5 0x1 uid gid)
+  let r21 := driveRequest r20.session r20.mem
+    (copyFileRangeRequest 21 3 0 5 4 0 2 0 uid gid)
+  let r22 := driveRequest r21.session r21.mem
+    (fallocateRequest 22 4 0 1 3 uid gid)
+  let r23 := driveRequest r22.session r22.mem (readRequest 23 4 0 16 uid gid)
+  let r24 := driveRequest r23.session r23.mem (readRequest 24 2 0 16 uid gid)
+  let (snap3Final?, _) := Fuse.Provider.Snapshot.lookup snap3 ["data", "f"]
+  let storedFAttr1 : NodeAttr := { fAttr with size := 4, mtime := 1, ctime := 1 }
+  let storedFAttr2 : NodeAttr := { fAttr with size := 4, mtime := 2, ctime := 2 }
+  let storedFAttr3 : NodeAttr := { fAttr with size := 4, mtime := 3, ctime := 3 }
+  let storedFAttr4 : NodeAttr := { fAttr with size := 4, mtime := 4, ctime := 4 }
+  let fContent2 : VirtualContent := { version := 2, data := bytesOf [1, 2, 3, 0] }
+  let fContent3 : VirtualContent := { version := 3, data := bytesOf [1, 7, 8, 0] }
+  let fContent4 : VirtualContent := { version := 4, data := bytesOf [7, 8, 8, 0] }
+  let fContent5 : VirtualContent := { version := 5, data := bytesOf [0, 8, 8, 0] }
+  let snapEntryChecks (label : String) (entry? : Option Entry)
+      (content : VirtualContent) (attr : NodeAttr) : List CheckCase :=
+    match entry? with
+    | some entry =>
+      [ checkEq s!"{label} path" ["data", "f"] entry.path
+      , checkEq s!"{label} kind binds content" (NodeKind.virtual content) entry.kind
+      , checkEq s!"{label} attr binds stored attr" attr entry.attr
+      , checkEq s!"{label} openPolicy" OpenPolicy.mode entry.openPolicy
+      , checkEq s!"{label} contentVersion" (0 : UInt64) entry.contentVersion
+      , checkEq s!"{label} writable" true entry.writable ]
+    | none =>
+      [ failCase s!"{label} entry" "expected stored entry, observed none" ]
+  let oldWireAttr : Attr :=
+    { ino := 3, size := 3, blocks := 0, atime := 0, mtime := 10, ctime := 0,
+      atimensec := 0, mtimensec := 0, ctimensec := 0, mode := 0x81A4, nlink := 1,
+      uid := 1000, gid := 2000, rdev := 0, blksize := 4096, flags := 0 }
+  let oldAttrOut : AttrOut :=
+    { attrValid := 0, attrValidNsec := 0, dummy := 0, attr := oldWireAttr }
+  let wireAttr5 : Attr :=
+    { ino := 5, size := 4, blocks := 0, atime := 0, mtime := 2, ctime := 2,
+      atimensec := 0, mtimensec := 0, ctimensec := 0, mode := 0x81A4, nlink := 1,
+      uid := 1000, gid := 2000, rdev := 0, blksize := 4096, flags := 0 }
+  let entryOut5 : EntryOut :=
+    { nodeid := 5, generation := 0, entryValid := 0, attrValid := 0,
+      entryValidNsec := 0, attrValidNsec := 0, attr := wireAttr5 }
+  let cases : List CheckCase :=
+    r10.checks
+    ++ okEmptyChecks "DYN17 first fallocate fh 1" r10.result
+    ++ outHeaderChecks "DYN17 first fallocate fh 1" 10 Fuse.outHeaderSize r10.result
+    ++ [ checkEq "DYN17 first fallocate clock binds 1" (1 : UInt64) r10.mem.clock ]
+    ++ storedEntryChecks "DYN17 first fallocate f" r10.mem ["data", "f"]
+        (NodeKind.virtual fContent2) storedFAttr1 OpenPolicy.mode true
+    ++ snapEntryChecks "DYN17 snapshot A keeps old f" snapAOld? fContent fAttr
+    ++ initRun.checks ++ run2.checks ++ run3.checks ++ run4.checks
+    ++ [ checkEq "DYN17 setup data nodeid binds 2" (2 : UInt64)
+          (entryNodeIdOf run2.result)
+       , checkEq "DYN17 setup f nodeid binds 3" (3 : UInt64)
+          (entryNodeIdOf run3.result)
+       , checkEq "DYN17 setup s nodeid binds 4" (4 : UInt64)
+          (entryNodeIdOf run4.result)
+       , checkEq "DYN17 setup nextNodeId binds 5" (5 : NodeId) run4.mem.nextNodeId
+       , checkEq "DYN17 setup clock binds 0" (0 : UInt64) run4.mem.clock
+       , checkEq "DYN17 snapshot A installed generation 2" (some (2 : UInt64))
+          ((Fuse.Mem.snapshotFor? stateA scopeA).map
+            (fun snapshot => snapshot.generation))
+       , checkEq "DYN17 snapshot A binds ofState value" (some snapA)
+          (Fuse.Mem.snapshotFor? stateA scopeA) ]
+    ++ op5.checks ++ op6.checks ++ op7.checks
+    ++ [ checkEq "DYN17 setup fh 1 binds writable f"
+          (some { fh := 1, nodeId := 3, payload := .writableVirtual false })
+          (op5.mem.handles.findHandle? 1)
+       , checkEq "DYN17 setup fh 2 binds pinned f snapshot"
+          (some { fh := 2, nodeId := 3, payload := .virtual fContent })
+          (op6.mem.handles.findHandle? 2)
+       , checkEq "DYN17 setup fh 3 binds pinned s snapshot"
+          (some { fh := 3, nodeId := 4, payload := .virtual sContent })
+          (op7.mem.handles.findHandle? 3)
+       , checkEq "DYN17 setup nextFh binds 4" (4 : UInt64) op7.mem.handles.nextFh ]
+    ++ r11.checks
+    ++ okAttrChecks "DYN17 snapshot A getattr old f" r11.result (fun out =>
+        [ checkEq "DYN17 snapshot A getattr binds old attr" oldAttrOut out ])
+    ++ outHeaderChecks "DYN17 snapshot A getattr old f" 11
+        (Fuse.outHeaderSize + Fuse.attrOutSize) r11.result
+    ++ [ checkEq "DYN17 snapshot A getattr leaves state unchanged" r10.mem
+          r11.mem ]
+    ++ r12.checks
+    ++ okDataChecks "DYN17 read pinned fh 2" r12.result (fun bytes =>
+        [ checkBytesEq "DYN17 read pinned fh 2 binds old bytes"
+            (bytesOf [1, 2, 3]) bytes ])
+    ++ outHeaderChecks "DYN17 read pinned fh 2" 12 (Fuse.outHeaderSize + 3)
+        r12.result
+    ++ [ checkEq "DYN17 read pinned fh 2 leaves state unchanged" r11.mem r12.mem ]
+    ++ r13.checks
+    ++ okDataChecks "DYN17 read live fh 1" r13.result (fun bytes =>
+        [ checkBytesEq "DYN17 read live fh 1 binds allocated bytes"
+            (bytesOf [1, 2, 3, 0]) bytes ])
+    ++ outHeaderChecks "DYN17 read live fh 1" 13 (Fuse.outHeaderSize + 4)
+        r13.result
+    ++ [ checkEq "DYN17 read live fh 1 leaves state unchanged" r12.mem r13.mem ]
+    ++ r14.checks
+    ++ okWriteChecks "DYN17 copy from snapshot s into f" 2 r14.result
+    ++ outHeaderChecks "DYN17 copy from snapshot s into f" 14
+        (Fuse.outHeaderSize + Fuse.writeOutSize) r14.result
+    ++ [ checkEq "DYN17 copy from snapshot s clock binds 2" (2 : UInt64)
+          r14.mem.clock ]
+    ++ storedEntryChecks "DYN17 copy from snapshot s into f" r14.mem
+        ["data", "f"] (NodeKind.virtual fContent3) storedFAttr2 OpenPolicy.mode true
+    ++ snapEntryChecks "DYN17 snapshot A unchanged after copy" snapAAfterCopy?
+        fContent fAttr
+    ++ r15.checks
+    ++ okDataChecks "DYN17 read pinned fh 2 after copy" r15.result (fun bytes =>
+        [ checkBytesEq "DYN17 read pinned fh 2 after copy binds old bytes"
+            (bytesOf [1, 2, 3]) bytes ])
+    ++ outHeaderChecks "DYN17 read pinned fh 2 after copy" 15
+        (Fuse.outHeaderSize + 3) r15.result
+    ++ [ checkEq "DYN17 read pinned fh 2 after copy leaves state unchanged"
+          r14.mem r15.mem ]
+    ++ [ checkEq "DYN17 refresh generation binds 3" (3 : UInt64) report.generation
+       , checkEq "DYN17 refresh changed binds f" ([["data", "f"]] : List Path)
+          report.changed
+       , checkEq "DYN17 refresh removed empty" ([] : List Path) report.removed
+       , checkEq "DYN17 refresh invalidatedCache empty" ([] : List Path)
+          report.invalidatedCache ]
+    ++ [ checkEq "DYN17 stateR data binding retained" (some (2 : NodeId))
+          (Fuse.Mem.nodeId? stateR ["data"])
+       , checkEq "DYN17 stateR s binding retained" (some (4 : NodeId))
+          (Fuse.Mem.nodeId? stateR ["data", "s"])
+       , checkEq "DYN17 stateR s path retained" (some ["data", "s"])
+          (Fuse.Mem.nodePath? stateR 4)
+       , checkEq "DYN17 stateR f binding dropped" (none : Option NodeId)
+          (Fuse.Mem.nodeId? stateR ["data", "f"])
+       , checkEq "DYN17 stateR nodePath 3 none" (none : Option Path)
+          (Fuse.Mem.nodePath? stateR 3)
+       , checkEq "DYN17 stateR id 3 retired" true
+          (Fuse.Mem.isRetiredNodeId stateR 3)
+       , checkEq "DYN17 stateR retired list binds 3" ([3] : List NodeId)
+          stateR.retiredNodeIds
+       , checkEq "DYN17 stateR nextNodeId stays 5" (5 : NodeId)
+          stateR.nextNodeId ]
+    ++ snapEntryChecks "DYN17 refreshed snapshot gen 3" snap3Entry? fContent3
+        storedFAttr2
+    ++ snapEntryChecks "DYN17 old snapshot gen 2 immutable" snapAOldPost? fContent
+        fAttr
+    ++ r16.checks
+    ++ okDataChecks "DYN17 pinned fh 2 survives retirement" r16.result (fun bytes =>
+        [ checkBytesEq "DYN17 pinned fh 2 survives retirement with old bytes"
+            (bytesOf [1, 2, 3]) bytes ])
+    ++ outHeaderChecks "DYN17 pinned fh 2 survives retirement" 16
+        (Fuse.outHeaderSize + 3) r16.result
+    ++ [ checkEq "DYN17 pinned fh 2 read leaves state unchanged" stateR r16.mem ]
+    ++ r17.checks
+    ++ errorReplyChecks "DYN17 dangling writable fh 1 fallocate badf" .badf
+        r17.result
+    ++ outHeaderChecks "DYN17 dangling writable fh 1 fallocate badf" 17
+        Fuse.outHeaderSize r17.result
+    ++ [ checkEq "DYN17 dangling writable fh 1 fallocate leaves state unchanged"
+          r16.mem r17.mem ]
+    ++ r18.checks
+    ++ errorReplyChecks "DYN17 dangling writable destination copy badf" .badf
+        r18.result
+    ++ outHeaderChecks "DYN17 dangling writable destination copy badf" 18
+        Fuse.outHeaderSize r18.result
+    ++ [ checkEq "DYN17 dangling writable destination copy leaves state unchanged"
+          r17.mem r18.mem ]
+    ++ r19.checks
+    ++ okEntryChecks "DYN17 lookup f under generation 3" r19.result (fun entry =>
+        [ checkEq "DYN17 lookup f under generation 3 entryOut binds 5"
+            entryOut5 entry ])
+    ++ outHeaderChecks "DYN17 lookup f under generation 3" 19
+        (Fuse.outHeaderSize + Fuse.entryOutSize) r19.result
+    ++ [ checkEq "DYN17 lookup f allocates node 5" (some (5 : NodeId))
+          (Fuse.Mem.nodeId? r19.mem ["data", "f"])
+       , checkEq "DYN17 lookup f binds nodePath 5" (some ["data", "f"])
+          (Fuse.Mem.nodePath? r19.mem 5)
+       , checkEq "DYN17 lookup f nextNodeId binds 6" (6 : NodeId)
+          r19.mem.nextNodeId
+       , checkEq "DYN17 lookup f id 5 not retired" false
+          (Fuse.Mem.isRetiredNodeId r19.mem 5)
+       , checkEq "DYN17 lookup f id 3 still retired" true
+          (Fuse.Mem.isRetiredNodeId r19.mem 3) ]
+    ++ r20.checks
+    ++ okOpenChecks "DYN17 open fresh node 5 write" r20.result (fun out =>
+        [ checkEq "DYN17 open fresh node 5 fh binds 4" (4 : UInt64) out.fh ])
+    ++ outHeaderChecks "DYN17 open fresh node 5 write" 20
+        (Fuse.outHeaderSize + Fuse.openOutSize) r20.result
+    ++ [ checkEq "DYN17 open fresh node 5 handle binds writable"
+          (some { fh := 4, nodeId := 5, payload := .writableVirtual false })
+          (r20.mem.handles.findHandle? 4)
+       , checkEq "DYN17 open fresh node 5 nextFh binds 5" (5 : UInt64)
+          r20.mem.handles.nextFh ]
+    ++ r21.checks
+    ++ okWriteChecks "DYN17 copy from snapshot s into fresh f" 2 r21.result
+    ++ outHeaderChecks "DYN17 copy from snapshot s into fresh f" 21
+        (Fuse.outHeaderSize + Fuse.writeOutSize) r21.result
+    ++ [ checkEq "DYN17 copy into fresh f clock binds 3" (3 : UInt64)
+          r21.mem.clock ]
+    ++ storedEntryChecks "DYN17 copy into fresh f" r21.mem ["data", "f"]
+        (NodeKind.virtual fContent4) storedFAttr3 OpenPolicy.mode true
+    ++ snapEntryChecks "DYN17 snapshot gen 3 unchanged after fresh copy"
+        snap3Entry? fContent3 storedFAttr2
+    ++ r22.checks
+    ++ okEmptyChecks "DYN17 punch fresh fh 4" r22.result
+    ++ outHeaderChecks "DYN17 punch fresh fh 4" 22 Fuse.outHeaderSize r22.result
+    ++ [ checkEq "DYN17 punch fresh fh 4 clock binds 4" (4 : UInt64)
+          r22.mem.clock ]
+    ++ storedEntryChecks "DYN17 punch fresh fh 4" r22.mem ["data", "f"]
+        (NodeKind.virtual fContent5) storedFAttr4 OpenPolicy.mode true
+    ++ r23.checks
+    ++ okDataChecks "DYN17 read fresh fh 4" r23.result (fun bytes =>
+        [ checkBytesEq "DYN17 read fresh fh 4 binds punched bytes"
+            (bytesOf [0, 8, 8, 0]) bytes ])
+    ++ outHeaderChecks "DYN17 read fresh fh 4" 23 (Fuse.outHeaderSize + 4)
+        r23.result
+    ++ [ checkEq "DYN17 read fresh fh 4 leaves state unchanged" r22.mem r23.mem ]
+    ++ r24.checks
+    ++ okDataChecks "DYN17 read pinned fh 2 at end" r24.result (fun bytes =>
+        [ checkBytesEq "DYN17 read pinned fh 2 at end binds old bytes"
+            (bytesOf [1, 2, 3]) bytes ])
+    ++ outHeaderChecks "DYN17 read pinned fh 2 at end" 24
+        (Fuse.outHeaderSize + 3) r24.result
+    ++ [ checkEq "DYN17 read pinned fh 2 at end leaves state unchanged" r23.mem
+          r24.mem ]
+    ++ snapEntryChecks "DYN17 snapshot gen 3 final still old" snap3Final?
+        fContent3 storedFAttr2
+  { name := "DYN17", cases := cases }
+
 def main : IO Unit := do
   let groups := [dyn3Group, dyn4Group, dyn1Group, dyn5Group, dyn8Group, dyn9Group,
     dyn10Group, dyn2Group, dyn6Group, dyn7Group, dyn11Group, dyn12Group,
-    dyn13Group, dyn14Group, dyn15Group, dyn16Group]
+    dyn13Group, dyn14Group, dyn15Group, dyn16Group, dyn17Group]
   let ok ← runGroups groups
   if !ok then IO.Process.exit 1
 

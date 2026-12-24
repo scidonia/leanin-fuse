@@ -38,7 +38,7 @@ GETATTR, read-intent OPEN, write-intent OPEN, READ (pinned read-only virtual sna
 writable content), WRITE, RELEASE, OPENDIR, READDIR, READDIRPLUS, RELEASEDIR, SETATTR, CREATE,
 MKDIR, SYMLINK, READLINK, MKNOD, LINK, UNLINK, RMDIR, RENAME, RENAME2, FLUSH, FSYNC, FSYNCDIR,
 LSEEK, STATX, ACCESS (read and execute bits plus write authorization), STATFS, SETXATTR, GETXATTR,
-LISTXATTR, and REMOVEXATTR.
+LISTXATTR, REMOVEXATTR, FALLOCATE, and COPY_FILE_RANGE.
 SYMLINK creates a non-writable virtual entry
 carrying its target bytes and attributes whose size is the target length and whose mode is
 `0o777`; READLINK returns the raw target bytes for a bound symbolic link and refuses non-symlinks
@@ -97,6 +97,31 @@ or invalid handles answer `EBADF`. STATX validates the getattr flags and optiona
 `FUSE_GETATTR_FH` handle identity, resolves the node through the captured snapshot or live
 provider, and replies with a fixed `STATX_BASIC_STATS` mask, mode type bits, ownership, link
 count, inode, size, and signed-second timestamps. These read-side operations leave state unchanged.
+
+FALLOCATE operates on an open writable virtual handle's live stored content: after validating the
+handle payload, mode, node binding, stored entry, writability, and effective live write policy,
+it applies allocate (`0`), keep-size (`KEEP_SIZE`), punch-hole (`PUNCH_HOLE|KEEP_SIZE`),
+zero-range (`ZERO_RANGE`), and keep-size zero-range (`ZERO_RANGE|KEEP_SIZE`) semantics to the
+dense content. Punch-hole without keep-size is `EINVAL` and any unsupported bit or combination is
+`EOPNOTSUPP`. A zero length is an empty no-op and an overflowing offset plus length is `EFBIG`.
+Allocate extends zero-filled content and size only past the current end; keep-size changes
+nothing; punch-hole and keep-size zero-range clear the in-range bytes without changing the size
+and change nothing when the range starts at or past the end; zero-range clears the whole range
+and zero-extends past the end. Accepted mutations bump the content version, stamp `mtime`/`ctime`
+at the advanced logical clock, update the link group when present, keep the attribute size equal
+to the content size, and reply empty; refusals and no-ops leave the whole state unchanged.
+
+COPY_FILE_RANGE copies up to `len` bytes from a source handle's pinned snapshot or live writable
+content at `offIn` into a writable virtual destination's live content at `offOut` when the
+destination handle belongs to `nodeidOut`. Non-zero flags and a destination node id that does
+not match the destination handle are `EINVAL`; passthrough handles answer `ENOSYS`; a snapshot
+destination handle and a missing, non-virtual, or non-writable source live entry are `EBADF`; a
+non-writable or non-virtual destination is `EROFS` before the destination's effective live write
+policy is authorized. The source slice is captured before the destination is written so
+overlapping copies are deterministic; a zero-byte copy replies a zero-length write with no state
+change, an overflowing destination offset is `EFBIG`, and an accepted copy zero-fills gaps,
+bumps the destination content version and clock, stamps `mtime`/`ctime`, updates the link group
+when present, and replies the copied byte count.
 
 A write-intent open resolves the target, refuses directories with `EISDIR`, backing nodes and
 non-writable virtual nodes with `EROFS`, and authorizes a writable virtual node against its write
@@ -709,6 +734,26 @@ private def entryOutOf (node : Node) : EntryOut :=
 
 /-- `FUSE_FSYNC_FDATASYNC` from `<linux/fuse.h>`: the only fsync flag bit accepted besides `0`. -/
 private def fsyncDataSyncFlag : UInt32 := 1
+
+/-- `FALLOC_FL_KEEP_SIZE`, `FALLOC_FL_PUNCH_HOLE`, and `FALLOC_FL_ZERO_RANGE` from
+`<linux/falloc.h>`. -/
+private def fallocKeepSize : UInt32 := 1
+private def fallocPunchHole : UInt32 := 2
+private def fallocZeroRange : UInt32 := 16
+
+/-- Validate a FALLOCATE mode: bits outside the modeled set are `EOPNOTSUPP`; `PUNCH_HOLE`
+without `KEEP_SIZE` is `EINVAL`; the combination of `PUNCH_HOLE` and `ZERO_RANGE` is
+`EOPNOTSUPP`; the remaining modes are the accepted allocate, keep-size, punch-hole, zero-range,
+and keep-size zero-range forms. -/
+private def validateFallocateMode (mode : UInt32) : Except Errno Unit :=
+  if (mode &&& 0xffffffec) != 0 then
+    .error .notsupp
+  else if (mode &&& fallocPunchHole) != 0 && (mode &&& fallocKeepSize) == 0 then
+    .error .inval
+  else if (mode &&& fallocPunchHole) != 0 && (mode &&& fallocZeroRange) != 0 then
+    .error .notsupp
+  else
+    .ok ()
 
 /-- Bounds of a signed 64-bit integer, used to detect `SEEK_END` overflow. -/
 private def int64Min : Int := -9223372036854775808
@@ -1985,6 +2030,208 @@ private def handleStatx (state : State) (scope : Provider.UserScope)
         | (_, .pending _) => (state, .error .noent)
         | (_, .notFound) => (state, .error .noent)
 
+/-- Handle one FALLOCATE request on an open writable virtual handle. An unknown handle is
+`EBADF`, a passthrough handle is `ENOSYS`, and a pinned snapshot handle is `EBADF`; the mode is
+validated next, then the bound logical path and its remapped storage entry must resolve; a
+non-virtual or non-writable entry is `EROFS` before the entry's effective live write policy is
+authorized. A zero length is an empty no-op and an overflowing offset plus length is `EFBIG`.
+Allocate extends zero-filled content and size only past the current end; keep-size changes
+nothing; punch-hole and keep-size zero-range clear the in-range bytes without changing the size
+and change nothing when the offset is at or past the end; zero-range clears the whole range and
+zero-extends past the end. Accepted mutations bump the content version, stamp `mtime`/`ctime` at
+the advanced logical clock, update the link group when present, keep the attribute size equal to
+the content size, and reply empty; refusals and no-ops leave the whole state unchanged. -/
+private def handleFallocate (state : State) (scope : Provider.UserScope)
+    (cred : Credential) (falloc : FallocateIn) : State × Except Errno Reply :=
+  match state.handles.findHandle? falloc.fh with
+  | none => (state, .error .badf)
+  | some handle =>
+    match handle.payload with
+    | .passthrough _ => (state, .error .nosys)
+    | .virtual _ => (state, .error .badf)
+    | .writableVirtual _ =>
+      match validateFallocateMode falloc.mode with
+      | .error errno => (state, .error errno)
+      | .ok () =>
+        match nodePath? state handle.nodeId with
+        | none => (state, .error .badf)
+        | some path =>
+          let storagePath := Provider.applyRemap state.provider.remaps path
+          match Provider.findEntry? state.provider storagePath with
+          | none => (state, .error .badf)
+          | some entry =>
+            match entry.kind with
+            | .virtual content =>
+              if !entry.writable then
+                (state, .error .rofs)
+              else
+                let policy :=
+                  match Provider.resolve state.provider scope path with
+                  | .found target _ => target.openPolicy
+                  | _ => entry.openPolicy
+                match authorizeWrite policy entry.attr cred with
+                | .error errno => (state, .error errno)
+                | .ok () =>
+                  if falloc.length == 0 then
+                    (state, .ok .empty)
+                  else
+                    let endNat := falloc.offset.toNat + falloc.length.toNat
+                    if endNat > 2 ^ 64 - 1 then
+                      (state, .error .fbig)
+                    else
+                      let newClock := state.clock + 1
+                      let commit (content' : VirtualContent) (attr' : NodeAttr) :
+                          State × Except Errno Reply :=
+                        let provider' :=
+                          match entry.linkGroup with
+                          | some linkGroup =>
+                            Provider.updateLinkGroup state.provider linkGroup
+                              (fun existing =>
+                                { existing with kind := .virtual content', attr := attr' })
+                          | none =>
+                            Provider.updateEntry state.provider
+                              { entry with kind := .virtual content', attr := attr' }
+                        ({ state with provider := provider', clock := newClock }, .ok .empty)
+                      let stamped : NodeAttr :=
+                        { entry.attr with
+                          size := content.size
+                          mtime := newClock
+                          ctime := newClock
+                          mtimeNsec := 0
+                          ctimeNsec := 0 }
+                      if (falloc.mode &&& fallocZeroRange) != 0 then
+                        if (falloc.mode &&& fallocKeepSize) != 0 then
+                          if falloc.offset.toNat ≥ content.data.size then
+                            (state, .ok .empty)
+                          else
+                            commit (content.punched falloc.offset falloc.length) stamped
+                        else
+                          let content' := content.zeroed falloc.offset falloc.length
+                          commit content' { stamped with size := content'.size }
+                      else if (falloc.mode &&& fallocPunchHole) != 0 then
+                        if falloc.offset.toNat ≥ content.data.size then
+                          (state, .ok .empty)
+                        else
+                          commit (content.punched falloc.offset falloc.length) stamped
+                      else if (falloc.mode &&& fallocKeepSize) != 0 then
+                        (state, .ok .empty)
+                      else if endNat ≤ content.data.size then
+                        (state, .ok .empty)
+                      else
+                        let content' := content.allocated (UInt64.ofNat endNat)
+                        commit content' { stamped with size := content'.size }
+            | _ => (state, .error .rofs)
+
+/-- Handle one COPY_FILE_RANGE request. Non-zero flags and a destination node id that does not
+match the destination handle are `EINVAL`; an unknown source or destination handle is `EBADF`
+and a passthrough handle is `ENOSYS`; a pinned snapshot destination handle is `EBADF`. The
+source bytes come from a pinned snapshot or the live writable stored entry, whose absence,
+non-virtual kind, or non-writability is `EBADF`; the destination binding and remapped stored
+entry must resolve (`EBADF`), and a non-virtual or non-writable destination is `EROFS` before its
+effective live write policy is authorized. The copied count is at most `len` and the source
+bytes available from `offIn`; a zero-byte copy replies a zero-length write with no state change
+and an overflowing destination offset is `EFBIG`. Otherwise the captured source slice is written
+at `offOut` with zero-filled gaps and overwrite semantics, bumping the destination content
+version, stamping `mtime`/`ctime` at the advanced logical clock, updating the link group when
+present, and replying the copied byte count. -/
+private def handleCopyFileRange (state : State) (scope : Provider.UserScope)
+    (cred : Credential) (copyIn : CopyFileRangeIn) : State × Except Errno Reply :=
+  if copyIn.flags != 0 then
+    (state, .error .inval)
+  else
+    match state.handles.findHandle? copyIn.fhIn with
+    | none => (state, .error .badf)
+    | some srcHandle =>
+      match srcHandle.payload with
+      | .passthrough _ => (state, .error .nosys)
+      | _ =>
+        match state.handles.findHandle? copyIn.fhOut with
+        | none => (state, .error .badf)
+        | some dstHandle =>
+          match dstHandle.payload with
+          | .passthrough _ => (state, .error .nosys)
+          | .virtual _ => (state, .error .badf)
+          | .writableVirtual _ =>
+            if copyIn.nodeidOut != dstHandle.nodeId then
+              (state, .error .inval)
+            else
+              let sourceData : Except Errno ByteArray :=
+                match srcHandle.payload with
+                | .virtual snapshot => .ok snapshot.data
+                | .passthrough _ => .error .nosys
+                | .writableVirtual _ =>
+                  match nodePath? state srcHandle.nodeId with
+                  | none => .error .badf
+                  | some srcPath =>
+                    let srcStorage := Provider.applyRemap state.provider.remaps srcPath
+                    match Provider.findEntry? state.provider srcStorage with
+                    | none => .error .badf
+                    | some srcEntry =>
+                      match srcEntry.kind with
+                      | .virtual content =>
+                        if srcEntry.writable then .ok content.data else .error .badf
+                      | _ => .error .badf
+              match sourceData with
+              | .error errno => (state, .error errno)
+              | .ok bytes =>
+                match nodePath? state dstHandle.nodeId with
+                | none => (state, .error .badf)
+                | some dstPath =>
+                  let dstStorage := Provider.applyRemap state.provider.remaps dstPath
+                  match Provider.findEntry? state.provider dstStorage with
+                  | none => (state, .error .badf)
+                  | some dstEntry =>
+                    match dstEntry.kind with
+                    | .virtual dstContent =>
+                      if !dstEntry.writable then
+                        (state, .error .rofs)
+                      else
+                        let policy :=
+                          match Provider.resolve state.provider scope dstPath with
+                          | .found target _ => target.openPolicy
+                          | _ => dstEntry.openPolicy
+                        match authorizeWrite policy dstEntry.attr cred with
+                        | .error errno => (state, .error errno)
+                        | .ok () =>
+                          let start := copyIn.offIn.toNat
+                          let available :=
+                            if start ≥ bytes.size then 0 else bytes.size - start
+                          let copied := min copyIn.len.toNat available
+                          if copied == 0 then
+                            (state, .ok (.write { size := 0, padding := 0 }))
+                          else if copyIn.offOut.toNat + copied > 2 ^ 64 - 1 then
+                            (state, .error .fbig)
+                          else
+                            let chunk := bytes.extract start (start + copied)
+                            match dstContent.written copyIn.offOut chunk with
+                            | .error errno => (state, .error errno)
+                            | .ok dstContent' =>
+                              let newClock := state.clock + 1
+                              let attr' :=
+                                { dstEntry.attr with
+                                  size := dstContent'.size
+                                  mtime := newClock
+                                  ctime := newClock
+                                  mtimeNsec := 0
+                                  ctimeNsec := 0 }
+                              let provider' :=
+                                match dstEntry.linkGroup with
+                                | some linkGroup =>
+                                  Provider.updateLinkGroup state.provider linkGroup
+                                    (fun existing =>
+                                      { existing with
+                                        kind := .virtual dstContent'
+                                        attr := attr' })
+                                | none =>
+                                  Provider.updateEntry state.provider
+                                    { dstEntry with
+                                      kind := .virtual dstContent'
+                                      attr := attr' }
+                              ({ state with provider := provider', clock := newClock },
+                                .ok (.write
+                                  { size := UInt32.ofNat copied, padding := 0 }))
+                    | _ => (state, .error .rofs)
+
 /-- Handle one decoded kernel request in the in-memory pure model, covering the read and write
 operations dispatched to this handler. The scope for path resolution is the request header's
 user scope and the credential for open, access, and authorization checks is the request header's
@@ -2288,8 +2535,11 @@ def handleRequest (state : State) (request : Request) :
     handleLseek state lseekIn
   | .statx statxIn =>
     handleStatx state scope snapshot? request.header.nodeid statxIn
-  | .init _ | .forget _ | .batchForget _ _ | .interrupt _ | .destroy | .unknown _
-  | .fallocate _ | .copyFileRange _ =>
+  | .fallocate fallocateIn =>
+    handleFallocate state scope cred fallocateIn
+  | .copyFileRange copyIn =>
+    handleCopyFileRange state scope cred copyIn
+  | .init _ | .forget _ | .batchForget _ _ | .interrupt _ | .destroy | .unknown _ =>
     (state, .error .inval)
   | .setattr setattrIn =>
     handleSetattr state scope cred request.header.nodeid setattrIn
