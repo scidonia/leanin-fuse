@@ -15,7 +15,8 @@ The composed writable-projection service over public `Fuse.Provider`, `Fuse.Mem`
 Every request follows the order: closed check, metadata-target resolution for `.metadata.json`
 targets (with write-intent refusal `EROFS` before metadata work, policy override check, fresh
 `MetadataSource` load, render and persist under `cacheRoot/users/<uid>/<gid>/...`, and per-open
-snapshot pinning), write-intent-open promotion on a backing path (fresh write authorization,
+snapshot pinning; reached by `LOOKUP`, attribute queries including `STATX`, `OPEN`, `OPENDIR`,
+and read `ACCESS`), write-intent-open promotion on a backing path (fresh write authorization,
 download-on-miss through `RemoteStorage.fetch` when needed, persistence of the per-user cache file,
 and installation of a writable virtual shadow entry), delegation to `Fuse.Mem.handleRequest`, and
 write-through reconciliation of changed provider entries to `RemoteStorage` and the persistent cache
@@ -328,7 +329,7 @@ private def metadataRequestTarget? (state : Fuse.Mem.State) (request : Fuse.Requ
           | .directory => metadataStorageInfo? provider (parentPath ++ [childName])
           | _ => none
         | _ => none
-  | .getattr _ | .open _ | .opendir _ =>
+  | .getattr _ | .open _ | .opendir _ | .statx _ =>
     match Fuse.Mem.nodePath? state request.header.nodeid with
     | none => none
     | some path => metadataStorageInfo? provider path

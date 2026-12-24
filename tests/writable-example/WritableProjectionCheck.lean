@@ -4738,6 +4738,1284 @@ private def wp14Group (root : System.FilePath)
   let cases ← wp14Cases root
   pure { name := "WP14", cases := cases }
 
+-- WP15-WP18 request and assertion helpers --------------------------------------------------
+
+private def fsyncdirReq (scope : UserScope) (nodeid fh : UInt64) (flags : UInt32) : Request :=
+  req scope nodeid (.fsyncdir { fh := fh, fsyncFlags := flags, padding := 0 })
+
+private def readdirplusReq (scope : UserScope) (nodeid fh : UInt64) (offset : UInt64)
+    (size : UInt32) : Request :=
+  req scope nodeid
+    (.readdirplus { fh := fh, offset := offset, size := size, readFlags := 0, lockOwner := 0,
+                    flags := 0, padding := 0 })
+
+private def lseekReq (scope : UserScope) (nodeid fh : UInt64) (offset : UInt64)
+    (whence : UInt32) : Request :=
+  req scope nodeid
+    (.lseek { fh := fh, offset := offset, whence := whence, padding := 0 })
+
+private def statxReq (scope : UserScope) (nodeid : UInt64)
+    (getattrFlags : UInt32 := 0) (fh : UInt64 := 0) : Request :=
+  req scope nodeid
+    (.statx { getattrFlags := getattrFlags, reserved := 0, fh := fh, sxFlags := 0, sxMask := 0 })
+
+private def dirPlusOut? : Except Fuse.Errno Fuse.Reply → Option (List DirentPlus)
+  | .ok (.readdirplus entries) => some entries
+  | _ => none
+
+private def lseekOut? : Except Fuse.Errno Fuse.Reply → Option LseekOut
+  | .ok (.lseek out) => some out
+  | _ => none
+
+private def statxStat? : Except Fuse.Errno Fuse.Reply → Option Statx
+  | .ok (.statx out) => some out.stat
+  | _ => none
+
+private def statxOut? : Except Fuse.Errno Fuse.Reply → Option StatxOut
+  | .ok (.statx out) => some out
+  | _ => none
+
+private def statxIno? (res : Except Fuse.Errno Fuse.Reply) : Option UInt64 :=
+  (statxStat? res).map (fun s => s.ino)
+
+private def direntPlusName (d : DirentPlus) : String :=
+  (String.fromUTF8? d.name).getD ""
+
+private def findPlus? (name : String) (entries : List DirentPlus) : Option DirentPlus :=
+  entries.find? (fun d => direntPlusName d == name)
+
+private def plusNames (entries : List DirentPlus) : List String :=
+  entries.map direntPlusName
+
+private def direntName (d : Dirent) : String :=
+  (String.fromUTF8? d.name).getD ""
+
+private def direntNames (entries : List Dirent) : List String :=
+  entries.map direntName
+
+private def plusAttr? (name : String) (entries : List DirentPlus) : Option Attr :=
+  (findPlus? name entries).map (fun d => d.entry.attr)
+
+private def checkLseekOffset (label : String) (expected : UInt64)
+    (res : Except Fuse.Errno Fuse.Reply) : CheckCase :=
+  match lseekOut? res with
+  | some out => checkEq label expected out.offset
+  | none => failCase label s!"expected lseek offset {expected}, observed {describeResult res}"
+
+private def statxFieldsOk (res : Except Fuse.Errno Fuse.Reply) (size : UInt64)
+    (mode : UInt32) (nlink : UInt32) (uid gid : UInt32) (mtimeSec : UInt64) : Bool :=
+  match statxStat? res with
+  | some s =>
+    s.size == size && s.mode == UInt16.ofNat mode.toNat && s.nlink == nlink &&
+      s.uid == uid && s.gid == gid && s.mtime.sec == Int64.ofUInt64 mtimeSec
+  | none => false
+
+private def statxCoreOk (res : Except Fuse.Errno Fuse.Reply) (size : UInt64)
+    (mode : UInt32) (nlink : UInt32) (uid gid : UInt32) : Bool :=
+  match statxStat? res with
+  | some s =>
+    s.size == size && s.mode == UInt16.ofNat mode.toNat && s.nlink == nlink &&
+      s.uid == uid && s.gid == gid
+  | none => false
+
+private def metaCallOf (scope : UserScope) (dir : Provider.Path) : MetaCall :=
+  { scope := scope, dir := dir }
+
+-- WP15 -------------------------------------------------------------------------------------
+
+private def wp15Cases (root : System.FilePath) : LeanIn.Task.Async (List CheckCase) := do
+  let grpRoot := root / "WP15"
+  LeanIn.Task.Async.ofIO (ensureDir grpRoot)
+  let remote ← LeanIn.Task.Async.ofIO newFakeRemote
+  let metaSrc ← LeanIn.Task.Async.ofIO newFakeMetadata
+  let config : Config := { cacheRoot := grpRoot, blockingWorkers := 2 }
+  let svc ← newService grpRoot remote metaSrc 2
+  let _ ← putEntry svc (dirEntry ["dir"] 0x1c0 1000 1000 true .mode)
+  let _ ← putEntry svc (dirEntry ["dir", "meta"] 0x1ed 1000 1000 true .mode)
+  let dirNode ← lookupNode svc scopeA 1 "dir"
+  let metaNode ← lookupNode svc scopeA dirNode "meta"
+  let fCache := (cachePath? config scopeA ["dir", "f"]).getD ""
+  let metadataPath := metadataStoragePath ["dir", "meta"]
+  let metaCache := (cachePath? config scopeA metadataPath).getD ""
+  let emptyBytes : ByteArray := ByteArray.mk #[]
+  let metadata1 : Provider.Metadata := { version := 1, entries := [("a", "1")] }
+  let rendered1 := Provider.Metadata.renderJson metadata1
+  LeanIn.Task.Async.ofIO (metaSrc.putResponse scopeA ["dir", "meta"] metadata1)
+  let putBase ← LeanIn.Task.Async.ofIO remote.putCalls
+  let fCacheAbsentBase ← LeanIn.Task.Async.ofIO (pathAbsent fCache)
+  let stBase ← statsOf svc
+  let metaBase ← LeanIn.Task.Async.ofIO metaSrc.calls
+  let cases0 : List CheckCase := []
+
+  -- Setup baseline
+  let cases := cases0 ++
+    [ checkEq "WP15 setup performs no remote put" ([] : List PutCall) putBase
+    , checkBool "WP15 setup leaves f cache absent" fCacheAbsentBase s!"{fCache}"
+    , checkEq "WP15 setup leaves writeThroughs 0" (0 : Nat) stBase.writeThroughs
+    , checkEq "WP15 setup performs no metadata source call" ([] : List MetaCall) metaBase ]
+
+  -- Paired MKNOD setup red assertion
+  let rMknod ← sendReq svc (mknodReq scopeA dirNode "f" 0x81a4 0)
+  let fNode := nodeIdOrZero rMknod
+  let putAfterMknod ← LeanIn.Task.Async.ofIO remote.putCalls
+  let newPutsMknod := List.drop putBase.length putAfterMknod
+  let recF ← LeanIn.Task.Async.ofIO (remote.record? scopeA ["dir", "f"])
+  let fCacheRegular ← LeanIn.Task.Async.ofIO (isRegularFile fCache)
+  let fCacheEmpty ← LeanIn.Task.Async.ofIO (fileHasBytes fCache emptyBytes)
+  let noTmpMknod ← LeanIn.Task.Async.ofIO (noTmpUnder grpRoot)
+  let stMknod ← statsOf svc
+  let metaMknod ← LeanIn.Task.Async.ofIO metaSrc.calls
+  let cases := cases ++
+    [ checkBool "MKNOD f replies nonzero entry" (fNode != 0) (describeResult rMknod)
+    , checkEq "MKNOD f performs one empty-byte put" (1 : Nat)
+        (putCount scopeA ["dir", "f"] emptyBytes newPutsMknod)
+    , checkEq "MKNOD f performs exactly one new put" (1 : Nat) newPutsMknod.length
+    , checkOptBytesEq "MKNOD f leaves empty remote record" (some emptyBytes) recF
+    , checkBool "MKNOD f writes regular empty cache file"
+        (fCacheRegular && fCacheEmpty) s!"{fCache}"
+    , checkBool "MKNOD f leaves no temporary cache file" noTmpMknod s!"{grpRoot}"
+    , checkEq "MKNOD f increments writeThroughs by 1"
+        (stBase.writeThroughs + 1) stMknod.writeThroughs
+    , checkEq "MKNOD f performs no metadata source call" metaBase metaMknod ]
+
+  -- OPENDIR/READDIR/FSYNCDIR controls with no extra work
+  let putBeforeReads ← LeanIn.Task.Async.ofIO remote.putCalls
+  let delBeforeReads ← LeanIn.Task.Async.ofIO remote.deleteCalls
+  let moveBeforeReads ← LeanIn.Task.Async.ofIO remote.moveCalls
+  let filesBeforeReads ← LeanIn.Task.Async.ofIO (fileSet grpRoot)
+  let metaBeforeReads ← LeanIn.Task.Async.ofIO metaSrc.calls
+  let stBeforeReads ← statsOf svc
+  let rDirOpen ← sendReq svc (opendirReq scopeA dirNode 0)
+  let dirFh := openFhOf rDirOpen
+  let rReaddir ← sendReq svc (readdirReq scopeA dirNode dirFh 0 4096)
+  let entries := (dirOut? rReaddir).getD []
+  let rFsync0 ← sendReq svc (fsyncdirReq scopeA dirNode dirFh 0)
+  let rFsync1 ← sendReq svc (fsyncdirReq scopeA dirNode dirFh 1)
+  let rFsync2 ← sendReq svc (fsyncdirReq scopeA dirNode dirFh 2)
+  let rFsyncUnknown ← sendReq svc (fsyncdirReq scopeA dirNode 999999 0)
+  let rRelease ← sendReq svc (releasedirReq scopeA dirNode dirFh)
+  let rFsyncReleased ← sendReq svc (fsyncdirReq scopeA dirNode dirFh 0)
+  let putAfterReads ← LeanIn.Task.Async.ofIO remote.putCalls
+  let delAfterReads ← LeanIn.Task.Async.ofIO remote.deleteCalls
+  let moveAfterReads ← LeanIn.Task.Async.ofIO remote.moveCalls
+  let filesAfterReads ← LeanIn.Task.Async.ofIO (fileSet grpRoot)
+  let metaAfterReads ← LeanIn.Task.Async.ofIO metaSrc.calls
+  let stAfterReads ← statsOf svc
+  let cases := cases ++
+    [ checkBool "OPENDIR dir grants directory handle backingId 0"
+        (match openOut? rDirOpen with
+         | some o => o.fh != 0 && o.backingId == 0 && o.openFlags == 0
+         | none => false) (describeResult rDirOpen)
+    , checkBool "READDIR handle includes f and .metadata.json"
+        ((findDirent "f" entries).isSome && (findDirent ".metadata.json" entries).isSome)
+        s!"entries {repr entries}"
+    , checkOkEmpty "FSYNCDIR flags 0 returns ok empty" rFsync0
+    , checkOkEmpty "FSYNCDIR flags 1 returns ok empty" rFsync1
+    , checkErr "FSYNCDIR flags 2 returns inval" .inval rFsync2
+    , checkErr "FSYNCDIR unknown handle returns badf" .badf rFsyncUnknown
+    , checkOkEmpty "RELEASEDIR returns ok empty" rRelease
+    , checkErr "FSYNCDIR after release returns badf" .badf rFsyncReleased
+    , checkEq "FSYNCDIR performs no remote put" putBeforeReads putAfterReads
+    , checkEq "FSYNCDIR performs no remote delete" delBeforeReads delAfterReads
+    , checkEq "FSYNCDIR performs no remote move" moveBeforeReads moveAfterReads
+    , checkEq "FSYNCDIR changes no cache file" filesBeforeReads filesAfterReads
+    , checkEq "FSYNCDIR performs no metadata source call" metaBeforeReads metaAfterReads
+    , checkEq "FSYNCDIR leaves stats unchanged" stBeforeReads stAfterReads ]
+
+  -- Metadata state composition
+  let rMdLookup ← sendReq svc (lookupReq scopeA metaNode ".metadata.json")
+  let mdNode := nodeIdOrZero rMdLookup
+  let metaAfterLookup ← LeanIn.Task.Async.ofIO metaSrc.calls
+  let stAfterLookup ← statsOf svc
+  let metaCacheRegular ← LeanIn.Task.Async.ofIO (isRegularFile metaCache)
+  let metaCacheBytes ← LeanIn.Task.Async.ofIO (fileHasBytes metaCache rendered1)
+  let cases := cases ++
+    [ checkBool "LOOKUP metadata under dir/meta binds nonzero node"
+        (mdNode != 0) (describeResult rMdLookup)
+    , checkEq "LOOKUP metadata calls source once"
+        ([metaCallOf scopeA ["dir", "meta"]] : List MetaCall) metaAfterLookup
+    , checkEq "LOOKUP metadata increments metadataLoads to 1"
+        (1 : Nat) stAfterLookup.metadataLoads
+    , checkEq "LOOKUP metadata increments metadataPersists to 1"
+        (1 : Nat) stAfterLookup.metadataPersists
+    , checkBool "LOOKUP metadata writes regular cache file with rendered bytes"
+        (metaCacheRegular && metaCacheBytes) s!"{metaCache}" ]
+  let putBeforeMetaDir ← LeanIn.Task.Async.ofIO remote.putCalls
+  let delBeforeMetaDir ← LeanIn.Task.Async.ofIO remote.deleteCalls
+  let moveBeforeMetaDir ← LeanIn.Task.Async.ofIO remote.moveCalls
+  let filesBeforeMetaDir ← LeanIn.Task.Async.ofIO (fileSet grpRoot)
+  let metaBeforeMetaDir ← LeanIn.Task.Async.ofIO metaSrc.calls
+  let stBeforeMetaDir ← statsOf svc
+  let rMetaOpen ← sendReq svc (opendirReq scopeA metaNode 0)
+  let metaDirFh := openFhOf rMetaOpen
+  let rMetaFsync ← sendReq svc (fsyncdirReq scopeA metaNode metaDirFh 0)
+  let rMetaRelease ← sendReq svc (releasedirReq scopeA metaNode metaDirFh)
+  let putAfterMetaDir ← LeanIn.Task.Async.ofIO remote.putCalls
+  let delAfterMetaDir ← LeanIn.Task.Async.ofIO remote.deleteCalls
+  let moveAfterMetaDir ← LeanIn.Task.Async.ofIO remote.moveCalls
+  let filesAfterMetaDir ← LeanIn.Task.Async.ofIO (fileSet grpRoot)
+  let metaAfterMetaDir ← LeanIn.Task.Async.ofIO metaSrc.calls
+  let stAfterMetaDir ← statsOf svc
+  let metaCacheBytesAfter ← LeanIn.Task.Async.ofIO (fileHasBytes metaCache rendered1)
+  let cases := cases ++
+    [ checkBool "OPENDIR metadata directory grants handle"
+        (match openOut? rMetaOpen with
+         | some o => o.fh != 0 && o.backingId == 0
+         | none => false) (describeResult rMetaOpen)
+    , checkOkEmpty "FSYNCDIR metadata directory returns ok empty" rMetaFsync
+    , checkOkEmpty "RELEASEDIR metadata directory returns ok empty" rMetaRelease
+    , checkEq "metadata OPENDIR/FSYNCDIR perform no remote put"
+        putBeforeMetaDir putAfterMetaDir
+    , checkEq "metadata OPENDIR/FSYNCDIR perform no remote delete"
+        delBeforeMetaDir delAfterMetaDir
+    , checkEq "metadata OPENDIR/FSYNCDIR perform no remote move"
+        moveBeforeMetaDir moveAfterMetaDir
+    , checkEq "metadata OPENDIR/FSYNCDIR change no cache file"
+        filesBeforeMetaDir filesAfterMetaDir
+    , checkEq "metadata OPENDIR/FSYNCDIR perform no metadata source call"
+        metaBeforeMetaDir metaAfterMetaDir
+    , checkEq "metadata OPENDIR/FSYNCDIR leave stats unchanged"
+        stBeforeMetaDir stAfterMetaDir
+    , checkBool "metadata cache bytes stay rendered1" metaCacheBytesAfter s!"{metaCache}" ]
+
+  -- Denied OPENDIR under policy deny and mode denial
+  let _ ← putPolicyCall svc ["dir"] (.deny .perm)
+  let putBeforeDeny ← LeanIn.Task.Async.ofIO remote.putCalls
+  let delBeforeDeny ← LeanIn.Task.Async.ofIO remote.deleteCalls
+  let moveBeforeDeny ← LeanIn.Task.Async.ofIO remote.moveCalls
+  let filesBeforeDeny ← LeanIn.Task.Async.ofIO (fileSet grpRoot)
+  let metaBeforeDeny ← LeanIn.Task.Async.ofIO metaSrc.calls
+  let stBeforeDeny ← statsOf svc
+  let rDenyOpen ← sendReq svc (opendirReq scopeA dirNode 0)
+  let putAfterDeny ← LeanIn.Task.Async.ofIO remote.putCalls
+  let delAfterDeny ← LeanIn.Task.Async.ofIO remote.deleteCalls
+  let moveAfterDeny ← LeanIn.Task.Async.ofIO remote.moveCalls
+  let filesAfterDeny ← LeanIn.Task.Async.ofIO (fileSet grpRoot)
+  let metaAfterDeny ← LeanIn.Task.Async.ofIO metaSrc.calls
+  let stAfterDeny ← statsOf svc
+  let _ ← putPolicyCall svc ["dir"] .mode
+  let cases := cases ++
+    [ checkErr "deny policy OPENDIR returns perm" .perm rDenyOpen
+    , checkEq "deny policy OPENDIR increments permissionRefusals by 1"
+        (stBeforeDeny.permissionRefusals + 1) stAfterDeny.permissionRefusals
+    , checkEq "deny policy OPENDIR changes only permissionRefusals"
+        { stBeforeDeny with permissionRefusals := stBeforeDeny.permissionRefusals + 1 }
+        stAfterDeny
+    , checkEq "deny policy OPENDIR performs no remote put" putBeforeDeny putAfterDeny
+    , checkEq "deny policy OPENDIR performs no remote delete" delBeforeDeny delAfterDeny
+    , checkEq "deny policy OPENDIR performs no remote move" moveBeforeDeny moveAfterDeny
+    , checkEq "deny policy OPENDIR changes no cache file" filesBeforeDeny filesAfterDeny
+    , checkEq "deny policy OPENDIR performs no metadata source call"
+        metaBeforeDeny metaAfterDeny ]
+
+  let putBeforeModeDeny ← LeanIn.Task.Async.ofIO remote.putCalls
+  let delBeforeModeDeny ← LeanIn.Task.Async.ofIO remote.deleteCalls
+  let moveBeforeModeDeny ← LeanIn.Task.Async.ofIO remote.moveCalls
+  let filesBeforeModeDeny ← LeanIn.Task.Async.ofIO (fileSet grpRoot)
+  let metaBeforeModeDeny ← LeanIn.Task.Async.ofIO metaSrc.calls
+  let stBeforeModeDeny ← statsOf svc
+  let rModeDenyOpen ← sendReq svc (opendirReq scopeOther dirNode 0)
+  let putAfterModeDeny ← LeanIn.Task.Async.ofIO remote.putCalls
+  let delAfterModeDeny ← LeanIn.Task.Async.ofIO remote.deleteCalls
+  let moveAfterModeDeny ← LeanIn.Task.Async.ofIO remote.moveCalls
+  let filesAfterModeDeny ← LeanIn.Task.Async.ofIO (fileSet grpRoot)
+  let metaAfterModeDeny ← LeanIn.Task.Async.ofIO metaSrc.calls
+  let stAfterModeDeny ← statsOf svc
+  let cases := cases ++
+    [ checkErr "mode denial OPENDIR other scope returns acces" .acces rModeDenyOpen
+    , checkEq "mode denial OPENDIR increments permissionRefusals by 1"
+        (stBeforeModeDeny.permissionRefusals + 1) stAfterModeDeny.permissionRefusals
+    , checkEq "mode denial OPENDIR changes only permissionRefusals"
+        { stBeforeModeDeny with
+            permissionRefusals := stBeforeModeDeny.permissionRefusals + 1 }
+        stAfterModeDeny
+    , checkEq "mode denial OPENDIR performs no remote put"
+        putBeforeModeDeny putAfterModeDeny
+    , checkEq "mode denial OPENDIR performs no remote delete"
+        delBeforeModeDeny delAfterModeDeny
+    , checkEq "mode denial OPENDIR performs no remote move"
+        moveBeforeModeDeny moveAfterModeDeny
+    , checkEq "mode denial OPENDIR changes no cache file"
+        filesBeforeModeDeny filesAfterModeDeny
+    , checkEq "mode denial OPENDIR performs no metadata source call"
+        metaBeforeModeDeny metaAfterModeDeny ]
+  pure cases
+
+private def wp15Group (root : System.FilePath)
+    (_push : LeanIn.Task.Item → BaseIO Unit) : LeanIn.Task.Async CheckGroup := do
+  let cases ← wp15Cases root
+  pure { name := "WP15", cases := cases }
+
+-- WP16 -------------------------------------------------------------------------------------
+
+private def wp16Cases (root : System.FilePath) : LeanIn.Task.Async (List CheckCase) := do
+  let grpRoot := root / "WP16"
+  LeanIn.Task.Async.ofIO (ensureDir grpRoot)
+  let remote ← LeanIn.Task.Async.ofIO newFakeRemote
+  let metaSrc ← LeanIn.Task.Async.ofIO newFakeMetadata
+  let config : Config := { cacheRoot := grpRoot, blockingWorkers := 2 }
+  let svc ← newService grpRoot remote metaSrc 2
+  let _ ← putEntry svc (dirEntry ["dir"] 0x1ed 1000 1000 true .mode)
+  let dirNode ← lookupNode svc scopeA 1 "dir"
+  let metadata1 : Provider.Metadata := { version := 1, entries := [("a", "1")] }
+  let metadata2 : Provider.Metadata := { version := 2, entries := [("b", "2"), ("c", "3")] }
+  let rendered1 := Provider.Metadata.renderJson metadata1
+  let rendered2 := Provider.Metadata.renderJson metadata2
+  LeanIn.Task.Async.ofIO (metaSrc.putResponse scopeA ["dir"] metadata1)
+  let regCache := (cachePath? config scopeA ["dir", "reg"]).getD ""
+  let lnCache := (cachePath? config scopeA ["dir", "ln"]).getD ""
+  let peerCache := (cachePath? config scopeA ["dir", "peer"]).getD ""
+  let mdCache := (cachePath? config scopeA (metadataStoragePath ["dir"])).getD ""
+  let emptyBytes : ByteArray := ByteArray.mk #[]
+  let targetBytes := utf8Bytes "t"
+  let putBase ← LeanIn.Task.Async.ofIO remote.putCalls
+  let stBase ← statsOf svc
+  let metaBase ← LeanIn.Task.Async.ofIO metaSrc.calls
+  let cases0 : List CheckCase := []
+
+  -- Paired setup red assertions
+  let rMknod ← sendReq svc (mknodReq scopeA dirNode "reg" 0x81a4 0)
+  let regNode := nodeIdOrZero rMknod
+  let putAfterMknod ← LeanIn.Task.Async.ofIO remote.putCalls
+  let newPutsMknod := List.drop putBase.length putAfterMknod
+  let recReg ← LeanIn.Task.Async.ofIO (remote.record? scopeA ["dir", "reg"])
+  let regCacheRegular ← LeanIn.Task.Async.ofIO (isRegularFile regCache)
+  let regCacheEmpty ← LeanIn.Task.Async.ofIO (fileHasBytes regCache emptyBytes)
+  let noTmpMknod ← LeanIn.Task.Async.ofIO (noTmpUnder grpRoot)
+  let stAfterMknod ← statsOf svc
+  let metaAfterMknod ← LeanIn.Task.Async.ofIO metaSrc.calls
+  let cases := cases0 ++
+    [ checkBool "MKNOD reg replies nonzero entry" (regNode != 0) (describeResult rMknod)
+    , checkEq "MKNOD reg replies mode 0x81a4"
+        (some (0x81a4 : UInt32)) ((entryOut? rMknod).map (fun e => e.attr.mode))
+    , checkEq "MKNOD reg performs one empty-byte put" (1 : Nat)
+        (putCount scopeA ["dir", "reg"] emptyBytes newPutsMknod)
+    , checkEq "MKNOD reg performs exactly one new put" (1 : Nat) newPutsMknod.length
+    , checkOptBytesEq "MKNOD reg leaves empty remote record" (some emptyBytes) recReg
+    , checkBool "MKNOD reg writes regular empty cache file"
+        (regCacheRegular && regCacheEmpty) s!"{regCache}"
+    , checkBool "MKNOD reg leaves no temporary cache file" noTmpMknod s!"{grpRoot}"
+    , checkEq "MKNOD reg increments writeThroughs by 1"
+        (stBase.writeThroughs + 1) stAfterMknod.writeThroughs
+    , checkEq "MKNOD reg performs no metadata source call" metaBase metaAfterMknod ]
+
+  let rSym ← sendReq svc (symlinkReq scopeA dirNode "ln" "t")
+  let lnNode := nodeIdOrZero rSym
+  let putAfterSym ← LeanIn.Task.Async.ofIO remote.putCalls
+  let newPutsSym := List.drop putAfterMknod.length putAfterSym
+  let recLn ← LeanIn.Task.Async.ofIO (remote.record? scopeA ["dir", "ln"])
+  let lnCacheRegular ← LeanIn.Task.Async.ofIO (isRegularFile lnCache)
+  let lnCacheBytes ← LeanIn.Task.Async.ofIO (fileHasBytes lnCache targetBytes)
+  let noTmpSym ← LeanIn.Task.Async.ofIO (noTmpUnder grpRoot)
+  let stAfterSym ← statsOf svc
+  let metaAfterSym ← LeanIn.Task.Async.ofIO metaSrc.calls
+  let cases := cases ++
+    [ checkBool "SYMLINK ln replies nonzero entry" (lnNode != 0) (describeResult rSym)
+    , checkEq "SYMLINK ln replies mode 0xA1FF"
+        (some (0xA1FF : UInt32)) ((entryOut? rSym).map (fun e => e.attr.mode))
+    , checkEq "SYMLINK ln performs one target-byte put" (1 : Nat)
+        (putCount scopeA ["dir", "ln"] targetBytes newPutsSym)
+    , checkEq "SYMLINK ln performs exactly one new put" (1 : Nat) newPutsSym.length
+    , checkOptBytesEq "SYMLINK ln leaves target-byte remote record"
+        (some targetBytes) recLn
+    , checkBool "SYMLINK ln writes regular target-byte cache file"
+        (lnCacheRegular && lnCacheBytes) s!"{lnCache}"
+    , checkBool "SYMLINK ln leaves no temporary cache file" noTmpSym s!"{grpRoot}"
+    , checkEq "SYMLINK ln increments writeThroughs by 1"
+        (stAfterMknod.writeThroughs + 1) stAfterSym.writeThroughs
+    , checkEq "SYMLINK ln performs no metadata source call" metaAfterMknod metaAfterSym ]
+
+  let rLink ← sendReq svc (linkReq scopeA dirNode "peer" regNode)
+  let linkNode := nodeIdOrZero rLink
+  let putAfterLink ← LeanIn.Task.Async.ofIO remote.putCalls
+  let newPutsLink := List.drop putAfterSym.length putAfterLink
+  let recPeer ← LeanIn.Task.Async.ofIO (remote.record? scopeA ["dir", "peer"])
+  let peerCacheRegular ← LeanIn.Task.Async.ofIO (isRegularFile peerCache)
+  let peerCacheEmpty ← LeanIn.Task.Async.ofIO (fileHasBytes peerCache emptyBytes)
+  let noTmpLink ← LeanIn.Task.Async.ofIO (noTmpUnder grpRoot)
+  let stAfterLink ← statsOf svc
+  let metaAfterLink ← LeanIn.Task.Async.ofIO metaSrc.calls
+  let cases := cases ++
+    [ checkBool "LINK peer replies shared reg nodeid"
+        (linkNode != 0 && linkNode == regNode) (describeResult rLink)
+    , checkEq "LINK peer replies nlink 2"
+        (some (2 : UInt32)) ((entryOut? rLink).map (fun e => e.attr.nlink))
+    , checkEq "LINK peer performs one empty-byte put for peer" (1 : Nat)
+        (putCount scopeA ["dir", "peer"] emptyBytes newPutsLink)
+    , checkEq "LINK peer performs no new put for reg" (0 : Nat)
+        (putPathCount scopeA ["dir", "reg"] newPutsLink)
+    , checkEq "LINK peer performs exactly one new put" (1 : Nat) newPutsLink.length
+    , checkOptBytesEq "LINK peer leaves empty remote record" (some emptyBytes) recPeer
+    , checkBool "LINK peer writes regular empty cache file"
+        (peerCacheRegular && peerCacheEmpty) s!"{peerCache}"
+    , checkBool "LINK peer leaves no temporary cache file" noTmpLink s!"{grpRoot}"
+    , checkEq "LINK peer increments writeThroughs by 1"
+        (stAfterSym.writeThroughs + 1) stAfterLink.writeThroughs
+    , checkEq "LINK peer performs no metadata source call" metaAfterSym metaAfterLink ]
+
+  -- Placeholder READDIRPLUS before metadata resolution
+  let putBeforePlaceholder ← LeanIn.Task.Async.ofIO remote.putCalls
+  let delBeforePlaceholder ← LeanIn.Task.Async.ofIO remote.deleteCalls
+  let moveBeforePlaceholder ← LeanIn.Task.Async.ofIO remote.moveCalls
+  let filesBeforePlaceholder ← LeanIn.Task.Async.ofIO (fileSet grpRoot)
+  let metaBeforePlaceholder ← LeanIn.Task.Async.ofIO metaSrc.calls
+  let stBeforePlaceholder ← statsOf svc
+  let rOpen1 ← sendReq svc (opendirReq scopeA dirNode 0)
+  let dirFh1 := openFhOf rOpen1
+  let rPlus1 ← sendReq svc (readdirplusReq scopeA dirNode dirFh1 0 4096)
+  let plus1 := (dirPlusOut? rPlus1).getD []
+  let rRelease1 ← sendReq svc (releasedirReq scopeA dirNode dirFh1)
+  let putAfterPlaceholder ← LeanIn.Task.Async.ofIO remote.putCalls
+  let delAfterPlaceholder ← LeanIn.Task.Async.ofIO remote.deleteCalls
+  let moveAfterPlaceholder ← LeanIn.Task.Async.ofIO remote.moveCalls
+  let filesAfterPlaceholder ← LeanIn.Task.Async.ofIO (fileSet grpRoot)
+  let metaAfterPlaceholder ← LeanIn.Task.Async.ofIO metaSrc.calls
+  let stAfterPlaceholder ← statsOf svc
+  let mdPlus? := findPlus? ".metadata.json" plus1
+  let mdAttr? := plusAttr? ".metadata.json" plus1
+  let lnAttr? := plusAttr? "ln" plus1
+  let regAttr? := plusAttr? "reg" plus1
+  let peerAttr? := plusAttr? "peer" plus1
+  let regPlusNode? := (findPlus? "reg" plus1).map (fun d => d.entry.nodeid)
+  let peerPlusNode? := (findPlus? "peer" plus1).map (fun d => d.entry.nodeid)
+  let cases := cases ++
+    [ checkBool "placeholder OPENDIR grants handle backingId 0"
+        (match openOut? rOpen1 with
+         | some o => o.fh != 0 && o.backingId == 0 && o.openFlags == 0
+         | none => false) (describeResult rOpen1)
+    , checkEq "placeholder READDIRPLUS lists four names"
+        ([".metadata.json", "ln", "peer", "reg"] : List String) (plusNames plus1)
+    , checkEq "placeholder READDIRPLUS metadata dirent type 8"
+        (some (8 : UInt32)) (mdPlus?.map (fun d => d.direntType))
+    , checkBool "placeholder READDIRPLUS metadata nodeid nonzero"
+        (match mdPlus? with | some d => d.entry.nodeid != 0 | none => false)
+        s!"plus {repr plus1}"
+    , checkEq "placeholder READDIRPLUS metadata size 0"
+        (some (0 : UInt64)) (mdAttr?.map (fun a => a.size))
+    , checkEq "placeholder READDIRPLUS metadata type bits 0x8000"
+        (some (0x8000 : UInt32)) (mdAttr?.map (fun a => a.mode))
+    , checkEq "placeholder READDIRPLUS metadata uid 0"
+        (some (0 : UInt32)) (mdAttr?.map (fun a => a.uid))
+    , checkEq "placeholder READDIRPLUS metadata gid 0"
+        (some (0 : UInt32)) (mdAttr?.map (fun a => a.gid))
+    , checkEq "placeholder READDIRPLUS symlink dirent type 10"
+        (some (10 : UInt32)) ((findPlus? "ln" plus1).map (fun d => d.direntType))
+    , checkEq "placeholder READDIRPLUS symlink mode 0xA1FF"
+        (some (0xA1FF : UInt32)) (lnAttr?.map (fun a => a.mode))
+    , checkEq "placeholder READDIRPLUS symlink size 1"
+        (some (1 : UInt64)) (lnAttr?.map (fun a => a.size))
+    , checkBool "placeholder READDIRPLUS hard-link paths share nodeid"
+        (match regPlusNode?, peerPlusNode? with
+         | some a, some b => a != 0 && a == b
+         | _, _ => false)
+        s!"reg {repr regPlusNode?} peer {repr peerPlusNode?}"
+    , checkEq "placeholder READDIRPLUS hard-link reg nlink 2"
+        (some (2 : UInt32)) (regAttr?.map (fun a => a.nlink))
+    , checkEq "placeholder READDIRPLUS hard-link peer nlink 2"
+        (some (2 : UInt32)) (peerAttr?.map (fun a => a.nlink))
+    , checkEq "placeholder READDIRPLUS regular reg size 0"
+        (some (0 : UInt64)) (regAttr?.map (fun a => a.size))
+    , checkEq "placeholder READDIRPLUS regular reg mode 0x81a4"
+        (some (0x81a4 : UInt32)) (regAttr?.map (fun a => a.mode))
+    , checkOkEmpty "placeholder handle releases" rRelease1
+    , checkEq "placeholder OPENDIR/READDIRPLUS perform no remote put"
+        putBeforePlaceholder putAfterPlaceholder
+    , checkEq "placeholder OPENDIR/READDIRPLUS perform no remote delete"
+        delBeforePlaceholder delAfterPlaceholder
+    , checkEq "placeholder OPENDIR/READDIRPLUS perform no remote move"
+        moveBeforePlaceholder moveAfterPlaceholder
+    , checkEq "placeholder OPENDIR/READDIRPLUS change no cache file"
+        filesBeforePlaceholder filesAfterPlaceholder
+    , checkEq "placeholder OPENDIR/READDIRPLUS perform no metadata source call"
+        metaBeforePlaceholder metaAfterPlaceholder
+    , checkEq "placeholder OPENDIR/READDIRPLUS leave stats unchanged"
+        stBeforePlaceholder stAfterPlaceholder ]
+
+  -- Rendered metadata entry in a new listing generation
+  let rMdLookup ← sendReq svc (lookupReq scopeA dirNode ".metadata.json")
+  let mdNode := nodeIdOrZero rMdLookup
+  let metaAfterLookup ← LeanIn.Task.Async.ofIO metaSrc.calls
+  let stAfterLookup ← statsOf svc
+  let mdCacheRegular1 ← LeanIn.Task.Async.ofIO (isRegularFile mdCache)
+  let mdCacheBytes1 ← LeanIn.Task.Async.ofIO (fileHasBytes mdCache rendered1)
+  let cases := cases ++
+    [ checkBool "LOOKUP .metadata.json binds nonzero metadata node"
+        (mdNode != 0) (describeResult rMdLookup)
+    , checkEq "LOOKUP .metadata.json calls metadata source once"
+        ([metaCallOf scopeA ["dir"]] : List MetaCall) metaAfterLookup
+    , checkEq "LOOKUP .metadata.json sets metadataLoads 1"
+        (1 : Nat) stAfterLookup.metadataLoads
+    , checkEq "LOOKUP .metadata.json sets metadataPersists 1"
+        (1 : Nat) stAfterLookup.metadataPersists
+    , checkBool "LOOKUP .metadata.json writes rendered1 cache file"
+        (mdCacheRegular1 && mdCacheBytes1) s!"{mdCache}"
+    , checkEq "LOOKUP .metadata.json entry size rendered1"
+        (some (UInt64.ofNat rendered1.size))
+        ((entryOut? rMdLookup).map (fun e => e.attr.size))
+    , checkEq "LOOKUP .metadata.json entry mode 0x8124"
+        (some (0x8124 : UInt32))
+        ((entryOut? rMdLookup).map (fun e => e.attr.mode))
+    , checkEq "LOOKUP .metadata.json entry mtime metadata1.version"
+        (some metadata1.version)
+        ((entryOut? rMdLookup).map (fun e => e.attr.mtime)) ]
+
+  let putBeforeRendered ← LeanIn.Task.Async.ofIO remote.putCalls
+  let delBeforeRendered ← LeanIn.Task.Async.ofIO remote.deleteCalls
+  let moveBeforeRendered ← LeanIn.Task.Async.ofIO remote.moveCalls
+  let filesBeforeRendered ← LeanIn.Task.Async.ofIO (fileSet grpRoot)
+  let metaBeforeRendered ← LeanIn.Task.Async.ofIO metaSrc.calls
+  let stBeforeRendered ← statsOf svc
+  let rOpen2 ← sendReq svc (opendirReq scopeA dirNode 0)
+  let dirFh2 := openFhOf rOpen2
+  let rPlus2 ← sendReq svc (readdirplusReq scopeA dirNode dirFh2 0 4096)
+  let plus2 := (dirPlusOut? rPlus2).getD []
+  let rReaddir2 ← sendReq svc (readdirReq scopeA dirNode dirFh2 0 4096)
+  let reEntries := (dirOut? rReaddir2).getD []
+  let putAfterRendered ← LeanIn.Task.Async.ofIO remote.putCalls
+  let delAfterRendered ← LeanIn.Task.Async.ofIO remote.deleteCalls
+  let moveAfterRendered ← LeanIn.Task.Async.ofIO remote.moveCalls
+  let filesAfterRendered ← LeanIn.Task.Async.ofIO (fileSet grpRoot)
+  let metaAfterRendered ← LeanIn.Task.Async.ofIO metaSrc.calls
+  let stAfterRendered ← statsOf svc
+  let mdAttr2? := plusAttr? ".metadata.json" plus2
+  let mdNodeId2? := (findPlus? ".metadata.json" plus2).map (fun d => d.entry.nodeid)
+  let cases := cases ++
+    [ checkBool "rendered OPENDIR grants handle backingId 0"
+        (match openOut? rOpen2 with
+         | some o => o.fh != 0 && o.backingId == 0 && o.openFlags == 0
+         | none => false) (describeResult rOpen2)
+    , checkEq "rendered READDIRPLUS lists same four names"
+        ([".metadata.json", "ln", "peer", "reg"] : List String) (plusNames plus2)
+    , checkBool "rendered READDIRPLUS metadata nodeid nonzero"
+        (match mdNodeId2? with | some id => id != 0 | none => false)
+        s!"plus {repr plus2}"
+    , checkEq "rendered READDIRPLUS metadata size rendered1"
+        (some (UInt64.ofNat rendered1.size)) (mdAttr2?.map (fun a => a.size))
+    , checkEq "rendered READDIRPLUS metadata mode 0x8124"
+        (some (0x8124 : UInt32)) (mdAttr2?.map (fun a => a.mode))
+    , checkEq "rendered READDIRPLUS metadata nlink 1"
+        (some (1 : UInt32)) (mdAttr2?.map (fun a => a.nlink))
+    , checkEq "rendered READDIRPLUS metadata uid 1000"
+        (some (1000 : UInt32)) (mdAttr2?.map (fun a => a.uid))
+    , checkEq "rendered READDIRPLUS metadata gid 1000"
+        (some (1000 : UInt32)) (mdAttr2?.map (fun a => a.gid))
+    , checkEq "rendered READDIRPLUS metadata mtime metadata1.version"
+        (some metadata1.version) (mdAttr2?.map (fun a => a.mtime))
+    , checkEq "rendered READDIR lists same generation names"
+        (plusNames plus2) (direntNames reEntries)
+    , checkBool "rendered READDIR includes metadata dirent type 8"
+        (match findDirent ".metadata.json" reEntries with
+         | some d => d.direntType == 8
+         | none => false) s!"entries {repr reEntries}"
+    , checkEq "rendered OPENDIR/READDIR/READDIRPLUS perform no remote put"
+        putBeforeRendered putAfterRendered
+    , checkEq "rendered OPENDIR/READDIR/READDIRPLUS perform no remote delete"
+        delBeforeRendered delAfterRendered
+    , checkEq "rendered OPENDIR/READDIR/READDIRPLUS perform no remote move"
+        moveBeforeRendered moveAfterRendered
+    , checkEq "rendered OPENDIR/READDIR/READDIRPLUS change no cache file"
+        filesBeforeRendered filesAfterRendered
+    , checkEq "rendered OPENDIR/READDIR/READDIRPLUS perform no metadata source call"
+        metaBeforeRendered metaAfterRendered
+    , checkEq "rendered OPENDIR/READDIR/READDIRPLUS leave stats unchanged"
+        stBeforeRendered stAfterRendered ]
+
+  -- Generation pinning across putMetadata
+  LeanIn.Task.Async.ofIO (metaSrc.putResponse scopeA ["dir"] metadata2)
+  let _ ← putMetadataCall svc scopeA ["dir"] metadata2
+  let cacheGone ← LeanIn.Task.Async.ofIO (pathAbsent mdCache)
+  let putBeforePin ← LeanIn.Task.Async.ofIO remote.putCalls
+  let delBeforePin ← LeanIn.Task.Async.ofIO remote.deleteCalls
+  let moveBeforePin ← LeanIn.Task.Async.ofIO remote.moveCalls
+  let filesBeforePin ← LeanIn.Task.Async.ofIO (fileSet grpRoot)
+  let metaBeforePin ← LeanIn.Task.Async.ofIO metaSrc.calls
+  let stBeforePin ← statsOf svc
+  let rPlusOld ← sendReq svc (readdirplusReq scopeA dirNode dirFh2 0 4096)
+  let plusOld := (dirPlusOut? rPlusOld).getD []
+  let putAfterPin ← LeanIn.Task.Async.ofIO remote.putCalls
+  let delAfterPin ← LeanIn.Task.Async.ofIO remote.deleteCalls
+  let moveAfterPin ← LeanIn.Task.Async.ofIO remote.moveCalls
+  let filesAfterPin ← LeanIn.Task.Async.ofIO (fileSet grpRoot)
+  let metaAfterPin ← LeanIn.Task.Async.ofIO metaSrc.calls
+  let stAfterPin ← statsOf svc
+  let mdAttrOld? := plusAttr? ".metadata.json" plusOld
+  let cases := cases ++
+    [ checkBool "putMetadata removes metadata cache file" cacheGone s!"{mdCache}"
+    , checkEq "old READDIRPLUS still lists four names"
+        ([".metadata.json", "ln", "peer", "reg"] : List String) (plusNames plusOld)
+    , checkEq "old READDIRPLUS pinned metadata size rendered1"
+        (some (UInt64.ofNat rendered1.size)) (mdAttrOld?.map (fun a => a.size))
+    , checkEq "old READDIRPLUS pinned metadata mode 0x8124"
+        (some (0x8124 : UInt32)) (mdAttrOld?.map (fun a => a.mode))
+    , checkEq "old READDIRPLUS pinned metadata nlink 1"
+        (some (1 : UInt32)) (mdAttrOld?.map (fun a => a.nlink))
+    , checkEq "old READDIRPLUS pinned metadata mtime metadata1.version"
+        (some metadata1.version) (mdAttrOld?.map (fun a => a.mtime))
+    , checkEq "old READDIRPLUS performs no remote put" putBeforePin putAfterPin
+    , checkEq "old READDIRPLUS performs no remote delete" delBeforePin delAfterPin
+    , checkEq "old READDIRPLUS performs no remote move" moveBeforePin moveAfterPin
+    , checkEq "old READDIRPLUS changes no cache file" filesBeforePin filesAfterPin
+    , checkEq "old READDIRPLUS performs no metadata source call" metaBeforePin metaAfterPin
+    , checkEq "old READDIRPLUS leaves stats unchanged" stBeforePin stAfterPin ]
+
+  let rReleaseOld ← sendReq svc (releasedirReq scopeA dirNode dirFh2)
+  let cases := cases ++
+    [ checkOkEmpty "old metadata handle releases" rReleaseOld ]
+
+  let rOpen3 ← sendReq svc (opendirReq scopeA dirNode 0)
+  let dirFh3 := openFhOf rOpen3
+  let rPlusNew ← sendReq svc (readdirplusReq scopeA dirNode dirFh3 0 4096)
+  let plusNew := (dirPlusOut? rPlusNew).getD []
+  let metaAfterNew ← LeanIn.Task.Async.ofIO metaSrc.calls
+  let cacheStillGone ← LeanIn.Task.Async.ofIO (pathAbsent mdCache)
+  let mdAttrNew? := plusAttr? ".metadata.json" plusNew
+  let cases := cases ++
+    [ checkBool "new OPENDIR grants handle backingId 0"
+        (match openOut? rOpen3 with
+         | some o => o.fh != 0 && o.backingId == 0 && o.openFlags == 0
+         | none => false) (describeResult rOpen3)
+    , checkEq "new READDIRPLUS lists four names"
+        ([".metadata.json", "ln", "peer", "reg"] : List String) (plusNames plusNew)
+    , checkEq "new READDIRPLUS metadata size rendered2"
+        (some (UInt64.ofNat rendered2.size)) (mdAttrNew?.map (fun a => a.size))
+    , checkEq "new READDIRPLUS metadata mode 0x8124"
+        (some (0x8124 : UInt32)) (mdAttrNew?.map (fun a => a.mode))
+    , checkEq "new READDIRPLUS metadata nlink 1"
+        (some (1 : UInt32)) (mdAttrNew?.map (fun a => a.nlink))
+    , checkEq "new READDIRPLUS metadata uid 1000"
+        (some (1000 : UInt32)) (mdAttrNew?.map (fun a => a.uid))
+    , checkEq "new READDIRPLUS metadata gid 1000"
+        (some (1000 : UInt32)) (mdAttrNew?.map (fun a => a.gid))
+    , checkEq "new READDIRPLUS metadata mtime metadata2.version"
+        (some metadata2.version) (mdAttrNew?.map (fun a => a.mtime))
+    , checkEq "new OPENDIR/READDIRPLUS perform no extra metadata source load"
+        metaBeforePin metaAfterNew
+    , checkBool "new OPENDIR/READDIRPLUS keep metadata cache absent"
+        cacheStillGone s!"{mdCache}" ]
+
+  -- Packing, errors, and read-side isolation
+  let putBeforePack ← LeanIn.Task.Async.ofIO remote.putCalls
+  let delBeforePack ← LeanIn.Task.Async.ofIO remote.deleteCalls
+  let moveBeforePack ← LeanIn.Task.Async.ofIO remote.moveCalls
+  let filesBeforePack ← LeanIn.Task.Async.ofIO (fileSet grpRoot)
+  let metaBeforePack ← LeanIn.Task.Async.ofIO metaSrc.calls
+  let stBeforePack ← statsOf svc
+  let rTooSmall ← sendReq svc (readdirplusReq scopeA dirNode dirFh3 0 1)
+  let rLarge ← sendReq svc (readdirplusReq scopeA dirNode dirFh3 0 4096)
+  let largeEntries := (dirPlusOut? rLarge).getD []
+  let rOffset ← sendReq svc (readdirplusReq scopeA dirNode dirFh3 1 4096)
+  let offsetEntries := (dirPlusOut? rOffset).getD []
+  let rUnknownFh ← sendReq svc (readdirplusReq scopeA dirNode 999999 0 4096)
+  let rRelease3 ← sendReq svc (releasedirReq scopeA dirNode dirFh3)
+  let rReleasedPlus ← sendReq svc (readdirplusReq scopeA dirNode dirFh3 0 4096)
+  let rRelUnknown ← sendReq svc (releasedirReq scopeA dirNode 888888)
+  let rOpenReg ← sendReq svc (opendirReq scopeA regNode 0)
+  let putAfterPack ← LeanIn.Task.Async.ofIO remote.putCalls
+  let delAfterPack ← LeanIn.Task.Async.ofIO remote.deleteCalls
+  let moveAfterPack ← LeanIn.Task.Async.ofIO remote.moveCalls
+  let filesAfterPack ← LeanIn.Task.Async.ofIO (fileSet grpRoot)
+  let metaAfterPack ← LeanIn.Task.Async.ofIO metaSrc.calls
+  let stAfterPack ← statsOf svc
+  let cases := cases ++
+    [ checkEq "readdirplus buffer too small replies empty list"
+        (some ([] : List DirentPlus)) (dirPlusOut? rTooSmall)
+    , checkEq "readdirplus large buffer lists four records in order"
+        ([".metadata.json", "ln", "peer", "reg"] : List String) (plusNames largeEntries)
+    , checkEq "readdirplus large buffer offsets are 1 through 4"
+        ([1, 2, 3, 4] : List UInt64) (largeEntries.map (fun d => d.off))
+    , checkEq "readdirplus offset 1 skips leading record"
+        (["ln", "peer", "reg"] : List String) (plusNames offsetEntries)
+    , checkEq "readdirplus offset 1 keeps offsets 2 through 4"
+        ([2, 3, 4] : List UInt64) (offsetEntries.map (fun d => d.off))
+    , checkErr "readdirplus unknown handle returns badf" .badf rUnknownFh
+    , checkOkEmpty "RELEASEDIR new handle returns ok empty" rRelease3
+    , checkErr "readdirplus after release returns badf" .badf rReleasedPlus
+    , checkOkEmpty "RELEASEDIR unknown fh returns ok empty" rRelUnknown
+    , checkErr "OPENDIR on regular file returns notdir" .notdir rOpenReg
+    , checkEq "read-side packing/error controls perform no remote put"
+        putBeforePack putAfterPack
+    , checkEq "read-side packing/error controls perform no remote delete"
+        delBeforePack delAfterPack
+    , checkEq "read-side packing/error controls perform no remote move"
+        moveBeforePack moveAfterPack
+    , checkEq "read-side packing/error controls change no cache file"
+        filesBeforePack filesAfterPack
+    , checkEq "read-side packing/error controls perform no metadata source call"
+        metaBeforePack metaAfterPack
+    , checkEq "read-side packing/error controls leave stats unchanged"
+        stBeforePack stAfterPack ]
+  pure cases
+
+private def wp16Group (root : System.FilePath)
+    (_push : LeanIn.Task.Item → BaseIO Unit) : LeanIn.Task.Async CheckGroup := do
+  let cases ← wp16Cases root
+  pure { name := "WP16", cases := cases }
+
+-- WP17 -------------------------------------------------------------------------------------
+
+private def wp17Cases (root : System.FilePath) : LeanIn.Task.Async (List CheckCase) := do
+  let grpRoot := root / "WP17"
+  LeanIn.Task.Async.ofIO (ensureDir grpRoot)
+  let remote ← LeanIn.Task.Async.ofIO newFakeRemote
+  let metaSrc ← LeanIn.Task.Async.ofIO newFakeMetadata
+  let config : Config := { cacheRoot := grpRoot, blockingWorkers := 2 }
+  let svc ← newService grpRoot remote metaSrc 2
+  let _ ← putEntry svc (dirEntry ["ls"] 0x1ed 1000 1000 true .mode)
+  let _ ← putEntry svc (dirEntry ["ls", "meta"] 0x1ed 1000 1000 true .mode)
+  let fBytes := ByteArray.mk #[1, 2, 3, 4, 5]
+  let srcBytes := ByteArray.mk #[1, 2, 3, 4, 5]
+  let dstBytes := ByteArray.mk #[0, 0, 0]
+  let _ ← putEntry svc (virtualEntry ["ls", "f"] fBytes 0x1a4 1000 1000 true 1 .mode)
+  let _ ← putEntry svc (virtualEntry ["ls", "src"] srcBytes 0x1a4 1000 1000 true 1 .mode)
+  let _ ← putEntry svc (virtualEntry ["ls", "dst"] dstBytes 0x1a4 1000 1000 true 1 .mode)
+  let _ ← putEntry svc (backingEntry ["ls", "b"] 9 1 0x1a4 1000 1000 .mode)
+  let bBytes := ByteArray.mk #[42]
+  LeanIn.Task.Async.ofIO (remote.seed scopeA ["ls", "b"] bBytes)
+  let lsNode ← lookupNode svc scopeA 1 "ls"
+  let fNode ← lookupNode svc scopeA lsNode "f"
+  let srcNode ← lookupNode svc scopeA lsNode "src"
+  let dstNode ← lookupNode svc scopeA lsNode "dst"
+  let metaNode ← lookupNode svc scopeA lsNode "meta"
+  let bNode ← lookupNode svc scopeA lsNode "b"
+  let fCache := (cachePath? config scopeA ["ls", "f"]).getD ""
+  let dstCache := (cachePath? config scopeA ["ls", "dst"]).getD ""
+  let srcCache := (cachePath? config scopeA ["ls", "src"]).getD ""
+  let bCache := (cachePath? config scopeA ["ls", "b"]).getD ""
+  let metadataPath := metadataStoragePath ["ls", "meta"]
+  let metaCache := (cachePath? config scopeA metadataPath).getD ""
+  let cases0 : List CheckCase := []
+
+  -- Setup handles (read snapshots opened before mutation)
+  let rOpenFRead ← sendReq svc (openReq scopeA fNode 0)
+  let fReadFh := openFhOf rOpenFRead
+  let rOpenFWrite ← sendReq svc (openReq scopeA fNode 1)
+  let fWriteFh := openFhOf rOpenFWrite
+  let rOpenDstRead ← sendReq svc (openReq scopeA dstNode 0)
+  let dstReadFh := openFhOf rOpenDstRead
+  let rOpenDstWrite ← sendReq svc (openReq scopeA dstNode 1)
+  let dstWriteFh := openFhOf rOpenDstWrite
+  let rOpenSrc ← sendReq svc (openReq scopeA srcNode 0)
+  let srcFh := openFhOf rOpenSrc
+  let putBase ← LeanIn.Task.Async.ofIO remote.putCalls
+  let fCacheAbsentBase ← LeanIn.Task.Async.ofIO (pathAbsent fCache)
+  let dstCacheAbsentBase ← LeanIn.Task.Async.ofIO (pathAbsent dstCache)
+  let srcCacheAbsentBase ← LeanIn.Task.Async.ofIO (pathAbsent srcCache)
+  let stBase ← statsOf svc
+  let metaBase ← LeanIn.Task.Async.ofIO metaSrc.calls
+  let cases := cases0 ++
+    [ checkBool "read-open f grants snapshot handle"
+        (openOutMatches rOpenFRead fReadFh 0) (describeResult rOpenFRead)
+    , checkBool "write-open f grants writable handle"
+        (openGranted rOpenFWrite) (describeResult rOpenFWrite)
+    , checkBool "read-open dst grants snapshot handle"
+        (openOutMatches rOpenDstRead dstReadFh 0) (describeResult rOpenDstRead)
+    , checkBool "write-open dst grants writable handle"
+        (openGranted rOpenDstWrite) (describeResult rOpenDstWrite)
+    , checkBool "read-open src grants snapshot handle"
+        (openOutMatches rOpenSrc srcFh 0) (describeResult rOpenSrc)
+    , checkEq "WP17 setup performs no remote put" ([] : List PutCall) putBase
+    , checkBool "WP17 setup leaves f cache absent" fCacheAbsentBase s!"{fCache}"
+    , checkBool "WP17 setup leaves dst cache absent" dstCacheAbsentBase s!"{dstCache}"
+    , checkBool "WP17 setup leaves src cache absent" srcCacheAbsentBase s!"{srcCache}"
+    , checkEq "WP17 setup leaves writeThroughs 0" (0 : Nat) stBase.writeThroughs
+    , checkEq "WP17 setup performs no metadata source call" ([] : List MetaCall) metaBase ]
+
+  -- Paired FALLOCATE setup red assertion
+  let expectedF := ByteArray.mk #[1, 2, 3, 4, 5, 0, 0]
+  let rAlloc ← sendReq svc (fallocateReq scopeA fNode fWriteFh 5 2 0)
+  let putAfterAlloc ← LeanIn.Task.Async.ofIO remote.putCalls
+  let newPutsAlloc := List.drop putBase.length putAfterAlloc
+  let recFAlloc ← LeanIn.Task.Async.ofIO (remote.record? scopeA ["ls", "f"])
+  let fCacheRegularAlloc ← LeanIn.Task.Async.ofIO (isRegularFile fCache)
+  let fCacheBytesAlloc ← LeanIn.Task.Async.ofIO (fileHasBytes fCache expectedF)
+  let noTmpAlloc ← LeanIn.Task.Async.ofIO (noTmpUnder grpRoot)
+  let stAlloc ← statsOf svc
+  let metaAlloc ← LeanIn.Task.Async.ofIO metaSrc.calls
+  let cases := cases ++
+    [ checkOkEmpty "FALLOCATE allocate extends f" rAlloc
+    , checkEq "FALLOCATE performs one put of extended bytes for f" (1 : Nat)
+        (putCount scopeA ["ls", "f"] expectedF newPutsAlloc)
+    , checkEq "FALLOCATE performs exactly one new put" (1 : Nat) newPutsAlloc.length
+    , checkOptBytesEq "FALLOCATE leaves remote record with extended bytes"
+        (some expectedF) recFAlloc
+    , checkBool "FALLOCATE writes regular cache file with extended bytes"
+        (fCacheRegularAlloc && fCacheBytesAlloc) s!"{fCache}"
+    , checkBool "FALLOCATE leaves no temporary cache file" noTmpAlloc s!"{grpRoot}"
+    , checkEq "FALLOCATE increments writeThroughs by 1"
+        (stBase.writeThroughs + 1) stAlloc.writeThroughs
+    , checkEq "FALLOCATE performs no metadata source call" metaBase metaAlloc ]
+
+  -- Paired COPY_FILE_RANGE setup red assertion
+  let expectedDst := ByteArray.mk #[0, 2, 3, 4]
+  let rCopy ← sendReq svc (copyFileRangeReq scopeA dstNode srcFh 1 dstWriteFh 1 3 0)
+  let putAfterCopy ← LeanIn.Task.Async.ofIO remote.putCalls
+  let newPutsCopy := List.drop putAfterAlloc.length putAfterCopy
+  let recDstCopy ← LeanIn.Task.Async.ofIO (remote.record? scopeA ["ls", "dst"])
+  let dstCacheRegularCopy ← LeanIn.Task.Async.ofIO (isRegularFile dstCache)
+  let dstCacheBytesCopy ← LeanIn.Task.Async.ofIO (fileHasBytes dstCache expectedDst)
+  let noTmpCopy ← LeanIn.Task.Async.ofIO (noTmpUnder grpRoot)
+  let stCopy ← statsOf svc
+  let metaCopy ← LeanIn.Task.Async.ofIO metaSrc.calls
+  let srcCacheAbsentCopy ← LeanIn.Task.Async.ofIO (pathAbsent srcCache)
+  let recSrcCopy ← LeanIn.Task.Async.ofIO (remote.record? scopeA ["ls", "src"])
+  let cases := cases ++
+    [ checkWriteOut "COPY into dst replies write size 3" 3 rCopy
+    , checkEq "COPY performs one put of destination bytes for dst" (1 : Nat)
+        (putCount scopeA ["ls", "dst"] expectedDst newPutsCopy)
+    , checkEq "COPY performs exactly one new put" (1 : Nat) newPutsCopy.length
+    , checkOptBytesEq "COPY leaves destination remote record with expected bytes"
+        (some expectedDst) recDstCopy
+    , checkBool "COPY destination cache file is regular with expected bytes"
+        (dstCacheRegularCopy && dstCacheBytesCopy) s!"{dstCache}"
+    , checkBool "COPY leaves no temporary cache file" noTmpCopy s!"{grpRoot}"
+    , checkEq "COPY increments writeThroughs by 1"
+        (stAlloc.writeThroughs + 1) stCopy.writeThroughs
+    , checkEq "COPY records no put for source path" (0 : Nat)
+        (putPathCount scopeA ["ls", "src"] newPutsCopy)
+    , checkBool "COPY creates no source cache file" srcCacheAbsentCopy s!"{srcCache}"
+    , checkOptBytesEq "COPY leaves source remote record absent" none recSrcCopy
+    , checkEq "COPY performs no metadata source call" metaAlloc metaCopy ]
+
+  -- Metadata snapshot setup (LOOKUP then OPEN flags 0)
+  let metadata1 : Provider.Metadata := { version := 1, entries := [("k", "m")] }
+  let rendered1 := Provider.Metadata.renderJson metadata1
+  LeanIn.Task.Async.ofIO (metaSrc.putResponse scopeA ["ls", "meta"] metadata1)
+  let rMdLookup ← sendReq svc (lookupReq scopeA metaNode ".metadata.json")
+  let mdNode := nodeIdOrZero rMdLookup
+  let metaCallsLookup ← LeanIn.Task.Async.ofIO metaSrc.calls
+  let stLookup ← statsOf svc
+  let metaCacheRegular1 ← LeanIn.Task.Async.ofIO (isRegularFile metaCache)
+  let metaCacheBytes1 ← LeanIn.Task.Async.ofIO (fileHasBytes metaCache rendered1)
+  let rMdOpen ← sendReq svc (openReq scopeA mdNode 0)
+  let mdFh := openFhOf rMdOpen
+  let metaCallsOpen ← LeanIn.Task.Async.ofIO metaSrc.calls
+  let stOpen ← statsOf svc
+  let metaCacheBytes2 ← LeanIn.Task.Async.ofIO (fileHasBytes metaCache rendered1)
+  let cases := cases ++
+    [ checkBool "metadata LOOKUP binds nonzero node"
+        (mdNode != 0) (describeResult rMdLookup)
+    , checkEq "metadata LOOKUP calls source once"
+        ([metaCallOf scopeA ["ls", "meta"]] : List MetaCall) metaCallsLookup
+    , checkEq "metadata LOOKUP sets metadataLoads 1"
+        (1 : Nat) stLookup.metadataLoads
+    , checkEq "metadata LOOKUP sets metadataPersists 1"
+        (1 : Nat) stLookup.metadataPersists
+    , checkBool "metadata LOOKUP writes regular cache rendered1"
+        (metaCacheRegular1 && metaCacheBytes1) s!"{metaCache}"
+    , checkBool "metadata OPEN grants snapshot handle backingId 0"
+        (openOutMatches rMdOpen mdFh 0) (describeResult rMdOpen)
+    , checkEq "metadata OPEN reloads source twice total"
+        ([metaCallOf scopeA ["ls", "meta"], metaCallOf scopeA ["ls", "meta"]] : List MetaCall)
+        metaCallsOpen
+    , checkEq "metadata OPEN sets metadataLoads 2" (2 : Nat) stOpen.metadataLoads
+    , checkEq "metadata OPEN keeps metadataPersists 1" (1 : Nat) stOpen.metadataPersists
+    , checkBool "metadata OPEN keeps rendered1 cache bytes"
+        metaCacheBytes2 s!"{metaCache}" ]
+
+  -- Backing passthrough setup
+  let rOpenB ← sendReq svc (openReq scopeA bNode 0)
+  let bFh := openFhOf rOpenB
+  let bCacheRegular ← LeanIn.Task.Async.ofIO (isRegularFile bCache)
+  let bCacheBytes ← LeanIn.Task.Async.ofIO (fileHasBytes bCache bBytes)
+  let cases := cases ++
+    [ checkBool "backing read-open returns passthrough handle backingId 9"
+        (match openOut? rOpenB with
+         | some o => o.fh != 0 && o.backingId == 9 && o.openFlags == 0
+         | none => false) (describeResult rOpenB)
+    , checkBool "backing read-open persists cache bytes"
+        (bCacheRegular && bCacheBytes) s!"{bCache}" ]
+
+  -- LSEEK battery: live, pinned, metadata, passthrough, validation
+  let minusOne : UInt64 := UInt64.ofNat ((2 : Nat) ^ 64 - 1)
+  let minusTwo : UInt64 := UInt64.ofNat ((2 : Nat) ^ 64 - 2)
+  let minusEight : UInt64 := UInt64.ofNat ((2 : Nat) ^ 64 - 8)
+  let int64MaxU64 : UInt64 := UInt64.ofNat ((2 : Nat) ^ 63 - 1)
+  let renderedSize : UInt64 := UInt64.ofNat rendered1.size
+  let putBeforeLseek ← LeanIn.Task.Async.ofIO remote.putCalls
+  let delBeforeLseek ← LeanIn.Task.Async.ofIO remote.deleteCalls
+  let moveBeforeLseek ← LeanIn.Task.Async.ofIO remote.moveCalls
+  let fetchBeforeLseek ← LeanIn.Task.Async.ofIO remote.fetchCalls
+  let filesBeforeLseek ← LeanIn.Task.Async.ofIO (fileSet grpRoot)
+  let metaBeforeLseek ← LeanIn.Task.Async.ofIO metaSrc.calls
+  let stBeforeLseek ← statsOf svc
+  let metaCacheBeforeLseek ← LeanIn.Task.Async.ofIO (readFileBytes? metaCache)
+  let fCacheBeforeLseek ← LeanIn.Task.Async.ofIO (readFileBytes? fCache)
+  let dstCacheBeforeLseek ← LeanIn.Task.Async.ofIO (readFileBytes? dstCache)
+  let bCacheBeforeLseek ← LeanIn.Task.Async.ofIO (readFileBytes? bCache)
+  let rSet0 ← sendReq svc (lseekReq scopeA fNode fWriteFh 0 0)
+  let rCur3 ← sendReq svc (lseekReq scopeA fNode fWriteFh 3 1)
+  let rEnd0 ← sendReq svc (lseekReq scopeA fNode fWriteFh 0 2)
+  let rEndPlus2 ← sendReq svc (lseekReq scopeA fNode fWriteFh 2 2)
+  let rEndMinus2 ← sendReq svc (lseekReq scopeA fNode fWriteFh minusTwo 2)
+  let rEndNeg ← sendReq svc (lseekReq scopeA fNode fWriteFh minusEight 2)
+  let rEndOverflow ← sendReq svc (lseekReq scopeA fNode fWriteFh int64MaxU64 2)
+  let rData4 ← sendReq svc (lseekReq scopeA fNode fWriteFh 4 3)
+  let rDataAt ← sendReq svc (lseekReq scopeA fNode fWriteFh 7 3)
+  let rDataPast ← sendReq svc (lseekReq scopeA fNode fWriteFh 8 3)
+  let rHole0 ← sendReq svc (lseekReq scopeA fNode fWriteFh 0 4)
+  let rHole7 ← sendReq svc (lseekReq scopeA fNode fWriteFh 7 4)
+  let rHolePast ← sendReq svc (lseekReq scopeA fNode fWriteFh 8 4)
+  let rBadWhence ← sendReq svc (lseekReq scopeA fNode fWriteFh 0 5)
+  let rNegSet ← sendReq svc (lseekReq scopeA fNode fWriteFh minusOne 0)
+  let rNegCur ← sendReq svc (lseekReq scopeA fNode fWriteFh minusOne 1)
+  let rNegData ← sendReq svc (lseekReq scopeA fNode fWriteFh minusOne 3)
+  let rNegHole ← sendReq svc (lseekReq scopeA fNode fWriteFh minusOne 4)
+  let rUnknownFh ← sendReq svc (lseekReq scopeA fNode 999999 0 0)
+  let rPinnedF ← sendReq svc (lseekReq scopeA fNode fReadFh 0 2)
+  let rPinnedDst ← sendReq svc (lseekReq scopeA dstNode dstReadFh 0 2)
+  let rLiveDst ← sendReq svc (lseekReq scopeA dstNode dstWriteFh 0 2)
+  let rMdEnd ← sendReq svc (lseekReq scopeA mdNode mdFh 0 2)
+  let rMdHole ← sendReq svc (lseekReq scopeA mdNode mdFh 0 4)
+  let rMdDataAt ← sendReq svc (lseekReq scopeA mdNode mdFh renderedSize 3)
+  let rMdDataPast ← sendReq svc (lseekReq scopeA mdNode mdFh (renderedSize + 1) 3)
+  let rMdSet4 ← sendReq svc (lseekReq scopeA mdNode mdFh 4 0)
+  let rMdCur3 ← sendReq svc (lseekReq scopeA mdNode mdFh 3 1)
+  let rBacking ← sendReq svc (lseekReq scopeA bNode bFh 0 2)
+  let putAfterLseek ← LeanIn.Task.Async.ofIO remote.putCalls
+  let delAfterLseek ← LeanIn.Task.Async.ofIO remote.deleteCalls
+  let moveAfterLseek ← LeanIn.Task.Async.ofIO remote.moveCalls
+  let fetchAfterLseek ← LeanIn.Task.Async.ofIO remote.fetchCalls
+  let filesAfterLseek ← LeanIn.Task.Async.ofIO (fileSet grpRoot)
+  let metaAfterLseek ← LeanIn.Task.Async.ofIO metaSrc.calls
+  let stAfterLseek ← statsOf svc
+  let metaCacheAfterLseek ← LeanIn.Task.Async.ofIO (readFileBytes? metaCache)
+  let fCacheAfterLseek ← LeanIn.Task.Async.ofIO (readFileBytes? fCache)
+  let dstCacheAfterLseek ← LeanIn.Task.Async.ofIO (readFileBytes? dstCache)
+  let bCacheAfterLseek ← LeanIn.Task.Async.ofIO (readFileBytes? bCache)
+  let cases := cases ++
+    [ checkLseekOffset "SEEK_SET 0 returns 0" 0 rSet0
+    , checkLseekOffset "SEEK_CUR 3 returns 3" 3 rCur3
+    , checkLseekOffset "SEEK_END 0 returns live size 7" 7 rEnd0
+    , checkLseekOffset "SEEK_END +2 returns 9" 9 rEndPlus2
+    , checkLseekOffset "SEEK_END -2 returns 5" 5 rEndMinus2
+    , checkErr "SEEK_END resulting negative returns inval" .inval rEndNeg
+    , checkErr "SEEK_END overflow returns overflow" .overflow rEndOverflow
+    , checkLseekOffset "SEEK_DATA before size returns offset" 4 rData4
+    , checkErr "SEEK_DATA at size returns nodata" .nodata rDataAt
+    , checkErr "SEEK_DATA past size returns nodata" .nodata rDataPast
+    , checkLseekOffset "SEEK_HOLE 0 returns size" 7 rHole0
+    , checkLseekOffset "SEEK_HOLE 7 returns size" 7 rHole7
+    , checkErr "SEEK_HOLE past size returns nodata" .nodata rHolePast
+    , checkErr "invalid whence returns inval" .inval rBadWhence
+    , checkErr "negative SEEK_SET returns inval" .inval rNegSet
+    , checkErr "negative SEEK_CUR returns inval" .inval rNegCur
+    , checkErr "negative SEEK_DATA returns inval" .inval rNegData
+    , checkErr "negative SEEK_HOLE returns inval" .inval rNegHole
+    , checkErr "LSEEK unknown fh returns badf" .badf rUnknownFh
+    , checkLseekOffset "pinned f read handle uses old size 5" 5 rPinnedF
+    , checkLseekOffset "pinned dst read handle uses old size 3" 3 rPinnedDst
+    , checkLseekOffset "live dst writable handle uses size 4" 4 rLiveDst
+    , checkLseekOffset "metadata snapshot SEEK_END 0 returns rendered size"
+        renderedSize rMdEnd
+    , checkLseekOffset "metadata snapshot SEEK_HOLE 0 returns rendered size"
+        renderedSize rMdHole
+    , checkErr "metadata snapshot SEEK_DATA at EOF returns nodata" .nodata rMdDataAt
+    , checkErr "metadata snapshot SEEK_DATA past EOF returns nodata" .nodata rMdDataPast
+    , checkLseekOffset "metadata snapshot SEEK_SET 4 returns 4" 4 rMdSet4
+    , checkLseekOffset "metadata snapshot SEEK_CUR 3 returns 3" 3 rMdCur3
+    , checkErr "backing passthrough LSEEK returns nosys" .nosys rBacking
+    , checkEq "LSEEK battery performs no remote put" putBeforeLseek putAfterLseek
+    , checkEq "LSEEK battery performs no remote delete" delBeforeLseek delAfterLseek
+    , checkEq "LSEEK battery performs no remote move" moveBeforeLseek moveAfterLseek
+    , checkEq "LSEEK battery performs no remote fetch" fetchBeforeLseek fetchAfterLseek
+    , checkEq "LSEEK battery changes no cache file" filesBeforeLseek filesAfterLseek
+    , checkEq "LSEEK battery performs no metadata source call"
+        metaBeforeLseek metaAfterLseek
+    , checkEq "LSEEK battery leaves stats unchanged" stBeforeLseek stAfterLseek
+    , checkOptBytesEq "LSEEK battery leaves metadata cache bytes unchanged"
+        metaCacheBeforeLseek metaCacheAfterLseek
+    , checkOptBytesEq "LSEEK battery leaves f cache bytes unchanged"
+        fCacheBeforeLseek fCacheAfterLseek
+    , checkOptBytesEq "LSEEK battery leaves dst cache bytes unchanged"
+        dstCacheBeforeLseek dstCacheAfterLseek
+    , checkOptBytesEq "LSEEK battery leaves b cache bytes unchanged"
+        bCacheBeforeLseek bCacheAfterLseek ]
+  pure cases
+
+private def wp17Group (root : System.FilePath)
+    (_push : LeanIn.Task.Item → BaseIO Unit) : LeanIn.Task.Async CheckGroup := do
+  let cases ← wp17Cases root
+  pure { name := "WP17", cases := cases }
+
+-- WP18 -------------------------------------------------------------------------------------
+
+private def wp18Cases (root : System.FilePath) : LeanIn.Task.Async (List CheckCase) := do
+  let grpRoot := root / "WP18"
+  LeanIn.Task.Async.ofIO (ensureDir grpRoot)
+  let remote ← LeanIn.Task.Async.ofIO newFakeRemote
+  let metaSrc ← LeanIn.Task.Async.ofIO newFakeMetadata
+  let config : Config := { cacheRoot := grpRoot, blockingWorkers := 2 }
+  let svc ← newService grpRoot remote metaSrc 2
+  let _ ← putEntry svc (dirEntry ["st"] 0x1ed 1000 1000 true .mode)
+  let _ ← putEntry svc (dirEntry ["st", "meta"] 0x1ed 1000 1000 true .mode)
+  let fBytes := ByteArray.mk #[1, 2, 3, 4, 5]
+  let srcBytes := ByteArray.mk #[1, 2, 3, 4, 5]
+  let dstBytes := ByteArray.mk #[0, 0, 0]
+  let regBytes := ByteArray.mk #[10, 20, 30, 40, 50]
+  let _ ← putEntry svc (virtualEntry ["st", "f"] fBytes 0x1a4 1000 1000 true 1 .mode)
+  let _ ← putEntry svc (virtualEntry ["st", "src"] srcBytes 0x1a4 1000 1000 true 1 .mode)
+  let _ ← putEntry svc (virtualEntry ["st", "dst"] dstBytes 0x1a4 1000 1000 true 1 .mode)
+  let _ ← putEntry svc (virtualEntry ["st", "reg"] regBytes 0x1a4 1000 1000 true 1 .mode)
+  let stNode ← lookupNode svc scopeA 1 "st"
+  let metaNode ← lookupNode svc scopeA stNode "meta"
+  let fNode ← lookupNode svc scopeA stNode "f"
+  let srcNode ← lookupNode svc scopeA stNode "src"
+  let dstNode ← lookupNode svc scopeA stNode "dst"
+  let regNode ← lookupNode svc scopeA stNode "reg"
+  let rLinkPeer ← sendReq svc (linkReq scopeA stNode "peer" regNode)
+  let peerNode := nodeIdOrZero rLinkPeer
+  let rSym ← sendReq svc (symlinkReq scopeA stNode "ln" "t")
+  let symNode := nodeIdOrZero rSym
+  let rOpenF ← sendReq svc (openReq scopeA fNode 1)
+  let fFh := openFhOf rOpenF
+  let rFalloc ← sendReq svc (fallocateReq scopeA fNode fFh 5 2 0)
+  let rOpenSrc ← sendReq svc (openReq scopeA srcNode 0)
+  let srcFh := openFhOf rOpenSrc
+  let rOpenDst ← sendReq svc (openReq scopeA dstNode 1)
+  let dstFh := openFhOf rOpenDst
+  let rCopy ← sendReq svc (copyFileRangeReq scopeA dstNode srcFh 1 dstFh 1 3 0)
+  let metadata1 : Provider.Metadata := { version := 1, entries := [("a", "1")] }
+  let metadata2 : Provider.Metadata := { version := 2, entries := [("b", "2"), ("c", "3")] }
+  let rendered1 := Provider.Metadata.renderJson metadata1
+  let rendered2 := Provider.Metadata.renderJson metadata2
+  LeanIn.Task.Async.ofIO (metaSrc.putResponse scopeA ["st", "meta"] metadata1)
+  let metadataPath := metadataStoragePath ["st", "meta"]
+  let metaCache := (cachePath? config scopeA metadataPath).getD ""
+  let cases0 : List CheckCase := []
+
+  let cases := cases0 ++
+    [ checkBool "LINK peer shares reg nodeid"
+        (peerNode != 0 && peerNode == regNode) (describeResult rLinkPeer)
+    , checkBool "SYMLINK ln binds nonzero node"
+        (symNode != 0) (describeResult rSym)
+    , checkOkEmpty "setup FALLOCATE extends f" rFalloc
+    , checkWriteOut "setup COPY fills dst" 3 rCopy ]
+
+  -- Metadata LOOKUP binds node and persists rendered1
+  let rMdLookup ← sendReq svc (lookupReq scopeA metaNode ".metadata.json")
+  let mdNode := nodeIdOrZero rMdLookup
+  let metaCallsLookup ← LeanIn.Task.Async.ofIO metaSrc.calls
+  let stLookup ← statsOf svc
+  let mdCacheRegular1 ← LeanIn.Task.Async.ofIO (isRegularFile metaCache)
+  let mdCacheBytes1 ← LeanIn.Task.Async.ofIO (fileHasBytes metaCache rendered1)
+  let cases := cases ++
+    [ checkBool "metadata LOOKUP binds nonzero node"
+        (mdNode != 0) (describeResult rMdLookup)
+    , checkEq "metadata LOOKUP calls source once"
+        ([metaCallOf scopeA ["st", "meta"]] : List MetaCall) metaCallsLookup
+    , checkEq "metadata LOOKUP sets metadataLoads 1"
+        (1 : Nat) stLookup.metadataLoads
+    , checkEq "metadata LOOKUP sets metadataPersists 1"
+        (1 : Nat) stLookup.metadataPersists
+    , checkBool "metadata LOOKUP writes rendered1 regular cache file"
+        (mdCacheRegular1 && mdCacheBytes1) s!"{metaCache}"
+    , checkEq "metadata LOOKUP entry size rendered1"
+        (some (UInt64.ofNat rendered1.size))
+        ((entryOut? rMdLookup).map (fun e => e.attr.size))
+    , checkEq "metadata LOOKUP entry mode 0x8124"
+        (some (0x8124 : UInt32))
+        ((entryOut? rMdLookup).map (fun e => e.attr.mode)) ]
+
+  -- Composition red: STATX on metadata node reloads source and persists rendered2
+  LeanIn.Task.Async.ofIO (metaSrc.putResponse scopeA ["st", "meta"] metadata2)
+  let _ ← putMetadataCall svc scopeA ["st", "meta"] metadata2
+  let cacheGone ← LeanIn.Task.Async.ofIO (pathAbsent metaCache)
+  let putBeforeStx ← LeanIn.Task.Async.ofIO remote.putCalls
+  let delBeforeStx ← LeanIn.Task.Async.ofIO remote.deleteCalls
+  let moveBeforeStx ← LeanIn.Task.Async.ofIO remote.moveCalls
+  let filesBeforeStx ← LeanIn.Task.Async.ofIO (fileSet grpRoot)
+  let metaCallsBeforeStx ← LeanIn.Task.Async.ofIO metaSrc.calls
+  let stBeforeStx ← statsOf svc
+  let rStx ← sendReq svc (statxReq scopeA mdNode 0 0)
+  let putAfterStx ← LeanIn.Task.Async.ofIO remote.putCalls
+  let delAfterStx ← LeanIn.Task.Async.ofIO remote.deleteCalls
+  let moveAfterStx ← LeanIn.Task.Async.ofIO remote.moveCalls
+  let filesAfterStx ← LeanIn.Task.Async.ofIO (fileSet grpRoot)
+  let metaCallsAfterStx ← LeanIn.Task.Async.ofIO metaSrc.calls
+  let stAfterStx ← statsOf svc
+  let mdCacheRegular2 ← LeanIn.Task.Async.ofIO (isRegularFile metaCache)
+  let mdCacheBytes2 ← LeanIn.Task.Async.ofIO (fileHasBytes metaCache rendered2)
+  let noTmpStx ← LeanIn.Task.Async.ofIO (noTmpUnder grpRoot)
+  let otherFilesAfter := filesAfterStx.filter (fun s => s != metaCache.toString)
+  let cases := cases ++
+    [ checkBool "putMetadata removes metadata cache file" cacheGone s!"{metaCache}"
+    , checkBool "STATX metadata replies ok statx"
+        (statxOut? rStx).isSome (describeResult rStx)
+    , checkBool "STATX metadata reports metadata2 attrs"
+        (statxFieldsOk rStx (UInt64.ofNat rendered2.size) 0x8124 1 1000 1000 metadata2.version)
+        s!"{describeResult rStx}"
+    , checkEq "STATX metadata inode matches metadata nodeid"
+        (some mdNode) (statxIno? rStx)
+    , checkEq "STATX metadata reloads source once more"
+        (metaCallsBeforeStx ++ [metaCallOf scopeA ["st", "meta"]]) metaCallsAfterStx
+    , checkEq "STATX metadata increments metadataLoads"
+        (stBeforeStx.metadataLoads + 1) stAfterStx.metadataLoads
+    , checkEq "STATX metadata increments metadataPersists"
+        (stBeforeStx.metadataPersists + 1) stAfterStx.metadataPersists
+    , checkBool "STATX metadata rewrites regular cache file with rendered2"
+        (mdCacheRegular2 && mdCacheBytes2) s!"{metaCache}"
+    , checkBool "STATX metadata leaves no temporary cache file" noTmpStx s!"{grpRoot}"
+    , checkEq "STATX metadata performs no remote put" putBeforeStx putAfterStx
+    , checkEq "STATX metadata performs no remote delete" delBeforeStx delAfterStx
+    , checkEq "STATX metadata performs no remote move" moveBeforeStx moveAfterStx
+    , checkEq "STATX metadata changes no other cache file"
+        filesBeforeStx otherFilesAfter ]
+
+  -- Composition red: policy deny precheck on metadata target
+  let _ ← putPolicyCall svc metadataPath (.deny .perm)
+  let putBeforeDeny ← LeanIn.Task.Async.ofIO remote.putCalls
+  let delBeforeDeny ← LeanIn.Task.Async.ofIO remote.deleteCalls
+  let moveBeforeDeny ← LeanIn.Task.Async.ofIO remote.moveCalls
+  let filesBeforeDeny ← LeanIn.Task.Async.ofIO (fileSet grpRoot)
+  let metaBeforeDeny ← LeanIn.Task.Async.ofIO metaSrc.calls
+  let stBeforeDeny ← statsOf svc
+  let rDenyStx ← sendReq svc (statxReq scopeA mdNode 0 0)
+  let putAfterDeny ← LeanIn.Task.Async.ofIO remote.putCalls
+  let delAfterDeny ← LeanIn.Task.Async.ofIO remote.deleteCalls
+  let moveAfterDeny ← LeanIn.Task.Async.ofIO remote.moveCalls
+  let filesAfterDeny ← LeanIn.Task.Async.ofIO (fileSet grpRoot)
+  let metaAfterDeny ← LeanIn.Task.Async.ofIO metaSrc.calls
+  let stAfterDeny ← statsOf svc
+  let mdCacheAbsentDeny ← LeanIn.Task.Async.ofIO (pathAbsent metaCache)
+  let _ ← putPolicyCall svc metadataPath .mode
+  let cases := cases ++
+    [ checkErr "STATX under deny policy returns perm" .perm rDenyStx
+    , checkEq "STATX under deny policy increments permissionRefusals"
+        (stBeforeDeny.permissionRefusals + 1) stAfterDeny.permissionRefusals
+    , checkEq "STATX under deny policy changes only permissionRefusals"
+        { stBeforeDeny with
+            permissionRefusals := stBeforeDeny.permissionRefusals + 1 }
+        stAfterDeny
+    , checkEq "STATX under deny policy performs no metadata source call"
+        metaBeforeDeny metaAfterDeny
+    , checkBool "STATX under deny policy writes no metadata cache file"
+        mdCacheAbsentDeny s!"{metaCache}"
+    , checkEq "STATX under deny policy performs no remote put" putBeforeDeny putAfterDeny
+    , checkEq "STATX under deny policy performs no remote delete" delBeforeDeny delAfterDeny
+    , checkEq "STATX under deny policy performs no remote move" moveBeforeDeny moveAfterDeny
+    , checkEq "STATX under deny policy changes no cache file" filesBeforeDeny filesAfterDeny ]
+
+  -- Unbound metadata target control
+  let putBeforeUnbound ← LeanIn.Task.Async.ofIO remote.putCalls
+  let delBeforeUnbound ← LeanIn.Task.Async.ofIO remote.deleteCalls
+  let moveBeforeUnbound ← LeanIn.Task.Async.ofIO remote.moveCalls
+  let filesBeforeUnbound ← LeanIn.Task.Async.ofIO (fileSet grpRoot)
+  let metaBeforeUnbound ← LeanIn.Task.Async.ofIO metaSrc.calls
+  let stBeforeUnbound ← statsOf svc
+  let rUnbound ← sendReq svc (statxReq scopeA 424242 0 0)
+  let putAfterUnbound ← LeanIn.Task.Async.ofIO remote.putCalls
+  let delAfterUnbound ← LeanIn.Task.Async.ofIO remote.deleteCalls
+  let moveAfterUnbound ← LeanIn.Task.Async.ofIO remote.moveCalls
+  let filesAfterUnbound ← LeanIn.Task.Async.ofIO (fileSet grpRoot)
+  let metaAfterUnbound ← LeanIn.Task.Async.ofIO metaSrc.calls
+  let stAfterUnbound ← statsOf svc
+  let cases := cases ++
+    [ checkErr "STATX unbound nodeid returns noent" .noent rUnbound
+    , checkEq "STATX unbound performs no metadata source call"
+        metaBeforeUnbound metaAfterUnbound
+    , checkEq "STATX unbound performs no remote put" putBeforeUnbound putAfterUnbound
+    , checkEq "STATX unbound performs no remote delete" delBeforeUnbound delAfterUnbound
+    , checkEq "STATX unbound performs no remote move" moveBeforeUnbound moveAfterUnbound
+    , checkEq "STATX unbound changes no cache file" filesBeforeUnbound filesAfterUnbound
+    , checkEq "STATX unbound leaves stats unchanged" stBeforeUnbound stAfterUnbound ]
+
+  -- Extended node attribute composition
+  let putBeforeAttrs ← LeanIn.Task.Async.ofIO remote.putCalls
+  let delBeforeAttrs ← LeanIn.Task.Async.ofIO remote.deleteCalls
+  let moveBeforeAttrs ← LeanIn.Task.Async.ofIO remote.moveCalls
+  let filesBeforeAttrs ← LeanIn.Task.Async.ofIO (fileSet grpRoot)
+  let metaBeforeAttrs ← LeanIn.Task.Async.ofIO metaSrc.calls
+  let stBeforeAttrs ← statsOf svc
+  let rStxF ← sendReq svc (statxReq scopeA fNode 0 0)
+  let rStxDst ← sendReq svc (statxReq scopeA dstNode 0 0)
+  let rStxReg ← sendReq svc (statxReq scopeA regNode 0 0)
+  let rStxPeer ← sendReq svc (statxReq scopeA peerNode 0 0)
+  let rStxSym ← sendReq svc (statxReq scopeA symNode 0 0)
+  let putAfterAttrs ← LeanIn.Task.Async.ofIO remote.putCalls
+  let delAfterAttrs ← LeanIn.Task.Async.ofIO remote.deleteCalls
+  let moveAfterAttrs ← LeanIn.Task.Async.ofIO remote.moveCalls
+  let filesAfterAttrs ← LeanIn.Task.Async.ofIO (fileSet grpRoot)
+  let metaAfterAttrs ← LeanIn.Task.Async.ofIO metaSrc.calls
+  let stAfterAttrs ← statsOf svc
+  let cases := cases ++
+    [ checkBool "STATX f reports live size 7"
+        (statxCoreOk rStxF 7 0x81a4 1 1000 1000) s!"{describeResult rStxF}"
+    , checkEq "STATX f inode matches f nodeid" (some fNode) (statxIno? rStxF)
+    , checkBool "STATX dst reports live size 4"
+        (statxCoreOk rStxDst 4 0x81a4 1 1000 1000) s!"{describeResult rStxDst}"
+    , checkEq "STATX dst inode matches dst nodeid" (some dstNode) (statxIno? rStxDst)
+    , checkBool "STATX reg reports hard-link nlink 2"
+        (statxCoreOk rStxReg 5 0x81a4 2 1000 1000) s!"{describeResult rStxReg}"
+    , checkEq "STATX reg inode matches shared nodeid"
+        (some regNode) (statxIno? rStxReg)
+    , checkBool "STATX peer reports hard-link nlink 2"
+        (statxCoreOk rStxPeer 5 0x81a4 2 1000 1000) s!"{describeResult rStxPeer}"
+    , checkEq "STATX peer inode matches shared reg nodeid"
+        (some regNode) (statxIno? rStxPeer)
+    , checkBool "STATX ln reports symlink mode 0xA1FF and target size 1"
+        (statxCoreOk rStxSym 1 0xA1FF 1 1000 1000) s!"{describeResult rStxSym}"
+    , checkEq "STATX ln inode matches symlink nodeid"
+        (some symNode) (statxIno? rStxSym)
+    , checkEq "STATX attribute batch performs no metadata source call"
+        metaBeforeAttrs metaAfterAttrs
+    , checkEq "STATX attribute batch performs no remote put"
+        putBeforeAttrs putAfterAttrs
+    , checkEq "STATX attribute batch performs no remote delete"
+        delBeforeAttrs delAfterAttrs
+    , checkEq "STATX attribute batch performs no remote move"
+        moveBeforeAttrs moveAfterAttrs
+    , checkEq "STATX attribute batch changes no cache file"
+        filesBeforeAttrs filesAfterAttrs
+    , checkEq "STATX attribute batch leaves stats unchanged"
+        stBeforeAttrs stAfterAttrs ]
+
+  -- Validation and handle identity controls
+  let putBeforeValid ← LeanIn.Task.Async.ofIO remote.putCalls
+  let delBeforeValid ← LeanIn.Task.Async.ofIO remote.deleteCalls
+  let moveBeforeValid ← LeanIn.Task.Async.ofIO remote.moveCalls
+  let filesBeforeValid ← LeanIn.Task.Async.ofIO (fileSet grpRoot)
+  let metaBeforeValid ← LeanIn.Task.Async.ofIO metaSrc.calls
+  let stBeforeValid ← statsOf svc
+  let rBadFlags ← sendReq svc (statxReq scopeA regNode 2 0)
+  let rBadFh ← sendReq svc (statxReq scopeA regNode 1 999999)
+  let rMismatchFh ← sendReq svc (statxReq scopeA regNode 1 fFh)
+  let rMatch0 ← sendReq svc (statxReq scopeA fNode 0 0)
+  let rMatch1 ← sendReq svc (statxReq scopeA fNode 1 fFh)
+  let rUnknownNode ← sendReq svc (statxReq scopeA 987654 0 0)
+  let putAfterValid ← LeanIn.Task.Async.ofIO remote.putCalls
+  let delAfterValid ← LeanIn.Task.Async.ofIO remote.deleteCalls
+  let moveAfterValid ← LeanIn.Task.Async.ofIO remote.moveCalls
+  let filesAfterValid ← LeanIn.Task.Async.ofIO (fileSet grpRoot)
+  let metaAfterValid ← LeanIn.Task.Async.ofIO metaSrc.calls
+  let stAfterValid ← statsOf svc
+  let cases := cases ++
+    [ checkErr "STATX invalid getattrFlags returns inval" .inval rBadFlags
+    , checkErr "STATX unknown fh returns badf" .badf rBadFh
+    , checkErr "STATX fh for different node returns inval" .inval rMismatchFh
+    , checkBool "STATX flags 0 on f replies ok statx"
+        (statxOut? rMatch0).isSome (describeResult rMatch0)
+    , checkEq "STATX matching fh returns same statx as flags 0"
+        (statxOut? rMatch0) (statxOut? rMatch1)
+    , checkErr "STATX unknown nodeid returns noent" .noent rUnknownNode
+    , checkEq "STATX validation controls perform no metadata source call"
+        metaBeforeValid metaAfterValid
+    , checkEq "STATX validation controls perform no remote put"
+        putBeforeValid putAfterValid
+    , checkEq "STATX validation controls perform no remote delete"
+        delBeforeValid delAfterValid
+    , checkEq "STATX validation controls perform no remote move"
+        moveBeforeValid moveAfterValid
+    , checkEq "STATX validation controls change no cache file"
+        filesBeforeValid filesAfterValid
+    , checkEq "STATX validation controls leave stats unchanged"
+        stBeforeValid stAfterValid ]
+  pure cases
+
+private def wp18Group (root : System.FilePath)
+    (_push : LeanIn.Task.Item → BaseIO Unit) : LeanIn.Task.Async CheckGroup := do
+  let cases ← wp18Cases root
+  pure { name := "WP18", cases := cases }
+
 -- Main -------------------------------------------------------------------------------------
 
 private def groupBuilders :
@@ -4746,7 +6024,8 @@ private def groupBuilders :
   [ ("WP1", wp1Group), ("WP2", wp2Group), ("WP3", wp3Group), ("WP4", wp4Group),
     ("WP5", wp5Group), ("WP6", wp6Group), ("WP7", wp7Group), ("WP8", wp8Group),
     ("WP9", wp9Group), ("WP10", wp10Group), ("WP11", wp11Group), ("WP12", wp12Group),
-    ("WP13", wp13Group), ("WP14", wp14Group) ]
+    ("WP13", wp13Group), ("WP14", wp14Group), ("WP15", wp15Group), ("WP16", wp16Group),
+    ("WP17", wp17Group), ("WP18", wp18Group) ]
 
 def main : IO UInt32 := do
   let root? ← IO.getEnv "WRITABLE_PROJECTION_CACHE_ROOT"

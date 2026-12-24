@@ -768,3 +768,211 @@ the outcome that must hold, and the requirement intent. Check groups use the sam
 - **Why:** COPY_FILE_RANGE destination updates must compose with write-through reconciliation
   across hard-link groups, source snapshots and live sources, metadata source isolation, and
   fresh per-operation write authorization without changing existing cache or remote rules.
+
+### WP15
+
+- **Actor:** a fake kernel driving `Service.handleRequestAsync` as scope A (`{ uid := 1000,
+  gid := 1000 }`) and scopeOther (`{ uid := 2000, gid := 3000 }`), with writable directory
+  `["dir"]` (mode `0x1c0`, uid/gid `1000`, policy `.mode`), metadata directory `["dir","meta"]`
+  (mode `0x1ed`, uid/gid `1000`, policy `.mode`) with a scripted fake metadata response, the
+  in-memory fake remote and metadata sources, and the temporary cache root supplied by
+  `WRITABLE_PROJECTION_CACHE_ROOT/WP15`.
+- **Boundary:** `Service.handleRequestAsync`; `Fuse.RequestBody.mknod`, `opendir`, `fsyncdir`,
+  `releasedir`, and `readdir`; `Fuse.FsyncIn` (`fh`, `fsyncFlags`, `padding`); `RemoteStorage`
+  call ledgers and records; persistent cache files under `cachePath?`;
+  `Stats.writeThroughs`/`writeThroughFailures`/`permissionRefusals`/`metadataLoads`/
+  `metadataPersists`; and the `MetadataSource` call ledger and metadata cache file.
+- **Given:** a fresh Service over `WRITABLE_PROJECTION_CACHE_ROOT/WP15` with the directory and
+  metadata directory above; scope A and scopeOther; no remote puts, no cache files, and
+  `writeThroughs = 0`; metadata source response metadata1 for `(A, ["dir","meta"])` with
+  `rendered1 = renderJson metadata1`.
+- **When:** MKNOD `"f"` in `["dir"]` with mode `0x81a4`; OPENDIR `["dir"]`, READDIR on that
+  handle, FSYNCDIR flags `0`, `1`, `2` on that handle, FSYNCDIR with unknown fh, RELEASEDIR the
+  handle, and FSYNCDIR on the released fh; LOOKUP `".metadata.json"` under `["dir","meta"]`,
+  OPENDIR `["dir","meta"]` and FSYNCDIR flags `0` on that handle, RELEASEDIR; install
+  `.deny .perm` at `["dir"]` and OPENDIR `["dir"]` as scope A, restore `.mode`, then OPENDIR
+  `["dir"]` as scopeOther; inspect ledgers, records, cache files, and stats throughout.
+- **Then:** MKNOD replies `.entry` with a nonzero node, performs exactly one empty-byte `put`
+  `(A, ["dir","f"], [])`, leaves the remote record and a regular cache file at
+  `cachePath? config A ["dir","f"]` empty, leaves no temporary cache file, increments
+  `writeThroughs` by `1`, and makes no metadata source call. OPENDIR returns a directory handle
+  (`backingId = 0`); READDIR on that handle includes `"f"` and `".metadata.json"`; FSYNCDIR
+  flags `0` and `1` reply `.ok .empty`, flags `2` reply `.inval`, unknown fh replies `.badf`,
+  and FSYNCDIR after RELEASEDIR replies `.badf`; all FSYNCDIR requests perform no put, delete,
+  or move, change no cache file, make no metadata source call, and leave `writeThroughs`,
+  `metadataLoads`, `metadataPersists`, and `permissionRefusals` unchanged. LOOKUP
+  `".metadata.json"` under `["dir","meta"]` returns a nonzero metadata node, records one source
+  call `(A, ["dir","meta"])`, sets `metadataLoads = 1` and `metadataPersists = 1`, and writes
+  `rendered1` to the metadata cache file; OPENDIR `["dir","meta"]` and FSYNCDIR flags `0`
+  reply `.ok .empty` and leave the metadata source ledger, `metadataLoads`/`metadataPersists`,
+  the metadata cache bytes, remote ledgers, and cache file set unchanged. Under `.deny .perm`
+  at `["dir"]`, scope A's OPENDIR returns `.error .perm`, increments `permissionRefusals` by
+  `1`, and performs no remote, cache, metadata, or `writeThroughs` work; after restoring
+  `.mode`, scopeOther's OPENDIR returns `.error .acces`, increments `permissionRefusals` by
+  `1`, and performs no remote, cache, metadata, or `writeThroughs` work.
+- **Why:** FSYNCDIR must compose with open directory handles and metadata state while the
+  paired MKNOD setup exposes the write-through composition and all read-side and denial
+  controls remain isolated.
+
+### WP16
+
+- **Actor:** a fake kernel driving `Service.handleRequestAsync` as scope A (`{ uid := 1000,
+  gid := 1000 }`), with writable directory `["dir"]` (mode `0x1ed`, uid/gid `1000`, policy
+  `.mode`), a scripted fake metadata response for `(A, ["dir"])` changing from metadata1
+  `{ version := 1, entries := [("a","1")] }` to metadata2 `{ version := 2, entries :=
+  [("b","2"),("c","3")] }`, the in-memory fake remote and metadata sources, and the temporary
+  cache root supplied by `WRITABLE_PROJECTION_CACHE_ROOT/WP16`.
+- **Boundary:** `Service.handleRequestAsync`; `Fuse.RequestBody.mknod`, `symlink`, `link`,
+  `lookup`, `opendir`, `readdir`, `readdirplus`, and `releasedir`; `Fuse.Reply.readdirplus`
+  `DirentPlus` records (`entry : EntryOut`, `ino`, `off`, `direntType`, `name`); `RemoteStorage`
+  ledgers, records, and cache files; `Stats.writeThroughs`/`metadataLoads`/`metadataPersists`;
+  and the metadata source ledger and metadata cache file.
+- **Given:** a fresh Service over `WRITABLE_PROJECTION_CACHE_ROOT/WP16` with the writable
+  directory; metadata1 and metadata2 with byte renderings `rendered1` and `rendered2`; no
+  remote puts, no cache files, `writeThroughs = 0`, and no metadata source calls.
+- **When:** MKNOD `"reg"` mode `0x81a4`, SYMLINK `"ln"` to `"t"`, and LINK `"peer"` to `reg`;
+  OPENDIR `["dir"]` before any metadata resolution and READDIRPLUS on that handle; LOOKUP
+  `".metadata.json"` under `["dir"]`, then a new OPENDIR + READDIRPLUS + READDIR on that
+  handle; update the fake metadata response to metadata2 and call `Service.putMetadata A
+  ["dir"] metadata2`, READDIRPLUS on the old handle, RELEASEDIR the old handle, and a new
+  OPENDIR + READDIRPLUS; then packing/error controls (buffer size `1`, large buffer, offset
+  cookie `1`, unknown handle, RELEASEDIR then READDIRPLUS, RELEASEDIR unknown fh, OPENDIR on
+  the regular file) and read-side state snapshots.
+- **Then:** MKNOD puts exactly one empty-byte `(A, ["dir","reg"], [])`, writes a regular empty
+  cache file, and increments `writeThroughs` by `1`; SYMLINK puts exactly one
+  `(A, ["dir","ln"], ["t"])`, writes a regular `"t"` cache file, and increments `writeThroughs`
+  by `1`; LINK replies with the shared node identifier and `nlink = 2`, puts exactly one new
+  `(A, ["dir","peer"], [])` (no extra put for `"reg"`), writes a regular empty `"peer"` cache
+  file, and increments `writeThroughs` by `1`; all three make no metadata source call. Before
+  metadata resolution, READDIRPLUS on the OPENDIR handle returns DirentPlus records for
+  `".metadata.json"`, `"ln"`, `"peer"`, and `"reg"` in name order: `".metadata.json"` has
+  dirent type `8`, a nonzero child nodeid, and placeholder attributes with `size = 0`, zero
+  permission bits in `mode` with virtual type bits (`0x8000`), `uid = 0`, and `gid = 0`;
+  `"ln"` has dirent type `10`, mode `0xA1FF` (`S_IFLNK` + `0o777`), and size `1`; `"peer"`
+  and `"reg"` share the same nonzero child nodeid and both carry `nlink = 2`; `"reg"` has
+  empty size `0` and mode `0x81a4`; no metadata source call occurs during OPENDIR or
+  READDIRPLUS. LOOKUP `".metadata.json"` records one source call `(A, ["dir"])`, sets
+  `metadataLoads = 1` and `metadataPersists = 1`, and writes `rendered1` to the metadata cache
+  file; a new OPENDIR + READDIRPLUS includes `".metadata.json"` with size `rendered1.size`,
+  mode `0x8124`, `nlink = 1`, uid/gid `1000`, and `mtime = metadata1.version`, and READDIR on
+  the same handle lists the same name generation with dirent type `8`. After updating to
+  metadata2 and `putMetadata`, the metadata cache file is absent, READDIRPLUS on the old
+  handle still returns the pinned metadata1 attributes with no source call, mutation, or cache
+  change, and a new OPENDIR + READDIRPLUS observes metadata2 attributes with size
+  `rendered2.size` and `mtime = metadata2.version` without a source load. A buffer too small
+  for the first record replies `.readdirplus []`; a large buffer returns the four records in
+  order with offsets `1` through `4`; offset `1` returns the last three records with offsets
+  `2` through `4`; unknown fh and the released handle return `.badf`; RELEASEDIR of an unknown
+  fh returns `.ok .empty`; OPENDIR on the regular file returns `.notdir`; every READDIR/
+  READDIRPLUS control performs no put, delete, move, cache-file change, metadata source call,
+  or `writeThroughs`/`metadataLoads`/`metadataPersists` change beyond the explicit setup.
+- **Why:** READDIRPLUS must compose pinned directory streams with the virtual metadata entry,
+  symlink and hard-link attributes, and write-through reconciliation without any read-side
+  mutation or metadata-source side effect.
+
+### WP17
+
+- **Actor:** a fake kernel driving `Service.handleRequestAsync` as scope A (`{ uid := 1000,
+  gid := 1000 }`), with writable directory `["ls"]` (mode `0x1ed`, uid/gid `1000`, policy
+  `.mode`), writable virtual files `["ls","f"]` seeded `[1,2,3,4,5]`, `["ls","src"]` seeded
+  `[1,2,3,4,5]`, and `["ls","dst"]` seeded `[0,0,0]` (all mode `0x1a4`, uid/gid `1000`,
+  policy `.mode`), metadata directory `["ls","meta"]` (mode `0x1ed`, uid/gid `1000`, policy
+  `.mode`) with a fake metadata response metadata1 `{ version := 1, entries := [("k","m")] }`,
+  a backing entry `["ls","b"]` (`backingId = 9`, size `1`, mode `0x1a4`, uid/gid `1000`,
+  policy `.mode`) seeded with fake remote bytes `[42]`, the in-memory fake remote and metadata
+  sources, and the temporary cache root supplied by `WRITABLE_PROJECTION_CACHE_ROOT/WP17`.
+- **Boundary:** `Service.handleRequestAsync`; `Fuse.RequestBody.open`, `read`, `write`,
+  `fallocate`, `copyFileRange`, `lookup`, and `lseek`; `Fuse.LseekIn` (`fh`, `offset` UInt64
+  interpreted signed, `whence`, `padding`) and `Reply.lseek { offset }`; `RemoteStorage`
+  ledgers, records, and cache files; `Stats.writeThroughs`/`metadataLoads`/`metadataPersists`;
+  and the metadata source ledger and metadata cache file.
+- **Given:** a fresh Service over `WRITABLE_PROJECTION_CACHE_ROOT/WP17` with the directory,
+  virtual files, backing entry, and metadata directory above; read-open snapshot handles for
+  `f` and `dst` opened before mutation; write-intent handles for `f` and `dst`; a read-open
+  snapshot handle for `src`; metadata1 and `rendered1 = renderJson metadata1`; no remote puts,
+  no cache files for the virtual files, `writeThroughs = 0`, and no metadata source calls.
+- **When:** FALLOCATE allocate mode `0` at offset `5`, length `2` on `f`; COPY_FILE_RANGE from
+  `src` offset `1` into `dst` offset `1` length `3` flags `0`; LSEEK on the live writable `f`
+  handle for SEEK_SET, SEEK_CUR, SEEK_END (zero, positive, negative, negative-result, and
+  overflow), SEEK_DATA (before size, at size, past size), SEEK_HOLE (at, before, after size),
+  invalid whence, negative supplied offsets, and unknown fh; LSEEK on the pinned read handles
+  of `f` and `dst`; LOOKUP `".metadata.json"` under `["ls","meta"]`, OPEN flags `0` to pin the
+  metadata handle, and LSEEK on it; read-open backing `["ls","b"]` and LSEEK on that handle;
+  inspect all ledgers, cache files, metadata state, and stats around the LSEEK battery.
+- **Then:** FALLOCATE returns `.ok .empty`, extends `f` to `[1,2,3,4,5,0,0]`, records exactly
+  one `put` `(A, ["ls","f"], [1,2,3,4,5,0,0])`, writes the regular cache file with those bytes,
+  leaves no temporary file, increments `writeThroughs` by `1`, and makes no metadata source
+  call. COPY replies `.write { size := 3, padding := 0 }`, leaves `dst` as `[0,2,3,4]`, records
+  exactly one `put` `(A, ["ls","dst"], [0,2,3,4])`, writes the regular cache file with those
+  bytes, leaves no temporary file, increments `writeThroughs` by `1`, records no put or cache
+  file for `src`, and makes no metadata source call. On the live writable handle of size `7`,
+  LSEEK SEEK_SET `0` returns `0`, SEEK_CUR `3` returns `3` without a per-handle cursor,
+  SEEK_END `0` returns `7`, SEEK_END `2` returns `9`, SEEK_END two's-complement `-2` returns
+  `5`, SEEK_END `-8` returns `.inval`, SEEK_END `Int64` max returns `.overflow`, SEEK_DATA
+  before size returns the supplied offset, SEEK_DATA at and past size return `.nodata`,
+  SEEK_HOLE at or before size returns `7`, SEEK_HOLE past size returns `.nodata`, invalid
+  whence `5` returns `.inval`, negative supplied offsets for SET/CUR/DATA/HOLE return `.inval`,
+  and unknown fh returns `.badf`. The pinned read handle of `f` returns SEEK_END `5` while the
+  live writable handle returns `7`; the pinned read handle of `dst` returns SEEK_END `3` while
+  the live writable handle returns `4`. LOOKUP calls the metadata source once, sets
+  `metadataLoads = 1` and `metadataPersists = 1`, and writes `rendered1`; OPEN flags `0`
+  returns a snapshot handle with `backingId = 0`, reloads the source (`metadataLoads = 2`,
+  `metadataPersists = 1`), and keeps `rendered1`; LSEEK on that handle returns
+  `rendered1.size` for SEEK_END `0` and SEEK_HOLE `0`, `.nodata` for SEEK_DATA at or past EOF,
+  and the supplied offsets for SEEK_SET/CUR. Read-open of backing `["ls","b"]` returns a
+  passthrough handle with `backingId = 9`, and LSEEK on it returns `.nosys`. LSEEK itself
+  performs no remote put, delete, or move, changes no cache file or metadata cache bytes, makes
+  no metadata source call, and leaves every `Stats` field unchanged.
+- **Why:** LSEEK must report the right snapshot, live, metadata, and passthrough sizes and
+  errors while the paired FALLOCATE/COPY mutations expose write-through composition and every
+  seek remains read-only.
+
+### WP18
+
+- **Actor:** a fake kernel driving `Service.handleRequestAsync` as scope A (`{ uid := 1000,
+  gid := 1000 }`), with writable directory `["st"]` and metadata directory `["st","meta"]`
+  (both mode `0x1ed`, uid/gid `1000`, policy `.mode`), writable virtual files `["st","f"]`
+  seeded `[1,2,3,4,5]`, `["st","src"]` seeded `[1,2,3,4,5]`, `["st","dst"]` seeded `[0,0,0]`,
+  and `["st","reg"]` seeded `[10,20,30,40,50]` (all mode `0x1a4`, uid/gid `1000`, policy
+  `.mode`), a scripted fake metadata response for `(A, ["st","meta"])` changing from metadata1
+  `{ version := 1, entries := [("a","1")] }` to metadata2 `{ version := 2, entries :=
+  [("b","2"),("c","3")] }`, the in-memory fake remote and metadata sources, and the temporary
+  cache root supplied by `WRITABLE_PROJECTION_CACHE_ROOT/WP18`.
+- **Boundary:** `Service.handleRequestAsync`; `Fuse.RequestBody.lookup`, `statx`, `open`,
+  `fallocate`, `copyFileRange`, `link`, and `symlink`; `Fuse.StatxIn` (`getattrFlags`, `fh`,
+  ...) and `Reply.statx` (`mask`, `blksize`, `nlink`, `uid`, `gid`, `mode`, `ino`, `size`,
+  times); the `MetadataSource` call ledger; the metadata cache file under `cachePath?`; and
+  `Stats.metadataLoads`/`metadataPersists`/`permissionRefusals`/`writeThroughs`.
+- **Given:** a fresh Service over `WRITABLE_PROJECTION_CACHE_ROOT/WP18` with the entries above;
+  LINK `"peer"` to `reg` and SYMLINK `"ln"` to `"t"`; write-intent open of `f` followed by
+  FALLOCATE allocate at offset `5` length `2` (live size `7`); read-open `src` and write-intent
+  open `dst` followed by COPY of `src` offset `1` into `dst` offset `1` length `3` (live size
+  `4`); metadata1, metadata2, and their byte renderings `rendered1` and `rendered2`.
+- **When:** LOOKUP `".metadata.json"` under `["st","meta"]`; update the fake source to
+  metadata2 and call `Service.putMetadata A ["st","meta"] metadata2`; STATX on the metadata
+  node with flags `0`; install `.deny .perm` at `metadataStoragePath ["st","meta"]` and STATX
+  the metadata node; restore `.mode`; STATX an unbound nodeid; STATX `f`, `dst`, `reg`, `peer`,
+  and `ln`; validation controls with `getattrFlags = 2`, `FUSE_GETATTR_FH` with unknown fh,
+  `FUSE_GETATTR_FH` with a handle belonging to a different node, matching fh, and an unknown
+  nodeid; inspect ledgers, cache files, metadata state, and stats throughout.
+- **Then:** metadata LOOKUP binds a nonzero node, calls the source once `(A, ["st","meta"])`,
+  sets `metadataLoads = 1` and `metadataPersists = 1`, and writes `rendered1`; `putMetadata`
+  removes the metadata cache file. STATX on the metadata node replies `.ok (.statx ...)` with
+  `size = rendered2.size`, `mode = 0x8124`, `nlink = 1`, uid/gid `1000`, `mtime.sec =
+  metadata2.version`, and `ino` equal to the metadata nodeid; it makes one fresh source call
+  `(A, ["st","meta"])`, sets `metadataLoads = 2` and `metadataPersists = 2`, rewrites the
+  metadata cache file to exact `rendered2`, and performs no remote put, delete, or move and no
+  other cache-file change. Under `.deny .perm`, STATX returns `.error .perm`, increments
+  `permissionRefusals` by `1`, changes no other `Stats` field, makes no source call, writes no
+  metadata cache file, and leaves remote and cache state unchanged; `.mode` is restored after.
+  STATX on an unbound nodeid returns `.error .noent` with no source call or state change.
+  STATX on `f` reports live size `7`, on `dst` live size `4`, on `reg` and `peer` the shared
+  `ino` with `nlink = 2`, on `ln` mode `0xA1FF` and target size `1`, each with mode `0x81a4`
+  for regular nodes and uid/gid `1000`; statx on regular nodes makes no metadata source call
+  and no byte write-through, leaving remote, cache, metadata, and stats unchanged. Validation
+  controls return `.inval` for `getattrFlags = 2`, `.badf` for unknown fh, `.inval` for a fh
+  bound to a different node, the same `.statx` reply for a matching fh as for flags `0`, and
+  `.noent` for an unknown nodeid, all without remote, cache, metadata, or stats change.
+- **Why:** STATX must follow the synthetic `.metadata.json` metadata flow and policy precheck
+  while reporting extended node attributes and keeping every validation and attribute query
+  free of writes.
