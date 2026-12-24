@@ -17,7 +17,11 @@
 #      `SHARED_DIR`, run the generated VM runner under a host watchdog with `LD_LIBRARY_PATH`
 #      unset, and require guest status 0, kernel-config/module/device markers, privileged kernel
 #      read/write passthrough evidence, multi-credential permission evidence, METRIC lines,
-#      STATS/DONE, and clean unmount.
+#      STATS/DONE, and clean unmount;
+#   5. scope audit: run `scope_audit.sh` in static mode and then in `--runtime` mode over the
+#      host log, guest log, and the five host/guest server reports while the temporary trees are
+#      still present, and require unchanged repository status and no Python bytecode under the
+#      package.
 # Any missing tool, missing KVM, build failure, host failure, guest failure, timeout, or missing
 # evidence is an explicit FAIL, never a skip. Temporary trees live outside the repository and are
 # removed by the cleanup trap.
@@ -32,6 +36,7 @@ host_log=""
 host_reports=""
 vm_root=""
 vm_process=""
+repo_status_before=""
 
 cleanup() {
   local rc=$?
@@ -108,6 +113,8 @@ if [ "$#" -ne 0 ]; then
   echo "usage: tests/extended-mounted/run.sh" >&2
   exit 2
 fi
+
+repo_status_before="$(git -C "$root" status --porcelain=v1 -uall 2>/dev/null || true)"
 
 failed=0
 run_step() {
@@ -656,12 +663,57 @@ vm_suite() {
   return 0
 }
 
+scope_audit_step() {
+  local host_log_path guest_log_path report repo_status_after bytecode_hits
+  local reports=()
+  if [ -z "$run_tmp" ] || [ ! -f "$run_tmp/host.log" ]; then
+    echo "FAIL scope audit: host evidence log is unavailable" >&2
+    return 1
+  fi
+  if [ -z "$vm_root" ] || [ ! -f "$vm_root/s/guest.log" ]; then
+    echo "FAIL scope audit: guest evidence log is unavailable" >&2
+    return 1
+  fi
+  if [ ! -f "$script_dir/scope_audit.sh" ]; then
+    echo "FAIL scope audit: scope_audit.sh is unavailable" >&2
+    return 1
+  fi
+  host_log_path="$run_tmp/host.log"
+  guest_log_path="$vm_root/s/guest.log"
+  reports=(
+    "$run_tmp/host-reports/report.projection"
+    "$run_tmp/host-reports/report.passthrough"
+    "$vm_root/s/report.projection"
+    "$vm_root/s/report.passthrough"
+    "$vm_root/s/report.credentials"
+  )
+  for report in "${reports[@]}"; do
+    if [ ! -f "$report" ]; then
+      echo "FAIL scope audit: server report is unavailable at $report" >&2
+      return 1
+    fi
+  done
+  repo_status_after="$(git -C "$root" status --porcelain=v1 -uall 2>/dev/null || true)"
+  if [ "$repo_status_before" != "$repo_status_after" ]; then
+    echo "FAIL scope audit: repository status changed during the gate" >&2
+    return 1
+  fi
+  bytecode_hits="$(find "$script_dir" -path '*/.lake' -prune -o \( -name '__pycache__' -o -name '*.pyc' \) -print 2>/dev/null)"
+  if [ -n "$bytecode_hits" ]; then
+    echo "FAIL scope audit: Python bytecode present under $script_dir: $bytecode_hits" >&2
+    return 1
+  fi
+  bash "$script_dir/scope_audit.sh" || return 1
+  bash "$script_dir/scope_audit.sh" --runtime "$host_log_path" "$guest_log_path" "${reports[@]}"
+}
+
 run_step "build writable-projection example" build_writable_projection
 run_step "build leanin-fuse-device package" build_device_package
 run_step "build extended-mounted package" build_extended_mounted_package
 run_step "host projection evidence" host_projection_evidence
 run_step "host passthrough evidence" host_passthrough_evidence
 run_step "privileged VM passthrough" vm_suite
+run_step "scope audit" scope_audit_step
 
 if [ "$failed" -ne 0 ]; then
   echo "FAIL tests/extended-mounted/run.sh"

@@ -646,3 +646,78 @@ actions, the relation that must hold, and the requirement intent.
 - **Why:** pins that mounted extended-operation permissions and `.deny` policy enforcement hold
   across owner/group/other credentials in the privileged VM, denied requests leave state
   unchanged, and the credentials session unmounts cleanly with honest refusal counters.
+
+### XM11
+
+- **Actor:** an unprivileged host user (uid 1000, no initial-namespace `CAP_SYS_ADMIN`)
+  invoking the full gate and the static scope audit from the worktree root inside the flake dev
+  shell.
+- **Boundary:** `bash tests/extended-mounted/run.sh` (seven steps including `ok scope audit`,
+  which invokes static `scope_audit.sh` and `--runtime` over the current host log, guest log,
+  and five reports) and the separate `bash tests/extended-mounted/scope_audit.sh` static
+  invocation; the audit's stdout/stderr/exit and `ok SCOPE/...` lines; the worktree's git
+  status/diff relative to base `3d59fabf5316d789837286c8fbbd9b61e8086fec`; VM flake/lock files;
+  `README.md`; temp/mount/process state.
+- **Given:** slice-4 build; worktree containing all owned files under
+  `tests/extended-mounted/`; cached VM image and `/dev/kvm`; external serialization of heavy
+  builds supplied by the caller outside the committed scripts; base commit reachable.
+- **When:** from the worktree root run `timeout 420 bash tests/extended-mounted/run.sh` and
+  separately `bash tests/extended-mounted/scope_audit.sh` in static mode, capturing
+  stdout/stderr/exit statuses; capture git status/diff, temp/mount, and process state after.
+- **Then:**
+  1. **full gate completion and steps:** gate exit status `0`; stdout's final line is exactly
+     `ok tests/extended-mounted/run.sh`; stdout contains exactly one each of
+     `ok build writable-projection example`, `ok build leanin-fuse-device package`,
+     `ok build extended-mounted package`, `ok host projection evidence`,
+     `ok host passthrough evidence`, `ok privileged VM passthrough`, and `ok scope audit`;
+     no line beginning `FAIL ` appears in stdout or stderr; no skip marker; no raw
+     `BLOCKED ` or `ERROR ` line in captured output;
+  2. **static + runtime audit outcomes inside the gate:** stdout contains at least two
+     `^ok SCOPE \([0-9]+ checks\)$` summary lines (static then runtime; counts not pinned to
+     brittle exact totals), no `^FAIL SCOPE/` line, and the required named `ok SCOPE/...`
+     static and runtime check lines: ownership confinement and non-owned unchanged, package
+     pins, VM flake byte identity and nixpkgs pin, forbidden-token positive/negative controls
+     and `ok SCOPE/no-server-*` lines per forbidden server token, composition controls and
+     `ok SCOPE/composition-*` lines per required composition call, no userspace fallback and
+     controls, metrics/runner/guest/vm/cleanup/report/audit wiring, external-lock/
+     host-lock-path/silent-exit controls and absence lines, README anchors, process-vocabulary
+     positive/negative controls and absence line, and all `runtime-host-*`, `runtime-guest-*`,
+     `runtime-reports-*`, `readonly-git-status-unchanged`, and `no-bytecode-under-owned-tree`
+     lines;
+  3. **static audit alone:** the separate static invocation exits `0`, prints exactly one
+     `^ok SCOPE \([0-9]+ checks\)$` summary line, required static `ok SCOPE/...` lines and no
+     `^FAIL SCOPE/`, and contains no `^ok SCOPE/runtime-` line (static mode does not run
+     runtime artifact checks; the gate-run runtime audit did include them);
+  4. **ownership and flake identity:** `git -C "$root" diff --name-only
+     3d59fabf5316d789837286c8fbbd9b61e8086fec -- . ':(exclude)tests/extended-mounted'` is empty;
+     no untracked path outside `tests/extended-mounted/`; `cmp -s
+     tests/extended-mounted/vm/flake.nix tests/writable-mounted/vm/flake.nix` and `cmp -s
+     tests/extended-mounted/vm/flake.lock tests/writable-mounted/vm/flake.lock` both exit `0`;
+     `tests/extended-mounted/README.md` exists and is non-empty;
+  5. **no process vocabulary in owned repository prose:** the audit's
+     `ok SCOPE/process-vocabulary-detector-positive-control`,
+     `ok SCOPE/process-vocabulary-detector-negative-control`, and
+     `ok SCOPE/no-process-vocabulary-in-owned-files` lines are present (and no `FAIL SCOPE/`);
+  6. **no repository writes/cleanup:** `git status --porcelain=v1 -uall` before/after the gate
+     unchanged; no `__pycache__` or `*.pyc` under `tests/extended-mounted/`; no new
+     `/tmp/leanin-fuse-extended-mounted-gate.*` or `/tmp/xmvm.*` tree remains; no entries under
+     those prefixes in `/proc/self/mountinfo`; no leftover server/VM process.
+- **Reachability:** `new surface`.
+- **Base observation:** shared absence evidence (no `tests/extended-mounted/scope_audit.sh`,
+  `README.md`, `run.sh`, contract, or built server at base; `bash
+  tests/extended-mounted/scope_audit.sh` and `run.sh` exit `127`); shared detector-validity
+  control (`test -e`/`bash -n` green on `tests/writable-mounted/scope_audit.sh`,
+  `tests/mounted/scope_audit.sh`, `tests/passthrough/PassthroughScopeCheck.sh`,
+  `tests/writable-mounted/run.sh`, `tests/writable-mounted/vm/flake.nix`/`flake.lock`);
+  equivalent-exposure check (existing suite audits cover their own surfaces, not X5 owned-path
+  confinement/VM flake byte-identity/detectors/README/five-report runtime audit; no
+  `tests/extended-mounted/` path at base).
+- **Expected failure:** N/A (`new surface`).
+- **Mock shape:** none; real repository worktree, base commit, scope audit static/runtime over
+  real gate artifacts, real VM flake/lock comparisons, real git status and temp/mount/process
+  state; temporary trees outside repository; no network/clock/sleep/double.
+- **Why:** pins the final gate and audit boundary: changes stay confined to
+  `tests/extended-mounted/`, non-owned surfaces and VM flake/lock bytes are preserved, the
+  server thread/executor/composition/fallback detectors and runtime artifact invariants hold,
+  the README documents the final behavior, and no repository write, mount, temp tree, or
+  process remains.
