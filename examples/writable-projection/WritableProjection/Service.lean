@@ -1155,6 +1155,8 @@ private def isMutatingBody : RequestBody → Bool
   | .mknod _ _ => true
   | .setxattr _ _ _ => true
   | .removexattr _ => true
+  | .fallocate _ => true
+  | .copyFileRange _ => true
   | _ => false
 
 private def reconcileRequest (service : Service) (request : Fuse.Request)

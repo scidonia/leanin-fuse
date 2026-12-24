@@ -600,3 +600,171 @@ the outcome that must hold, and the requirement intent. Check groups use the sam
 - **Why:** per-node xattrs must compose with content-only write-through, hard-link sharing,
   metadata virtual-file refusals, and fresh permission policy without changing existing cache
   or remote rules.
+
+### WP13
+
+- **Actor:** a fake kernel driving `Service.handleRequestAsync` as scope A (`{ uid := 1000,
+  gid := 1000 }`), with a writable directory `["falloc"]` (mode `0x1ed`, uid/gid `1000`,
+  policy `.mode`), writable virtual files `["falloc","f"]` seeded with bytes `[1,2,3,4,5]`,
+  `["falloc","h"]` seeded with bytes `[10,20,30,40,50]` for hard-link pairing, `["falloc","pd"]`
+  seeded with bytes `[1,2,3,4]`, and `["falloc","nw"]` seeded with bytes `[5,6]` (all mode
+  `0x1a4`, uid/gid `1000`, policy `.mode`), a backing entry `["falloc","b"]` (`backingId = 7`,
+  size `1`, mode `0x1a4`, uid/gid `1000`, policy `.mode`) with seeded remote bytes `[42]`, a
+  metadata directory `["falloc","meta"]` with a fake metadata response, the in-memory fake
+  remote and metadata sources, and the temporary cache root supplied by
+  `WRITABLE_PROJECTION_CACHE_ROOT/WP13`.
+- **Boundary:** `Service.handleRequestAsync`; `Fuse.RequestBody.fallocate` (`FallocateIn`:
+  `fh`, `offset`, `length`, `mode`, `padding`; mode bits `0` allocate, `1` keep-size,
+  `2` punch-hole, `16` zero-range); `Fuse.RequestBody.open`, `read`, `link`, and `lookup`;
+  `RemoteStorage.put`/`delete`/`move` call ledgers and records; persistent cache files under
+  `cachePath?`; `Stats.writeThroughs`, `writeThroughFailures`, `permissionRefusals`,
+  `metadataLoads`, and `metadataPersists`; and the `MetadataSource` call ledger and metadata
+  cache file.
+- **Given:** a fresh Service over `WRITABLE_PROJECTION_CACHE_ROOT/WP13` with the directory,
+  seeded files, backing entry, and metadata directory above; resolved node ids for the
+  directory and seeded files; a write-intent OPEN flags `0x1` on `["falloc","f"]` granting a
+  writable handle with `backingId = 0`; no remote puts, no cache files for the seeded virtual
+  files, `writeThroughs = 0`, and no metadata source calls; scope A `{ uid := 1000,
+  gid := 1000 }` and scopeOther `{ uid := 2000, gid := 3000 }`.
+- **When:** FALLOCATE mode `0` at offset `5`, length `2` on `f`; FALLOCATE keep-size mode `1`
+  at offset `2`, length `3` and at offset `7`, length `2`; FALLOCATE punch-hole mode `3` at
+  offset `2`, length `3` and at offset `7`, length `2`; FALLOCATE zero-range mode `16` at
+  offset `1`, length `2` and at offset `6`, length `3`; FALLOCATE keep-size zero-range mode
+  `17` at offset `0`, length `1` and at offset `9`, length `2`; FALLOCATE mode `0` with length
+  `0`; LINK `"g"` to `h`, write-intent OPEN `h`, FALLOCATE allocate on `h` through the link
+  group, then no-op punch-hole and invalid punch-without-keep FALLOCATE on `h`; write-intent
+  OPEN `pd`, FALLOCATE content-changing mode `0` as scopeOther, install `.deny .perm` at
+  `["falloc","pd"]` and FALLOCATE content-changing mode `16` as scope A; FALLOCATE on unknown
+  handle `99999`, on a read-open snapshot handle of `h`, on a read-open passthrough handle of
+  `b`, with punch-hole mode `2`, with unsupported modes `4`, `8`, `32`, and `19`, on a
+  write-intent handle of `nw` after replacing `["falloc","nw"]` with a non-writable virtual
+  entry, and with offset `2^64 - 1`, length `2`, mode `0`; LOOKUP `".metadata.json"` under
+  `["falloc","meta"]`, read-open the metadata node, FALLOCATE that snapshot handle, FALLOCATE
+  `pd` allocate mode `0` at offset `4`, length `2`, and no-op/refused FALLOCATE on `f`; inspect
+  put/delete/move ledgers, remote records, cache files, stats, and the metadata ledger.
+- **Then:** the first FALLOCATE returns `.ok .empty`, extends `f` to `[1,2,3,4,5,0,0]`, records
+  exactly one new `put` `(A, ["falloc","f"], [1,2,3,4,5,0,0])`, leaves the remote record and a
+  regular cache file at `cachePath? config A ["falloc","f"]` equal to those bytes, leaves no
+  temporary cache file, increments `writeThroughs` by `1`, and makes no metadata source call.
+  Keep-size calls return `.ok .empty` with unchanged put ledger, remote record, cache bytes,
+  and `writeThroughs`. Punch-hole mode `3` at offset `2` length `3` returns `.ok .empty` and
+  updates `f` to `[1,2,0,0,0,0,0]` with one new put, exact remote record, exact regular cache
+  file, no temporary file, and `writeThroughs` +1; the offset-at-EOF call is a no-op leaving
+  ledger, record, cache, and counter unchanged. Zero-range mode `16` at offset `1` length `2`
+  zeroes the in-range bytes to `[1,0,0,0,0,0,0]` with one new put/cache/+1; zero-range at
+  offset `6` length `3` zero-extends to `[1,0,0,0,0,0,0,0,0]` with one new put, exact remote
+  record and cache bytes including the new size, and `writeThroughs` +1. Keep-size zero-range
+  mode `17` at offset `0` length `1` zeroes the first byte to nine zero bytes size `9` with one
+  new put, exact cache/remote bytes, and `writeThroughs` +1; the offset-at-EOF call is a no-op
+  leaving ledger, record, cache, and counter unchanged. The length-`0` FALLOCATE returns
+  `.ok .empty` with no put, remote, cache, or `writeThroughs` change. LINK `"g"` returns the
+  shared node id with `nlink = 2`, puts exactly `["falloc","g"]` with `h`'s current bytes, and
+  increments `writeThroughs` by `1`. FALLOCATE allocate on `h` through the link group extends
+  `h` and `g` to `[10,20,30,40,50,0,0]`, records exactly one `put` for each of
+  `["falloc","h"]` and `["falloc","g"]` with those bytes, leaves both remote records and both
+  regular cache files equal to those bytes, increments `writeThroughs` by `2`, and leaves no
+  temporary file; the following no-op and refused calls leave both paths' remote records,
+  cache files, the put ledger, and `writeThroughs` unchanged. The other-scope content-changing
+  FALLOCATE on `pd` returns `.error .acces` and the `.deny .perm` call returns `.error .perm`,
+  each increments `permissionRefusals` by `1`, performs no put/cache/`writeThroughs` change,
+  and leaves `pd` bytes and size intact. Every validation/refusal control leaves the put
+  ledger, remote records, cache files, and `writeThroughs` unchanged: unknown handle returns
+  `.badf`; read-open snapshot handle returns `.badf`; passthrough backing handle returns
+  `.nosys`; mode `2` returns `.inval`; modes `4`, `8`, `32`, and `19` return `.notsupp`; the
+  non-writable replacement entry returns `.rofs` and increments `permissionRefusals` by `1`;
+  the overflowing offset/length returns `.fbig`. Metadata binding via LOOKUP calls the source,
+  persists the rendered bytes, and read-open yields a pinned snapshot handle with
+  `metadataLoads = 2` and `metadataPersists = 1`; FALLOCATE on that metadata snapshot handle
+  returns `.badf`, and every FALLOCATE on regular paths after binding — content-changing,
+  no-op, and refused — performs no additional metadata source call, leaves
+  `metadataLoads`/`metadataPersists` and the metadata cache bytes unchanged, and records no
+  put for the metadata path; the content-changing allocate on `pd` after binding still puts
+  `(A, ["falloc","pd"], [1,2,3,4,0,0])`, writes its regular cache file, and increments
+  `writeThroughs` by `1`.
+- **Why:** FALLOCATE content mutations must compose with write-through reconciliation across
+  hard-link groups, metadata isolation, parameter validation, and fresh per-operation write
+  authorization without changing existing cache, remote, or metadata rules.
+
+### WP14
+
+- **Actor:** a fake kernel driving `Service.handleRequestAsync` as scope A (`{ uid := 1000,
+  gid := 1000 }`), with a writable directory `["copy"]` and metadata directory
+  `["copy","meta"]` (both mode `0x1ed`, uid/gid `1000`, policy `.mode`), writable virtual files
+  `["copy","src"]` seeded with `[1,2,3,4,5]`, `["copy","dst"]` seeded with `[0,0,0]`,
+  `["copy","ext"]` seeded with `[9,9]`, `["copy","live"]` seeded with `[5,6,7]`,
+  `["copy","hd"]` seeded with `[1,1,1]`, `["copy","mdst"]` seeded with `[7,7,7,7,7,7]`,
+  `["copy","pdst"]` seeded with `[1,2,3,4]`, `["copy","gone"]` seeded with `[1]`, and
+  `["copy","dwr"]` seeded with `[2,2]` (all mode `0x1a4`, uid/gid `1000`, policy `.mode`), a
+  non-writable virtual file `["copy","ro"]` seeded with `[11,22,33]`, a backing entry
+  `["copy","b"]` (`backingId = 5`, size `1`, mode `0x1a4`, uid/gid `1000`, policy `.mode`) with
+  seeded remote bytes `[42]`, a fake metadata response for `(A, ["copy","meta"])`, the
+  in-memory fake remote and metadata sources, and the temporary cache root supplied by
+  `WRITABLE_PROJECTION_CACHE_ROOT/WP14`.
+- **Boundary:** `Service.handleRequestAsync`; `Fuse.RequestBody.copyFileRange`
+  (`CopyFileRangeIn`: `fhIn`, `offIn`, `nodeidOut`, `fhOut`, `offOut`, `len`, `flags`);
+  `Fuse.RequestBody.open`, `read`, `write`, `link`, `lookup`, and `fallocate`; `Fuse.WriteOut`
+  replies; `RemoteStorage.put`/`delete`/`move` call ledgers and records; persistent cache files
+  under `cachePath?`; `Stats.writeThroughs`, `writeThroughFailures`, `permissionRefusals`,
+  `metadataRefusals`, `metadataLoads`, and `metadataPersists`; and the `MetadataSource` call
+  ledger and metadata cache file.
+- **Given:** a fresh Service over `WRITABLE_PROJECTION_CACHE_ROOT/WP14` with the entries above;
+  resolved node ids for the directory and seeded files; a read-intent OPEN flags `0` on `src`
+  granting a pinned source snapshot handle; a write-intent OPEN flags `0x1` on `dst` granting
+  a writable destination handle with `backingId = 0`; no remote puts, no source or destination
+  cache files, `writeThroughs = 0`, and no metadata source calls; scope A and scopeOther
+  `{ uid := 2000, gid := 3000 }`.
+- **When:** COPY_FILE_RANGE with source snapshot handle `src`, `offIn = 1`, destination handle
+  `dst`, `offOut = 1`, `len = 3`, flags `0`; zero-byte copies from `src` past EOF and with
+  length `0`; LOOKUP `".metadata.json"` under `["copy","meta"]`, OPEN flags `0` to pin a
+  metadata snapshot handle, and COPY from that handle into `mdst` at offset `0` length `4`,
+  then a zero-byte COPY past the metadata EOF; LINK `"hd2"` to `hd`, write-intent OPEN `hd`,
+  and COPY from `src` into `hd`; read-open `ro` and COPY from it into `ext` at offset `4` to
+  extend with a zero-filled gap; write-intent OPEN `live`, WRITE `[8,9]` at offset `1`, and
+  COPY from the live writable `live` handle into `ext` at offset `0`; validation/refusal
+  controls: non-zero flags with unknown handles, unknown `fhIn`, read-open passthrough `b` as
+  source, unknown `fhOut`, passthrough `b` as destination, read-open snapshot `dst` as
+  destination, `nodeidOut` mismatch, write-intent `gone` after replacing its entry with a
+  non-writable virtual entry, write-intent `dwr` after replacing its entry with a non-writable
+  virtual entry, write-intent `pdst` with COPY as scopeOther, `.deny .perm` policy on
+  `["copy","pdst"]`, destination offset `2^64 - 1` with length `1`, write-intent OPEN
+  `.metadata.json`, metadata snapshot handle as `fhOut`, and zero-byte COPY from `src` past
+  EOF; inspect ledgers, records, cache files, stats, and metadata state throughout.
+- **Then:** the first COPY returns `.ok (.write { size := 3, padding := 0 })`, leaves `dst`
+  content `[0,2,3,4]`, records exactly one new `put` `(A, ["copy","dst"], [0,2,3,4])`, leaves
+  the destination remote record and a regular cache file at
+  `cachePath? config A ["copy","dst"]` equal to those bytes, leaves no temporary cache file,
+  and increments `writeThroughs` by `1`; `src` receives no put, no cache file, and no remote
+  record. Zero-byte copies reply size `0` with unchanged put ledger, remote record, cache
+  bytes, and `writeThroughs`. Metadata LOOKUP and OPEN call the source twice, persist the
+  rendered bytes, and leave `metadataLoads = 2` and `metadataPersists = 1`; COPY from the
+  metadata snapshot handle into `mdst` replies with the copied prefix length, updates `mdst`
+  remote and regular cache bytes to the exact prefix followed by the untouched existing tail,
+  records exactly one put for `["copy","mdst"]`, and increments `writeThroughs` by `1`; no
+  metadata source call occurs during the copy, `metadataLoads`/`metadataPersists` and the
+  metadata cache bytes stay unchanged, no put is recorded for the metadata path, and the
+  zero-byte metadata copy replies size `0` with no mutation. LINK `"hd2"` puts exactly
+  `["copy","hd2"]` with `[1,1,1]` and increments `writeThroughs` by `1`; COPY from `src` into
+  `hd` replies size `3`, puts exactly one `(A, ["copy","hd"], [1,2,3])` and one
+  `(A, ["copy","hd2"], [1,2,3])`, leaves both remote records and both regular cache files
+  `[1,2,3]`, increments `writeThroughs` by `2`, and leaves `src` untouched. COPY from read-open
+  non-writable `ro` into `ext` replies size `2`, puts `(A, ["copy","ext"], [9,9,0,0,22,33])`
+  and its cache file, and increments `writeThroughs` by `1`. After the live write-through on
+  `live` (`[5,8,9]`), COPY from the live writable handle into `ext` replies size `2`, puts
+  `(A, ["copy","ext"], [5,8,0,0,22,33])`, writes its cache file, increments `writeThroughs` by
+  `1`, and performs no new put for `live`. Every validation/refusal control performs no put,
+  cache, remote, or `writeThroughs` change and leaves `dst`, `pdst`, `dwr`, and `gone` content
+  untouched: non-zero flags return `.inval` before handle lookup; unknown `fhIn` returns
+  `.badf`; passthrough source returns `.nosys`; unknown `fhOut` returns `.badf`; passthrough
+  destination returns `.nosys`; snapshot destination returns `.badf`; `nodeidOut` mismatch
+  returns `.inval`; the non-writable source entry returns `.badf`; the non-writable
+  destination entry returns `.rofs` and increments `permissionRefusals` by `1`; other-scope
+  COPY returns `.acces` and policy-denied COPY returns `.perm`, each incrementing
+  `permissionRefusals` by `1`; overflowing destination offset returns `.fbig`; write-intent
+  OPEN on `.metadata.json` returns `.rofs` and increments `metadataRefusals` by `1` without a
+  metadata source call; metadata snapshot handle as `fhOut` returns `.badf`; and zero-byte
+  COPY replies size `0`. All COPY requests on regular paths perform no metadata source call
+  and leave the metadata cache bytes, `metadataLoads`, and `metadataPersists` unchanged; the
+  metadata path never receives a put.
+- **Why:** COPY_FILE_RANGE destination updates must compose with write-through reconciliation
+  across hard-link groups, source snapshots and live sources, metadata source isolation, and
+  fresh per-operation write authorization without changing existing cache or remote rules.

@@ -3636,6 +3636,1108 @@ private def wp12Group (root : System.FilePath)
   let cases ← wp12Cases root
   pure { name := "WP12", cases := cases }
 
+-- WP13/WP14 request and assertion helpers --------------------------------------------------
+
+private def fallocateReq (scope : UserScope) (nodeid fh : UInt64)
+    (offset length : UInt64) (mode : UInt32) : Request :=
+  req scope nodeid
+    (.fallocate { fh := fh, offset := offset, length := length, mode := mode, padding := 0 })
+
+private def copyFileRangeReq (scope : UserScope) (nodeidOut : UInt64)
+    (fhIn : UInt64) (offIn : UInt64) (fhOut : UInt64) (offOut len flags : UInt64) : Request :=
+  req scope nodeidOut
+    (.copyFileRange
+      { fhIn := fhIn, offIn := offIn, nodeidOut := nodeidOut, fhOut := fhOut,
+        offOut := offOut, len := len, flags := flags })
+
+private def openFhOf (res : Except Fuse.Errno Fuse.Reply) : UInt64 :=
+  match openOut? res with
+  | some o => o.fh
+  | none => 0
+
+private def putPathCount (scope : UserScope) (path : Provider.Path)
+    (calls : List PutCall) : Nat :=
+  (calls.filter (fun c => c.scope == scope && c.path == path)).length
+
+private def checkWriteOut (label : String) (expectedSize : UInt32)
+    (res : Except Fuse.Errno Fuse.Reply) : CheckCase :=
+  checkEq label (some ({ size := expectedSize, padding := 0 } : WriteOut)) (writeOut? res)
+
+-- WP13 -------------------------------------------------------------------------------------
+
+private def wp13Cases (root : System.FilePath) : LeanIn.Task.Async (List CheckCase) := do
+  let grpRoot := root / "WP13"
+  LeanIn.Task.Async.ofIO (ensureDir grpRoot)
+  let remote ← LeanIn.Task.Async.ofIO newFakeRemote
+  let metaSrc ← LeanIn.Task.Async.ofIO newFakeMetadata
+  let config : Config := { cacheRoot := grpRoot, blockingWorkers := 2 }
+  let svc ← newService grpRoot remote metaSrc 2
+  let _ ← putEntry svc (dirEntry ["falloc"] 0x1ed 1000 1000 true .mode)
+  let _ ← putEntry svc (dirEntry ["falloc", "meta"] 0x1ed 1000 1000 true .mode)
+  let fBytes := ByteArray.mk #[1, 2, 3, 4, 5]
+  let _ ← putEntry svc (virtualEntry ["falloc", "f"] fBytes 0x1a4 1000 1000 true 1 .mode)
+  let hBytes := ByteArray.mk #[10, 20, 30, 40, 50]
+  let _ ← putEntry svc (virtualEntry ["falloc", "h"] hBytes 0x1a4 1000 1000 true 1 .mode)
+  let pdBytes := ByteArray.mk #[1, 2, 3, 4]
+  let _ ← putEntry svc (virtualEntry ["falloc", "pd"] pdBytes 0x1a4 1000 1000 true 1 .mode)
+  let nwBytes := ByteArray.mk #[5, 6]
+  let _ ← putEntry svc (virtualEntry ["falloc", "nw"] nwBytes 0x1a4 1000 1000 true 1 .mode)
+  let bBytes := ByteArray.mk #[42]
+  let _ ← putEntry svc (backingEntry ["falloc", "b"] 7 1 0x1a4 1000 1000 .mode)
+  let _ ← LeanIn.Task.Async.ofIO (remote.seed scopeA ["falloc", "b"] bBytes)
+  let fallocNode ← lookupNode svc scopeA 1 "falloc"
+  let fNode ← lookupNode svc scopeA fallocNode "f"
+  let hNode ← lookupNode svc scopeA fallocNode "h"
+  let pdNode ← lookupNode svc scopeA fallocNode "pd"
+  let nwNode ← lookupNode svc scopeA fallocNode "nw"
+  let bNode ← lookupNode svc scopeA fallocNode "b"
+  let fCache := (cachePath? config scopeA ["falloc", "f"]).getD ""
+  let hCache := (cachePath? config scopeA ["falloc", "h"]).getD ""
+  let gCache := (cachePath? config scopeA ["falloc", "g"]).getD ""
+  let pdCache := (cachePath? config scopeA ["falloc", "pd"]).getD ""
+  let nwCache := (cachePath? config scopeA ["falloc", "nw"]).getD ""
+  let cases0 : List CheckCase := []
+
+  -- Setup write-intent handle and baseline
+  let rOpenF ← sendReq svc (openReq scopeA fNode 1)
+  let fFh := openFhOf rOpenF
+  let putBase ← LeanIn.Task.Async.ofIO remote.putCalls
+  let fCacheAbsentBase ← LeanIn.Task.Async.ofIO (pathAbsent fCache)
+  let stBase ← statsOf svc
+  let metaBase ← LeanIn.Task.Async.ofIO metaSrc.calls
+  let cases := cases0 ++
+    [ checkBool "write-intent OPEN f grants a writable handle"
+        (openGranted rOpenF) (describeResult rOpenF)
+    , checkEq "WP13 setup performs no remote put" ([] : List PutCall) putBase
+    , checkBool "WP13 setup leaves f cache absent" fCacheAbsentBase s!"{fCache}"
+    , checkEq "WP13 setup leaves writeThroughs 0" (0 : Nat) stBase.writeThroughs
+    , checkEq "WP13 setup performs no metadata source call" ([] : List MetaCall) metaBase ]
+
+  -- Composition red: first content-changing FALLOCATE allocates and writes through
+  let expectedF1 := ByteArray.mk #[1, 2, 3, 4, 5, 0, 0]
+  let rAlloc ← sendReq svc (fallocateReq scopeA fNode fFh 5 2 0)
+  let putAlloc ← LeanIn.Task.Async.ofIO remote.putCalls
+  let newPutsAlloc := List.drop putBase.length putAlloc
+  let recFAlloc ← LeanIn.Task.Async.ofIO (remote.record? scopeA ["falloc", "f"])
+  let fCacheRegularAlloc ← LeanIn.Task.Async.ofIO (isRegularFile fCache)
+  let fCacheBytesAlloc ← LeanIn.Task.Async.ofIO (fileHasBytes fCache expectedF1)
+  let noTmpAlloc ← LeanIn.Task.Async.ofIO (noTmpUnder grpRoot)
+  let stAlloc ← statsOf svc
+  let metaAlloc ← LeanIn.Task.Async.ofIO metaSrc.calls
+  let cases := cases ++
+    [ checkOkEmpty "allocate mode 0 at offset 5 length 2 returns ok empty" rAlloc
+    , checkEq "allocate mode 0 performs one put of extended bytes for f"
+        (1 : Nat) (putCount scopeA ["falloc", "f"] expectedF1 newPutsAlloc)
+    , checkEq "allocate mode 0 performs exactly one new put"
+        (1 : Nat) newPutsAlloc.length
+    , checkOptBytesEq "allocate mode 0 leaves remote record with extended bytes"
+        (some expectedF1) recFAlloc
+    , checkBool "allocate mode 0 writes regular cache file with extended bytes"
+        (fCacheRegularAlloc && fCacheBytesAlloc) s!"{fCache}"
+    , checkBool "allocate mode 0 leaves no temporary cache file" noTmpAlloc s!"{grpRoot}"
+    , checkEq "allocate mode 0 increments writeThroughs by 1"
+        (stBase.writeThroughs + 1) stAlloc.writeThroughs
+    , checkEq "allocate mode 0 performs no metadata source call" metaBase metaAlloc ]
+
+  -- Keep-size mode 1 is a no-op within and past end
+  let rKeepWithin ← sendReq svc (fallocateReq scopeA fNode fFh 2 3 1)
+  let rKeepPast ← sendReq svc (fallocateReq scopeA fNode fFh 7 2 1)
+  let putAfterKeep ← LeanIn.Task.Async.ofIO remote.putCalls
+  let recFKeep ← LeanIn.Task.Async.ofIO (remote.record? scopeA ["falloc", "f"])
+  let fCacheKeep ← LeanIn.Task.Async.ofIO (readFileBytes? fCache)
+  let stKeep ← statsOf svc
+  let cases := cases ++
+    [ checkOkEmpty "keep-size mode 1 within file returns ok empty" rKeepWithin
+    , checkOkEmpty "keep-size mode 1 past end returns ok empty" rKeepPast
+    , checkEq "keep-size mode 1 performs no new put" putAlloc putAfterKeep
+    , checkOptBytesEq "keep-size mode 1 leaves remote record unchanged"
+        (some expectedF1) recFKeep
+    , checkOptBytesEq "keep-size mode 1 leaves cache bytes unchanged"
+        (some expectedF1) fCacheKeep
+    , checkEq "keep-size mode 1 leaves writeThroughs unchanged"
+        stAlloc.writeThroughs stKeep.writeThroughs ]
+
+  -- Punch-hole mode 3 zeros in-range bytes and is a no-op at or past EOF
+  let expectedF2 := ByteArray.mk #[1, 2, 0, 0, 0, 0, 0]
+  let rPunch ← sendReq svc (fallocateReq scopeA fNode fFh 2 3 3)
+  let putPunch ← LeanIn.Task.Async.ofIO remote.putCalls
+  let newPutsPunch := List.drop putAlloc.length putPunch
+  let recFPunch ← LeanIn.Task.Async.ofIO (remote.record? scopeA ["falloc", "f"])
+  let fCacheRegularPunch ← LeanIn.Task.Async.ofIO (isRegularFile fCache)
+  let fCacheBytesPunch ← LeanIn.Task.Async.ofIO (fileHasBytes fCache expectedF2)
+  let noTmpPunch ← LeanIn.Task.Async.ofIO (noTmpUnder grpRoot)
+  let stPunch ← statsOf svc
+  let cases := cases ++
+    [ checkOkEmpty "punch-hole mode 3 at offset 2 length 3 returns ok empty" rPunch
+    , checkEq "punch-hole mode 3 performs one put of punched bytes for f"
+        (1 : Nat) (putCount scopeA ["falloc", "f"] expectedF2 newPutsPunch)
+    , checkEq "punch-hole mode 3 performs exactly one new put"
+        (1 : Nat) newPutsPunch.length
+    , checkOptBytesEq "punch-hole mode 3 leaves remote record with punched bytes"
+        (some expectedF2) recFPunch
+    , checkBool "punch-hole mode 3 writes regular cache file with punched bytes"
+        (fCacheRegularPunch && fCacheBytesPunch) s!"{fCache}"
+    , checkBool "punch-hole mode 3 leaves no temporary cache file" noTmpPunch s!"{grpRoot}"
+    , checkEq "punch-hole mode 3 increments writeThroughs by 1"
+        (stKeep.writeThroughs + 1) stPunch.writeThroughs ]
+  let rPunchPast ← sendReq svc (fallocateReq scopeA fNode fFh 7 2 3)
+  let putPunchPast ← LeanIn.Task.Async.ofIO remote.putCalls
+  let recFPunchPast ← LeanIn.Task.Async.ofIO (remote.record? scopeA ["falloc", "f"])
+  let fCachePunchPast ← LeanIn.Task.Async.ofIO (readFileBytes? fCache)
+  let stPunchPast ← statsOf svc
+  let cases := cases ++
+    [ checkOkEmpty "punch-hole mode 3 at EOF returns ok empty" rPunchPast
+    , checkEq "punch-hole mode 3 at EOF performs no new put" putPunch putPunchPast
+    , checkOptBytesEq "punch-hole mode 3 at EOF leaves remote record unchanged"
+        (some expectedF2) recFPunchPast
+    , checkOptBytesEq "punch-hole mode 3 at EOF leaves cache bytes unchanged"
+        (some expectedF2) fCachePunchPast
+    , checkEq "punch-hole mode 3 at EOF leaves writeThroughs unchanged"
+        stPunch.writeThroughs stPunchPast.writeThroughs ]
+
+  -- Zero-range mode 16 zeros in-range bytes and zero-extends past EOF
+  let expectedF3 := ByteArray.mk #[1, 0, 0, 0, 0, 0, 0]
+  let rZero ← sendReq svc (fallocateReq scopeA fNode fFh 1 2 16)
+  let putZero ← LeanIn.Task.Async.ofIO remote.putCalls
+  let newPutsZero := List.drop putPunch.length putZero
+  let recFZero ← LeanIn.Task.Async.ofIO (remote.record? scopeA ["falloc", "f"])
+  let fCacheRegularZero ← LeanIn.Task.Async.ofIO (isRegularFile fCache)
+  let fCacheBytesZero ← LeanIn.Task.Async.ofIO (fileHasBytes fCache expectedF3)
+  let noTmpZero ← LeanIn.Task.Async.ofIO (noTmpUnder grpRoot)
+  let stZero ← statsOf svc
+  let cases := cases ++
+    [ checkOkEmpty "zero-range mode 16 at offset 1 length 2 returns ok empty" rZero
+    , checkEq "zero-range mode 16 performs one put of zeroed bytes for f"
+        (1 : Nat) (putCount scopeA ["falloc", "f"] expectedF3 newPutsZero)
+    , checkEq "zero-range mode 16 performs exactly one new put"
+        (1 : Nat) newPutsZero.length
+    , checkOptBytesEq "zero-range mode 16 leaves remote record with zeroed bytes"
+        (some expectedF3) recFZero
+    , checkBool "zero-range mode 16 writes regular cache file with zeroed bytes"
+        (fCacheRegularZero && fCacheBytesZero) s!"{fCache}"
+    , checkBool "zero-range mode 16 leaves no temporary cache file" noTmpZero s!"{grpRoot}"
+    , checkEq "zero-range mode 16 increments writeThroughs by 1"
+        (stPunchPast.writeThroughs + 1) stZero.writeThroughs ]
+  let expectedF4 := ByteArray.mk #[1, 0, 0, 0, 0, 0, 0, 0, 0]
+  let rZeroExtend ← sendReq svc (fallocateReq scopeA fNode fFh 6 3 16)
+  let putZeroExtend ← LeanIn.Task.Async.ofIO remote.putCalls
+  let newPutsZeroExtend := List.drop putZero.length putZeroExtend
+  let recFZeroExtend ← LeanIn.Task.Async.ofIO (remote.record? scopeA ["falloc", "f"])
+  let fCacheRegularZeroExtend ← LeanIn.Task.Async.ofIO (isRegularFile fCache)
+  let fCacheBytesZeroExtend ← LeanIn.Task.Async.ofIO (fileHasBytes fCache expectedF4)
+  let noTmpZeroExtend ← LeanIn.Task.Async.ofIO (noTmpUnder grpRoot)
+  let stZeroExtend ← statsOf svc
+  let cases := cases ++
+    [ checkOkEmpty "zero-range mode 16 past end returns ok empty" rZeroExtend
+    , checkEq "zero-range mode 16 past end performs one put of extended zero bytes for f"
+        (1 : Nat) (putCount scopeA ["falloc", "f"] expectedF4 newPutsZeroExtend)
+    , checkEq "zero-range mode 16 past end performs exactly one new put"
+        (1 : Nat) newPutsZeroExtend.length
+    , checkOptBytesEq "zero-range mode 16 past end leaves remote record with extended bytes"
+        (some expectedF4) recFZeroExtend
+    , checkBool "zero-range mode 16 past end writes regular cache file with extended bytes"
+        (fCacheRegularZeroExtend && fCacheBytesZeroExtend) s!"{fCache}"
+    , checkBool "zero-range mode 16 past end leaves no temporary cache file"
+        noTmpZeroExtend s!"{grpRoot}"
+    , checkEq "zero-range mode 16 past end increments writeThroughs by 1"
+        (stZero.writeThroughs + 1) stZeroExtend.writeThroughs ]
+
+  -- Keep-size zero-range mode 17 zeros in-range bytes and is a no-op at EOF
+  let expectedF5 := ByteArray.mk #[0, 0, 0, 0, 0, 0, 0, 0, 0]
+  let rZeroKeep ← sendReq svc (fallocateReq scopeA fNode fFh 0 1 17)
+  let putZeroKeep ← LeanIn.Task.Async.ofIO remote.putCalls
+  let newPutsZeroKeep := List.drop putZeroExtend.length putZeroKeep
+  let recFZeroKeep ← LeanIn.Task.Async.ofIO (remote.record? scopeA ["falloc", "f"])
+  let fCacheRegularZeroKeep ← LeanIn.Task.Async.ofIO (isRegularFile fCache)
+  let fCacheBytesZeroKeep ← LeanIn.Task.Async.ofIO (fileHasBytes fCache expectedF5)
+  let noTmpZeroKeep ← LeanIn.Task.Async.ofIO (noTmpUnder grpRoot)
+  let stZeroKeep ← statsOf svc
+  let cases := cases ++
+    [ checkOkEmpty "zero-range keep-size mode 17 returns ok empty" rZeroKeep
+    , checkEq "zero-range keep-size mode 17 performs one put for f"
+        (1 : Nat) (putCount scopeA ["falloc", "f"] expectedF5 newPutsZeroKeep)
+    , checkEq "zero-range keep-size mode 17 performs exactly one new put"
+        (1 : Nat) newPutsZeroKeep.length
+    , checkOptBytesEq "zero-range keep-size mode 17 leaves remote record with zeroed bytes"
+        (some expectedF5) recFZeroKeep
+    , checkBool "zero-range keep-size mode 17 writes regular cache file with zeroed bytes"
+        (fCacheRegularZeroKeep && fCacheBytesZeroKeep) s!"{fCache}"
+    , checkBool "zero-range keep-size mode 17 leaves no temporary cache file"
+        noTmpZeroKeep s!"{grpRoot}"
+    , checkEq "zero-range keep-size mode 17 increments writeThroughs by 1"
+        (stZeroExtend.writeThroughs + 1) stZeroKeep.writeThroughs ]
+  let rZeroKeepPast ← sendReq svc (fallocateReq scopeA fNode fFh 9 2 17)
+  let putZeroKeepPast ← LeanIn.Task.Async.ofIO remote.putCalls
+  let recFZeroKeepPast ← LeanIn.Task.Async.ofIO (remote.record? scopeA ["falloc", "f"])
+  let fCacheZeroKeepPast ← LeanIn.Task.Async.ofIO (readFileBytes? fCache)
+  let stZeroKeepPast ← statsOf svc
+  let cases := cases ++
+    [ checkOkEmpty "zero-range keep-size mode 17 at EOF returns ok empty" rZeroKeepPast
+    , checkEq "zero-range keep-size mode 17 at EOF performs no new put"
+        putZeroKeep putZeroKeepPast
+    , checkOptBytesEq "zero-range keep-size mode 17 at EOF leaves remote record unchanged"
+        (some expectedF5) recFZeroKeepPast
+    , checkOptBytesEq "zero-range keep-size mode 17 at EOF leaves cache bytes unchanged"
+        (some expectedF5) fCacheZeroKeepPast
+    , checkEq "zero-range keep-size mode 17 at EOF leaves writeThroughs unchanged"
+        stZeroKeep.writeThroughs stZeroKeepPast.writeThroughs ]
+  let rLenZero ← sendReq svc (fallocateReq scopeA fNode fFh 0 0 0)
+  let putLenZero ← LeanIn.Task.Async.ofIO remote.putCalls
+  let recFLenZero ← LeanIn.Task.Async.ofIO (remote.record? scopeA ["falloc", "f"])
+  let fCacheLenZero ← LeanIn.Task.Async.ofIO (readFileBytes? fCache)
+  let stLenZero ← statsOf svc
+  let cases := cases ++
+    [ checkOkEmpty "length zero FALLOCATE returns ok empty" rLenZero
+    , checkEq "length zero FALLOCATE performs no new put" putZeroKeepPast putLenZero
+    , checkOptBytesEq "length zero FALLOCATE leaves remote record unchanged"
+        (some expectedF5) recFLenZero
+    , checkOptBytesEq "length zero FALLOCATE leaves cache bytes unchanged"
+        (some expectedF5) fCacheLenZero
+    , checkEq "length zero FALLOCATE leaves writeThroughs unchanged"
+        stZeroKeepPast.writeThroughs stLenZero.writeThroughs ]
+
+  -- Hard-link group: LINK g to h, then allocate through the group updates both paths
+  let putBeforeLink ← LeanIn.Task.Async.ofIO remote.putCalls
+  let stBeforeLink ← statsOf svc
+  let rLinkG ← sendReq svc (linkReq scopeA fallocNode "g" hNode)
+  let gNode := nodeIdOrZero rLinkG
+  let linkNlink := match entryOut? rLinkG with | some e => e.attr.nlink | none => 0
+  let putAfterLink ← LeanIn.Task.Async.ofIO remote.putCalls
+  let newPutsLink := List.drop putBeforeLink.length putAfterLink
+  let recGLink ← LeanIn.Task.Async.ofIO (remote.record? scopeA ["falloc", "g"])
+  let gCacheRegular ← LeanIn.Task.Async.ofIO (isRegularFile gCache)
+  let gCacheBytes ← LeanIn.Task.Async.ofIO (fileHasBytes gCache hBytes)
+  let noTmpLink ← LeanIn.Task.Async.ofIO (noTmpUnder grpRoot)
+  let stLink ← statsOf svc
+  let cases := cases ++
+    [ checkBool "LINK g returns shared node id and nlink 2"
+        (gNode == hNode && gNode != 0 && linkNlink == 2) (describeResult rLinkG)
+    , checkEq "LINK g performs exactly one new put"
+        (1 : Nat) newPutsLink.length
+    , checkEq "LINK g puts g with h bytes"
+        (1 : Nat) (putCount scopeA ["falloc", "g"] hBytes newPutsLink)
+    , checkEq "LINK g performs no put for existing h path"
+        (0 : Nat) (putCount scopeA ["falloc", "h"] hBytes newPutsLink)
+    , checkOptBytesEq "LINK g remote record holds h bytes" (some hBytes) recGLink
+    , checkBool "LINK g cache file is regular with h bytes"
+        (gCacheRegular && gCacheBytes) s!"{gCache}"
+    , checkBool "LINK g leaves no temporary cache file" noTmpLink s!"{grpRoot}"
+    , checkEq "LINK g increments writeThroughs by 1"
+        (stBeforeLink.writeThroughs + 1) stLink.writeThroughs ]
+  let rOpenH ← sendReq svc (openReq scopeA hNode 1)
+  let hFh := openFhOf rOpenH
+  let putBeforeH ← LeanIn.Task.Async.ofIO remote.putCalls
+  let stBeforeH ← statsOf svc
+  let expectedH := ByteArray.mk #[10, 20, 30, 40, 50, 0, 0]
+  let rHAlloc ← sendReq svc (fallocateReq scopeA hNode hFh 5 2 0)
+  let putAfterH ← LeanIn.Task.Async.ofIO remote.putCalls
+  let newPutsH := List.drop putBeforeH.length putAfterH
+  let recH ← LeanIn.Task.Async.ofIO (remote.record? scopeA ["falloc", "h"])
+  let recG ← LeanIn.Task.Async.ofIO (remote.record? scopeA ["falloc", "g"])
+  let hCacheRegular ← LeanIn.Task.Async.ofIO (isRegularFile hCache)
+  let hCacheBytes ← LeanIn.Task.Async.ofIO (fileHasBytes hCache expectedH)
+  let gCacheRegularH ← LeanIn.Task.Async.ofIO (isRegularFile gCache)
+  let gCacheBytesH ← LeanIn.Task.Async.ofIO (fileHasBytes gCache expectedH)
+  let noTmpH ← LeanIn.Task.Async.ofIO (noTmpUnder grpRoot)
+  let stH ← statsOf svc
+  let cases := cases ++
+    [ checkBool "write-intent OPEN h grants a writable handle"
+        (openGranted rOpenH) (describeResult rOpenH)
+    , checkOkEmpty "FALLOCATE allocate through link group returns ok empty" rHAlloc
+    , checkEq "FALLOCATE through link group performs exactly two new puts"
+        (2 : Nat) newPutsH.length
+    , checkEq "FALLOCATE through link group puts h with extended bytes"
+        (1 : Nat) (putCount scopeA ["falloc", "h"] expectedH newPutsH)
+    , checkEq "FALLOCATE through link group puts g with extended bytes"
+        (1 : Nat) (putCount scopeA ["falloc", "g"] expectedH newPutsH)
+    , checkOptBytesEq "FALLOCATE through link group remote record h holds extended bytes"
+        (some expectedH) recH
+    , checkOptBytesEq "FALLOCATE through link group remote record g holds extended bytes"
+        (some expectedH) recG
+    , checkBool "FALLOCATE through link group cache files h and g hold extended bytes"
+        (hCacheRegular && hCacheBytes && gCacheRegularH && gCacheBytesH)
+        s!"{hCache} {gCache}"
+    , checkBool "FALLOCATE through link group leaves no temporary cache file"
+        noTmpH s!"{grpRoot}"
+    , checkEq "FALLOCATE through link group increments writeThroughs by 2"
+        (stBeforeH.writeThroughs + 2) stH.writeThroughs ]
+  let rHNoop ← sendReq svc (fallocateReq scopeA hNode hFh 7 2 3)
+  let rHRefused ← sendReq svc (fallocateReq scopeA hNode hFh 0 1 2)
+  let putAfterHControl ← LeanIn.Task.Async.ofIO remote.putCalls
+  let recHControl ← LeanIn.Task.Async.ofIO (remote.record? scopeA ["falloc", "h"])
+  let recGControl ← LeanIn.Task.Async.ofIO (remote.record? scopeA ["falloc", "g"])
+  let hCacheControl ← LeanIn.Task.Async.ofIO (readFileBytes? hCache)
+  let gCacheControl ← LeanIn.Task.Async.ofIO (readFileBytes? gCache)
+  let stHControl ← statsOf svc
+  let cases := cases ++
+    [ checkOkEmpty "link-group no-op punch-hole returns ok empty" rHNoop
+    , checkErr "link-group punch-without-keep returns inval" .inval rHRefused
+    , checkEq "link-group no-op and refused FALLOCATE perform no new put"
+        putAfterH putAfterHControl
+    , checkOptBytesEq "link-group no-op and refused FALLOCATE leave h record unchanged"
+        (some expectedH) recHControl
+    , checkOptBytesEq "link-group no-op and refused FALLOCATE leave g record unchanged"
+        (some expectedH) recGControl
+    , checkOptBytesEq "link-group no-op and refused FALLOCATE leave h cache unchanged"
+        (some expectedH) hCacheControl
+    , checkOptBytesEq "link-group no-op and refused FALLOCATE leave g cache unchanged"
+        (some expectedH) gCacheControl
+    , checkEq "link-group no-op and refused FALLOCATE leave writeThroughs unchanged"
+        stH.writeThroughs stHControl.writeThroughs ]
+
+  -- Policy and mode denial on a writable handle
+  let rOpenPd ← sendReq svc (openReq scopeA pdNode 1)
+  let pdFh := openFhOf rOpenPd
+  let putBeforeDeny ← LeanIn.Task.Async.ofIO remote.putCalls
+  let stBeforeDeny ← statsOf svc
+  let rModeDeny ← sendReq svc (fallocateReq scopeOther pdNode pdFh 4 2 0)
+  let stAfterModeDeny ← statsOf svc
+  let putAfterModeDeny ← LeanIn.Task.Async.ofIO remote.putCalls
+  let pdRecAfterModeDeny ← LeanIn.Task.Async.ofIO (remote.record? scopeA ["falloc", "pd"])
+  let pdCacheModeDeny ← LeanIn.Task.Async.ofIO (pathAbsent pdCache)
+  let rReadPdAfterMode ← sendReq svc (readReq scopeA pdNode pdFh 0 16)
+  let cases := cases ++
+    [ checkBool "write-intent OPEN pd grants a writable handle"
+        (openGranted rOpenPd) (describeResult rOpenPd)
+    , checkErr "other-scope FALLOCATE on pd returns acces" .acces rModeDeny
+    , checkEq "other-scope FALLOCATE increments permissionRefusals by 1"
+        (stBeforeDeny.permissionRefusals + 1) stAfterModeDeny.permissionRefusals
+    , checkEq "other-scope FALLOCATE performs no new put" putBeforeDeny putAfterModeDeny
+    , checkOptBytesEq "other-scope FALLOCATE leaves pd remote record absent"
+        none pdRecAfterModeDeny
+    , checkBool "other-scope FALLOCATE leaves pd cache absent"
+        pdCacheModeDeny s!"{pdCache}"
+    , checkEq "other-scope FALLOCATE leaves writeThroughs unchanged"
+        stBeforeDeny.writeThroughs stAfterModeDeny.writeThroughs
+    , checkEq "other-scope FALLOCATE leaves pd content intact"
+        (some pdBytes) (dataOut? rReadPdAfterMode) ]
+  let _ ← putPolicyCall svc ["falloc", "pd"] (.deny .perm)
+  let stBeforePolicyDeny ← statsOf svc
+  let putBeforePolicyDeny ← LeanIn.Task.Async.ofIO remote.putCalls
+  let rPolicyDeny ← sendReq svc (fallocateReq scopeA pdNode pdFh 0 2 16)
+  let stAfterPolicyDeny ← statsOf svc
+  let putAfterPolicyDeny ← LeanIn.Task.Async.ofIO remote.putCalls
+  let pdRecAfterPolicyDeny ← LeanIn.Task.Async.ofIO (remote.record? scopeA ["falloc", "pd"])
+  let pdCachePolicyDeny ← LeanIn.Task.Async.ofIO (pathAbsent pdCache)
+  let rReadPdAfterPolicy ← sendReq svc (readReq scopeA pdNode pdFh 0 16)
+  let _ ← putPolicyCall svc ["falloc", "pd"] .mode
+  let cases := cases ++
+    [ checkErr "policy-denied FALLOCATE on pd returns perm" .perm rPolicyDeny
+    , checkEq "policy-denied FALLOCATE increments permissionRefusals by 1"
+        (stBeforePolicyDeny.permissionRefusals + 1) stAfterPolicyDeny.permissionRefusals
+    , checkEq "policy-denied FALLOCATE performs no new put"
+        putBeforePolicyDeny putAfterPolicyDeny
+    , checkOptBytesEq "policy-denied FALLOCATE leaves pd remote record absent"
+        none pdRecAfterPolicyDeny
+    , checkBool "policy-denied FALLOCATE leaves pd cache absent"
+        pdCachePolicyDeny s!"{pdCache}"
+    , checkEq "policy-denied FALLOCATE leaves writeThroughs unchanged"
+        stBeforePolicyDeny.writeThroughs stAfterPolicyDeny.writeThroughs
+    , checkEq "policy-denied FALLOCATE leaves pd content intact"
+        (some pdBytes) (dataOut? rReadPdAfterPolicy) ]
+
+  -- Validation and refusal taxonomy controls
+  let putBeforeTax ← LeanIn.Task.Async.ofIO remote.putCalls
+  let stBeforeTax ← statsOf svc
+  let rBadHandle ← sendReq svc (fallocateReq scopeA fNode 99999 0 1 0)
+  let rOpenHRead ← sendReq svc (openReq scopeA hNode 0)
+  let hReadFh := openFhOf rOpenHRead
+  let rSnapshotH ← sendReq svc (fallocateReq scopeA hNode hReadFh 0 1 0)
+  let rOpenB ← sendReq svc (openReq scopeA bNode 0)
+  let bFh := openFhOf rOpenB
+  let rPassthroughB ← sendReq svc (fallocateReq scopeA bNode bFh 0 1 0)
+  let rMode2 ← sendReq svc (fallocateReq scopeA fNode fFh 0 1 2)
+  let rMode4 ← sendReq svc (fallocateReq scopeA fNode fFh 0 1 4)
+  let rMode8 ← sendReq svc (fallocateReq scopeA fNode fFh 0 1 8)
+  let rMode32 ← sendReq svc (fallocateReq scopeA fNode fFh 0 1 32)
+  let rMode19 ← sendReq svc (fallocateReq scopeA fNode fFh 0 1 19)
+  let rOpenNw ← sendReq svc (openReq scopeA nwNode 1)
+  let nwFh := openFhOf rOpenNw
+  let _ ← putEntry svc (virtualEntry ["falloc", "nw"] nwBytes 0x1a4 1000 1000 false 1 .mode)
+  let rNwRo ← sendReq svc (fallocateReq scopeA nwNode nwFh 0 1 16)
+  let overflowOffset : UInt64 := UInt64.ofNat (2 ^ 64 - 1)
+  let rOverflow ← sendReq svc (fallocateReq scopeA fNode fFh overflowOffset 2 0)
+  let putAfterTax ← LeanIn.Task.Async.ofIO remote.putCalls
+  let recFTax ← LeanIn.Task.Async.ofIO (remote.record? scopeA ["falloc", "f"])
+  let recHTax ← LeanIn.Task.Async.ofIO (remote.record? scopeA ["falloc", "h"])
+  let recGTax ← LeanIn.Task.Async.ofIO (remote.record? scopeA ["falloc", "g"])
+  let recPdwTax ← LeanIn.Task.Async.ofIO (remote.record? scopeA ["falloc", "pd"])
+  let recNwTax ← LeanIn.Task.Async.ofIO (remote.record? scopeA ["falloc", "nw"])
+  let fCacheTax ← LeanIn.Task.Async.ofIO (readFileBytes? fCache)
+  let hCacheTax ← LeanIn.Task.Async.ofIO (readFileBytes? hCache)
+  let gCacheTax ← LeanIn.Task.Async.ofIO (readFileBytes? gCache)
+  let pdCacheTax ← LeanIn.Task.Async.ofIO (pathAbsent pdCache)
+  let nwCacheTax ← LeanIn.Task.Async.ofIO (pathAbsent nwCache)
+  let stAfterTax ← statsOf svc
+  let metaAfterTax ← LeanIn.Task.Async.ofIO metaSrc.calls
+  let rReadFTax ← sendReq svc (readReq scopeA fNode fFh 0 16)
+  let rReadHTax ← sendReq svc (readReq scopeA hNode hFh 0 16)
+  let bOpenOk :=
+    match openOut? rOpenB with
+    | some o => o.fh != 0 && o.backingId == 7
+    | none => false
+  let cases := cases ++
+    [ checkErr "unknown FALLOCATE handle returns badf" .badf rBadHandle
+    , checkBool "read-intent OPEN h grants a snapshot handle"
+        (openGranted rOpenHRead) (describeResult rOpenHRead)
+    , checkErr "snapshot-handle FALLOCATE returns badf" .badf rSnapshotH
+    , checkBool "read-intent OPEN b returns passthrough handle"
+        bOpenOk (describeResult rOpenB)
+    , checkErr "passthrough-handle FALLOCATE returns nosys" .nosys rPassthroughB
+    , checkErr "punch-without-keep mode 2 returns inval" .inval rMode2
+    , checkErr "unsupported mode bit 4 returns notsupp" .notsupp rMode4
+    , checkErr "unsupported mode bit 8 returns notsupp" .notsupp rMode8
+    , checkErr "unsupported mode bit 32 returns notsupp" .notsupp rMode32
+    , checkErr "unsupported punch+zero+keep mode 19 returns notsupp" .notsupp rMode19
+    , checkErr "non-writable replacement entry FALLOCATE returns rofs" .rofs rNwRo
+    , checkErr "overflowing FALLOCATE offset and length returns fbig" .fbig rOverflow
+    , checkEq "taxonomy controls leave permissionRefusals incremented by 1"
+        (stBeforeTax.permissionRefusals + 1) stAfterTax.permissionRefusals
+    , checkEq "taxonomy controls perform no new put" putBeforeTax putAfterTax
+    , checkOptBytesEq "taxonomy controls leave f remote record unchanged"
+        (some expectedF5) recFTax
+    , checkOptBytesEq "taxonomy controls leave h remote record unchanged"
+        (some expectedH) recHTax
+    , checkOptBytesEq "taxonomy controls leave g remote record unchanged"
+        (some expectedH) recGTax
+    , checkOptBytesEq "taxonomy controls leave pd remote record absent"
+        none recPdwTax
+    , checkOptBytesEq "taxonomy controls leave nw remote record absent"
+        none recNwTax
+    , checkOptBytesEq "taxonomy controls leave f cache bytes unchanged"
+        (some expectedF5) fCacheTax
+    , checkOptBytesEq "taxonomy controls leave h cache bytes unchanged"
+        (some expectedH) hCacheTax
+    , checkOptBytesEq "taxonomy controls leave g cache bytes unchanged"
+        (some expectedH) gCacheTax
+    , checkBool "taxonomy controls leave pd cache absent" pdCacheTax s!"{pdCache}"
+    , checkBool "taxonomy controls leave nw cache absent" nwCacheTax s!"{nwCache}"
+    , checkEq "taxonomy controls leave writeThroughs unchanged"
+        stBeforeTax.writeThroughs stAfterTax.writeThroughs
+    , checkEq "taxonomy controls leave f content intact"
+        (some expectedF5) (dataOut? rReadFTax)
+    , checkEq "taxonomy controls leave h content intact"
+        (some expectedH) (dataOut? rReadHTax)
+    , checkEq "taxonomy controls perform no metadata source call"
+        metaBase metaAfterTax ]
+
+  -- Metadata composition isolation
+  let meta1 : Provider.Metadata := { version := 1, entries := [("k", "m")] }
+  let rendered1 := Provider.Metadata.renderJson meta1
+  let metaDirNode ← lookupNode svc scopeA fallocNode "meta"
+  LeanIn.Task.Async.ofIO (metaSrc.putResponse scopeA ["falloc", "meta"] meta1)
+  let _ ← putMetadataCall svc scopeA ["falloc", "meta"] meta1
+  let rMdLookup ← sendReq svc (lookupReq scopeA metaDirNode ".metadata.json")
+  let mdNode := nodeIdOrZero rMdLookup
+  let rMdOpen ← sendReq svc (openReq scopeA mdNode 0)
+  let mdFh := openFhOf rMdOpen
+  let metaPath := metadataStoragePath ["falloc", "meta"]
+  let metaCachePath := (cachePath? config scopeA metaPath).getD ""
+  let metaCallsBase ← LeanIn.Task.Async.ofIO metaSrc.calls
+  let metaCacheBase ← LeanIn.Task.Async.ofIO (readFileBytes? metaCachePath)
+  let stMetaBase ← statsOf svc
+  let cases := cases ++
+    [ checkBool "LOOKUP .metadata.json binds metadata node"
+        (mdNode != 0) (describeResult rMdLookup)
+    , checkBool "read-intent OPEN metadata node grants snapshot handle"
+        (openGranted rMdOpen) (describeResult rMdOpen)
+    , checkEq "metadata LOOKUP and OPEN call source twice"
+        (2 : Nat) metaCallsBase.length
+    , checkOptBytesEq "metadata LOOKUP and OPEN persist rendered metadata bytes"
+        (some rendered1) metaCacheBase
+    , checkBool "metadata LOOKUP and OPEN counters"
+        (stMetaBase.metadataLoads == 2 && stMetaBase.metadataPersists == 1)
+        s!"loads {stMetaBase.metadataLoads} persists {stMetaBase.metadataPersists}" ]
+
+  let putBeforeMetaChecks ← LeanIn.Task.Async.ofIO remote.putCalls
+  let stBeforeMetaChecks ← statsOf svc
+  let metaRecallBefore ← LeanIn.Task.Async.ofIO metaSrc.calls
+  let metaCacheBefore ← LeanIn.Task.Async.ofIO (readFileBytes? metaCachePath)
+  let rMdFalloc ← sendReq svc (fallocateReq scopeA mdNode mdFh 0 1 0)
+  let rMetaNoop ← sendReq svc (fallocateReq scopeA fNode fFh 100 1 17)
+  let rMetaRefused ← sendReq svc (fallocateReq scopeA fNode fFh 0 1 2)
+  let expectedPd2 := ByteArray.mk #[1, 2, 3, 4, 0, 0]
+  let rPdAfterMeta ← sendReq svc (fallocateReq scopeA pdNode pdFh 4 2 0)
+  let putAfterMetaChecks ← LeanIn.Task.Async.ofIO remote.putCalls
+  let newPutsMeta := List.drop putBeforeMetaChecks.length putAfterMetaChecks
+  let recPdMeta ← LeanIn.Task.Async.ofIO (remote.record? scopeA ["falloc", "pd"])
+  let pdCacheRegularMeta ← LeanIn.Task.Async.ofIO (isRegularFile pdCache)
+  let pdCacheBytesMeta ← LeanIn.Task.Async.ofIO (fileHasBytes pdCache expectedPd2)
+  let recFMeta ← LeanIn.Task.Async.ofIO (remote.record? scopeA ["falloc", "f"])
+  let fCacheMeta ← LeanIn.Task.Async.ofIO (readFileBytes? fCache)
+  let metaCallsAfter ← LeanIn.Task.Async.ofIO metaSrc.calls
+  let metaCacheAfter ← LeanIn.Task.Async.ofIO (readFileBytes? metaCachePath)
+  let noTmpMeta ← LeanIn.Task.Async.ofIO (noTmpUnder grpRoot)
+  let stAfterMetaChecks ← statsOf svc
+  let metaPuts := putPathCount scopeA metaPath putAfterMetaChecks
+  let cases := cases ++
+    [ checkErr "metadata snapshot handle FALLOCATE returns badf" .badf rMdFalloc
+    , checkOkEmpty "FALLOCATE no-op on f after metadata binding returns ok empty"
+        rMetaNoop
+    , checkErr "FALLOCATE invalid mode on f after metadata binding returns inval"
+        .inval rMetaRefused
+    , checkOkEmpty "FALLOCATE allocate on pd after metadata binding returns ok empty"
+        rPdAfterMeta
+    , checkEq "FALLOCATE after metadata binding performs exactly one new put"
+        (1 : Nat) newPutsMeta.length
+    , checkEq "FALLOCATE after metadata binding puts pd extended bytes"
+        (1 : Nat) (putCount scopeA ["falloc", "pd"] expectedPd2 newPutsMeta)
+    , checkOptBytesEq "FALLOCATE after metadata binding leaves pd remote record updated"
+        (some expectedPd2) recPdMeta
+    , checkBool "FALLOCATE after metadata binding writes regular pd cache file"
+        (pdCacheRegularMeta && pdCacheBytesMeta) s!"{pdCache}"
+    , checkOptBytesEq "FALLOCATE after metadata binding leaves f remote record unchanged"
+        (some expectedF5) recFMeta
+    , checkOptBytesEq "FALLOCATE after metadata binding leaves f cache bytes unchanged"
+        (some expectedF5) fCacheMeta
+    , checkEq "FALLOCATE after metadata binding performs no new metadata source call"
+        metaCallsBase metaCallsAfter
+    , checkOptBytesEq "FALLOCATE after metadata binding leaves metadata cache unchanged"
+        (some rendered1) metaCacheAfter
+    , checkEq "FALLOCATE after metadata binding leaves metadataLoads unchanged"
+        stMetaBase.metadataLoads stAfterMetaChecks.metadataLoads
+    , checkEq "FALLOCATE after metadata binding leaves metadataPersists unchanged"
+        stMetaBase.metadataPersists stAfterMetaChecks.metadataPersists
+    , checkEq "FALLOCATE after metadata binding leaves metadataRefusals unchanged"
+        stMetaBase.metadataRefusals stAfterMetaChecks.metadataRefusals
+    , checkEq "FALLOCATE after metadata binding leaves permissionRefusals unchanged"
+        stMetaBase.permissionRefusals stAfterMetaChecks.permissionRefusals
+    , checkEq "FALLOCATE after metadata binding increments writeThroughs by 1"
+        (stBeforeMetaChecks.writeThroughs + 1) stAfterMetaChecks.writeThroughs
+    , checkEq "metadata path receives no put call" (0 : Nat) metaPuts
+    , checkBool "metadata composition checks leave no temporary cache file"
+        noTmpMeta s!"{grpRoot}"
+    , checkEq "metadata checks leave metadata source ledger unchanged"
+        metaRecallBefore metaCallsAfter
+    , checkOptBytesEq "metadata checks leave metadata cache bytes unchanged"
+        metaCacheBefore metaCacheAfter ]
+  pure cases
+
+private def wp13Group (root : System.FilePath)
+    (_push : LeanIn.Task.Item → BaseIO Unit) : LeanIn.Task.Async CheckGroup := do
+  let cases ← wp13Cases root
+  pure { name := "WP13", cases := cases }
+
+-- WP14 -------------------------------------------------------------------------------------
+
+private def wp14Cases (root : System.FilePath) : LeanIn.Task.Async (List CheckCase) := do
+  let grpRoot := root / "WP14"
+  LeanIn.Task.Async.ofIO (ensureDir grpRoot)
+  let remote ← LeanIn.Task.Async.ofIO newFakeRemote
+  let metaSrc ← LeanIn.Task.Async.ofIO newFakeMetadata
+  let config : Config := { cacheRoot := grpRoot, blockingWorkers := 2 }
+  let svc ← newService grpRoot remote metaSrc 2
+  let _ ← putEntry svc (dirEntry ["copy"] 0x1ed 1000 1000 true .mode)
+  let _ ← putEntry svc (dirEntry ["copy", "meta"] 0x1ed 1000 1000 true .mode)
+  let srcBytes := ByteArray.mk #[1, 2, 3, 4, 5]
+  let _ ← putEntry svc (virtualEntry ["copy", "src"] srcBytes 0x1a4 1000 1000 true 1 .mode)
+  let dstBytes := ByteArray.mk #[0, 0, 0]
+  let _ ← putEntry svc (virtualEntry ["copy", "dst"] dstBytes 0x1a4 1000 1000 true 1 .mode)
+  let roBytes := ByteArray.mk #[11, 22, 33]
+  let _ ← putEntry svc (virtualEntry ["copy", "ro"] roBytes 0x1a4 1000 1000 false 1 .mode)
+  let _ ← putEntry svc
+    (virtualEntry ["copy", "ext"] (ByteArray.mk #[9, 9]) 0x1a4 1000 1000 true 1 .mode)
+  let _ ← putEntry svc
+    (virtualEntry ["copy", "live"] (ByteArray.mk #[5, 6, 7]) 0x1a4 1000 1000 true 1 .mode)
+  let hdBytes := ByteArray.mk #[1, 1, 1]
+  let _ ← putEntry svc (virtualEntry ["copy", "hd"] hdBytes 0x1a4 1000 1000 true 1 .mode)
+  let mdstBytes := ByteArray.mk #[7, 7, 7, 7, 7, 7]
+  let _ ← putEntry svc (virtualEntry ["copy", "mdst"] mdstBytes 0x1a4 1000 1000 true 1 .mode)
+  let pdstBytes := ByteArray.mk #[1, 2, 3, 4]
+  let _ ← putEntry svc (virtualEntry ["copy", "pdst"] pdstBytes 0x1a4 1000 1000 true 1 .mode)
+  let goneBytes := ByteArray.mk #[1]
+  let _ ← putEntry svc (virtualEntry ["copy", "gone"] goneBytes 0x1a4 1000 1000 true 1 .mode)
+  let dwrBytes := ByteArray.mk #[2, 2]
+  let _ ← putEntry svc (virtualEntry ["copy", "dwr"] dwrBytes 0x1a4 1000 1000 true 1 .mode)
+  let bBytes := ByteArray.mk #[42]
+  let _ ← putEntry svc (backingEntry ["copy", "b"] 5 1 0x1a4 1000 1000 .mode)
+  let _ ← LeanIn.Task.Async.ofIO (remote.seed scopeA ["copy", "b"] bBytes)
+  let copyNode ← lookupNode svc scopeA 1 "copy"
+  let srcNode ← lookupNode svc scopeA copyNode "src"
+  let dstNode ← lookupNode svc scopeA copyNode "dst"
+  let roNode ← lookupNode svc scopeA copyNode "ro"
+  let extNode ← lookupNode svc scopeA copyNode "ext"
+  let liveNode ← lookupNode svc scopeA copyNode "live"
+  let hdNode ← lookupNode svc scopeA copyNode "hd"
+  let mdstNode ← lookupNode svc scopeA copyNode "mdst"
+  let pdstNode ← lookupNode svc scopeA copyNode "pdst"
+  let goneNode ← lookupNode svc scopeA copyNode "gone"
+  let dwrNode ← lookupNode svc scopeA copyNode "dwr"
+  let bNode ← lookupNode svc scopeA copyNode "b"
+  let metaNode ← lookupNode svc scopeA copyNode "meta"
+  let srcCache := (cachePath? config scopeA ["copy", "src"]).getD ""
+  let dstCache := (cachePath? config scopeA ["copy", "dst"]).getD ""
+  let extCache := (cachePath? config scopeA ["copy", "ext"]).getD ""
+  let mdstCache := (cachePath? config scopeA ["copy", "mdst"]).getD ""
+  let pdstCache := (cachePath? config scopeA ["copy", "pdst"]).getD ""
+  let hdCache := (cachePath? config scopeA ["copy", "hd"]).getD ""
+  let hd2Cache := (cachePath? config scopeA ["copy", "hd2"]).getD ""
+  let dwrCache := (cachePath? config scopeA ["copy", "dwr"]).getD ""
+  let goneCache := (cachePath? config scopeA ["copy", "gone"]).getD ""
+  let cases0 : List CheckCase := []
+
+  -- Setup pinned source snapshot handle and writable destination handle
+  let rOpenSrc ← sendReq svc (openReq scopeA srcNode 0)
+  let srcFh := openFhOf rOpenSrc
+  let rOpenDst ← sendReq svc (openReq scopeA dstNode 1)
+  let dstFh := openFhOf rOpenDst
+  let putBase ← LeanIn.Task.Async.ofIO remote.putCalls
+  let srcCacheAbsentBase ← LeanIn.Task.Async.ofIO (pathAbsent srcCache)
+  let dstCacheAbsentBase ← LeanIn.Task.Async.ofIO (pathAbsent dstCache)
+  let stBase ← statsOf svc
+  let metaBase ← LeanIn.Task.Async.ofIO metaSrc.calls
+  let cases := cases0 ++
+    [ checkBool "read-intent OPEN src grants a snapshot handle"
+        (openGranted rOpenSrc) (describeResult rOpenSrc)
+    , checkBool "write-intent OPEN dst grants a writable handle"
+        (openGranted rOpenDst) (describeResult rOpenDst)
+    , checkEq "WP14 setup performs no remote put" ([] : List PutCall) putBase
+    , checkBool "WP14 setup leaves src cache absent" srcCacheAbsentBase s!"{srcCache}"
+    , checkBool "WP14 setup leaves dst cache absent" dstCacheAbsentBase s!"{dstCache}"
+    , checkEq "WP14 setup leaves writeThroughs 0" (0 : Nat) stBase.writeThroughs
+    , checkEq "WP14 setup performs no metadata source call" ([] : List MetaCall) metaBase ]
+
+  -- Composition red: first content-changing COPY_FILE_RANGE writes through destination
+  let expectedDst1 := ByteArray.mk #[0, 2, 3, 4]
+  let rCopy1 ← sendReq svc (copyFileRangeReq scopeA dstNode srcFh 1 dstFh 1 3 0)
+  let putCopy1 ← LeanIn.Task.Async.ofIO remote.putCalls
+  let newPutsCopy1 := List.drop putBase.length putCopy1
+  let recDst1 ← LeanIn.Task.Async.ofIO (remote.record? scopeA ["copy", "dst"])
+  let dstCacheRegular1 ← LeanIn.Task.Async.ofIO (isRegularFile dstCache)
+  let dstCacheBytes1 ← LeanIn.Task.Async.ofIO (fileHasBytes dstCache expectedDst1)
+  let noTmpCopy1 ← LeanIn.Task.Async.ofIO (noTmpUnder grpRoot)
+  let stCopy1 ← statsOf svc
+  let metaAfterCopy1 ← LeanIn.Task.Async.ofIO metaSrc.calls
+  let srcRecCopy1 ← LeanIn.Task.Async.ofIO (remote.record? scopeA ["copy", "src"])
+  let srcCacheCopy1 ← LeanIn.Task.Async.ofIO (pathAbsent srcCache)
+  let cases := cases ++
+    [ checkWriteOut "COPY_FILE_RANGE replies write size 3" 3 rCopy1
+    , checkEq "COPY_FILE_RANGE performs one put of destination bytes for dst"
+        (1 : Nat) (putCount scopeA ["copy", "dst"] expectedDst1 newPutsCopy1)
+    , checkEq "COPY_FILE_RANGE performs exactly one new put"
+        (1 : Nat) newPutsCopy1.length
+    , checkOptBytesEq "COPY destination remote record holds expected bytes"
+        (some expectedDst1) recDst1
+    , checkBool "COPY destination cache file is regular with expected bytes"
+        (dstCacheRegular1 && dstCacheBytes1) s!"{dstCache}"
+    , checkBool "COPY leaves no temporary cache file" noTmpCopy1 s!"{grpRoot}"
+    , checkEq "COPY increments writeThroughs by 1"
+        (stBase.writeThroughs + 1) stCopy1.writeThroughs
+    , checkEq "COPY records no put for source path"
+        (0 : Nat) (putPathCount scopeA ["copy", "src"] newPutsCopy1)
+    , checkBool "COPY creates no source cache file" srcCacheCopy1 s!"{srcCache}"
+    , checkOptBytesEq "COPY leaves source remote record absent" none srcRecCopy1
+    , checkEq "COPY performs no metadata source call" metaBase metaAfterCopy1 ]
+
+  -- Zero-byte copies leave destination untouched
+  let rZeroPast ← sendReq svc (copyFileRangeReq scopeA dstNode srcFh 10 dstFh 0 3 0)
+  let rZeroLen ← sendReq svc (copyFileRangeReq scopeA dstNode srcFh 0 dstFh 0 0 0)
+  let putAfterZero ← LeanIn.Task.Async.ofIO remote.putCalls
+  let recDstZero ← LeanIn.Task.Async.ofIO (remote.record? scopeA ["copy", "dst"])
+  let dstCacheZero ← LeanIn.Task.Async.ofIO (readFileBytes? dstCache)
+  let stZero ← statsOf svc
+  let cases := cases ++
+    [ checkWriteOut "zero-byte COPY past source EOF replies size 0" 0 rZeroPast
+    , checkWriteOut "zero-length COPY replies size 0" 0 rZeroLen
+    , checkEq "zero-byte COPY performs no new put" putCopy1 putAfterZero
+    , checkOptBytesEq "zero-byte COPY leaves destination remote record unchanged"
+        (some expectedDst1) recDstZero
+    , checkOptBytesEq "zero-byte COPY leaves destination cache bytes unchanged"
+        (some expectedDst1) dstCacheZero
+    , checkEq "zero-byte COPY leaves writeThroughs unchanged"
+        stCopy1.writeThroughs stZero.writeThroughs ]
+
+  -- Metadata snapshot source setup: LOOKUP and read-open pin rendered metadata bytes
+  let meta1 : Provider.Metadata := { version := 1, entries := [("k", "m")] }
+  let rendered1 := Provider.Metadata.renderJson meta1
+  LeanIn.Task.Async.ofIO (metaSrc.putResponse scopeA ["copy", "meta"] meta1)
+  let _ ← putMetadataCall svc scopeA ["copy", "meta"] meta1
+  let rMdLookup ← sendReq svc (lookupReq scopeA metaNode ".metadata.json")
+  let mdNode := nodeIdOrZero rMdLookup
+  let rMdOpen ← sendReq svc (openReq scopeA mdNode 0)
+  let mdFh := openFhOf rMdOpen
+  let metaPath := metadataStoragePath ["copy", "meta"]
+  let metaCachePath := (cachePath? config scopeA metaPath).getD ""
+  let metaCallsBase ← LeanIn.Task.Async.ofIO metaSrc.calls
+  let metaCacheBase ← LeanIn.Task.Async.ofIO (readFileBytes? metaCachePath)
+  let stMetaBase ← statsOf svc
+  let cases := cases ++
+    [ checkBool "LOOKUP .metadata.json binds metadata node"
+        (mdNode != 0) (describeResult rMdLookup)
+    , checkBool "read-intent OPEN metadata node grants snapshot handle"
+        (openGranted rMdOpen) (describeResult rMdOpen)
+    , checkEq "metadata LOOKUP and OPEN call source twice"
+        (2 : Nat) metaCallsBase.length
+    , checkOptBytesEq "metadata LOOKUP and OPEN persist rendered metadata bytes"
+        (some rendered1) metaCacheBase
+    , checkBool "metadata LOOKUP and OPEN counters"
+        (stMetaBase.metadataLoads == 2 && stMetaBase.metadataPersists == 1)
+        s!"loads {stMetaBase.metadataLoads} persists {stMetaBase.metadataPersists}" ]
+
+  -- COPY from the metadata snapshot handle into mdst
+  let rOpenMdst ← sendReq svc (openReq scopeA mdstNode 1)
+  let mdstFh := openFhOf rOpenMdst
+  let putBeforeMdCopy ← LeanIn.Task.Async.ofIO remote.putCalls
+  let stBeforeMdCopy ← statsOf svc
+  let copiedMdNat := min 4 rendered1.size
+  let chunkMd := rendered1.extract 0 copiedMdNat
+  let tailMd :=
+    if copiedMdNat < mdstBytes.size then mdstBytes.extract copiedMdNat mdstBytes.size
+    else ByteArray.mk #[]
+  let expectedMdDst := chunkMd.append tailMd
+  let rMdCopy ← sendReq svc (copyFileRangeReq scopeA mdstNode mdFh 0 mdstFh 0 4 0)
+  let putAfterMdCopy ← LeanIn.Task.Async.ofIO remote.putCalls
+  let newPutsMd := List.drop putBeforeMdCopy.length putAfterMdCopy
+  let recMdst ← LeanIn.Task.Async.ofIO (remote.record? scopeA ["copy", "mdst"])
+  let mdstCacheRegular ← LeanIn.Task.Async.ofIO (isRegularFile mdstCache)
+  let mdstCacheBytes ← LeanIn.Task.Async.ofIO (fileHasBytes mdstCache expectedMdDst)
+  let noTmpMd ← LeanIn.Task.Async.ofIO (noTmpUnder grpRoot)
+  let stAfterMdCopy ← statsOf svc
+  let metaCallsMdCopy ← LeanIn.Task.Async.ofIO metaSrc.calls
+  let metaCacheMdCopy ← LeanIn.Task.Async.ofIO (readFileBytes? metaCachePath)
+  let metaPutsMd := putPathCount scopeA metaPath putAfterMdCopy
+  let cases := cases ++
+    [ checkBool "write-intent OPEN mdst grants a writable handle"
+        (openGranted rOpenMdst) (describeResult rOpenMdst)
+    , checkWriteOut "COPY from metadata snapshot replies copied size"
+        (UInt32.ofNat copiedMdNat) rMdCopy
+    , checkEq "COPY from metadata snapshot performs exactly one new put"
+        (1 : Nat) newPutsMd.length
+    , checkEq "COPY from metadata snapshot puts mdst with prefix plus tail"
+        (1 : Nat) (putCount scopeA ["copy", "mdst"] expectedMdDst newPutsMd)
+    , checkOptBytesEq "COPY from metadata snapshot leaves mdst remote record with expected bytes"
+        (some expectedMdDst) recMdst
+    , checkBool "COPY from metadata snapshot writes regular mdst cache file"
+        (mdstCacheRegular && mdstCacheBytes) s!"{mdstCache}"
+    , checkBool "COPY from metadata snapshot leaves no temporary cache file"
+        noTmpMd s!"{grpRoot}"
+    , checkEq "COPY from metadata snapshot increments writeThroughs by 1"
+        (stBeforeMdCopy.writeThroughs + 1) stAfterMdCopy.writeThroughs
+    , checkEq "COPY from metadata snapshot performs no new metadata source call"
+        metaCallsBase metaCallsMdCopy
+    , checkOptBytesEq "COPY from metadata snapshot leaves metadata cache bytes unchanged"
+        (some rendered1) metaCacheMdCopy
+    , checkEq "COPY from metadata snapshot leaves metadataLoads unchanged"
+        stMetaBase.metadataLoads stAfterMdCopy.metadataLoads
+    , checkEq "COPY from metadata snapshot leaves metadataPersists unchanged"
+        stMetaBase.metadataPersists stAfterMdCopy.metadataPersists
+    , checkEq "metadata path receives no put after metadata copy"
+        (0 : Nat) metaPutsMd ]
+  let metaPastOff : UInt64 := UInt64.ofNat (rendered1.size + 10)
+  let rMdZero ← sendReq svc
+    (copyFileRangeReq scopeA mdstNode mdFh metaPastOff mdstFh 0 3 0)
+  let putAfterMdZero ← LeanIn.Task.Async.ofIO remote.putCalls
+  let recMdstZero ← LeanIn.Task.Async.ofIO (remote.record? scopeA ["copy", "mdst"])
+  let mdstCacheZero ← LeanIn.Task.Async.ofIO (readFileBytes? mdstCache)
+  let stMdZero ← statsOf svc
+  let metaCallsMdZero ← LeanIn.Task.Async.ofIO metaSrc.calls
+  let cases := cases ++
+    [ checkWriteOut "zero-byte COPY past metadata EOF replies size 0" 0 rMdZero
+    , checkEq "zero-byte metadata COPY performs no new put"
+        putAfterMdCopy putAfterMdZero
+    , checkOptBytesEq "zero-byte metadata COPY leaves mdst remote record unchanged"
+        (some expectedMdDst) recMdstZero
+    , checkOptBytesEq "zero-byte metadata COPY leaves mdst cache bytes unchanged"
+        (some expectedMdDst) mdstCacheZero
+    , checkEq "zero-byte metadata COPY leaves writeThroughs unchanged"
+        stAfterMdCopy.writeThroughs stMdZero.writeThroughs
+    , checkEq "zero-byte metadata COPY performs no metadata source call"
+        metaCallsBase metaCallsMdZero ]
+
+  -- Hard-link destination group: LINK hd2 to hd, then COPY into hd through the group
+  let putBeforeHdLink ← LeanIn.Task.Async.ofIO remote.putCalls
+  let stBeforeHdLink ← statsOf svc
+  let rHdLink ← sendReq svc (linkReq scopeA copyNode "hd2" hdNode)
+  let hd2Node := nodeIdOrZero rHdLink
+  let hdLinkNlink := match entryOut? rHdLink with | some e => e.attr.nlink | none => 0
+  let putAfterHdLink ← LeanIn.Task.Async.ofIO remote.putCalls
+  let newPutsHdLink := List.drop putBeforeHdLink.length putAfterHdLink
+  let recHdLink ← LeanIn.Task.Async.ofIO (remote.record? scopeA ["copy", "hd"])
+  let recHd2Link ← LeanIn.Task.Async.ofIO (remote.record? scopeA ["copy", "hd2"])
+  let hd2CacheRegularLink ← LeanIn.Task.Async.ofIO (isRegularFile hd2Cache)
+  let hd2CacheBytesLink ← LeanIn.Task.Async.ofIO (fileHasBytes hd2Cache hdBytes)
+  let noTmpHdLink ← LeanIn.Task.Async.ofIO (noTmpUnder grpRoot)
+  let stHdLink ← statsOf svc
+  let cases := cases ++
+    [ checkBool "LINK hd2 returns shared node id and nlink 2"
+        (hd2Node == hdNode && hd2Node != 0 && hdLinkNlink == 2) (describeResult rHdLink)
+    , checkEq "LINK hd2 performs exactly one new put"
+        (1 : Nat) newPutsHdLink.length
+    , checkEq "LINK hd2 puts hd2 with hd bytes"
+        (1 : Nat) (putCount scopeA ["copy", "hd2"] hdBytes newPutsHdLink)
+    , checkEq "LINK hd2 performs no put for existing hd path"
+        (0 : Nat) (putCount scopeA ["copy", "hd"] hdBytes newPutsHdLink)
+    , checkOptBytesEq "LINK hd2 leaves hd remote record absent"
+        none recHdLink
+    , checkOptBytesEq "LINK hd2 remote record holds hd bytes"
+        (some hdBytes) recHd2Link
+    , checkBool "LINK hd2 cache file is regular with hd bytes"
+        (hd2CacheRegularLink && hd2CacheBytesLink) s!"{hd2Cache}"
+    , checkBool "LINK hd2 leaves no temporary cache file" noTmpHdLink s!"{grpRoot}"
+    , checkEq "LINK hd2 increments writeThroughs by 1"
+        (stBeforeHdLink.writeThroughs + 1) stHdLink.writeThroughs ]
+  let rOpenHd ← sendReq svc (openReq scopeA hdNode 1)
+  let hdFh := openFhOf rOpenHd
+  let putBeforeHdCopy ← LeanIn.Task.Async.ofIO remote.putCalls
+  let stBeforeHdCopy ← statsOf svc
+  let expectedHd2 := ByteArray.mk #[1, 2, 3]
+  let rHdCopy ← sendReq svc (copyFileRangeReq scopeA hdNode srcFh 0 hdFh 0 3 0)
+  let putAfterHdCopy ← LeanIn.Task.Async.ofIO remote.putCalls
+  let newPutsHdCopy := List.drop putBeforeHdCopy.length putAfterHdCopy
+  let recHdCopy ← LeanIn.Task.Async.ofIO (remote.record? scopeA ["copy", "hd"])
+  let recHd2Copy ← LeanIn.Task.Async.ofIO (remote.record? scopeA ["copy", "hd2"])
+  let hdCacheRegularCopy ← LeanIn.Task.Async.ofIO (isRegularFile hdCache)
+  let hdCacheBytesCopy ← LeanIn.Task.Async.ofIO (fileHasBytes hdCache expectedHd2)
+  let hd2CacheRegularCopy ← LeanIn.Task.Async.ofIO (isRegularFile hd2Cache)
+  let hd2CacheBytesCopy ← LeanIn.Task.Async.ofIO (fileHasBytes hd2Cache expectedHd2)
+  let noTmpHdCopy ← LeanIn.Task.Async.ofIO (noTmpUnder grpRoot)
+  let stHdCopy ← statsOf svc
+  let metaCallsHdCopy ← LeanIn.Task.Async.ofIO metaSrc.calls
+  let metaCacheHdCopy ← LeanIn.Task.Async.ofIO (readFileBytes? metaCachePath)
+  let cases := cases ++
+    [ checkBool "write-intent OPEN hd grants a writable handle"
+        (openGranted rOpenHd) (describeResult rOpenHd)
+    , checkWriteOut "COPY into hard-link destination replies write size 3" 3 rHdCopy
+    , checkEq "COPY into hard-link destination performs exactly two new puts"
+        (2 : Nat) newPutsHdCopy.length
+    , checkEq "COPY into hard-link destination puts hd with copied bytes"
+        (1 : Nat) (putCount scopeA ["copy", "hd"] expectedHd2 newPutsHdCopy)
+    , checkEq "COPY into hard-link destination puts hd2 with copied bytes"
+        (1 : Nat) (putCount scopeA ["copy", "hd2"] expectedHd2 newPutsHdCopy)
+    , checkOptBytesEq "COPY into hard-link destination remote record hd updated"
+        (some expectedHd2) recHdCopy
+    , checkOptBytesEq "COPY into hard-link destination remote record hd2 updated"
+        (some expectedHd2) recHd2Copy
+    , checkBool "COPY into hard-link destination cache files hd and hd2 updated"
+        (hdCacheRegularCopy && hdCacheBytesCopy &&
+          hd2CacheRegularCopy && hd2CacheBytesCopy) s!"{hdCache} {hd2Cache}"
+    , checkBool "COPY into hard-link destination leaves no temporary cache file"
+        noTmpHdCopy s!"{grpRoot}"
+    , checkEq "COPY into hard-link destination increments writeThroughs by 2"
+        (stBeforeHdCopy.writeThroughs + 2) stHdCopy.writeThroughs
+    , checkEq "COPY into hard-link destination performs no new metadata source call"
+        metaCallsBase metaCallsHdCopy
+    , checkOptBytesEq "COPY into hard-link destination leaves metadata cache unchanged"
+        (some rendered1) metaCacheHdCopy
+    , checkEq "COPY into hard-link destination leaves metadataLoads unchanged"
+        stMetaBase.metadataLoads stHdCopy.metadataLoads
+    , checkEq "COPY into hard-link destination leaves metadataPersists unchanged"
+        stMetaBase.metadataPersists stHdCopy.metadataPersists ]
+
+  -- Source modes and extension: read-open non-writable snapshot and live writable handle
+  let rOpenRo ← sendReq svc (openReq scopeA roNode 0)
+  let roFh := openFhOf rOpenRo
+  let rOpenExt ← sendReq svc (openReq scopeA extNode 1)
+  let extFh := openFhOf rOpenExt
+  let putBeforeExt ← LeanIn.Task.Async.ofIO remote.putCalls
+  let stBeforeExt ← statsOf svc
+  let expectedExt1 := ByteArray.mk #[9, 9, 0, 0, 22, 33]
+  let rRoCopy ← sendReq svc (copyFileRangeReq scopeA extNode roFh 1 extFh 4 2 0)
+  let putAfterRoCopy ← LeanIn.Task.Async.ofIO remote.putCalls
+  let newPutsRo := List.drop putBeforeExt.length putAfterRoCopy
+  let recExtRo ← LeanIn.Task.Async.ofIO (remote.record? scopeA ["copy", "ext"])
+  let extCacheRegularRo ← LeanIn.Task.Async.ofIO (isRegularFile extCache)
+  let extCacheBytesRo ← LeanIn.Task.Async.ofIO (fileHasBytes extCache expectedExt1)
+  let noTmpRo ← LeanIn.Task.Async.ofIO (noTmpUnder grpRoot)
+  let stRo ← statsOf svc
+  let metaCallsRo ← LeanIn.Task.Async.ofIO metaSrc.calls
+  let cases := cases ++
+    [ checkBool "read-intent OPEN ro grants a snapshot handle"
+        (openGranted rOpenRo) (describeResult rOpenRo)
+    , checkBool "write-intent OPEN ext grants a writable handle"
+        (openGranted rOpenExt) (describeResult rOpenExt)
+    , checkWriteOut "COPY from read-open non-writable ro replies write size 2" 2 rRoCopy
+    , checkEq "COPY from ro performs exactly one new put"
+        (1 : Nat) newPutsRo.length
+    , checkEq "COPY from ro puts ext extension bytes"
+        (1 : Nat) (putCount scopeA ["copy", "ext"] expectedExt1 newPutsRo)
+    , checkOptBytesEq "COPY from ro leaves ext remote record with extension bytes"
+        (some expectedExt1) recExtRo
+    , checkBool "COPY from ro writes regular ext cache file"
+        (extCacheRegularRo && extCacheBytesRo) s!"{extCache}"
+    , checkBool "COPY from ro leaves no temporary cache file" noTmpRo s!"{grpRoot}"
+    , checkEq "COPY from ro increments writeThroughs by 1"
+        (stBeforeExt.writeThroughs + 1) stRo.writeThroughs
+    , checkEq "COPY from ro performs no new metadata source call"
+        metaCallsBase metaCallsRo ]
+  let rOpenLive ← sendReq svc (openReq scopeA liveNode 1)
+  let liveFh := openFhOf rOpenLive
+  let liveWritten := ByteArray.mk #[5, 8, 9]
+  let rLiveWrite ← sendReq svc (writeReq scopeA liveNode liveFh 1 (ByteArray.mk #[8, 9]))
+  let putBeforeLiveCopy ← LeanIn.Task.Async.ofIO remote.putCalls
+  let stBeforeLiveCopy ← statsOf svc
+  let expectedExt2 := ByteArray.mk #[5, 8, 0, 0, 22, 33]
+  let rLiveCopy ← sendReq svc (copyFileRangeReq scopeA extNode liveFh 0 extFh 0 2 0)
+  let putAfterLiveCopy ← LeanIn.Task.Async.ofIO remote.putCalls
+  let newPutsLive := List.drop putBeforeLiveCopy.length putAfterLiveCopy
+  let recExtLive ← LeanIn.Task.Async.ofIO (remote.record? scopeA ["copy", "ext"])
+  let extCacheRegularLive ← LeanIn.Task.Async.ofIO (isRegularFile extCache)
+  let extCacheBytesLive ← LeanIn.Task.Async.ofIO (fileHasBytes extCache expectedExt2)
+  let recLive ← LeanIn.Task.Async.ofIO (remote.record? scopeA ["copy", "live"])
+  let noTmpLive ← LeanIn.Task.Async.ofIO (noTmpUnder grpRoot)
+  let stLive ← statsOf svc
+  let metaCallsLive ← LeanIn.Task.Async.ofIO metaSrc.calls
+  let cases := cases ++
+    [ checkBool "write-intent OPEN live grants a writable handle"
+        (openGranted rOpenLive) (describeResult rOpenLive)
+    , checkWriteOut "WRITE to live source replies size 2" 2 rLiveWrite
+    , checkWriteOut "COPY from live writable handle replies write size 2" 2 rLiveCopy
+    , checkEq "COPY from live source performs exactly one new put"
+        (1 : Nat) newPutsLive.length
+    , checkEq "COPY from live source puts ext overwritten bytes"
+        (1 : Nat) (putCount scopeA ["copy", "ext"] expectedExt2 newPutsLive)
+    , checkEq "COPY from live source performs no new put for live"
+        (0 : Nat) (putPathCount scopeA ["copy", "live"] newPutsLive)
+    , checkOptBytesEq "COPY from live source leaves ext remote record with expected bytes"
+        (some expectedExt2) recExtLive
+    , checkBool "COPY from live source writes regular ext cache file"
+        (extCacheRegularLive && extCacheBytesLive) s!"{extCache}"
+    , checkOptBytesEq "COPY from live source leaves live remote record with written bytes"
+        (some liveWritten) recLive
+    , checkBool "COPY from live source leaves no temporary cache file"
+        noTmpLive s!"{grpRoot}"
+    , checkEq "COPY from live source increments writeThroughs by 1"
+        (stBeforeLiveCopy.writeThroughs + 1) stLive.writeThroughs
+    , checkEq "COPY from live source performs no new metadata source call"
+        metaCallsBase metaCallsLive ]
+
+  -- Validation and refusal taxonomy controls
+  let putBeforeVal ← LeanIn.Task.Async.ofIO remote.putCalls
+  let stBeforeVal ← statsOf svc
+  let metaCallsValBase ← LeanIn.Task.Async.ofIO metaSrc.calls
+  let rFlags ← sendReq svc (copyFileRangeReq scopeA dstNode 99999 0 99998 0 1 1)
+  let rBadIn ← sendReq svc (copyFileRangeReq scopeA dstNode 99999 0 dstFh 0 1 0)
+  let rOpenB ← sendReq svc (openReq scopeA bNode 0)
+  let bFh := openFhOf rOpenB
+  let bOpenOk :=
+    match openOut? rOpenB with
+    | some o => o.fh != 0 && o.backingId == 5
+    | none => false
+  let rPassIn ← sendReq svc (copyFileRangeReq scopeA dstNode bFh 0 dstFh 0 1 0)
+  let rBadOut ← sendReq svc (copyFileRangeReq scopeA dstNode srcFh 0 99999 0 1 0)
+  let rPassOut ← sendReq svc (copyFileRangeReq scopeA bNode srcFh 0 bFh 0 1 0)
+  let rOpenDstRead ← sendReq svc (openReq scopeA dstNode 0)
+  let dstReadFh := openFhOf rOpenDstRead
+  let rSnapshotOut ← sendReq svc (copyFileRangeReq scopeA dstNode srcFh 0 dstReadFh 0 1 0)
+  let rNodeMismatch ← sendReq svc (copyFileRangeReq scopeA srcNode srcFh 0 dstFh 0 1 0)
+  let rOpenGone ← sendReq svc (openReq scopeA goneNode 1)
+  let goneFh := openFhOf rOpenGone
+  let _ ← putEntry svc
+    (virtualEntry ["copy", "gone"] goneBytes 0x1a4 1000 1000 false 1 .mode)
+  let rGoneSource ← sendReq svc (copyFileRangeReq scopeA dstNode goneFh 0 dstFh 0 1 0)
+  let rOpenDwr ← sendReq svc (openReq scopeA dwrNode 1)
+  let dwrFh := openFhOf rOpenDwr
+  let _ ← putEntry svc
+    (virtualEntry ["copy", "dwr"] dwrBytes 0x1a4 1000 1000 false 1 .mode)
+  let rDwrDest ← sendReq svc (copyFileRangeReq scopeA dwrNode srcFh 0 dwrFh 0 1 0)
+  let rOpenPdst ← sendReq svc (openReq scopeA pdstNode 1)
+  let pdstFh := openFhOf rOpenPdst
+  let rPdstMode ← sendReq svc (copyFileRangeReq scopeOther pdstNode srcFh 0 pdstFh 0 1 0)
+  let rReadPdstMode ← sendReq svc (readReq scopeA pdstNode pdstFh 0 16)
+  let _ ← putPolicyCall svc ["copy", "pdst"] (.deny .perm)
+  let rPdstPolicy ← sendReq svc (copyFileRangeReq scopeA pdstNode srcFh 0 pdstFh 0 1 0)
+  let rReadPdstPolicy ← sendReq svc (readReq scopeA pdstNode pdstFh 0 16)
+  let _ ← putPolicyCall svc ["copy", "pdst"] .mode
+  let overflowOut : UInt64 := UInt64.ofNat (2 ^ 64 - 1)
+  let rOverflow ← sendReq svc
+    (copyFileRangeReq scopeA dstNode srcFh 0 dstFh overflowOut 1 0)
+  let rMetaWriteOpen ← sendReq svc (openReq scopeA mdNode 1)
+  let rMdDest ← sendReq svc (copyFileRangeReq scopeA mdNode srcFh 0 mdFh 0 1 0)
+  let rZeroVal ← sendReq svc (copyFileRangeReq scopeA dstNode srcFh 10 dstFh 0 3 0)
+  let putAfterVal ← LeanIn.Task.Async.ofIO remote.putCalls
+  let recDstVal ← LeanIn.Task.Async.ofIO (remote.record? scopeA ["copy", "dst"])
+  let dstCacheVal ← LeanIn.Task.Async.ofIO (readFileBytes? dstCache)
+  let recPdstVal ← LeanIn.Task.Async.ofIO (remote.record? scopeA ["copy", "pdst"])
+  let pdstCacheVal ← LeanIn.Task.Async.ofIO (pathAbsent pdstCache)
+  let pdstReadVal ← sendReq svc (readReq scopeA pdstNode pdstFh 0 16)
+  let recGoneVal ← LeanIn.Task.Async.ofIO (remote.record? scopeA ["copy", "gone"])
+  let goneCacheVal ← LeanIn.Task.Async.ofIO (pathAbsent goneCache)
+  let recDwrVal ← LeanIn.Task.Async.ofIO (remote.record? scopeA ["copy", "dwr"])
+  let dwrCacheVal ← LeanIn.Task.Async.ofIO (pathAbsent dwrCache)
+  let metaCallsVal ← LeanIn.Task.Async.ofIO metaSrc.calls
+  let metaCacheVal ← LeanIn.Task.Async.ofIO (readFileBytes? metaCachePath)
+  let metaPutsVal := putPathCount scopeA metaPath putAfterVal
+  let noTmpVal ← LeanIn.Task.Async.ofIO (noTmpUnder grpRoot)
+  let stAfterVal ← statsOf svc
+  let srcRecVal ← LeanIn.Task.Async.ofIO (remote.record? scopeA ["copy", "src"])
+  let srcCacheVal ← LeanIn.Task.Async.ofIO (pathAbsent srcCache)
+  let cases := cases ++
+    [ checkErr "non-zero COPY flags returns inval before handle lookup" .inval rFlags
+    , checkErr "unknown COPY source handle returns badf" .badf rBadIn
+    , checkBool "read-intent OPEN b returns passthrough handle"
+        bOpenOk (describeResult rOpenB)
+    , checkErr "passthrough COPY source handle returns nosys" .nosys rPassIn
+    , checkErr "unknown COPY destination handle returns badf" .badf rBadOut
+    , checkErr "passthrough COPY destination handle returns nosys" .nosys rPassOut
+    , checkBool "read-intent OPEN dst grants a snapshot handle"
+        (openGranted rOpenDstRead) (describeResult rOpenDstRead)
+    , checkErr "snapshot COPY destination handle returns badf" .badf rSnapshotOut
+    , checkErr "COPY nodeidOut mismatch returns inval" .inval rNodeMismatch
+    , checkBool "write-intent OPEN gone grants a writable handle"
+        (openGranted rOpenGone) (describeResult rOpenGone)
+    , checkErr "COPY from non-writable stored source entry returns badf" .badf rGoneSource
+    , checkBool "write-intent OPEN dwr grants a writable handle"
+        (openGranted rOpenDwr) (describeResult rOpenDwr)
+    , checkErr "COPY to non-writable stored destination entry returns rofs" .rofs rDwrDest
+    , checkBool "write-intent OPEN pdst grants a writable handle"
+        (openGranted rOpenPdst) (describeResult rOpenPdst)
+    , checkErr "other-scope COPY to pdst returns acces" .acces rPdstMode
+    , checkEq "other-scope COPY leaves pdst content intact"
+        (some pdstBytes) (dataOut? rReadPdstMode)
+    , checkErr "policy-denied COPY to pdst returns perm" .perm rPdstPolicy
+    , checkEq "policy-denied COPY leaves pdst content intact"
+        (some pdstBytes) (dataOut? rReadPdstPolicy)
+    , checkErr "overflowing COPY destination offset returns fbig" .fbig rOverflow
+    , checkErr "write-intent OPEN metadata node returns rofs" .rofs rMetaWriteOpen
+    , checkErr "metadata snapshot handle as COPY destination returns badf" .badf rMdDest
+    , checkWriteOut "zero-byte validation COPY replies size 0" 0 rZeroVal
+    , checkEq "validation controls perform no new put" putBeforeVal putAfterVal
+    , checkOptBytesEq "validation controls leave dst remote record unchanged"
+        (some expectedDst1) recDstVal
+    , checkOptBytesEq "validation controls leave dst cache bytes unchanged"
+        (some expectedDst1) dstCacheVal
+    , checkOptBytesEq "validation controls leave pdst remote record absent"
+        none recPdstVal
+    , checkBool "validation controls leave pdst cache absent"
+        pdstCacheVal s!"{pdstCache}"
+    , checkEq "validation controls leave pdst content intact"
+        (some pdstBytes) (dataOut? pdstReadVal)
+    , checkOptBytesEq "validation controls leave gone remote record absent"
+        none recGoneVal
+    , checkBool "validation controls leave gone cache absent"
+        goneCacheVal s!"{goneCache}"
+    , checkOptBytesEq "validation controls leave dwr remote record absent"
+        none recDwrVal
+    , checkBool "validation controls leave dwr cache absent"
+        dwrCacheVal s!"{dwrCache}"
+    , checkEq "validation controls leave writeThroughs unchanged"
+        stBeforeVal.writeThroughs stAfterVal.writeThroughs
+    , checkEq "validation controls increment permissionRefusals by 3"
+        (stBeforeVal.permissionRefusals + 3) stAfterVal.permissionRefusals
+    , checkEq "validation controls increment metadataRefusals by 1"
+        (stBeforeVal.metadataRefusals + 1) stAfterVal.metadataRefusals
+    , checkEq "validation controls perform no new metadata source call"
+        metaCallsValBase metaCallsVal
+    , checkOptBytesEq "validation controls leave metadata cache bytes unchanged"
+        (some rendered1) metaCacheVal
+    , checkEq "validation controls leave metadataLoads unchanged"
+        stMetaBase.metadataLoads stAfterVal.metadataLoads
+    , checkEq "validation controls leave metadataPersists unchanged"
+        stMetaBase.metadataPersists stAfterVal.metadataPersists
+    , checkEq "metadata path receives no put after validation controls"
+        (0 : Nat) metaPutsVal
+    , checkOptBytesEq "validation controls leave src remote record absent"
+        none srcRecVal
+    , checkBool "validation controls leave src cache absent" srcCacheVal s!"{srcCache}"
+    , checkBool "validation controls leave no temporary cache file"
+        noTmpVal s!"{grpRoot}" ]
+  pure cases
+
+private def wp14Group (root : System.FilePath)
+    (_push : LeanIn.Task.Item → BaseIO Unit) : LeanIn.Task.Async CheckGroup := do
+  let cases ← wp14Cases root
+  pure { name := "WP14", cases := cases }
+
 -- Main -------------------------------------------------------------------------------------
 
 private def groupBuilders :
@@ -3643,7 +4745,8 @@ private def groupBuilders :
       LeanIn.Task.Async CheckGroup)) :=
   [ ("WP1", wp1Group), ("WP2", wp2Group), ("WP3", wp3Group), ("WP4", wp4Group),
     ("WP5", wp5Group), ("WP6", wp6Group), ("WP7", wp7Group), ("WP8", wp8Group),
-    ("WP9", wp9Group), ("WP10", wp10Group), ("WP11", wp11Group), ("WP12", wp12Group) ]
+    ("WP9", wp9Group), ("WP10", wp10Group), ("WP11", wp11Group), ("WP12", wp12Group),
+    ("WP13", wp13Group), ("WP14", wp14Group) ]
 
 def main : IO UInt32 := do
   let root? ← IO.getEnv "WRITABLE_PROJECTION_CACHE_ROOT"
