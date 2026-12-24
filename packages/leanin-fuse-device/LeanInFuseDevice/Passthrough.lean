@@ -188,6 +188,10 @@ def handlerWithStats (state : Std.Mutex Fuse.Mem.State) (adapter : Backing.Adapt
             modifyStats fun current =>
               { current with opensVirtual := current.opensVirtual + 1 }
             pure observed.result
+          | .writableVirtual _ =>
+            modifyStats fun current =>
+              { current with opensVirtual := current.opensVirtual + 1 }
+            pure observed.result
         | none => pure observed.result
       | _ => pure observed.result
     | .read _ =>
@@ -198,6 +202,9 @@ def handlerWithStats (state : Std.Mutex Fuse.Mem.State) (adapter : Backing.Adapt
           modifyStats fun current =>
             { current with readsBacking := current.readsBacking + 1 }
         | .virtual _ =>
+          modifyStats fun current =>
+            { current with readsVirtual := current.readsVirtual + 1 }
+        | .writableVirtual _ =>
           modifyStats fun current =>
             { current with readsVirtual := current.readsVirtual + 1 }
       | none => pure ()
