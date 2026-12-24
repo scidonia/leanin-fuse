@@ -35,9 +35,10 @@ provider's live content.
 
 The request handler serves both read and write operations dispatched by the session: LOOKUP,
 GETATTR, read-intent OPEN, write-intent OPEN, READ (pinned read-only virtual snapshot and live
-writable content), WRITE, RELEASE, OPENDIR, READDIR, RELEASEDIR, SETATTR, CREATE, MKDIR,
-SYMLINK, READLINK, MKNOD, LINK, UNLINK, RMDIR, RENAME, RENAME2, FLUSH, FSYNC, ACCESS (read and
-execute bits plus write authorization), STATFS, SETXATTR, GETXATTR, LISTXATTR, and REMOVEXATTR.
+writable content), WRITE, RELEASE, OPENDIR, READDIR, READDIRPLUS, RELEASEDIR, SETATTR, CREATE,
+MKDIR, SYMLINK, READLINK, MKNOD, LINK, UNLINK, RMDIR, RENAME, RENAME2, FLUSH, FSYNC, FSYNCDIR,
+LSEEK, STATX, ACCESS (read and execute bits plus write authorization), STATFS, SETXATTR, GETXATTR,
+LISTXATTR, and REMOVEXATTR.
 SYMLINK creates a non-writable virtual entry
 carrying its target bytes and attributes whose size is the target length and whose mode is
 `0o777`; READLINK returns the raw target bytes for a bound symbolic link and refuses non-symlinks
@@ -79,6 +80,24 @@ buffer returns `ERANGE`, and otherwise the exact value bytes or the sorted NUL-t
 list are returned; the synthetic `.metadata.json` target yields `ENODATA` for GETXATTR and an
 empty list for LISTXATTR. Every xattr refusal leaves the whole state unchanged.
 
+OPENDIR captures one pinned listing generation: for each listed child it binds a link-group-aware
+node identifier and records both the `Dirent` list served by READDIR and the aligned `DirentPlus`
+records served by READDIRPLUS, whose `entry` carries the child node identifier with zero validity
+fields and the wire attributes of the resolved child (including the synthetic `.metadata.json`
+target and symlink type bits). A child whose resolution is pending uses a zero-attribute virtual
+placeholder node while keeping the same identifier and `Dirent`. READDIRPLUS shares the directory
+handle and stream lookup and error behavior of READDIR, drops the leading `offset` records, and
+packs consecutive aligned `DirentPlus` records while their accumulated `direntPlusSize` fits the
+request size. FSYNCDIR accepts a directory handle and flags `0` or `FUSE_FSYNC_FDATASYNC` and
+replies empty without state change. LSEEK resolves a handle's content size from its pinned
+snapshot or live writable entry, interprets the offset as a signed 64-bit value, and answers
+SEEK_SET, SEEK_CUR, SEEK_END (with signed-overflow and negative checks), SEEK_DATA, and SEEK_HOLE
+(refusing with `ENODATA` outside the data range); passthrough handles answer `ENOSYS` and unknown
+or invalid handles answer `EBADF`. STATX validates the getattr flags and optional
+`FUSE_GETATTR_FH` handle identity, resolves the node through the captured snapshot or live
+provider, and replies with a fixed `STATX_BASIC_STATS` mask, mode type bits, ownership, link
+count, inode, size, and signed-second timestamps. These read-side operations leave state unchanged.
+
 A write-intent open resolves the target, refuses directories with `EISDIR`, backing nodes and
 non-writable virtual nodes with `EROFS`, and authorizes a writable virtual node against its write
 policy and mode bits; a granted open records the append flag, allocates the node binding and a
@@ -118,14 +137,16 @@ structure DirHandle where
   deriving Repr, BEq, Inhabited
 
 /-- One pinned directory stream: the directory handle and the sorted listing (including child node
-identifiers and offsets) captured when the directory was opened. Repeated `readdir` calls on the
-same handle pack this pinned listing, so a later snapshot refresh cannot mix generations or shift
-offsets; `releasedir` removes the stream. -/
+identifiers and offsets) captured when the directory was opened, together with the aligned
+`READDIRPLUS` records from that same listing generation. Repeated `readdir` and `readdirplus`
+calls on the same handle pack this pinned listing, so a later snapshot refresh cannot mix
+generations or shift offsets; `releasedir` removes the stream. -/
 structure DirStream where
   fh : UInt64
   nodeId : NodeId
   entries : List Dirent := []
   error? : Option Errno := none
+  plusEntries : List DirentPlus := []
   deriving Repr, BEq, Inhabited
 
 /-- In-memory provider state: the provider model, open handles, directory handles and pinned
@@ -688,6 +709,10 @@ private def entryOutOf (node : Node) : EntryOut :=
 
 /-- `FUSE_FSYNC_FDATASYNC` from `<linux/fuse.h>`: the only fsync flag bit accepted besides `0`. -/
 private def fsyncDataSyncFlag : UInt32 := 1
+
+/-- Bounds of a signed 64-bit integer, used to detect `SEEK_END` overflow. -/
+private def int64Min : Int := -9223372036854775808
+private def int64Max : Int := 9223372036854775807
 
 private def setattrSupportedMask : UInt32 :=
   fattrSize ||| fattrAtime ||| fattrMtime ||| fattrCtime ||| fattrAtimeNow |||
@@ -1717,16 +1742,51 @@ private def direntTypeOf : Provider.EntryKind → UInt32
   | .virtual => 8
   | .symlink => 10
 
+/-- The node built for a listed directory child at OPENDIR: the resolved snapshot or live target
+with the allocated child identifier, or a zero-attribute virtual placeholder when the child
+resolution is pending (the synthetic `.metadata.json` without installed metadata) or absent. -/
+private def listingChildNode (childId : NodeId) (resolution : Provider.Resolution) : Node :=
+  match resolution with
+  | .found target _ =>
+    { id := childId
+      kind := target.kind
+      attr := target.attr
+      openPolicy := target.openPolicy
+      writable := target.writable
+      symlinkTarget := target.symlinkTarget }
+  | _ =>
+    { id := childId
+      kind := .virtual { version := 1, data := ByteArray.mk #[] }
+      attr :=
+        { ino := 0
+          size := 0
+          mode := 0
+          nlink := 0
+          uid := 0
+          gid := 0
+          mtime := 0
+          mtimeNsec := 0 }
+      openPolicy := .mode
+      writable := false
+      symlinkTarget := none }
+
+/-- The dirent and aligned plus-entry lists captured for one directory listing generation. -/
+private structure ListingScan where
+  state : State
+  entries : List Dirent
+  plusEntries : List DirentPlus
+
 private def buildDirents (dirPath : Provider.Path) (entries : List Provider.DirEntry)
     (snapshot? : Option Provider.Snapshot) (scope : Provider.UserScope)
-    (state : State) : State × List (Nat × Dirent) :=
-  let rec go (index : Nat) (st : State) (acc : List (Nat × Dirent)) :
-      List Provider.DirEntry → State × List (Nat × Dirent)
-    | [] => (st, acc.reverse)
+    (state : State) : ListingScan :=
+  let rec go (index : Nat) (st : State) (accD : List Dirent) (accP : List DirentPlus) :
+      List Provider.DirEntry → ListingScan
+    | [] => { state := st, entries := accD.reverse, plusEntries := accP.reverse }
     | entry :: rest =>
       let childPath := dirPath ++ [entry.name]
+      let resolution := resolutionAt st snapshot? scope childPath
       let linkGroup? :=
-        match resolutionAt st snapshot? scope childPath with
+        match resolution with
         | .found target _ => target.linkGroup
         | _ => none
       let (st', childId) := ensureSharedNodeId st snapshot? scope childPath linkGroup?
@@ -1736,8 +1796,14 @@ private def buildDirents (dirPath : Provider.Path) (entries : List Provider.DirE
           off := UInt64.ofNat (index + 1)
           direntType := direntTypeOf entry.kind
           name := bytes }
-      go (index + 1) st' ((Fuse.direntSize bytes.size, dirent) :: acc) rest
-  go 0 state [] entries
+      let plus : DirentPlus :=
+        { entry := entryOutOf (listingChildNode childId resolution)
+          ino := childId
+          off := UInt64.ofNat (index + 1)
+          direntType := direntTypeOf entry.kind
+          name := bytes }
+      go (index + 1) st' (dirent :: accD) (plus :: accP) rest
+  go 0 state [] [] entries
 
 private def packDirents (limit : Nat) : Nat → List (Nat × Dirent) → List Dirent
   | _, [] => []
@@ -1746,6 +1812,178 @@ private def packDirents (limit : Nat) : Nat → List (Nat × Dirent) → List Di
       dirent :: packDirents limit (used + size) rest
     else
       []
+
+private def packDirentsPlus (limit : Nat) : Nat → List (Nat × DirentPlus) → List DirentPlus
+  | _, [] => []
+  | used, (size, record) :: rest =>
+    if used + size ≤ limit then
+      record :: packDirentsPlus limit (used + size) rest
+    else
+      []
+
+/-- Handle one FSYNCDIR request: the handle must name an open directory handle and the flags must
+be `0` or `FUSE_FSYNC_FDATASYNC`; success replies empty and state is unchanged. -/
+private def handleFsyncdir (state : State) (fsync : FsyncIn) : State × Except Errno Reply :=
+  match state.dirHandles.find? (fun handle => handle.fh == fsync.fh) with
+  | none => (state, .error .badf)
+  | some _ =>
+    if fsync.fsyncFlags != 0 && fsync.fsyncFlags != fsyncDataSyncFlag then
+      (state, .error .inval)
+    else
+      (state, .ok .empty)
+
+/-- Handle one READDIRPLUS request: the handle and stream lookup and stored error behavior match
+READDIR; the leading `offset` records are dropped and consecutive aligned `DirentPlus` records
+are packed while their accumulated `direntPlusSize` fits the requested size. -/
+private def handleReaddirplus (state : State) (readIn : ReadIn) :
+    State × Except Errno Reply :=
+  match state.dirHandles.find? (fun handle => handle.fh == readIn.fh) with
+  | none => (state, .error .badf)
+  | some _dirHandle =>
+    match state.dirStreams.find? (fun stream => stream.fh == readIn.fh) with
+    | none => (state, .error .badf)
+    | some stream =>
+      match stream.error? with
+      | some errno => (state, .error errno)
+      | none =>
+        let indexed :=
+          stream.plusEntries.map (fun record =>
+            (Fuse.direntPlusSize record.name.size, record))
+        let selected :=
+          packDirentsPlus readIn.size.toNat 0 (indexed.drop readIn.offset.toNat)
+        (state, .ok (.readdirplus selected))
+
+/-- Handle one LSEEK request. A passthrough handle answers `ENOSYS`; a pinned virtual snapshot
+handle uses its snapshot size and a writable virtual handle uses the live stored entry's content
+size (`EBADF` when that entry is missing or not a writable virtual entry). The offset is a signed
+64-bit value: `SEEK_SET` and `SEEK_CUR` return a non-negative supplied position, `SEEK_END` adds
+the signed offset to the size with signed-overflow (`EOVERFLOW`) and negative (`EINVAL`) checks,
+`SEEK_DATA` returns an offset before the size or `ENODATA` at or past it, `SEEK_HOLE` returns the
+size at or before it or `ENODATA` beyond it, and any other whence is `EINVAL`. State is unchanged. -/
+private def handleLseek (state : State) (lseekIn : LseekIn) : State × Except Errno Reply :=
+  match state.handles.findHandle? lseekIn.fh with
+  | none => (state, .error .badf)
+  | some handle =>
+    let sizeResult : Except Errno UInt64 :=
+      match handle.payload with
+      | .passthrough _ => .error .nosys
+      | .virtual snapshot => .ok snapshot.size
+      | .writableVirtual _ =>
+        match nodePath? state handle.nodeId with
+        | none => .error .badf
+        | some path =>
+          let storagePath := Provider.applyRemap state.provider.remaps path
+          match Provider.findEntry? state.provider storagePath with
+          | none => .error .badf
+          | some entry =>
+            match entry.kind with
+            | .virtual content =>
+              if entry.writable then .ok content.size else .error .badf
+            | _ => .error .badf
+    match sizeResult with
+    | .error errno => (state, .error errno)
+    | .ok size =>
+      let offset := (Int64.ofUInt64 lseekIn.offset).toInt
+      let sizeInt : Int := Int.ofNat size.toNat
+      let finish : Except Errno Int → State × Except Errno Reply := fun result =>
+        match result with
+        | .error errno => (state, .error errno)
+        | .ok value => (state, .ok (.lseek { offset := UInt64.ofNat value.toNat }))
+      -- `fuse_lseek_in.whence`: SEEK_SET 0, SEEK_CUR 1, SEEK_END 2, SEEK_DATA 3, SEEK_HOLE 4.
+      match lseekIn.whence with
+      | 0 =>
+        if offset < 0 then (state, .error .inval) else finish (.ok offset)
+      | 1 =>
+        if offset < 0 then (state, .error .inval) else finish (.ok offset)
+      | 2 =>
+        let sum := sizeInt + offset
+        if sum > int64Max || sum < int64Min then
+          (state, .error .overflow)
+        else if sum < 0 then
+          (state, .error .inval)
+        else
+          finish (.ok sum)
+      | 3 =>
+        if offset < 0 then
+          (state, .error .inval)
+        else if offset < sizeInt then
+          finish (.ok offset)
+        else
+          (state, .error .nodata)
+      | 4 =>
+        if offset < 0 then
+          (state, .error .inval)
+        else if offset <= sizeInt then
+          finish (.ok sizeInt)
+        else
+          (state, .error .nodata)
+      | _ => (state, .error .inval)
+
+/-- Build the `STATX` reply for one node: fixed `STATX_BASIC_STATS` mask `0x7ff`, `blksize` 4096,
+zero attributes/blocks/device numbers, the wire mode with type bits, ownership, link count, inode,
+size, and atime/mtime/ctime `SxTime` values with a zero btime. -/
+private def statxOutOf (node : Node) : StatxOut :=
+  let attr := wireAttr node
+  let stat : Statx :=
+    { mask := 0x7ff
+      blksize := 4096
+      attributes := 0
+      nlink := attr.nlink
+      uid := attr.uid
+      gid := attr.gid
+      mode := UInt16.ofNat attr.mode.toNat
+      spare0 := 0
+      ino := node.id
+      size := attr.size
+      blocks := 0
+      attributesMask := 0
+      atime :=
+        { sec := Int64.ofUInt64 node.attr.atime
+          nsec := node.attr.atimeNsec
+          reserved := 0 }
+      btime := { sec := 0, nsec := 0, reserved := 0 }
+      ctime :=
+        { sec := Int64.ofUInt64 node.attr.ctime
+          nsec := node.attr.ctimeNsec
+          reserved := 0 }
+      mtime :=
+        { sec := Int64.ofUInt64 node.attr.mtime
+          nsec := node.attr.mtimeNsec
+          reserved := 0 }
+      rdevMajor := 0
+      rdevMinor := 0
+      devMajor := 0
+      devMinor := 0 }
+  { attrValid := 0, attrValidNsec := 0, flags := 0, spare := (0, 0), stat := stat }
+
+/-- Handle one STATX request: `getattrFlags` must be `0` or `FUSE_GETATTR_FH` (`1`); the header
+node id must be bound; with `FUSE_GETATTR_FH` and a non-zero `fh` the handle must exist and belong
+to that node; the node resolves through the captured snapshot or live provider. The reply carries
+zero validity/flags/spare and the fixed stat attributes; state is unchanged. -/
+private def handleStatx (state : State) (scope : Provider.UserScope)
+    (snapshot? : Option Provider.Snapshot) (nodeid : UInt64) (statx : StatxIn) :
+    State × Except Errno Reply :=
+  if statx.getattrFlags != 0 && statx.getattrFlags != 1 then
+    (state, .error .inval)
+  else
+    match nodePath? state nodeid with
+    | none => (state, .error .noent)
+    | some path =>
+      let handleCheck : Except Errno Unit :=
+        if (statx.getattrFlags &&& 1) != 0 && statx.fh != 0 then
+          match state.handles.findHandle? statx.fh with
+          | none => .error .badf
+          | some handle =>
+            if handle.nodeId == nodeid then .ok () else .error .inval
+        else
+          .ok ()
+      match handleCheck with
+      | .error errno => (state, .error errno)
+      | .ok () =>
+        match resolveNodeWithSnapshot state snapshot? scope path with
+        | (_, .found node _) => (state, .ok (.statx (statxOutOf node)))
+        | (_, .pending _) => (state, .error .noent)
+        | (_, .notFound) => (state, .error .noent)
 
 /-- Handle one decoded kernel request in the in-memory pure model, covering the read and write
 operations dispatched to this handler. The scope for path resolution is the request header's
@@ -1872,17 +2110,21 @@ def handleRequest (state : State) (request : Request) :
               match snapshot? with
               | some snapshot => (Provider.Snapshot.list snapshot path).1
               | none => Provider.list state'.provider path
-            let (stateListed, entries, error?) :=
+            let (stateListed, entries, plusEntries, error?) :=
               match listResult with
               | .error errno =>
-                (state', ([] : List Dirent), (some errno : Option Errno))
+                (state', ([] : List Dirent), ([] : List DirentPlus),
+                  (some errno : Option Errno))
               | .ok entries =>
-                let (stateIndexed, indexed) : State × List (Nat × Dirent) :=
-                  buildDirents path entries snapshot? scope state'
-                (stateIndexed, indexed.map (fun item : Nat × Dirent => item.2),
+                let listed := buildDirents path entries snapshot? scope state'
+                (listed.state, listed.entries, listed.plusEntries,
                   (none : Option Errno))
             let stream : DirStream :=
-              { fh := fh, nodeId := node.id, entries := entries, error? := error? }
+              { fh := fh
+                nodeId := node.id
+                entries := entries
+                error? := error?
+                plusEntries := plusEntries }
             let state'' :=
               { stateListed with
                 dirHandles := stateListed.dirHandles ++ [{ fh := fh, nodeId := node.id }]
@@ -2038,9 +2280,16 @@ def handleRequest (state : State) (request : Request) :
     handleListxattr state scope cred snapshot? request.header.nodeid getxattr
   | .removexattr name =>
     handleRemovexattr state scope cred request.header.nodeid name
+  | .fsyncdir fsyncIn =>
+    handleFsyncdir state fsyncIn
+  | .readdirplus readIn =>
+    handleReaddirplus state readIn
+  | .lseek lseekIn =>
+    handleLseek state lseekIn
+  | .statx statxIn =>
+    handleStatx state scope snapshot? request.header.nodeid statxIn
   | .init _ | .forget _ | .batchForget _ _ | .interrupt _ | .destroy | .unknown _
-  | .fsyncdir _ | .fallocate _
-  | .readdirplus _ | .lseek _ | .copyFileRange _ | .statx _ =>
+  | .fallocate _ | .copyFileRange _ =>
     (state, .error .inval)
   | .setattr setattrIn =>
     handleSetattr state scope cred request.header.nodeid setattrIn

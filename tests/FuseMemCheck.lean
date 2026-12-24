@@ -12699,6 +12699,891 @@ def mem16Group : CheckGroup :=
            (Fuse.Mem.snapshotFor? r74.mem scopeA) ]
   { name := "MEM16", cases := cases }
 
+-- Extended request helpers
+
+def fsyncdirRequest (unique fh : UInt64) (uid gid flags : UInt32) : Request :=
+  { header := memHeader unique 0 uid gid,
+    body := .fsyncdir { fh := fh, fsyncFlags := flags, padding := 0 } }
+
+def readdirplusRequest (unique fh offset : UInt64) (size : UInt32)
+    (uid gid : UInt32) : Request :=
+  { header := memHeader unique 0 uid gid,
+    body := RequestBody.readdirplus
+      { fh := fh, offset := offset, size := size, readFlags := 0, lockOwner := 0,
+        flags := 0, padding := 0 } }
+
+def lseekRequest (unique fh offset : UInt64) (whence : UInt32)
+    (uid gid : UInt32) : Request :=
+  { header := memHeader unique 0 uid gid,
+    body := .lseek { fh := fh, offset := offset, whence := whence, padding := 0 } }
+
+def statxRequest (unique nodeid : UInt64) (uid gid : UInt32)
+    (s : StatxIn) : Request :=
+  { header := memHeader unique nodeid uid gid, body := .statx s }
+
+def symlinkRequest (unique nodeid : UInt64) (uid gid : UInt32)
+    (name target : ByteArray) : Request :=
+  { header := memHeader unique nodeid uid gid,
+    body := RequestBody.symlink name target }
+
+def linkRequest (unique nodeid oldnodeid : UInt64) (uid gid : UInt32)
+    (name : ByteArray) : Request :=
+  { header := memHeader unique nodeid uid gid,
+    body := RequestBody.link { oldnodeid := oldnodeid } name }
+
+def replyReaddirplus? (result : Except Errno Reply) : Option (List DirentPlus) :=
+  match result with
+  | .ok (.readdirplus entries) => some entries
+  | _ => none
+
+def okReaddirplusChecks (label : String) (result : Except Errno Reply)
+    (f : List DirentPlus → List CheckCase) : List CheckCase :=
+  match result with
+  | .ok (.readdirplus entries) => f entries
+  | other =>
+    [ failCase s!"{label} readdirplus reply"
+        s!"expected ok readdirplus reply, observed {repr other}" ]
+
+def okLseekChecks (label : String) (expected : UInt64)
+    (result : Except Errno Reply) : List CheckCase :=
+  match result with
+  | .ok reply =>
+    [ checkEq s!"{label} reply binds lseek offset"
+        (Reply.lseek { offset := expected }) reply ]
+  | .error errno =>
+    [ failCase s!"{label} lseek reply"
+        s!"expected lseek offset {expected}, observed error {repr errno}" ]
+
+def sxTimeOf (sec : UInt64) (nsec : UInt32) : SxTime :=
+  { sec := Int64.ofUInt64 sec, nsec := nsec, reserved := 0 }
+
+def statxBasicOut (ino : UInt64) (nlink : UInt32) (uid gid : UInt32)
+    (mode : UInt16) (size : UInt64) (atime mtime ctime : SxTime) : StatxOut :=
+  { attrValid := 0, attrValidNsec := 0, flags := 0, spare := (0, 0),
+    stat :=
+      { mask := 0x7ff, blksize := 4096, attributes := 0, nlink := nlink,
+        uid := uid, gid := gid, mode := mode, spare0 := 0, ino := ino, size := size,
+        blocks := 0, attributesMask := 0, atime := atime,
+        btime := { sec := 0, nsec := 0, reserved := 0 }, ctime := ctime,
+        mtime := mtime, rdevMajor := 0, rdevMinor := 0, devMajor := 0,
+        devMinor := 0 } }
+
+def okStatxChecks (label : String) (expected : StatxOut)
+    (result : Except Errno Reply) : List CheckCase :=
+  match result with
+  | .ok reply =>
+    [ checkEq s!"{label} reply binds exact statx" (Reply.statx expected) reply ]
+  | .error errno =>
+    [ failCase s!"{label} statx reply"
+        s!"expected statx with ino {expected.stat.ino}, observed error {repr errno}" ]
+
+def mkDirentPlus (nodeId : UInt64) (attr : Attr) (off : UInt64)
+    (direntType : UInt32) (name : ByteArray) : DirentPlus :=
+  { entry :=
+      { nodeid := nodeId, generation := 0, entryValid := 0, attrValid := 0,
+        entryValidNsec := 0, attrValidNsec := 0, attr := attr },
+    ino := nodeId, off := off, direntType := direntType, name := name }
+
+-- MEM17 -----------------------------------------------------------------------------------------
+
+def mem17Group : CheckGroup :=
+  let uid : UInt32 := 1000
+  let gid : UInt32 := 2000
+  let dataAttr : NodeAttr :=
+    { ino := 10, size := 0, mode := 0o755, nlink := 2, uid := 1000, gid := 2000,
+      mtime := 1, mtimeNsec := 0 }
+  let fileAttr : NodeAttr :=
+    { ino := 11, size := 1, mode := 0o644, nlink := 1, uid := 1000, gid := 2000,
+      mtime := 1, mtimeNsec := 0 }
+  let fileContent : VirtualContent := { version := 1, data := bytesOf [1] }
+  let state0 : Fuse.Mem.State :=
+    let s0 := Fuse.Mem.empty
+    let s1 := Fuse.Mem.putBaseEntry s0
+      { path := ["data"], kind := .directory, attr := dataAttr,
+        openPolicy := .mode, writable := true }
+    Fuse.Mem.putBaseEntry s1
+      { path := ["data", "file"], kind := .virtual fileContent, attr := fileAttr,
+        openPolicy := .mode, writable := true }
+  let initRun := driveInit (initRequest 1)
+  let run2 := driveRequest initRun.session state0 (lookupRequest 2 1 uid gid "data")
+  let run3 := driveRequest run2.session run2.mem (lookupRequest 3 2 uid gid "file")
+  let run4 := driveRequest run3.session run3.mem (opendirRequest 4 2 uid gid)
+  let run5 := driveRequest run4.session run4.mem (openRequest 5 3 uid gid)
+  let stateReady := run5.mem
+  let f10 := driveRequest run5.session stateReady (fsyncdirRequest 10 1 uid gid 0)
+  let f11 := driveRequest run5.session stateReady (fsyncdirRequest 11 1 uid gid 1)
+  let f12 := driveRequest run5.session stateReady (fsyncdirRequest 12 1 uid gid 2)
+  let f13 := driveRequest run5.session stateReady (fsyncdirRequest 13 1 uid gid 0x10)
+  let f14 := driveRequest run5.session stateReady (fsyncdirRequest 14 1 uid gid 0x100)
+  let f15 := driveRequest run5.session stateReady (fsyncdirRequest 15 99 uid gid 0)
+  let f16 := driveRequest run5.session stateReady (fsyncdirRequest 16 99 uid gid 2)
+  let r17 := driveRequest run5.session stateReady (releasedirRequest 17 1 uid gid)
+  let stateReleased := r17.mem
+  let f18 := driveRequest r17.session stateReleased (fsyncdirRequest 18 1 uid gid 0)
+  let okFsyncChecks (label : String) (unique : UInt64) (run : KernelRun) : List CheckCase :=
+    okEmptyChecks label run.result
+    ++ outHeaderChecks label unique Fuse.outHeaderSize run.result
+    ++ [ checkEq s!"{label} whole state unchanged" stateReady run.mem ]
+  let errFsyncChecks (label : String) (unique : UInt64) (expected : Errno)
+      (run : KernelRun) : List CheckCase :=
+    errorReplyChecks label expected run.result
+    ++ outHeaderChecks label unique Fuse.outHeaderSize run.result
+    ++ [ checkEq s!"{label} whole state unchanged" stateReady run.mem ]
+  let cases : List CheckCase :=
+    [ checkEq "MEM17 setup data nodeid binds 2" (2 : UInt64) (entryNodeIdOf run2.result)
+    , checkEq "MEM17 setup file nodeid binds 3" (3 : UInt64) (entryNodeIdOf run3.result)
+    , checkEq "MEM17 setup directory handle binds fh 1 node 2"
+        [{ fh := 1, nodeId := 2 }] run4.mem.dirHandles
+    , checkEq "MEM17 setup nextDirFh binds 2" (2 : UInt64) run4.mem.nextDirFh
+    , checkEq "MEM17 setup file handle binds fh 1 node 3"
+        (some { fh := 1, nodeId := 3, payload := .virtual fileContent })
+        (run5.mem.handles.findHandle? 1)
+    , checkEq "MEM17 setup file handle nextFh binds 2" (2 : UInt64)
+        run5.mem.handles.nextFh
+    , checkEq "MEM17 setup clock remains 0" (0 : UInt64) stateReady.clock
+    , checkEq "MEM17 inval errno encodes -22" (-22 : Int32) Errno.inval.toInt32
+    , checkEq "MEM17 badf errno encodes -9" (-9 : Int32) Errno.badf.toInt32 ]
+    ++ initRun.checks ++ run2.checks ++ run3.checks ++ run4.checks ++ run5.checks
+    ++ f10.checks ++ okFsyncChecks "MEM17 fsyncdir flags 0" 10 f10
+    ++ f11.checks ++ okFsyncChecks "MEM17 fsyncdir flags 1" 11 f11
+    ++ f12.checks ++ errFsyncChecks "MEM17 fsyncdir flags 2" 12 .inval f12
+    ++ f13.checks ++ errFsyncChecks "MEM17 fsyncdir flags 0x10" 13 .inval f13
+    ++ f14.checks ++ errFsyncChecks "MEM17 fsyncdir flags 0x100" 14 .inval f14
+    ++ f15.checks ++ errFsyncChecks "MEM17 fsyncdir unknown handle" 15 .badf f15
+    ++ f16.checks
+    ++ errFsyncChecks "MEM17 fsyncdir unknown handle invalid flags" 16 .badf f16
+    ++ r17.checks ++ okEmptyChecks "MEM17 releasedir" r17.result
+    ++ outHeaderChecks "MEM17 releasedir" 17 Fuse.outHeaderSize r17.result
+    ++ [ checkEq "MEM17 releasedir clears directory handles"
+          ([] : List Fuse.Mem.DirHandle) stateReleased.dirHandles
+       , checkEq "MEM17 releasedir keeps file handle fh 1"
+          (some { fh := 1, nodeId := 3, payload := .virtual fileContent })
+          (stateReleased.handles.findHandle? 1)
+       , checkEq "MEM17 releasedir nextDirFh binds 2" (2 : UInt64)
+          stateReleased.nextDirFh ]
+    ++ f18.checks ++ errorReplyChecks "MEM17 fsyncdir file handle" .badf f18.result
+    ++ outHeaderChecks "MEM17 fsyncdir file handle" 18 Fuse.outHeaderSize f18.result
+    ++ [ checkEq "MEM17 fsyncdir file handle whole state unchanged"
+          stateReleased f18.mem
+       , checkEq "MEM17 fsyncdir file handle still present"
+          (some { fh := 1, nodeId := 3, payload := .virtual fileContent })
+          (f18.mem.handles.findHandle? 1) ]
+  { name := "MEM17", cases := cases }
+
+-- MEM18 -----------------------------------------------------------------------------------------
+
+def mem18Group : CheckGroup :=
+  let uid : UInt32 := 1000
+  let gid : UInt32 := 2000
+  let scopeA : UserScope := { uid := 1000, gid := 2000 }
+  let dataAttr : NodeAttr :=
+    { ino := 10, size := 0, mode := 0o755, nlink := 2, uid := 1000, gid := 2000,
+      mtime := 1, mtimeNsec := 0 }
+  let subAttr : NodeAttr :=
+    { ino := 11, size := 0, mode := 0o755, nlink := 2, uid := 1000, gid := 2000,
+      mtime := 2, mtimeNsec := 0 }
+  let fileAttr : NodeAttr :=
+    { ino := 12, size := 3, mode := 0o644, nlink := 1, uid := 1000, gid := 2000,
+      mtime := 10, mtimeNsec := 0 }
+  let fileContent : VirtualContent := { version := 1, data := bytesOf [1, 2, 3] }
+  let state0 : Fuse.Mem.State :=
+    let s0 := Fuse.Mem.empty
+    let s1 := Fuse.Mem.putBaseEntry s0
+      { path := ["data"], kind := .directory, attr := dataAttr,
+        openPolicy := .mode, writable := true }
+    let s2 := Fuse.Mem.putBaseEntry s1
+      { path := ["data", "sub"], kind := .directory, attr := subAttr,
+        openPolicy := .mode, writable := true }
+    Fuse.Mem.putBaseEntry s2
+      { path := ["data", "file"], kind := .virtual fileContent, attr := fileAttr,
+        openPolicy := .mode, writable := true }
+  let initRun := driveInit (initRequest 1)
+  let run2 := driveRequest initRun.session state0 (lookupRequest 2 1 uid gid "data")
+  let run3 := driveRequest run2.session run2.mem (lookupRequest 3 2 uid gid "file")
+  let run4 := driveRequest run3.session run3.mem (lookupRequest 4 2 uid gid "sub")
+  let run5 := driveRequest run4.session run4.mem (openRequest 5 3 uid gid)
+  let run6 := driveRequest run5.session run5.mem (opendirRequest 6 2 uid gid)
+  let setupState := run6.mem
+  let placeholderAttr (nodeId : UInt64) : Attr :=
+    { ino := nodeId, size := 0, blocks := 0, atime := 0, mtime := 0, ctime := 0,
+      atimensec := 0, mtimensec := 0, ctimensec := 0, mode := 0x8000, nlink := 0,
+      uid := 0, gid := 0, rdev := 0, blksize := 4096, flags := 0 }
+  let fileWireAttr : Attr :=
+    { ino := 3, size := 3, blocks := 0, atime := 0, mtime := 10, ctime := 0,
+      atimensec := 0, mtimensec := 0, ctimensec := 0, mode := 0x81A4, nlink := 1,
+      uid := 1000, gid := 2000, rdev := 0, blksize := 4096, flags := 0 }
+  let subWireAttr : Attr :=
+    { ino := 4, size := 0, blocks := 0, atime := 0, mtime := 2, ctime := 0,
+      atimensec := 0, mtimensec := 0, ctimensec := 0, mode := 0x41ED, nlink := 2,
+      uid := 1000, gid := 2000, rdev := 0, blksize := 4096, flags := 0 }
+  let metaPlaceholder : DirentPlus :=
+    mkDirentPlus 5 (placeholderAttr 5) 1 8 ".metadata.json".toUTF8
+  let fileRecord : DirentPlus := mkDirentPlus 3 fileWireAttr 2 8 "file".toUTF8
+  let subRecord : DirentPlus := mkDirentPlus 4 subWireAttr 3 4 "sub".toUTF8
+  let expectedPlus : List DirentPlus := [metaPlaceholder, fileRecord, subRecord]
+  let expectedDirents : List Dirent :=
+    [ { ino := 5, off := 1, direntType := 8, name := ".metadata.json".toUTF8 }
+    , { ino := 3, off := 2, direntType := 8, name := "file".toUTF8 }
+    , { ino := 4, off := 3, direntType := 4, name := "sub".toUTF8 } ]
+  let plusHeaderLen (records : List DirentPlus) : Nat :=
+    Fuse.outHeaderSize +
+      records.foldl (fun acc record => acc + Fuse.direntPlusSize record.name.size) 0
+  let r10 := driveRequest run6.session setupState (readdirplusRequest 10 1 0 4096 uid gid)
+  let rd30 := driveRequest run6.session setupState (readdirRequest 30 1 0 4096 uid gid)
+  let r11 := driveRequest run6.session setupState (readdirplusRequest 11 1 0 168 uid gid)
+  let r12 := driveRequest run6.session setupState (readdirplusRequest 12 1 0 167 uid gid)
+  let r13 := driveRequest run6.session setupState (readdirplusRequest 13 1 0 328 uid gid)
+  let r14 := driveRequest run6.session setupState (readdirplusRequest 14 1 0 327 uid gid)
+  let r15 := driveRequest run6.session setupState (readdirplusRequest 15 1 0 0 uid gid)
+  let r16 := driveRequest run6.session setupState (readdirplusRequest 16 1 2 4096 uid gid)
+  let r17 := driveRequest run6.session setupState (readdirplusRequest 17 1 3 4096 uid gid)
+  let r18 := driveRequest run6.session setupState (readdirplusRequest 18 1 5 4096 uid gid)
+  let r19 := driveRequest run6.session setupState (readdirplusRequest 19 1 6 4096 uid gid)
+  let r20 := driveRequest run6.session setupState (readdirplusRequest 20 99 0 4096 uid gid)
+  let r21 := driveRequest run6.session setupState (readdirplusRequest 21 1 0 488 uid gid)
+  let r22 := driveRequest run6.session setupState (readdirplusRequest 22 1 0 487 uid gid)
+  let modifiedFile : Entry :=
+    { path := ["data", "file"],
+      kind := .virtual { version := 2, data := bytesOf [1, 2, 3, 4, 5] },
+      attr := { fileAttr with size := 5 }, openPolicy := .mode, writable := true }
+  let stateModified := Fuse.Mem.putBaseEntry setupState modifiedFile
+  let r23 := driveRequest run6.session stateModified
+    (readdirplusRequest 23 1 0 4096 uid gid)
+  let r24 := driveRequest run6.session stateModified (releasedirRequest 24 1 uid gid)
+  let stateReleased := r24.mem
+  let r25 := driveRequest r24.session stateReleased
+    (readdirplusRequest 25 1 0 4096 uid gid)
+  let r26 := driveRequest r24.session stateReleased (opendirRequest 26 2 uid gid)
+  let stateNewOpen := r26.mem
+  let fileWireAttr5 : Attr := { fileWireAttr with size := 5 }
+  let expectedPlusNew : List DirentPlus :=
+    [ metaPlaceholder, mkDirentPlus 3 fileWireAttr5 2 8 "file".toUTF8, subRecord ]
+  let r27 := driveRequest r26.session stateNewOpen
+    (readdirplusRequest 27 2 0 4096 uid gid)
+  let metaAttr : NodeAttr :=
+    { ino := 13, size := 0, mode := 0o755, nlink := 2, uid := 1000, gid := 2000,
+      mtime := 3, mtimeNsec := 0 }
+  let metaRec : Metadata := { version := 4, entries := [("k", "v")] }
+  let metaState0 : Fuse.Mem.State :=
+    let s0 := Fuse.Mem.empty
+    let s1 := Fuse.Mem.putBaseEntry s0
+      { path := ["data"], kind := .directory, attr := dataAttr,
+        openPolicy := .mode, writable := true }
+    let s2 := Fuse.Mem.putBaseEntry s1
+      { path := ["data", "meta"], kind := .directory, attr := metaAttr,
+        openPolicy := .mode, writable := true }
+    Fuse.Mem.putMetadata s2 scopeA ["data", "meta"] metaRec
+  let initMeta := driveInit (initRequest 1)
+  let meta2 := driveRequest initMeta.session metaState0 (lookupRequest 2 1 uid gid "data")
+  let meta3 := driveRequest meta2.session meta2.mem (lookupRequest 3 2 uid gid "meta")
+  let meta4 := driveRequest meta3.session meta3.mem (opendirRequest 4 3 uid gid)
+  let meta5 := driveRequest meta4.session meta4.mem
+    (readdirplusRequest 5 1 0 4096 uid gid)
+  let renderedMeta : ByteArray := Metadata.renderJson metaRec
+  let metaWireAttr : Attr :=
+    { ino := 4, size := UInt64.ofNat renderedMeta.size, blocks := 0, atime := 0,
+      mtime := 4, ctime := 0, atimensec := 0, mtimensec := 0, ctimensec := 0,
+      mode := 0x8124, nlink := 1, uid := 1000, gid := 2000, rdev := 0,
+      blksize := 4096, flags := 0 }
+  let expectedMetaPlus : List DirentPlus :=
+    [ mkDirentPlus 4 metaWireAttr 1 8 ".metadata.json".toUTF8 ]
+  let h1Attr : NodeAttr :=
+    { ino := 20, size := 2, mode := 0o644, nlink := 1, uid := 1000, gid := 2000,
+      mtime := 5, mtimeNsec := 0 }
+  let h1Content : VirtualContent := { version := 1, data := bytesOf [1, 2] }
+  let symState0 : Fuse.Mem.State :=
+    let s0 := Fuse.Mem.empty
+    let s1 := Fuse.Mem.putBaseEntry s0
+      { path := ["data"], kind := .directory, attr := dataAttr,
+        openPolicy := .mode, writable := true }
+    Fuse.Mem.putBaseEntry s1
+      { path := ["data", "h1"], kind := .virtual h1Content, attr := h1Attr,
+        openPolicy := .mode, writable := true }
+  let initSym := driveInit (initRequest 1)
+  let sym2 := driveRequest initSym.session symState0 (lookupRequest 2 1 uid gid "data")
+  let sym3 := driveRequest sym2.session sym2.mem (lookupRequest 3 2 uid gid "h1")
+  let sym4 := driveRequest sym3.session sym3.mem
+    (symlinkRequest 4 2 uid gid "sym".toUTF8 "t1".toUTF8)
+  let sym5 := driveRequest sym4.session sym4.mem
+    (linkRequest 5 2 3 uid gid "h2".toUTF8)
+  let sym6 := driveRequest sym5.session sym5.mem (opendirRequest 6 2 uid gid)
+  let sym7 := driveRequest sym6.session sym6.mem
+    (readdirplusRequest 7 1 0 4096 uid gid)
+  let symPlaceholder : DirentPlus :=
+    mkDirentPlus 5 (placeholderAttr 5) 1 8 ".metadata.json".toUTF8
+  let hWireAttr : Attr :=
+    { ino := 3, size := 2, blocks := 0, atime := 0, mtime := 5, ctime := 2,
+      atimensec := 0, mtimensec := 0, ctimensec := 0, mode := 0x81A4, nlink := 2,
+      uid := 1000, gid := 2000, rdev := 0, blksize := 4096, flags := 0 }
+  let symWireAttr : Attr :=
+    { ino := 4, size := 2, blocks := 0, atime := 1, mtime := 1, ctime := 1,
+      atimensec := 0, mtimensec := 0, ctimensec := 0, mode := 0xA1FF, nlink := 1,
+      uid := 1000, gid := 2000, rdev := 0, blksize := 4096, flags := 0 }
+  let h1Record : DirentPlus := mkDirentPlus 3 hWireAttr 2 8 "h1".toUTF8
+  let h2Record : DirentPlus := mkDirentPlus 3 hWireAttr 3 8 "h2".toUTF8
+  let symRecord : DirentPlus := mkDirentPlus 4 symWireAttr 4 10 "sym".toUTF8
+  let expectedSymPlus : List DirentPlus :=
+    [symPlaceholder, h1Record, h2Record, symRecord]
+  let cases : List CheckCase :=
+    [ checkEq "MEM18 setup data nodeid binds 2" (2 : UInt64) (entryNodeIdOf run2.result)
+    , checkEq "MEM18 setup file nodeid binds 3" (3 : UInt64) (entryNodeIdOf run3.result)
+    , checkEq "MEM18 setup sub nodeid binds 4" (4 : UInt64) (entryNodeIdOf run4.result)
+    , checkEq "MEM18 setup file handle binds fh 1 node 3"
+        (some { fh := 1, nodeId := 3, payload := .virtual fileContent })
+        (run5.mem.handles.findHandle? 1)
+    , checkEq "MEM18 setup directory handle binds fh 1 node 2"
+        [{ fh := 1, nodeId := 2 }] run6.mem.dirHandles
+    , checkEq "MEM18 setup nextDirFh binds 2" (2 : UInt64) run6.mem.nextDirFh
+    , checkEq "MEM18 setup nextNodeId binds 6" (6 : NodeId) setupState.nextNodeId ]
+    ++ initRun.checks ++ run2.checks ++ run3.checks ++ run4.checks ++ run5.checks
+    ++ run6.checks
+    ++ r10.checks
+    ++ okReaddirplusChecks "MEM18 readdirplus data" r10.result (fun entries =>
+        [ checkEq "MEM18 readdirplus entries bind exact" expectedPlus entries ])
+    ++ outHeaderChecks "MEM18 readdirplus data" 10 (plusHeaderLen expectedPlus)
+        r10.result
+    ++ [ checkEq "MEM18 readdirplus leaves state unchanged" setupState r10.mem ]
+    ++ (match replyReaddirplus? r10.result with
+        | some entries =>
+          entries.map (fun record =>
+            checkBool s!"MEM18 record ino binds entry nodeid and attr ino {record.off}"
+              (record.ino == record.entry.nodeid && record.ino == record.entry.attr.ino))
+        | none =>
+          [ failCase "MEM18 readdirplus entry identity"
+              "expected readdirplus entries, observed none" ])
+    ++ rd30.checks
+    ++ okDirectoryChecks "MEM18 readdir data" rd30.result (fun entries =>
+        [ checkEq "MEM18 readdir entries bind exact" expectedDirents entries ])
+    ++ outHeaderChecks "MEM18 readdir data" 30
+        (Fuse.outHeaderSize +
+          expectedDirents.foldl (fun acc d => acc + Fuse.direntSize d.name.size) 0)
+        rd30.result
+    ++ [ checkEq "MEM18 readdir leaves state unchanged" setupState rd30.mem
+       , checkEq "MEM18 readdir and readdirplus bind same dirent fields"
+          ((replyDirectory? rd30.result).getD [] |>.map
+            (fun d => (d.ino, d.off, d.direntType, d.name.toList)))
+          ((replyReaddirplus? r10.result).getD [] |>.map
+            (fun p => (p.ino, p.off, p.direntType, p.name.toList))) ]
+    ++ r11.checks
+    ++ okReaddirplusChecks "MEM18 readdirplus exact first record" r11.result (fun entries =>
+        [ checkEq "MEM18 size 168 returns metadata only" [metaPlaceholder] entries ])
+    ++ outHeaderChecks "MEM18 readdirplus exact first record" 11
+        (plusHeaderLen [metaPlaceholder]) r11.result
+    ++ [ checkEq "MEM18 readdirplus exact first record state unchanged"
+          setupState r11.mem ]
+    ++ r12.checks
+    ++ okReaddirplusChecks "MEM18 readdirplus one byte short" r12.result (fun entries =>
+        [ checkEq "MEM18 size 167 returns empty" ([] : List DirentPlus) entries ])
+    ++ outHeaderChecks "MEM18 readdirplus one byte short" 12 Fuse.outHeaderSize
+        r12.result
+    ++ [ checkEq "MEM18 readdirplus one byte short state unchanged" setupState r12.mem ]
+    ++ r13.checks
+    ++ okReaddirplusChecks "MEM18 readdirplus exact two records" r13.result (fun entries =>
+        [ checkEq "MEM18 size 328 returns metadata and file"
+            [metaPlaceholder, fileRecord] entries ])
+    ++ outHeaderChecks "MEM18 readdirplus exact two records" 13
+        (plusHeaderLen [metaPlaceholder, fileRecord]) r13.result
+    ++ [ checkEq "MEM18 readdirplus exact two records state unchanged"
+          setupState r13.mem ]
+    ++ r14.checks
+    ++ okReaddirplusChecks "MEM18 readdirplus second boundary short" r14.result
+        (fun entries =>
+          [ checkEq "MEM18 size 327 stops before file" [metaPlaceholder] entries ])
+    ++ outHeaderChecks "MEM18 readdirplus second boundary short" 14
+        (plusHeaderLen [metaPlaceholder]) r14.result
+    ++ [ checkEq "MEM18 readdirplus second boundary short state unchanged"
+          setupState r14.mem ]
+    ++ r15.checks
+    ++ okReaddirplusChecks "MEM18 readdirplus zero size" r15.result (fun entries =>
+        [ checkEq "MEM18 size 0 returns empty" ([] : List DirentPlus) entries ])
+    ++ outHeaderChecks "MEM18 readdirplus zero size" 15 Fuse.outHeaderSize
+        r15.result
+    ++ [ checkEq "MEM18 readdirplus zero size state unchanged" setupState r15.mem ]
+    ++ r16.checks
+    ++ okReaddirplusChecks "MEM18 readdirplus offset 2" r16.result (fun entries =>
+        [ checkEq "MEM18 offset 2 drops first two entries" [subRecord] entries ])
+    ++ outHeaderChecks "MEM18 readdirplus offset 2" 16 (plusHeaderLen [subRecord])
+        r16.result
+    ++ [ checkEq "MEM18 readdirplus offset 2 state unchanged" setupState r16.mem ]
+    ++ r17.checks
+    ++ okReaddirplusChecks "MEM18 readdirplus offset 3" r17.result (fun entries =>
+        [ checkEq "MEM18 offset 3 returns empty" ([] : List DirentPlus) entries ])
+    ++ outHeaderChecks "MEM18 readdirplus offset 3" 17 Fuse.outHeaderSize r17.result
+    ++ [ checkEq "MEM18 readdirplus offset 3 state unchanged" setupState r17.mem ]
+    ++ r18.checks
+    ++ okReaddirplusChecks "MEM18 readdirplus offset 5" r18.result (fun entries =>
+        [ checkEq "MEM18 offset 5 returns empty" ([] : List DirentPlus) entries ])
+    ++ outHeaderChecks "MEM18 readdirplus offset 5" 18 Fuse.outHeaderSize r18.result
+    ++ [ checkEq "MEM18 readdirplus offset 5 state unchanged" setupState r18.mem ]
+    ++ r19.checks
+    ++ okReaddirplusChecks "MEM18 readdirplus offset 6" r19.result (fun entries =>
+        [ checkEq "MEM18 offset 6 returns empty" ([] : List DirentPlus) entries ])
+    ++ outHeaderChecks "MEM18 readdirplus offset 6" 19 Fuse.outHeaderSize r19.result
+    ++ [ checkEq "MEM18 readdirplus offset 6 state unchanged" setupState r19.mem ]
+    ++ r20.checks
+    ++ errorReplyChecks "MEM18 readdirplus unknown fh" .badf r20.result
+    ++ outHeaderChecks "MEM18 readdirplus unknown fh" 20 Fuse.outHeaderSize r20.result
+    ++ [ checkEq "MEM18 readdirplus unknown fh state unchanged" setupState r20.mem ]
+    ++ r21.checks
+    ++ okReaddirplusChecks "MEM18 readdirplus exact three records" r21.result
+        (fun entries =>
+          [ checkEq "MEM18 size 488 returns all records" expectedPlus entries ])
+    ++ outHeaderChecks "MEM18 readdirplus exact three records" 21
+        (plusHeaderLen expectedPlus) r21.result
+    ++ [ checkEq "MEM18 readdirplus exact three records state unchanged"
+          setupState r21.mem ]
+    ++ r22.checks
+    ++ okReaddirplusChecks "MEM18 readdirplus three records boundary short" r22.result
+        (fun entries =>
+          [ checkEq "MEM18 size 487 returns first two records"
+              [metaPlaceholder, fileRecord] entries ])
+    ++ outHeaderChecks "MEM18 readdirplus three records boundary short" 22
+        (plusHeaderLen [metaPlaceholder, fileRecord]) r22.result
+    ++ [ checkEq "MEM18 readdirplus three records boundary short state unchanged"
+          setupState r22.mem ]
+    ++ r23.checks
+    ++ okReaddirplusChecks "MEM18 readdirplus pinned stream" r23.result (fun entries =>
+        [ checkEq "MEM18 old handle keeps old size 3 attrs" expectedPlus entries ])
+    ++ outHeaderChecks "MEM18 readdirplus pinned stream" 23 (plusHeaderLen expectedPlus)
+        r23.result
+    ++ [ checkEq "MEM18 readdirplus pinned stream leaves state unchanged"
+          stateModified r23.mem ]
+    ++ r24.checks ++ okEmptyChecks "MEM18 releasedir" r24.result
+    ++ outHeaderChecks "MEM18 releasedir" 24 Fuse.outHeaderSize r24.result
+    ++ [ checkEq "MEM18 releasedir clears directory handles"
+          ([] : List Fuse.Mem.DirHandle) stateReleased.dirHandles
+       , checkEq "MEM18 releasedir keeps file handle fh 1"
+          (some { fh := 1, nodeId := 3, payload := .virtual fileContent })
+          (stateReleased.handles.findHandle? 1) ]
+    ++ r25.checks
+    ++ errorReplyChecks "MEM18 readdirplus released handle" .badf r25.result
+    ++ outHeaderChecks "MEM18 readdirplus released handle" 25 Fuse.outHeaderSize
+        r25.result
+    ++ [ checkEq "MEM18 readdirplus released handle state unchanged"
+          stateReleased r25.mem ]
+    ++ r26.checks
+    ++ okOpenChecks "MEM18 new opendir" r26.result (fun out =>
+        [ checkEq "MEM18 new opendir fh binds 2" (2 : UInt64) out.fh ])
+    ++ outHeaderChecks "MEM18 new opendir" 26 (Fuse.outHeaderSize + Fuse.openOutSize)
+        r26.result
+    ++ [ checkEq "MEM18 new opendir directory handle binds fh 2 node 2"
+          [{ fh := 2, nodeId := 2 }] stateNewOpen.dirHandles
+       , checkEq "MEM18 new opendir nextDirFh binds 3" (3 : UInt64)
+          stateNewOpen.nextDirFh
+       , checkEq "MEM18 new opendir bindings unchanged" setupState.nodes
+          stateNewOpen.nodes
+       , checkEq "MEM18 new opendir nextNodeId remains 6" (6 : NodeId)
+          stateNewOpen.nextNodeId ]
+    ++ r27.checks
+    ++ okReaddirplusChecks "MEM18 readdirplus new stream" r27.result (fun entries =>
+        [ checkEq "MEM18 new stream sees size 5 attrs" expectedPlusNew entries ])
+    ++ outHeaderChecks "MEM18 readdirplus new stream" 27 (plusHeaderLen expectedPlusNew)
+        r27.result
+    ++ [ checkEq "MEM18 readdirplus new stream leaves state unchanged"
+          stateNewOpen r27.mem
+       , checkEq "MEM18 new stream static pinned old handle still old" expectedPlus
+          ((replyReaddirplus? r23.result).getD []) ]
+    ++ meta2.checks ++ meta3.checks ++ meta4.checks
+    ++ [ checkEq "MEM18 metadata opendir binds metadata child node 4"
+          (some (4 : NodeId)) (Fuse.Mem.nodeId? meta4.mem ["data", "meta", ".metadata.json"])
+       , checkEq "MEM18 metadata opendir binds dir handle fh 1"
+          [{ fh := 1, nodeId := 3 }] meta4.mem.dirHandles
+       , checkEq "MEM18 metadata opendir nextNodeId binds 5" (5 : NodeId)
+          meta4.mem.nextNodeId ]
+    ++ meta5.checks
+    ++ okReaddirplusChecks "MEM18 readdirplus metadata" meta5.result (fun entries =>
+        [ checkEq "MEM18 metadata resolved record binds exact" expectedMetaPlus entries ])
+    ++ outHeaderChecks "MEM18 readdirplus metadata" 5
+        (plusHeaderLen expectedMetaPlus) meta5.result
+    ++ [ checkEq "MEM18 readdirplus metadata leaves state unchanged" meta4.mem meta5.mem
+       , checkEq "MEM18 metadata record size binds rendered json"
+          (UInt64.ofNat renderedMeta.size) metaWireAttr.size ]
+    ++ sym2.checks ++ sym3.checks ++ sym4.checks ++ sym5.checks ++ sym6.checks
+    ++ [ checkEq "MEM18 symlink fixture symlink node binds 4"
+          (some (4 : NodeId)) (Fuse.Mem.nodeId? sym6.mem ["data", "sym"])
+       , checkEq "MEM18 symlink fixture hard link shares node 3"
+          (some (3 : NodeId)) (Fuse.Mem.nodeId? sym6.mem ["data", "h2"])
+       , checkEq "MEM18 symlink fixture nextNodeId binds 6" (6 : NodeId)
+          sym6.mem.nextNodeId ]
+    ++ sym7.checks
+    ++ okReaddirplusChecks "MEM18 readdirplus symlink fixture" sym7.result (fun entries =>
+        [ checkEq "MEM18 symlink fixture records bind exact" expectedSymPlus entries ])
+    ++ outHeaderChecks "MEM18 readdirplus symlink fixture" 7
+        (plusHeaderLen expectedSymPlus) sym7.result
+    ++ [ checkEq "MEM18 readdirplus symlink fixture state unchanged"
+          sym6.mem sym7.mem ]
+  { name := "MEM18", cases := cases }
+
+-- MEM19 -----------------------------------------------------------------------------------------
+
+def mem19Group : CheckGroup :=
+  let uid : UInt32 := 1000
+  let gid : UInt32 := 2000
+  let dataAttr : NodeAttr :=
+    { ino := 10, size := 0, mode := 0o755, nlink := 2, uid := 1000, gid := 2000,
+      mtime := 1, mtimeNsec := 0 }
+  let fAttr : NodeAttr :=
+    { ino := 20, size := 5, mode := 0o644, nlink := 1, uid := 1000, gid := 2000,
+      mtime := 10, mtimeNsec := 0 }
+  let fContent : VirtualContent := { version := 1, data := bytesOf [1, 2, 3, 4, 5] }
+  let bAttr : NodeAttr :=
+    { ino := 21, size := 10, mode := 0o444, nlink := 1, uid := 1000, gid := 2000,
+      mtime := 11, mtimeNsec := 0 }
+  let roAttr : NodeAttr :=
+    { ino := 22, size := 2, mode := 0o644, nlink := 1, uid := 1000, gid := 2000,
+      mtime := 12, mtimeNsec := 0 }
+  let roContent : VirtualContent := { version := 1, data := bytesOf [1, 2] }
+  let wAttr : NodeAttr :=
+    { ino := 23, size := 1, mode := 0o644, nlink := 1, uid := 1000, gid := 2000,
+      mtime := 13, mtimeNsec := 0 }
+  let wContent : VirtualContent := { version := 1, data := bytesOf [6] }
+  let state0 : Fuse.Mem.State :=
+    let s0 := Fuse.Mem.empty
+    let s1 := Fuse.Mem.putBaseEntry s0
+      { path := ["data"], kind := .directory, attr := dataAttr,
+        openPolicy := .mode, writable := true }
+    let s2 := Fuse.Mem.putBaseEntry s1
+      { path := ["data", "f"], kind := .virtual fContent, attr := fAttr,
+        openPolicy := .mode, writable := true }
+    let s3 := Fuse.Mem.putBaseEntry s2
+      { path := ["data", "b"], kind := .backing 42, attr := bAttr,
+        openPolicy := .mode, writable := false }
+    let s4 := Fuse.Mem.putBaseEntry s3
+      { path := ["data", "ro"], kind := .virtual roContent, attr := roAttr,
+        openPolicy := .mode, writable := false }
+    Fuse.Mem.putBaseEntry s4
+      { path := ["data", "w"], kind := .virtual wContent, attr := wAttr,
+        openPolicy := .mode, writable := true }
+  let initRun := driveInit (initRequest 1)
+  let run2 := driveRequest initRun.session state0 (lookupRequest 2 1 uid gid "data")
+  let run3 := driveRequest run2.session run2.mem (lookupRequest 3 2 uid gid "f")
+  let run4 := driveRequest run3.session run3.mem (lookupRequest 4 2 uid gid "b")
+  let run5 := driveRequest run4.session run4.mem (lookupRequest 5 2 uid gid "ro")
+  let run6 := driveRequest run5.session run5.mem (lookupRequest 6 2 uid gid "w")
+  let openF := driveRequest run6.session run6.mem (openRequest 7 3 uid gid)
+  let openFw := driveRequest openF.session openF.mem (openFlagsRequest 8 3 0x1 uid gid)
+  let openB := driveRequest openFw.session openFw.mem (openRequest 9 4 uid gid)
+  let openRo := driveRequest openB.session openB.mem (openRequest 10 5 uid gid)
+  let openW := driveRequest openRo.session openRo.mem (openFlagsRequest 11 6 0x1 uid gid)
+  let baseSess := openW.session
+  let baseState := openW.mem
+  let neg1 : UInt64 := 0xFFFF_FFFF_FFFF_FFFF
+  let neg5 : UInt64 := 0xFFFF_FFFF_FFFF_FFFB
+  let neg6 : UInt64 := 0xFFFF_FFFF_FFFF_FFFA
+  let int64MaxOffset : UInt64 := 0x7FFF_FFFF_FFFF_FFFF
+  let lseekOk (label : String) (unique : UInt64) (state : Fuse.Mem.State)
+      (fh offset : UInt64) (whence : UInt32) (expected : UInt64) : List CheckCase :=
+    let run := driveRequest baseSess state (lseekRequest unique fh offset whence uid gid)
+    run.checks ++ okLseekChecks label expected run.result
+    ++ outHeaderChecks label unique (Fuse.outHeaderSize + Fuse.lseekOutSize) run.result
+    ++ [ checkEq s!"{label} whole state unchanged" state run.mem ]
+  let lseekErr (label : String) (unique : UInt64) (state : Fuse.Mem.State)
+      (fh offset : UInt64) (whence : UInt32) (expected : Errno) : List CheckCase :=
+    let run := driveRequest baseSess state (lseekRequest unique fh offset whence uid gid)
+    run.checks ++ errorReplyChecks label expected run.result
+    ++ outHeaderChecks label unique Fuse.outHeaderSize run.result
+    ++ [ checkEq s!"{label} whole state unchanged" state run.mem ]
+  let writeRun := driveRequest baseSess baseState
+    (writeRequest 40 2 5 2 (bytesOf [6, 7]) uid gid)
+  let postWriteState := writeRun.mem
+  let expectedWrittenContent : VirtualContent :=
+    { version := 2, data := bytesOf [1, 2, 3, 4, 5, 6, 7] }
+  let expectedWrittenAttr : NodeAttr :=
+    { ino := 20, size := 7, mode := 0o644, nlink := 1, uid := 1000, gid := 2000,
+      mtime := 1, mtimeNsec := 0, atime := 0, atimeNsec := 0, ctime := 1,
+      ctimeNsec := 0 }
+  let stateW := Fuse.Mem.putBaseEntry postWriteState
+    { path := ["data", "w"], kind := .virtual wContent, attr := wAttr,
+      openPolicy := .mode, writable := false }
+  let unlinkRun := driveRequest baseSess postWriteState
+    (unlinkRequest 50 2 uid gid "f".toUTF8)
+  let stateUnlinked := unlinkRun.mem
+  let cases : List CheckCase :=
+    [ checkEq "MEM19 setup data nodeid binds 2" (2 : UInt64) (entryNodeIdOf run2.result)
+    , checkEq "MEM19 setup f nodeid binds 3" (3 : UInt64) (entryNodeIdOf run3.result)
+    , checkEq "MEM19 setup b nodeid binds 4" (4 : UInt64) (entryNodeIdOf run4.result)
+    , checkEq "MEM19 setup ro nodeid binds 5" (5 : UInt64) (entryNodeIdOf run5.result)
+    , checkEq "MEM19 setup w nodeid binds 6" (6 : UInt64) (entryNodeIdOf run6.result)
+    , checkEq "MEM19 setup nextNodeId binds 7" (7 : NodeId) openW.mem.nextNodeId
+    , checkEq "MEM19 setup handle 1 binds snapshot"
+        (some { fh := 1, nodeId := 3, payload := .virtual fContent })
+        (baseState.handles.findHandle? 1)
+    , checkEq "MEM19 setup handle 2 binds writable"
+        (some { fh := 2, nodeId := 3, payload := .writableVirtual false })
+        (baseState.handles.findHandle? 2)
+    , checkEq "MEM19 setup handle 3 binds passthrough"
+        (some { fh := 3, nodeId := 4, payload := .passthrough 42 })
+        (baseState.handles.findHandle? 3)
+    , checkEq "MEM19 setup handle 4 binds snapshot"
+        (some { fh := 4, nodeId := 5, payload := .virtual roContent })
+        (baseState.handles.findHandle? 4)
+    , checkEq "MEM19 setup handle 5 binds writable"
+        (some { fh := 5, nodeId := 6, payload := .writableVirtual false })
+        (baseState.handles.findHandle? 5)
+    , checkEq "MEM19 setup nextFh binds 6" (6 : UInt64) baseState.handles.nextFh
+    , checkEq "MEM19 setup clock binds 0" (0 : UInt64) baseState.clock
+    , checkEq "MEM19 badf errno encodes -9" (-9 : Int32) Errno.badf.toInt32
+    , checkEq "MEM19 nosys errno encodes -38" (-38 : Int32) Errno.nosys.toInt32
+    , checkEq "MEM19 inval errno encodes -22" (-22 : Int32) Errno.inval.toInt32
+    , checkEq "MEM19 overflow errno encodes -75" (-75 : Int32) Errno.overflow.toInt32
+    , checkEq "MEM19 nodata errno encodes -61" (-61 : Int32) Errno.nodata.toInt32 ]
+    ++ initRun.checks ++ run2.checks ++ run3.checks ++ run4.checks ++ run5.checks
+    ++ run6.checks ++ openF.checks ++ openFw.checks ++ openB.checks ++ openRo.checks
+    ++ openW.checks
+    ++ lseekOk "MEM19 seek set 0" 100 baseState 1 0 0 0
+    ++ lseekOk "MEM19 seek set 3" 101 baseState 1 3 0 3
+    ++ lseekOk "MEM19 seek set 5" 102 baseState 1 5 0 5
+    ++ lseekOk "MEM19 seek set 6" 103 baseState 1 6 0 6
+    ++ lseekErr "MEM19 seek set negative" 104 baseState 1 neg1 0 .inval
+    ++ lseekOk "MEM19 seek cur 0" 105 baseState 1 0 1 0
+    ++ lseekOk "MEM19 seek cur 2" 106 baseState 1 2 1 2
+    ++ lseekErr "MEM19 seek cur negative" 107 baseState 1 neg1 1 .inval
+    ++ lseekOk "MEM19 seek end 0" 108 baseState 1 0 2 5
+    ++ lseekOk "MEM19 seek end minus 1" 109 baseState 1 neg1 2 4
+    ++ lseekOk "MEM19 seek end minus 5" 110 baseState 1 neg5 2 0
+    ++ lseekErr "MEM19 seek end minus 6" 111 baseState 1 neg6 2 .inval
+    ++ lseekErr "MEM19 seek end overflow" 112 baseState 1 int64MaxOffset 2 .overflow
+    ++ lseekOk "MEM19 seek data 0" 113 baseState 1 0 3 0
+    ++ lseekOk "MEM19 seek data 4" 114 baseState 1 4 3 4
+    ++ lseekErr "MEM19 seek data at size" 115 baseState 1 5 3 .nodata
+    ++ lseekErr "MEM19 seek data past size" 116 baseState 1 6 3 .nodata
+    ++ lseekErr "MEM19 seek data negative" 117 baseState 1 neg1 3 .inval
+    ++ lseekOk "MEM19 seek hole 0" 118 baseState 1 0 4 5
+    ++ lseekOk "MEM19 seek hole at size" 119 baseState 1 5 4 5
+    ++ lseekErr "MEM19 seek hole past size" 120 baseState 1 6 4 .nodata
+    ++ lseekErr "MEM19 seek hole negative" 121 baseState 1 neg1 4 .inval
+    ++ lseekErr "MEM19 seek whence 5" 122 baseState 1 0 5 .inval
+    ++ lseekErr "MEM19 seek whence 99" 123 baseState 1 0 99 .inval
+    ++ lseekOk "MEM19 seek fh 4 end 0" 124 baseState 4 0 2 2
+    ++ lseekOk "MEM19 seek fh 4 data 1" 125 baseState 4 1 3 1
+    ++ lseekErr "MEM19 seek fh 4 data at end" 126 baseState 4 2 3 .nodata
+    ++ lseekOk "MEM19 seek fh 4 hole at end" 127 baseState 4 2 4 2
+    ++ lseekOk "MEM19 seek live end 0 before write" 90 baseState 2 0 2 5
+    ++ lseekOk "MEM19 seek live hole 0 before write" 91 baseState 2 0 4 5
+    ++ writeRun.checks
+    ++ (match writeRun.result with
+        | .ok reply =>
+          [ checkEq "MEM19 write reply binds two bytes"
+              (Reply.write { size := 2, padding := 0 }) reply ]
+        | .error errno =>
+          [ failCase "MEM19 write reply"
+              s!"expected ok write reply, observed error {repr errno}" ])
+    ++ outHeaderChecks "MEM19 write" 40 (Fuse.outHeaderSize + Fuse.writeOutSize)
+        writeRun.result
+    ++ [ checkEq "MEM19 write clock binds 1" (1 : UInt64) postWriteState.clock ]
+    ++ (match Fuse.Provider.findEntry? postWriteState.provider ["data", "f"] with
+        | some entry =>
+          [ checkEq "MEM19 write entry kind binds content"
+              (NodeKind.virtual expectedWrittenContent) entry.kind
+          , checkEq "MEM19 write entry attr binds size and times"
+              expectedWrittenAttr entry.attr
+          , checkEq "MEM19 write entry writable binds true" true entry.writable ]
+        | none =>
+          [ failCase "MEM19 write entry"
+              "expected stored entry at [data,f], observed none" ])
+    ++ lseekOk "MEM19 seek live end 0" 128 postWriteState 2 0 2 7
+    ++ lseekOk "MEM19 seek live data 6" 129 postWriteState 2 6 3 6
+    ++ lseekOk "MEM19 seek live hole 5" 130 postWriteState 2 5 4 7
+    ++ lseekOk "MEM19 seek snapshot end 0 after write" 131 postWriteState 1 0 2 5
+    ++ lseekErr "MEM19 seek passthrough whence 0" 132 postWriteState 3 0 0 .nosys
+    ++ lseekErr "MEM19 seek passthrough invalid whence" 133 postWriteState 3 0 99 .nosys
+    ++ lseekErr "MEM19 seek unknown handle invalid whence" 134 postWriteState 99 0 99 .badf
+    ++ lseekErr "MEM19 seek non-writable replacement" 135 stateW 5 0 2 .badf
+    ++ unlinkRun.checks ++ okEmptyChecks "MEM19 unlink f" unlinkRun.result
+    ++ outHeaderChecks "MEM19 unlink f" 50 Fuse.outHeaderSize unlinkRun.result
+    ++ [ checkEq "MEM19 unlink removes stored entry"
+          (none : Option Entry)
+          (Fuse.Provider.findEntry? stateUnlinked.provider ["data", "f"])
+       , checkEq "MEM19 unlink retains node binding" (some (3 : NodeId))
+          (Fuse.Mem.nodeId? stateUnlinked ["data", "f"])
+       , checkEq "MEM19 unlink clock remains 1" (1 : UInt64)
+          stateUnlinked.clock ]
+    ++ lseekErr "MEM19 seek writable unlinked" 136 stateUnlinked 2 0 2 .badf
+    ++ lseekOk "MEM19 seek snapshot after unlink" 137 stateUnlinked 1 0 2 5
+  { name := "MEM19", cases := cases }
+
+-- MEM20 -----------------------------------------------------------------------------------------
+
+def mem20Group : CheckGroup :=
+  let uid : UInt32 := 1000
+  let gid : UInt32 := 2000
+  let scopeA : UserScope := { uid := 1000, gid := 2000 }
+  let dataAttr : NodeAttr :=
+    { ino := 10, size := 0, mode := 0o755, nlink := 2, uid := 1000, gid := 2000,
+      mtime := 1, mtimeNsec := 0 }
+  let fAttr : NodeAttr :=
+    { ino := 20, size := 3, mode := 0o644, nlink := 1, uid := 1000, gid := 2000,
+      mtime := 10, mtimeNsec := 7, atime := 3, atimeNsec := 4, ctime := 5,
+      ctimeNsec := 6 }
+  let fContent : VirtualContent := { version := 1, data := bytesOf [1, 2, 3] }
+  let gAttr : NodeAttr :=
+    { ino := 21, size := 1, mode := 0o644, nlink := 1, uid := 1000, gid := 2000,
+      mtime := 11, mtimeNsec := 0 }
+  let gContent : VirtualContent := { version := 1, data := bytesOf [1] }
+  let goneAttr : NodeAttr :=
+    { ino := 22, size := 1, mode := 0o644, nlink := 1, uid := 1000, gid := 2000,
+      mtime := 12, mtimeNsec := 0 }
+  let goneContent : VirtualContent := { version := 1, data := bytesOf [2] }
+  let metaRec : Metadata := { version := 4, entries := [("k", "v")] }
+  let state0 : Fuse.Mem.State :=
+    let s0 := Fuse.Mem.empty
+    let s1 := Fuse.Mem.putBaseEntry s0
+      { path := ["data"], kind := .directory, attr := dataAttr,
+        openPolicy := .mode, writable := true }
+    let s2 := Fuse.Mem.putBaseEntry s1
+      { path := ["data", "f"], kind := .virtual fContent, attr := fAttr,
+        openPolicy := .mode, writable := true }
+    let s3 := Fuse.Mem.putBaseEntry s2
+      { path := ["data", "g"], kind := .virtual gContent, attr := gAttr,
+        openPolicy := .mode, writable := true }
+    let s4 := Fuse.Mem.putBaseEntry s3
+      { path := ["data", "gone"], kind := .virtual goneContent, attr := goneAttr,
+        openPolicy := .mode, writable := true }
+    Fuse.Mem.putMetadata s4 scopeA ["data"] metaRec
+  let initRun := driveInit (initRequest 1)
+  let run2 := driveRequest initRun.session state0 (lookupRequest 2 1 uid gid "data")
+  let run3 := driveRequest run2.session run2.mem (lookupRequest 3 2 uid gid "f")
+  let run4 := driveRequest run3.session run3.mem (lookupRequest 4 2 uid gid "g")
+  let run5 := driveRequest run4.session run4.mem
+    (lookupRequest 5 2 uid gid ".metadata.json")
+  let run6 := driveRequest run5.session run5.mem (lookupRequest 6 2 uid gid "gone")
+  let openF := driveRequest run6.session run6.mem (openRequest 7 3 uid gid)
+  let openG := driveRequest openF.session openF.mem (openRequest 8 4 uid gid)
+  let unlinkGone := driveRequest openG.session openG.mem
+    (unlinkRequest 9 2 uid gid "gone".toUTF8)
+  let mainSess := unlinkGone.session
+  let mainState := unlinkGone.mem
+  let dirOut : StatxOut :=
+    statxBasicOut 2 2 1000 2000 0x41ED 0 (sxTimeOf 0 0) (sxTimeOf 1 0)
+      (sxTimeOf 0 0)
+  let fOut : StatxOut :=
+    statxBasicOut 3 1 1000 2000 0x81A4 3 (sxTimeOf 3 4) (sxTimeOf 10 7)
+      (sxTimeOf 5 6)
+  let metaOut : StatxOut :=
+    statxBasicOut 5 1 1000 2000 0x8124
+      (UInt64.ofNat (Metadata.renderJson metaRec).size)
+      (sxTimeOf 0 0) (sxTimeOf 4 0) (sxTimeOf 0 0)
+  let statxOk (label : String) (unique : UInt64) (state : Fuse.Mem.State)
+      (nodeid fh : UInt64) (flags sxFlags sxMask : UInt32)
+      (expected : StatxOut) : List CheckCase :=
+    let run := driveRequest mainSess state
+      (statxRequest unique nodeid uid gid
+        { getattrFlags := flags, reserved := 0, fh := fh, sxFlags := sxFlags,
+          sxMask := sxMask })
+    run.checks ++ okStatxChecks label expected run.result
+    ++ outHeaderChecks label unique (Fuse.outHeaderSize + Fuse.statxOutSize) run.result
+    ++ [ checkEq s!"{label} whole state unchanged" state run.mem ]
+  let statxErr (label : String) (unique : UInt64) (state : Fuse.Mem.State)
+      (nodeid fh : UInt64) (flags sxFlags sxMask : UInt32)
+      (expected : Errno) : List CheckCase :=
+    let run := driveRequest mainSess state
+      (statxRequest unique nodeid uid gid
+        { getattrFlags := flags, reserved := 0, fh := fh, sxFlags := sxFlags,
+          sxMask := sxMask })
+    run.checks ++ errorReplyChecks label expected run.result
+    ++ outHeaderChecks label unique Fuse.outHeaderSize run.result
+    ++ [ checkEq s!"{label} whole state unchanged" state run.mem ]
+  let symRun := driveRequest mainSess mainState
+    (symlinkRequest 200 2 uid gid "sym".toUTF8 "t1".toUTF8)
+  let symAttr : Attr :=
+    { ino := 7, size := 2, blocks := 0, atime := 1, mtime := 1, ctime := 1,
+      atimensec := 0, mtimensec := 0, ctimensec := 0, mode := 0xA1FF, nlink := 1,
+      uid := 1000, gid := 2000, rdev := 0, blksize := 4096, flags := 0 }
+  let symEntryOut : EntryOut :=
+    { nodeid := 7, generation := 0, entryValid := 0, attrValid := 0,
+      entryValidNsec := 0, attrValidNsec := 0, attr := symAttr }
+  let symStoredAttr : NodeAttr :=
+    { ino := 7, size := 2, mode := 0o777, nlink := 1, uid := 1000, gid := 2000,
+      mtime := 1, mtimeNsec := 0, atime := 1, atimeNsec := 0, ctime := 1,
+      ctimeNsec := 0 }
+  let symOut : StatxOut :=
+    statxBasicOut 7 1 1000 2000 0xA1FF 2 (sxTimeOf 1 0) (sxTimeOf 1 0)
+      (sxTimeOf 1 0)
+  let symStatx := driveRequest symRun.session symRun.mem
+    (statxRequest 201 7 uid gid
+      { getattrFlags := 0, reserved := 0, fh := 0, sxFlags := 0, sxMask := 0 })
+  let cases : List CheckCase :=
+    [ checkEq "MEM20 setup data nodeid binds 2" (2 : UInt64) (entryNodeIdOf run2.result)
+    , checkEq "MEM20 setup f nodeid binds 3" (3 : UInt64) (entryNodeIdOf run3.result)
+    , checkEq "MEM20 setup g nodeid binds 4" (4 : UInt64) (entryNodeIdOf run4.result)
+    , checkEq "MEM20 setup metadata nodeid binds 5" (5 : UInt64)
+        (entryNodeIdOf run5.result)
+    , checkEq "MEM20 setup gone nodeid binds 6" (6 : UInt64) (entryNodeIdOf run6.result)
+    , checkEq "MEM20 setup metadata binding binds 5" (some (5 : NodeId))
+        (Fuse.Mem.nodeId? run5.mem ["data", ".metadata.json"])
+    , checkEq "MEM20 setup f handle binds fh 1 node 3"
+        (some { fh := 1, nodeId := 3, payload := .virtual fContent })
+        (openF.mem.handles.findHandle? 1)
+    , checkEq "MEM20 setup g handle binds fh 2 node 4"
+        (some { fh := 2, nodeId := 4, payload := .virtual gContent })
+        (openG.mem.handles.findHandle? 2)
+    , checkEq "MEM20 setup unlink removes gone entry"
+        (none : Option Entry)
+        (Fuse.Provider.findEntry? mainState.provider ["data", "gone"])
+    , checkEq "MEM20 setup unlink retains gone binding" (some (6 : NodeId))
+        (Fuse.Mem.nodeId? mainState ["data", "gone"])
+    , checkEq "MEM20 setup nextFh binds 3" (3 : UInt64) mainState.handles.nextFh
+    , checkEq "MEM20 setup nextNodeId binds 7" (7 : NodeId) mainState.nextNodeId
+    , checkEq "MEM20 setup clock binds 0" (0 : UInt64) mainState.clock
+    , checkEq "MEM20 badf errno encodes -9" (-9 : Int32) Errno.badf.toInt32
+    , checkEq "MEM20 noent errno encodes -2" (-2 : Int32) Errno.noent.toInt32
+    , checkEq "MEM20 inval errno encodes -22" (-22 : Int32) Errno.inval.toInt32 ]
+    ++ initRun.checks ++ run2.checks ++ run3.checks ++ run4.checks ++ run5.checks
+    ++ run6.checks ++ openF.checks ++ openG.checks
+    ++ unlinkGone.checks ++ okEmptyChecks "MEM20 unlink gone" unlinkGone.result
+    ++ outHeaderChecks "MEM20 unlink gone" 9 Fuse.outHeaderSize unlinkGone.result
+    ++ statxOk "MEM20 statx directory" 100 mainState 2 0 0 0 0 dirOut
+    ++ statxOk "MEM20 statx file" 101 mainState 3 0 0 0 0 fOut
+    ++ statxOk "MEM20 statx metadata" 102 mainState 5 0 0 0 0 metaOut
+    ++ statxOk "MEM20 statx sx flags mask 1" 103 mainState 3 0 0 0x100 1 fOut
+    ++ statxOk "MEM20 statx sx flags mask 7ff" 104 mainState 3 0 0 0 0x7ff fOut
+    ++ statxOk "MEM20 statx sx flags mask ffffffff" 105 mainState 3 0 0 0
+        0xffffffff fOut
+    ++ statxErr "MEM20 statx flags 2" 106 mainState 999 0 2 0 0 .inval
+    ++ statxErr "MEM20 statx flags 3" 107 mainState 999 0 3 0 0 .inval
+    ++ statxErr "MEM20 statx flags 0x80000000" 108 mainState 999 0 0x80000000
+        0 0 .inval
+    ++ statxOk "MEM20 statx fh ignored without flag" 109 mainState 3 99 0 0 0 fOut
+    ++ statxOk "MEM20 statx fh zero with flag skips check" 110 mainState 3 0 1 0 0
+        fOut
+    ++ statxOk "MEM20 statx matching fh" 111 mainState 3 1 1 0 0 fOut
+    ++ statxErr "MEM20 statx unknown fh" 112 mainState 3 99 1 0 0 .badf
+    ++ statxErr "MEM20 statx mismatched fh" 113 mainState 3 2 1 0 0 .inval
+    ++ statxErr "MEM20 statx fh on other node" 114 mainState 2 1 1 0 0 .inval
+    ++ statxErr "MEM20 statx unbound node" 115 mainState 999 0 0 0 0 .noent
+    ++ statxErr "MEM20 statx removed binding" 116 mainState 6 0 0 0 0 .noent
+    ++ symRun.checks
+    ++ okEntryChecks "MEM20 symlink setup" symRun.result (fun entry =>
+        [ checkEq "MEM20 symlink entryOut binds exact" symEntryOut entry ])
+    ++ outHeaderChecks "MEM20 symlink setup" 200
+        (Fuse.outHeaderSize + Fuse.entryOutSize) symRun.result
+    ++ [ checkEq "MEM20 symlink clock binds 1" (1 : UInt64) symRun.mem.clock
+       , checkEq "MEM20 symlink nextNodeId binds 8" (8 : NodeId)
+           symRun.mem.nextNodeId
+       , checkEq "MEM20 symlink nodeId binds 7" (some (7 : NodeId))
+           (Fuse.Mem.nodeId? symRun.mem ["data", "sym"])
+       , checkEq "MEM20 symlink nodePath binds path" (some ["data", "sym"])
+           (Fuse.Mem.nodePath? symRun.mem 7) ]
+    ++ (match Fuse.Provider.findEntry? symRun.mem.provider ["data", "sym"] with
+        | some entry =>
+          [ checkEq "MEM20 symlink stored path" ["data", "sym"] entry.path
+          , checkEq "MEM20 symlink stored kind"
+              (NodeKind.virtual { version := 1, data := ByteArray.mk #[] })
+              entry.kind
+          , checkEq "MEM20 symlink stored attr" symStoredAttr entry.attr
+          , checkEq "MEM20 symlink stored openPolicy" OpenPolicy.mode entry.openPolicy
+          , checkEq "MEM20 symlink stored writable" false entry.writable ]
+        | none =>
+          [ failCase "MEM20 symlink stored entry"
+              "expected entry at [data,sym], observed none" ])
+    ++ symStatx.checks
+    ++ okStatxChecks "MEM20 statx symlink" symOut symStatx.result
+    ++ outHeaderChecks "MEM20 statx symlink" 201
+        (Fuse.outHeaderSize + Fuse.statxOutSize) symStatx.result
+    ++ [ checkEq "MEM20 statx symlink leaves state unchanged"
+          symRun.mem symStatx.mem ]
+  { name := "MEM20", cases := cases }
+
 def main : IO Unit := do
   let groups :=
     [ mem1Group, mem2Group, mem3Group, mem4Group, mem5Group, mem6Group,
@@ -12708,7 +13593,8 @@ def main : IO Unit := do
       wm8aGroup, wm8bGroup, wm9Group, wm10Group, wm11Group, wm12Group,
       wm13Group, mem14Group, wm14Group, wm15Group, wm16Group, wm17aGroup,
       wm17bGroup, wm18Group, wm19Group, wm20Group, mem15Group, mem16Group,
-      wm21Group, wm22Group, wm23Group ]
+      wm21Group, wm22Group, wm23Group, mem17Group, mem18Group, mem19Group,
+      mem20Group ]
   let ok ← runGroups groups
   if !ok then IO.Process.exit 1
 

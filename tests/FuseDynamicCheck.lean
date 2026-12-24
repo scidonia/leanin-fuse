@@ -3086,10 +3086,351 @@ def dyn15Group : CheckGroup :=
            (Fuse.Mem.nodeId? run30.mem ["data", "f"]) ]
   { name := "DYN15", cases := cases }
 
+-- Extended request helpers
+
+def openFlagsRequest (unique nodeid : UInt64) (flags : UInt32)
+    (uid gid : UInt32) : Request :=
+  { header := memHeader unique nodeid uid gid,
+    body := .open { flags := flags, openFlags := 0 } }
+
+def writeRequest (unique fh offset : UInt64) (size : UInt32) (data : ByteArray)
+    (uid gid : UInt32) : Request :=
+  { header := memHeader unique 0 uid gid,
+    body := RequestBody.write
+      { fh := fh, offset := offset, size := size, writeFlags := 0, lockOwner := 0,
+        flags := 0, padding := 0 } data }
+
+def lseekRequest (unique fh offset : UInt64) (whence : UInt32)
+    (uid gid : UInt32) : Request :=
+  { header := memHeader unique 0 uid gid,
+    body := .lseek { fh := fh, offset := offset, whence := whence, padding := 0 } }
+
+def readdirplusRequest (unique fh offset : UInt64) (size : UInt32)
+    (uid gid : UInt32) : Request :=
+  { header := memHeader unique 0 uid gid,
+    body := RequestBody.readdirplus
+      { fh := fh, offset := offset, size := size, readFlags := 0, lockOwner := 0,
+        flags := 0, padding := 0 } }
+
+def replyReaddirplus? (result : Except Errno Reply) : Option (List DirentPlus) :=
+  match result with
+  | .ok (.readdirplus entries) => some entries
+  | _ => none
+
+def okReaddirplusChecks (label : String) (result : Except Errno Reply)
+    (f : List DirentPlus → List CheckCase) : List CheckCase :=
+  match result with
+  | .ok (.readdirplus entries) => f entries
+  | other =>
+    [ failCase s!"{label} readdirplus reply"
+        s!"expected ok readdirplus reply, observed {repr other}" ]
+
+def okLseekChecks (label : String) (expected : UInt64)
+    (result : Except Errno Reply) : List CheckCase :=
+  match result with
+  | .ok reply =>
+    [ checkEq s!"{label} reply binds lseek offset"
+        (Reply.lseek { offset := expected }) reply ]
+  | .error errno =>
+    [ failCase s!"{label} lseek reply"
+        s!"expected lseek offset {expected}, observed error {repr errno}" ]
+
+def mkDirentPlus (nodeId : UInt64) (attr : Attr) (off : UInt64)
+    (direntType : UInt32) (name : ByteArray) : DirentPlus :=
+  { entry :=
+      { nodeid := nodeId, generation := 0, entryValid := 0, attrValid := 0,
+        entryValidNsec := 0, attrValidNsec := 0, attr := attr },
+    ino := nodeId, off := off, direntType := direntType, name := name }
+
+-- DYN16 -----------------------------------------------------------------------------------------
+
+def dyn16Group : CheckGroup :=
+  let scopeA : UserScope := { uid := 1000, gid := 2000 }
+  let uid : UInt32 := 1000
+  let gid : UInt32 := 2000
+  let dataAttr : NodeAttr :=
+    { ino := 10, size := 0, mode := 0o755, nlink := 2, uid := 1000, gid := 2000,
+      mtime := 1, mtimeNsec := 0 }
+  let fAttr : NodeAttr :=
+    { ino := 20, size := 3, mode := 0o644, nlink := 1, uid := 1000, gid := 2000,
+      mtime := 10, mtimeNsec := 0 }
+  let fContent : VirtualContent := { version := 1, data := bytesOf [1, 2, 3] }
+  let state0 : Fuse.Mem.State :=
+    let s0 := Fuse.Mem.empty
+    let s1 := Fuse.Mem.putBaseEntry s0
+      { path := ["data"], kind := .directory, attr := dataAttr,
+        openPolicy := .mode, writable := true }
+    Fuse.Mem.putBaseEntry s1
+      { path := ["data", "f"], kind := .virtual fContent, attr := fAttr,
+        openPolicy := .mode, writable := true }
+  let initRun := driveInit (initRequest 1)
+  let run2 := driveRequest initRun.session state0 (lookupRequest 2 1 uid gid "data")
+  let run3 := driveRequest run2.session run2.mem (lookupRequest 3 2 uid gid "f")
+  let snapA := Fuse.Provider.Snapshot.ofState run3.mem.provider scopeA 2
+  let stateInstalled := Fuse.Mem.installSnapshot run3.mem snapA
+  let run4 := driveRequest run3.session stateInstalled (opendirRequest 4 2 uid gid)
+  let run5 := driveRequest run4.session run4.mem (openRequest 5 3 uid gid)
+  let run6 := driveRequest run5.session run5.mem (openFlagsRequest 6 3 0x1 uid gid)
+  let setupState := run6.mem
+  let placeholderAttr (nodeId : UInt64) : Attr :=
+    { ino := nodeId, size := 0, blocks := 0, atime := 0, mtime := 0, ctime := 0,
+      atimensec := 0, mtimensec := 0, ctimensec := 0, mode := 0x8000, nlink := 0,
+      uid := 0, gid := 0, rdev := 0, blksize := 4096, flags := 0 }
+  let oldFileWireAttr : Attr :=
+    { ino := 3, size := 3, blocks := 0, atime := 0, mtime := 10, ctime := 0,
+      atimensec := 0, mtimensec := 0, ctimensec := 0, mode := 0x81A4, nlink := 1,
+      uid := 1000, gid := 2000, rdev := 0, blksize := 4096, flags := 0 }
+  let newFileWireAttr : Attr :=
+    { ino := 5, size := 4, blocks := 0, atime := 0, mtime := 1, ctime := 1,
+      atimensec := 0, mtimensec := 0, ctimensec := 0, mode := 0x81A4, nlink := 1,
+      uid := 1000, gid := 2000, rdev := 0, blksize := 4096, flags := 0 }
+  let oldPlus : List DirentPlus :=
+    [ mkDirentPlus 4 (placeholderAttr 4) 1 8 ".metadata.json".toUTF8
+    , mkDirentPlus 3 oldFileWireAttr 2 8 "f".toUTF8 ]
+  let newPlus : List DirentPlus :=
+    [ mkDirentPlus 4 (placeholderAttr 4) 1 8 ".metadata.json".toUTF8
+    , mkDirentPlus 5 newFileWireAttr 2 8 "f".toUTF8 ]
+  let oldDirents : List Dirent :=
+    [ { ino := 4, off := 1, direntType := 8, name := ".metadata.json".toUTF8 }
+    , { ino := 3, off := 2, direntType := 8, name := "f".toUTF8 } ]
+  let plusHeaderLen (records : List DirentPlus) : Nat :=
+    Fuse.outHeaderSize +
+      records.foldl (fun acc record => acc + Fuse.direntPlusSize record.name.size) 0
+  let writeRun := driveRequest run6.session setupState
+    (writeRequest 7 2 0 4 (bytesOf [9, 8, 7, 6]) uid gid)
+  let postWriteState := writeRun.mem
+  let writtenContent : VirtualContent :=
+    { version := 2, data := bytesOf [9, 8, 7, 6] }
+  let writtenAttr : NodeAttr :=
+    { ino := 20, size := 4, mode := 0o644, nlink := 1, uid := 1000, gid := 2000,
+      mtime := 1, mtimeNsec := 0, atime := 0, atimeNsec := 0, ctime := 1,
+      ctimeNsec := 0 }
+  let lseekOk (label : String) (unique : UInt64) (state : Fuse.Mem.State)
+      (fh offset : UInt64) (whence : UInt32) (expected : UInt64) : List CheckCase :=
+    let run := driveRequest run6.session state (lseekRequest unique fh offset whence uid gid)
+    run.checks ++ okLseekChecks label expected run.result
+    ++ outHeaderChecks label unique (Fuse.outHeaderSize + Fuse.lseekOutSize) run.result
+    ++ [ checkEq s!"{label} leaves state unchanged" state run.mem ]
+  let lseekErr (label : String) (unique : UInt64) (state : Fuse.Mem.State)
+      (fh offset : UInt64) (whence : UInt32) (expected : Errno) : List CheckCase :=
+    let run := driveRequest run6.session state (lseekRequest unique fh offset whence uid gid)
+    run.checks ++ errorReplyChecks label expected run.result
+    ++ outHeaderChecks label unique Fuse.outHeaderSize run.result
+    ++ [ checkEq s!"{label} leaves state unchanged" state run.mem ]
+  let (stateR, report) :=
+    Fuse.Mem.refreshSnapshot postWriteState scopeA postWriteState.provider
+  let readPlusOld := driveRequest run6.session stateR
+    (readdirplusRequest 12 1 0 4096 uid gid)
+  let readOld := driveRequest run6.session stateR
+    (readdirRequest 13 1 0 4096 uid gid)
+  let openNew := driveRequest run6.session stateR (opendirRequest 14 2 uid gid)
+  let stateNewOpen := openNew.mem
+  let readPlusNew := driveRequest openNew.session stateNewOpen
+    (readdirplusRequest 15 2 0 4096 uid gid)
+  let readPlusOldAgain := driveRequest openNew.session stateNewOpen
+    (readdirplusRequest 16 1 0 4096 uid gid)
+  let lookupF := driveRequest run6.session stateNewOpen (lookupRequest 20 2 uid gid "f")
+  let openReadNew := driveRequest run6.session stateNewOpen (openRequest 21 5 uid gid)
+  let stateReadOpen := openReadNew.mem
+  let openWriteNew := driveRequest run6.session stateReadOpen
+    (openFlagsRequest 24 5 0x1 uid gid)
+  let stateWriteOpen := openWriteNew.mem
+  let cases : List CheckCase :=
+    [ checkEq "DYN16 setup data nodeid binds 2" (2 : UInt64) (entryNodeIdOf run2.result)
+    , checkEq "DYN16 setup f nodeid binds 3" (3 : UInt64) (entryNodeIdOf run3.result)
+    , checkEq "DYN16 setup snapshot A installed generation 2" (some (2 : UInt64))
+        ((Fuse.Mem.snapshotFor? stateInstalled scopeA).map
+          (fun snapshot => snapshot.generation))
+    , checkEq "DYN16 setup snapshot A binds ofState value" (some snapA)
+        (Fuse.Mem.snapshotFor? stateInstalled scopeA)
+    , checkEq "DYN16 setup read handle binds fh 1 node 3"
+        (some { fh := 1, nodeId := 3, payload := .virtual fContent })
+        (run5.mem.handles.findHandle? 1)
+    , checkEq "DYN16 setup write open fh binds 2"
+        (some { fh := 2, nodeId := 3, payload := .writableVirtual false })
+        (run6.mem.handles.findHandle? 2)
+    , checkEq "DYN16 setup directory handle binds fh 1 node 2"
+        [{ fh := 1, nodeId := 2 }] setupState.dirHandles
+    , checkEq "DYN16 setup metadata placeholder binds node 4" (some (4 : NodeId))
+        (Fuse.Mem.nodeId? setupState ["data", ".metadata.json"])
+    , checkEq "DYN16 setup nextNodeId binds 5" (5 : NodeId) setupState.nextNodeId
+    , checkEq "DYN16 setup clock binds 0" (0 : UInt64) setupState.clock ]
+    ++ initRun.checks ++ run2.checks ++ run3.checks
+    ++ run4.checks
+    ++ okOpenChecks "DYN16 opendir" run4.result (fun out =>
+        [ checkEq "DYN16 opendir fh binds 1" (1 : UInt64) out.fh ])
+    ++ outHeaderChecks "DYN16 opendir" 4 (Fuse.outHeaderSize + Fuse.openOutSize)
+        run4.result
+    ++ run5.checks
+    ++ okOpenChecks "DYN16 open read" run5.result (fun out =>
+        [ checkEq "DYN16 open read fh binds 1" (1 : UInt64) out.fh ])
+    ++ outHeaderChecks "DYN16 open read" 5 (Fuse.outHeaderSize + Fuse.openOutSize)
+        run5.result
+    ++ run6.checks
+    ++ okOpenChecks "DYN16 open write" run6.result (fun out =>
+        [ checkEq "DYN16 open write fh binds 2" (2 : UInt64) out.fh ])
+    ++ outHeaderChecks "DYN16 open write" 6 (Fuse.outHeaderSize + Fuse.openOutSize)
+        run6.result
+    ++ writeRun.checks
+    ++ (match writeRun.result with
+        | .ok reply =>
+          [ checkEq "DYN16 write reply binds four bytes"
+              (Reply.write { size := 4, padding := 0 }) reply ]
+        | .error errno =>
+          [ failCase "DYN16 write reply"
+              s!"expected ok write reply, observed error {repr errno}" ])
+    ++ outHeaderChecks "DYN16 write" 7 (Fuse.outHeaderSize + Fuse.writeOutSize)
+        writeRun.result
+    ++ [ checkEq "DYN16 write clock binds 1" (1 : UInt64) postWriteState.clock
+       , checkEq "DYN16 write handles unchanged" setupState.handles
+          postWriteState.handles ]
+    ++ (match Fuse.Provider.findEntry? postWriteState.provider ["data", "f"] with
+        | some entry =>
+          [ checkEq "DYN16 write stored path" ["data", "f"] entry.path
+          , checkEq "DYN16 write stored kind" (NodeKind.virtual writtenContent)
+              entry.kind
+          , checkEq "DYN16 write stored attr" writtenAttr entry.attr
+          , checkEq "DYN16 write stored openPolicy" OpenPolicy.mode entry.openPolicy
+          , checkEq "DYN16 write stored contentVersion" (0 : UInt64)
+              entry.contentVersion
+          , checkEq "DYN16 write stored writable" true entry.writable ]
+        | none =>
+          [ failCase "DYN16 write stored entry"
+              "expected entry at [data,f], observed none" ])
+    ++ lseekOk "DYN16 live seek end 0" 8 postWriteState 2 0 2 4
+    ++ lseekOk "DYN16 live seek data 3" 9 postWriteState 2 3 3 3
+    ++ lseekOk "DYN16 live seek hole 0" 10 postWriteState 2 0 4 4
+    ++ lseekOk "DYN16 snapshot seek end 0" 11 postWriteState 1 0 2 3
+    ++ [ checkEq "DYN16 refresh report generation binds 3" (3 : UInt64)
+          report.generation
+       , checkEq "DYN16 refresh report changed binds f" [["data", "f"]] report.changed
+       , checkEq "DYN16 refresh report removed binds empty" ([] : List Path)
+          report.removed
+       , checkEq "DYN16 refresh report invalidated cache empty" ([] : List Path)
+          report.invalidatedCache
+       , checkBool "DYN16 refresh report rebuilt directories positive"
+          (report.rebuiltDirectories > 0)
+       , checkBool "DYN16 refresh report copied entries positive"
+          (report.copiedEntries > 0)
+       , checkEq "DYN16 refreshed snapshot generation binds 3" (some (3 : UInt64))
+          ((Fuse.Mem.snapshotFor? stateR scopeA).map
+            (fun snapshot => snapshot.generation))
+       , checkEq "DYN16 refreshed f binding dropped" (none : Option NodeId)
+          (Fuse.Mem.nodeId? stateR ["data", "f"])
+       , checkEq "DYN16 refreshed old f nodePath none" (none : Option Path)
+          (Fuse.Mem.nodePath? stateR 3)
+       , checkEq "DYN16 refreshed old f id retired" true
+          (Fuse.Mem.isRetiredNodeId stateR 3)
+       , checkEq "DYN16 refreshed metadata id retained" (some (4 : NodeId))
+          (Fuse.Mem.nodeId? stateR ["data", ".metadata.json"])
+       , checkEq "DYN16 refreshed metadata nodePath binds metadata path"
+          (some ["data", ".metadata.json"]) (Fuse.Mem.nodePath? stateR 4)
+       , checkEq "DYN16 refreshed metadata id not retired" false
+          (Fuse.Mem.isRetiredNodeId stateR 4)
+       , checkEq "DYN16 refreshed retired ids bind 3" ([3] : List NodeId)
+          stateR.retiredNodeIds
+       , checkEq "DYN16 refreshed nextNodeId stays 5" (5 : NodeId)
+          stateR.nextNodeId ]
+    ++ readPlusOld.checks
+    ++ okReaddirplusChecks "DYN16 old handle readdirplus" readPlusOld.result
+        (fun entries =>
+          [ checkEq "DYN16 old handle keeps old attrs and ids" oldPlus entries ])
+    ++ outHeaderChecks "DYN16 old handle readdirplus" 12 (plusHeaderLen oldPlus)
+        readPlusOld.result
+    ++ [ checkEq "DYN16 old handle readdirplus leaves state unchanged"
+          stateR readPlusOld.mem ]
+    ++ readOld.checks
+    ++ okDirectoryChecks "DYN16 old handle readdir" readOld.result (fun entries =>
+        [ checkEq "DYN16 old handle readdir binds old dirents" oldDirents entries ])
+    ++ outHeaderChecks "DYN16 old handle readdir" 13
+        (Fuse.outHeaderSize +
+          oldDirents.foldl (fun acc d => acc + Fuse.direntSize d.name.size) 0)
+        readOld.result
+    ++ [ checkEq "DYN16 old handle readdir leaves state unchanged" stateR readOld.mem
+       , checkEq "DYN16 old readdir keeps f binding dropped" (none : Option NodeId)
+          (Fuse.Mem.nodeId? stateR ["data", "f"])
+       , checkEq "DYN16 old handle readdir and readdirplus agree"
+          ((replyDirectory? readOld.result).getD [] |>.map
+            (fun d => (d.ino, d.off, d.direntType, d.name.toList)))
+          ((replyReaddirplus? readPlusOld.result).getD [] |>.map
+            (fun p => (p.ino, p.off, p.direntType, p.name.toList))) ]
+    ++ openNew.checks
+    ++ okOpenChecks "DYN16 new opendir" openNew.result (fun out =>
+        [ checkEq "DYN16 new opendir fh binds 2" (2 : UInt64) out.fh ])
+    ++ outHeaderChecks "DYN16 new opendir" 14 (Fuse.outHeaderSize + Fuse.openOutSize)
+        openNew.result
+    ++ [ checkEq "DYN16 new opendir directory handles bind fh 1 and 2"
+          [{ fh := 1, nodeId := 2 }, { fh := 2, nodeId := 2 }] stateNewOpen.dirHandles
+       , checkEq "DYN16 new opendir nextDirFh binds 3" (3 : UInt64)
+          stateNewOpen.nextDirFh
+       , checkEq "DYN16 new opendir allocates fresh f node 5" (some (5 : NodeId))
+          (Fuse.Mem.nodeId? stateNewOpen ["data", "f"])
+       , checkEq "DYN16 new opendir f path binds fresh node" (some ["data", "f"])
+          (Fuse.Mem.nodePath? stateNewOpen 5)
+       , checkEq "DYN16 new opendir fresh f not retired" false
+          (Fuse.Mem.isRetiredNodeId stateNewOpen 5)
+       , checkEq "DYN16 new opendir retires only old id 3" ([3] : List NodeId)
+          stateNewOpen.retiredNodeIds
+       , checkEq "DYN16 new opendir nextNodeId binds 6" (6 : NodeId)
+          stateNewOpen.nextNodeId ]
+    ++ readPlusNew.checks
+    ++ okReaddirplusChecks "DYN16 new handle readdirplus" readPlusNew.result
+        (fun entries =>
+          [ checkEq "DYN16 new handle sees new attrs and id 5" newPlus entries ])
+    ++ outHeaderChecks "DYN16 new handle readdirplus" 15 (plusHeaderLen newPlus)
+        readPlusNew.result
+    ++ [ checkEq "DYN16 new handle readdirplus leaves state unchanged"
+          stateNewOpen readPlusNew.mem ]
+    ++ readPlusOldAgain.checks
+    ++ okReaddirplusChecks "DYN16 old handle after new opendir" readPlusOldAgain.result
+        (fun entries =>
+          [ checkEq "DYN16 old handle keeps old stream after new opendir"
+              oldPlus entries ])
+    ++ outHeaderChecks "DYN16 old handle after new opendir" 16
+        (plusHeaderLen oldPlus) readPlusOldAgain.result
+    ++ [ checkEq "DYN16 old handle after new opendir leaves state unchanged"
+          stateNewOpen readPlusOldAgain.mem ]
+    ++ lseekOk "DYN16 snapshot handle seek end 0 after refresh" 17 stateNewOpen 1 0 2 3
+    ++ lseekOk "DYN16 snapshot handle seek hole 0 after refresh" 18 stateNewOpen 1 0 4 3
+    ++ lseekErr "DYN16 dangling writable handle badf" 19 stateNewOpen 2 0 2 .badf
+    ++ lookupF.checks
+    ++ okEntryChecks "DYN16 lookup f" lookupF.result (fun entry =>
+        [ checkEq "DYN16 lookup f binds fresh node 5" (5 : UInt64) entry.nodeid ])
+    ++ outHeaderChecks "DYN16 lookup f" 20 (Fuse.outHeaderSize + Fuse.entryOutSize)
+        lookupF.result
+    ++ [ checkEq "DYN16 lookup f leaves state unchanged" stateNewOpen lookupF.mem
+       , checkEq "DYN16 lookup f binds path to node 5" (some (5 : NodeId))
+          (Fuse.Mem.nodeId? lookupF.mem ["data", "f"]) ]
+    ++ openReadNew.checks
+    ++ okOpenChecks "DYN16 open read fresh node" openReadNew.result (fun out =>
+        [ checkEq "DYN16 open read fresh node fh binds 3" (3 : UInt64) out.fh ])
+    ++ outHeaderChecks "DYN16 open read fresh node" 21
+        (Fuse.outHeaderSize + Fuse.openOutSize) openReadNew.result
+    ++ [ checkEq "DYN16 open read fresh node handle binds snapshot"
+          (some { fh := 3, nodeId := 5, payload := .virtual writtenContent })
+          (stateReadOpen.handles.findHandle? 3)
+       , checkEq "DYN16 open read fresh node nextFh binds 4" (4 : UInt64)
+          stateReadOpen.handles.nextFh ]
+    ++ lseekOk "DYN16 fresh snapshot handle seek end 0" 22 stateReadOpen 3 0 2 4
+    ++ lseekOk "DYN16 fresh snapshot handle seek hole 0" 23 stateReadOpen 3 0 4 4
+    ++ openWriteNew.checks
+    ++ okOpenChecks "DYN16 open write fresh node" openWriteNew.result (fun out =>
+        [ checkEq "DYN16 open write fresh node fh binds 4" (4 : UInt64) out.fh ])
+    ++ outHeaderChecks "DYN16 open write fresh node" 24
+        (Fuse.outHeaderSize + Fuse.openOutSize) openWriteNew.result
+    ++ [ checkEq "DYN16 open write fresh node handle binds writable"
+          (some { fh := 4, nodeId := 5, payload := .writableVirtual false })
+          (stateWriteOpen.handles.findHandle? 4)
+       , checkEq "DYN16 open write fresh node nextFh binds 5" (5 : UInt64)
+          stateWriteOpen.handles.nextFh ]
+    ++ lseekOk "DYN16 fresh live handle seek data 3" 25 stateWriteOpen 4 3 3 3
+    ++ lseekOk "DYN16 fresh live handle seek end 0" 26 stateWriteOpen 4 0 2 4
+  { name := "DYN16", cases := cases }
+
 def main : IO Unit := do
   let groups := [dyn3Group, dyn4Group, dyn1Group, dyn5Group, dyn8Group, dyn9Group,
     dyn10Group, dyn2Group, dyn6Group, dyn7Group, dyn11Group, dyn12Group,
-    dyn13Group, dyn14Group, dyn15Group]
+    dyn13Group, dyn14Group, dyn15Group, dyn16Group]
   let ok ← runGroups groups
   if !ok then IO.Process.exit 1
 
