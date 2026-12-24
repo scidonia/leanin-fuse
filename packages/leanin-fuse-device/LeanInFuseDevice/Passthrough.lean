@@ -24,7 +24,10 @@ reply `FOPEN_PASSTHROUGH` with the kernel backing id; a virtual open, a denied o
 metadata request leave the Mem reply unchanged. A `RELEASE` lets Mem remove its handle and then
 releases the adapter mapping, closing the kernel backing id when the node's last handle releases.
 A backing `READ` remains the Mem `ENOSYS` refusal and is counted; no backing bytes are served in
-userspace. Write-category requests are counted apart from metadata requests.
+userspace. Write-category requests, including the data and namespace mutations `SYMLINK`, `LINK`,
+`MKNOD`, `SETXATTR`, `REMOVEXATTR`, `FSYNCDIR`, `FALLOCATE`, and `COPY_FILE_RANGE`, are counted in
+`writeRequests` apart from `metadataRequests`, which counts read-side requests including
+`READLINK`, `GETXATTR`, `LISTXATTR`, `READDIRPLUS`, `LSEEK`, and `STATX`.
 -/
 
 namespace LeanInFuseDevice.Passthrough
@@ -62,7 +65,8 @@ structure Stats where
   /-- Read requests whose Mem handle carries a virtual snapshot payload. -/
   readsVirtual : Nat := 0
   /-- Write-category requests: `WRITE`, `SETATTR`, `CREATE`, `MKDIR`, `UNLINK`, `RMDIR`,
-  `RENAME`, `RENAME2`, `FLUSH`, and `FSYNC`. -/
+  `RENAME`, `RENAME2`, `FLUSH`, `FSYNC`, `SYMLINK`, `LINK`, `MKNOD`, `SETXATTR`, `REMOVEXATTR`,
+  `FSYNCDIR`, `FALLOCATE`, and `COPY_FILE_RANGE`. -/
   writeRequests : Nat := 0
   /-- `WRITE` requests delegated to `Fuse.Mem` in userspace. -/
   userspaceWrites : Nat := 0
@@ -70,7 +74,8 @@ structure Stats where
   `O_TRUNC` or the write open policy. -/
   backingWriteRefusals : Nat := 0
   /-- Requests other than `OPEN`, `READ`, `RELEASE`, and write-category requests, including
-  directory operations and no-reply forget notifications. -/
+  `READLINK`, `GETXATTR`, `LISTXATTR`, `READDIRPLUS`, `LSEEK`, `STATX`, directory operations, and
+  no-reply forget notifications. -/
   metadataRequests : Nat := 0
   /-- `RELEASE` requests handled. -/
   releases : Nat := 0
@@ -357,7 +362,9 @@ def handlerWithStats (state : Std.Mutex Fuse.Mem.State) (adapter : Backing.Adapt
           userspaceWrites := current.userspaceWrites + 1 }
       pure observed.result
     | .setattr _ | .create _ _ | .mkdir _ _ | .unlink _ | .rmdir _ | .rename _ _ _
-        | .rename2 _ _ _ | .flush _ | .fsync _ =>
+        | .rename2 _ _ _ | .flush _ | .fsync _
+        | .symlink _ _ | .link _ _ | .mknod _ _ | .setxattr _ _ _ | .removexattr _
+        | .fsyncdir _ | .fallocate _ | .copyFileRange _ =>
       modifyStats fun current =>
         { current with writeRequests := current.writeRequests + 1 }
       pure observed.result

@@ -29,7 +29,9 @@ least the negotiated max request after `INIT`, capped at `IoSource.maxReadSize` 
 whose header length does not match the bytes returned is a typed protocol error.
 
 Each dispatched request runs as its own LeanIn task, settled through `Fuse.Session.onReply` and
-`Fuse.Op.encodeReply`, correlated by the requesting unique. Complete reply frames are queued in a
+`Fuse.Op.encodeReply`, correlated by the requesting unique. Entry, create, attribute, readdirplus,
+and statx replies are encoded with `Fuse.Session.zeroValidityPolicy` applied to their entry and
+attribute validity fields. Complete reply frames are queued in a
 single FIFO bounded by `maxQueuedReplies` and written by one ordered writer task as one complete
 concatenated frame per `write` call. A short accepted count aborts the connection with a typed
 error and no retry or remainder. Interrupts signal the matching pending context with no extra
@@ -403,19 +405,26 @@ private def modifyState {α : Type} (pump : Pump) (f : CoreState → α × CoreS
     set st'
     pure out
 
-/-- Encode a reply frame with the zero-validity staleness policy applied to entry, create, and attribute
-replies, preserving every other field. -/
+/-- Encode a reply frame with the zero-validity staleness policy applied to entry, create,
+attribute, readdirplus, and statx replies, preserving every other field. -/
 private def encodeReplyFrame (unique : UInt64) (result : Except Fuse.Errno Fuse.Reply) :
     ByteArray :=
+  let policy := Fuse.Session.zeroValidityPolicy
   let bounded :=
     match result with
     | .ok (.entry entry) =>
-      .ok (.entry (Fuse.Session.applyEntryValidity Fuse.Session.zeroValidityPolicy entry))
+      .ok (.entry (Fuse.Session.applyEntryValidity policy entry))
     | .ok (.create entry openOut) =>
-      .ok (.create
-        (Fuse.Session.applyEntryValidity Fuse.Session.zeroValidityPolicy entry) openOut)
+      .ok (.create (Fuse.Session.applyEntryValidity policy entry) openOut)
     | .ok (.attr attr) =>
-      .ok (.attr (Fuse.Session.applyAttrValidity Fuse.Session.zeroValidityPolicy attr))
+      .ok (.attr (Fuse.Session.applyAttrValidity policy attr))
+    | .ok (.readdirplus entries) =>
+      .ok (.readdirplus (entries.map fun dirent =>
+        { dirent with entry := Fuse.Session.applyEntryValidity policy dirent.entry }))
+    | .ok (.statx out) =>
+      .ok (.statx { out with
+        attrValid := policy.attrValid
+        attrValidNsec := policy.attrValidNsec })
     | other => other
   Fuse.encodeReply unique bounded
 

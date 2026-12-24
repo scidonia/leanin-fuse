@@ -27,7 +27,8 @@ The server:
    to clear only `Fuse.fattrLockowner` in a `SETATTR` valid mask before forwarding;
 5. negotiates the passthrough session (`Backing.passthroughSessionConfig` with `FUSE_INIT_EXT`,
    the header-derived `FUSE_PASSTHROUGH` flags2 bit, and `maxStackDepth = 1`, plus
-   `FUSE_ATOMIC_O_TRUNC` in writable mode), records the negotiated protocol in `onNegotiated`,
+   `FUSE_ATOMIC_O_TRUNC` and `FUSE_SETXATTR_EXT` in writable mode), records the negotiated
+   protocol in `onNegotiated`,
    verifies `Backing.passthroughEnabled`, and reports one machine-readable `READY` line
    (ending with `mode=writable` in writable mode) only after negotiation succeeds;
 6. on any backing registration failure reports one exact
@@ -301,7 +302,8 @@ private def run (mountpoint backingPath reportPath : String) (writable : Bool) :
     let baseSessionConfig := Backing.passthroughSessionConfig abi
     let sessionConfig : Fuse.Session.Config :=
       if writable then
-        { baseSessionConfig with supportedFlags := abi.fuseInitExt ||| fuseAtomicOTrunc }
+        { baseSessionConfig with
+            supportedFlags := abi.fuseInitExt ||| fuseAtomicOTrunc ||| Fuse.setxattrExt }
       else
         baseSessionConfig
     let config : Pump.Config :=

@@ -37,6 +37,11 @@ defines `FUSE_PASSTHROUGH = 1ULL << 37` and comments that bits 32..63 of the 64-
 are shifted down 32 bits into the 32-bit `flags2` field, placing it at bit `37 - 32 = 5`. -/
 def passthroughFlags2 : UInt32 := 32
 
+/-- `FUSE_SETXATTR_EXT` from `<linux/fuse.h>` as carried in the `fuse_init_out.flags` init word
+(bit 29): once advertised, the kernel sends the extended 16-byte `fuse_setxattr_in` layout with
+its `setxattr_flags` field instead of the 8-byte compatibility layout. -/
+def setxattrExt : UInt32 := 536870912
+
 /-- Fixed wire sizes. -/
 def inHeaderSize : Nat := 40
 def outHeaderSize : Nat := 16

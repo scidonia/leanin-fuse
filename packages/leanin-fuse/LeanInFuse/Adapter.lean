@@ -13,7 +13,9 @@ message-level `LeanInFuse.Device`.
 The adapter pumps complete request frames from the device into `Fuse.Session.onMessage`, performs
 every action the session emits, and runs each dispatched request as a LeanIn task. Reply frames are
 encoded whole with `Fuse.Op.encodeReply` and written by a dedicated LeanIn writer task after awaiting
-`device.writeReady`. Pending requests live in a table keyed by the requesting unique, and each
+`device.writeReady`; entry, create, attribute, readdirplus, and statx replies are encoded with
+`Fuse.Session.zeroValidityPolicy` applied to their entry and attribute validity fields. Pending
+requests live in a table keyed by the requesting unique, and each
 admitted unique settles through `Fuse.Session.onReply` at most once, so replies may complete out of
 request order while still correlating to the requesting unique.
 
@@ -36,12 +38,16 @@ namespace LeanInFuse
 namespace Adapter
 
 /-- Adapter configuration. Both bounds default to 16; an invalid configuration (either bound zero)
-is refused with a typed `Error.invalidConfig` before any device contact. -/
+is refused with a typed `Error.invalidConfig` before any device contact. `sessionConfig` is the
+pure `Fuse.Session.Config` handed to `Fuse.Session.init`; its defaults negotiate no optional init
+flags. -/
 structure Config where
   /-- Maximum admitted-but-unsettled requests. Must be positive. -/
   maxInFlight : Nat := 16
   /-- Maximum complete reply frames buffered awaiting `device.writeReply`. Must be positive. -/
   maxQueuedReplies : Nat := 16
+  /-- The session negotiation and limit configuration. -/
+  sessionConfig : Fuse.Session.Config := {}
   deriving Repr, BEq, Inhabited
 
 /-- A typed adapter failure. -/
@@ -131,11 +137,11 @@ structure Adapter where
 
 namespace Adapter
 
-/-- Create an adapter over a device and injected handler. The session starts uninitialized and the
-pending table is empty. -/
+/-- Create an adapter over a device and injected handler. The session starts uninitialized with
+`config.sessionConfig` and the pending table is empty. -/
 def new (config : Config) (device : Device) (handler : Handler) : IO Adapter := do
   let state ← Std.Mutex.new
-    { session := Fuse.Session.init {}
+    { session := Fuse.Session.init config.sessionConfig
       pending := []
       replies := []
       writerStop := false
@@ -168,19 +174,26 @@ private def modifyState {α : Type} (adapter : Adapter) (f : CoreState → α ×
     set st'
     pure out
 
-/-- Encode a reply frame with the zero-validity staleness policy applied to entry, create, and attribute
-replies, preserving every other field. -/
+/-- Encode a reply frame with the zero-validity staleness policy applied to entry, create,
+attribute, readdirplus, and statx replies, preserving every other field. -/
 private def encodeReplyFrame (unique : UInt64) (result : Except Fuse.Errno Fuse.Reply) :
     ByteArray :=
+  let policy := Fuse.Session.zeroValidityPolicy
   let bounded :=
     match result with
     | .ok (.entry entry) =>
-      .ok (.entry (Fuse.Session.applyEntryValidity Fuse.Session.zeroValidityPolicy entry))
+      .ok (.entry (Fuse.Session.applyEntryValidity policy entry))
     | .ok (.create entry openOut) =>
-      .ok (.create
-        (Fuse.Session.applyEntryValidity Fuse.Session.zeroValidityPolicy entry) openOut)
+      .ok (.create (Fuse.Session.applyEntryValidity policy entry) openOut)
     | .ok (.attr attr) =>
-      .ok (.attr (Fuse.Session.applyAttrValidity Fuse.Session.zeroValidityPolicy attr))
+      .ok (.attr (Fuse.Session.applyAttrValidity policy attr))
+    | .ok (.readdirplus entries) =>
+      .ok (.readdirplus (entries.map fun dirent =>
+        { dirent with entry := Fuse.Session.applyEntryValidity policy dirent.entry }))
+    | .ok (.statx out) =>
+      .ok (.statx { out with
+        attrValid := policy.attrValid
+        attrValidNsec := policy.attrValidNsec })
     | other => other
   Fuse.encodeReply unique bounded
 

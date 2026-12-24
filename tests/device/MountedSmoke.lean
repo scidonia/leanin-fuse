@@ -13,16 +13,20 @@ The server:
 2. in read-only mode mounts the mountpoint read-only through the native shim (`fusermount3` +
    `_FUSE_COMMFD` / `SCM_RIGHTS`), and in writable mode mounts it writable through
    `Shim.mountWritable`, reporting the exact blocker and exiting nonzero if the mount fails;
-3. builds the in-memory tree (`hello.txt`, `answer.txt`, and `sub/nested.txt` with known virtual
-   bytes, read-only in the default mode; in writable mode a writable root directory, writable
-   files including `write.txt`, and a writable `sub` directory) and serves it through the pump
-   and `Fuse.Mem.handleRequest` on the LeanIn carrier loop;
+3. builds the in-memory tree (`hello.txt`, `answer.txt`, `sub/nested.txt`, the symbolic link
+   `link-to-hello` to `hello.txt`, and `xattr.txt` with the `user.smoke` extended attribute and
+   known virtual bytes in the default mode; in writable mode a writable root directory, writable
+   files including `write.txt`, and a writable `sub` directory) and serves it through the pump,
+   the `Fuse.Mem.handleRequest` handler, and a mutex-protected request counter wrapping that
+   handler on the LeanIn carrier loop; the session advertises `FUSE_DO_READDIRPLUS` in both
+   modes and `FUSE_SETXATTR_EXT` in writable mode;
 4. reports one machine-readable `READY` line (pid, mount tool, mount tool version, negotiated
    FUSE protocol `major.minor`, mountpoint, plus `mode=writable` in writable mode) once the
    kernel `INIT` exchange has negotiated a version;
 5. runs until the stop descriptor is signaled, drains and unmounts through the one-shot shutdown
-   hook, then reports a `DONE` line with the clean-unmount status and exits nonzero unless the
-   unmount completed and the mountpoint is no longer listed in `/proc/self/mountinfo`.
+   hook, then reports a `STATS` line with the per-opcode request counts and a `DONE` line with the
+   clean-unmount status and exits nonzero unless the unmount completed and the mountpoint is no
+   longer listed in `/proc/self/mountinfo`.
 
 Usage: `MountedSmoke <mountpoint> <report-path> [writable]`
 -/
@@ -34,6 +38,7 @@ open LeanInFuseDevice
 private def helloBytes : ByteArray := "hello from leanin-fuse mounted smoke\n".toUTF8
 private def answerBytes : ByteArray := "42\n".toUTF8
 private def nestedBytes : ByteArray := "nested value\n".toUTF8
+private def xattrBytes : ByteArray := "xattr content\n".toUTF8
 
 private def writeBytes : ByteArray := "initial write content\n".toUTF8
 
@@ -41,8 +46,13 @@ private def writeBytes : ByteArray := "initial write content\n".toUTF8
 a separate SETATTR, which the writable `Fuse.Mem` handler already truncates on open. -/
 private def fuseAtomicOTrunc : UInt32 := 8
 
+/-- `FUSE_DO_READDIRPLUS` from `<linux/fuse.h>`: the kernel issues `READDIRPLUS` instead of
+`READDIR` for directory listings once this init flag is negotiated. -/
+private def fuseDoReaddirplus : UInt32 := 8192
+
 private def fileEntry (path : List String) (content : ByteArray)
-    (mode : UInt32 := 292) (writable : Bool := false) : Fuse.Provider.Entry :=
+    (mode : UInt32 := 292) (writable : Bool := false)
+    (xattrs : List (ByteArray × ByteArray) := []) : Fuse.Provider.Entry :=
   let attr : Fuse.Projection.NodeAttr :=
     { ino := 0
       size := UInt64.ofNat content.size
@@ -56,7 +66,26 @@ private def fileEntry (path : List String) (content : ByteArray)
     kind := .virtual { version := 1, data := content }
     attr := attr
     openPolicy := .mode
-    writable := writable }
+    writable := writable
+    xattrs := xattrs }
+
+private def symlinkEntry (path : List String) (target : String) : Fuse.Provider.Entry :=
+  let targetBytes := target.toUTF8
+  let attr : Fuse.Projection.NodeAttr :=
+    { ino := 0
+      size := UInt64.ofNat targetBytes.size
+      mode := 511
+      nlink := 1
+      uid := 0
+      gid := 0
+      mtime := 0
+      mtimeNsec := 0 }
+  { path := path
+    kind := .virtual { version := 1, data := ByteArray.mk #[] }
+    attr := attr
+    openPolicy := .mode
+    writable := false
+    symlinkTarget := some targetBytes }
 
 private def dirEntry (path : List String) (mode : UInt32 := 493) (writable : Bool := false)
     (ino : UInt64 := 0) : Fuse.Provider.Entry :=
@@ -80,7 +109,11 @@ private def smokeState : Fuse.Mem.State :=
   let s1 := Fuse.Mem.putBaseEntry s0 (dirEntry ["sub"])
   let s2 := Fuse.Mem.putBaseEntry s1 (fileEntry ["hello.txt"] helloBytes)
   let s3 := Fuse.Mem.putBaseEntry s2 (fileEntry ["answer.txt"] answerBytes)
-  Fuse.Mem.putBaseEntry s3 (fileEntry ["sub", "nested.txt"] nestedBytes)
+  let s4 := Fuse.Mem.putBaseEntry s3 (fileEntry ["sub", "nested.txt"] nestedBytes)
+  let s5 := Fuse.Mem.putBaseEntry s4 (symlinkEntry ["link-to-hello"] "hello.txt")
+  Fuse.Mem.putBaseEntry s5
+    (fileEntry ["xattr.txt"] xattrBytes 292 false
+      [("user.smoke".toUTF8, "value".toUTF8)])
 
 private def writableSmokeState : Fuse.Mem.State :=
   let s0 := Fuse.Mem.empty
@@ -111,6 +144,91 @@ private def writableMemHandler (state : Std.Mutex Fuse.Mem.State) : Pump.Handler
       let (next, result) := Fuse.Mem.handleRequest current normalized
       set next
       pure result
+
+/-- Per-opcode request counts observed by the handler wrapper. -/
+private structure RequestCounts where
+  readdirplus : Nat := 0
+  readlink : Nat := 0
+  getxattr : Nat := 0
+  listxattr : Nat := 0
+  statx : Nat := 0
+  lseek : Nat := 0
+  fsyncdir : Nat := 0
+  symlink : Nat := 0
+  link : Nat := 0
+  mknod : Nat := 0
+  setxattr : Nat := 0
+  removexattr : Nat := 0
+  fallocate : Nat := 0
+  copyFileRange : Nat := 0
+  deriving Repr, Inhabited
+
+private def bumpCount (counts : Std.Mutex RequestCounts)
+    (f : RequestCounts → RequestCounts) : LeanIn.Task.Async Unit :=
+  LeanIn.Task.Async.ofIO <| counts.atomically do
+    set (f (← get))
+
+/-- Wrap a handler so every received request increments its opcode's counter before the
+wrapped handler is consulted; `handle` and `forget` delegate unchanged. -/
+private def countedHandler (inner : Pump.Handler) :
+    IO (Pump.Handler × Std.Mutex RequestCounts) := do
+  let counts ← Std.Mutex.new ({} : RequestCounts)
+  let handle : Fuse.Request → Pump.InterruptContext →
+      LeanIn.Task.Async (Except Fuse.Errno Fuse.Reply) := fun request context => do
+    match request.body with
+    | .readdirplus _ =>
+      bumpCount counts fun current =>
+        { current with readdirplus := current.readdirplus + 1 }
+    | .readlink =>
+      bumpCount counts fun current =>
+        { current with readlink := current.readlink + 1 }
+    | .getxattr _ _ =>
+      bumpCount counts fun current =>
+        { current with getxattr := current.getxattr + 1 }
+    | .listxattr _ =>
+      bumpCount counts fun current =>
+        { current with listxattr := current.listxattr + 1 }
+    | .statx _ =>
+      bumpCount counts fun current =>
+        { current with statx := current.statx + 1 }
+    | .lseek _ =>
+      bumpCount counts fun current =>
+        { current with lseek := current.lseek + 1 }
+    | .fsyncdir _ =>
+      bumpCount counts fun current =>
+        { current with fsyncdir := current.fsyncdir + 1 }
+    | .symlink _ _ =>
+      bumpCount counts fun current =>
+        { current with symlink := current.symlink + 1 }
+    | .link _ _ =>
+      bumpCount counts fun current =>
+        { current with link := current.link + 1 }
+    | .mknod _ _ =>
+      bumpCount counts fun current =>
+        { current with mknod := current.mknod + 1 }
+    | .setxattr _ _ _ =>
+      bumpCount counts fun current =>
+        { current with setxattr := current.setxattr + 1 }
+    | .removexattr _ =>
+      bumpCount counts fun current =>
+        { current with removexattr := current.removexattr + 1 }
+    | .fallocate _ =>
+      bumpCount counts fun current =>
+        { current with fallocate := current.fallocate + 1 }
+    | .copyFileRange _ =>
+      bumpCount counts fun current =>
+        { current with copyFileRange := current.copyFileRange + 1 }
+    | _ => pure ()
+    inner.handle request context
+  pure ({ handle, forget := inner.forget }, counts)
+
+private def statsLine (counts : RequestCounts) : String :=
+  s!"STATS readdirplus={counts.readdirplus} readlink={counts.readlink} " ++
+    s!"getxattr={counts.getxattr} listxattr={counts.listxattr} " ++
+    s!"statx={counts.statx} lseek={counts.lseek} fsyncdir={counts.fsyncdir} " ++
+    s!"symlink={counts.symlink} link={counts.link} mknod={counts.mknod} " ++
+    s!"setxattr={counts.setxattr} removexattr={counts.removexattr} " ++
+    s!"fallocate={counts.fallocate} copy_file_range={counts.copyFileRange}"
 
 private def describeShimError : Shim.Error → String
   | .invalidArgument message => s!"invalid argument: {message}"
@@ -169,15 +287,15 @@ private def run (mountpoint reportPath : String) (writable : Bool) : IO UInt32 :
       s!"BLOCKED phase=mount mountTool={Shim.mountTool} mountpoint={mountpoint} detail={describeShimError err}"
     return 1
   | .ok mounted =>
-    let handler ←
+    let (handler, counts) ←
       if writable then
         do
           let state ← Std.Mutex.new writableSmokeState
-          pure (writableMemHandler state)
+          countedHandler (writableMemHandler state)
       else
         do
           let (handler, _state) ← Pump.newMemHandler smokeState
-          pure handler
+          countedHandler handler
     let pid ← IO.Process.getPID
     let readyEmitted ← IO.mkRef false
     let protocolText ← IO.mkRef "unknown"
@@ -198,9 +316,11 @@ private def run (mountpoint reportPath : String) (writable : Bool) : IO UInt32 :
       { maxInFlight := 16, maxQueuedReplies := 16
         sessionConfig :=
           if writable then
-            ({ supportedFlags := fuseAtomicOTrunc } : Fuse.Session.Config)
+            ({ supportedFlags :=
+                fuseAtomicOTrunc ||| fuseDoReaddirplus ||| Fuse.setxattrExt } :
+                Fuse.Session.Config)
           else
-            {} }
+            ({ supportedFlags := fuseDoReaddirplus } : Fuse.Session.Config) }
     let pumpResult ←
       try
         Device.runMounted mounted stop config handler hooks
@@ -215,6 +335,11 @@ private def run (mountpoint reportPath : String) (writable : Bool) : IO UInt32 :
     match pumpResult with
     | .ok () => pure ()
     | .error err => details := details ++ [s!"pump: {Pump.Error.describe err}"]
+    let countsSnapshot ← counts.atomically do pure (← get)
+    try
+      report reportPath (statsLine countsSnapshot)
+    catch err =>
+      details := details ++ [s!"stats report: {err}"]
     let listed ← match listedResult with
       | .ok listed => pure listed
       | .error detail =>
