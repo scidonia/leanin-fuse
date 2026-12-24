@@ -1957,9 +1957,281 @@ def dyn11Group : CheckGroup :=
     ]
   { name := "DYN11", cases := cases }
 
+-- DYN12 -----------------------------------------------------------------------------------------
+
+def dyn12Group : CheckGroup :=
+  let scopeA : UserScope := { uid := 1000, gid := 2000 }
+  let uid : UInt32 := 1000
+  let gid : UInt32 := 2000
+  let emptyBytes : ByteArray := ByteArray.mk #[]
+  let dataAttr : NodeAttr :=
+    { ino := 10, size := 0, mode := 0o755, nlink := 2, uid := 1000, gid := 2000,
+      mtime := 1, mtimeNsec := 0 }
+  let state0 : Fuse.Mem.State :=
+    Fuse.Mem.putBaseEntry Fuse.Mem.empty
+      { path := ["data"], kind := .directory, attr := dataAttr,
+        openPolicy := .mode, writable := true }
+  let symlinkRequest (unique nodeid : UInt64) (uid gid : UInt32)
+      (name target : ByteArray) : Request :=
+    { header := memHeader unique nodeid uid gid,
+      body := RequestBody.symlink name target }
+  let readlinkRequest (unique nodeid : UInt64) (uid gid : UInt32) : Request :=
+    { header := memHeader unique nodeid uid gid, body := .readlink }
+  let initRun := driveInit (initRequest 1)
+  let run2 := driveRequest initRun.session state0 (lookupRequest 2 1 uid gid "data")
+  let run3 := driveRequest run2.session run2.mem
+    (symlinkRequest 3 2 uid gid "link1".toUTF8 "t1".toUTF8)
+  let run4 := driveRequest run3.session run3.mem (readlinkRequest 4 3 uid gid)
+  let snapA := Fuse.Provider.Snapshot.ofState run4.mem.provider scopeA 3
+  let stateInstalled := Fuse.Mem.installSnapshot run4.mem snapA
+  let run5 := driveRequest run4.session stateInstalled (readlinkRequest 5 3 uid gid)
+  let run6 := driveRequest run5.session run5.mem (getattrRequest 6 3 uid gid)
+  let run7 := driveRequest run6.session run6.mem
+    (symlinkRequest 7 2 uid gid "link2".toUTF8 "t2".toUTF8)
+  let run8 := driveRequest run7.session run7.mem (lookupRequest 8 2 uid gid "link2")
+  let run9 := driveRequest run8.session run8.mem (readlinkRequest 9 4 uid gid)
+  let run10 := driveRequest run9.session run9.mem (readlinkRequest 10 3 uid gid)
+  let run11 := driveRequest run10.session run10.mem (getattrRequest 11 3 uid gid)
+  let oldSnap := snapA
+  let (lookupOldLink2?, _) := Fuse.Provider.Snapshot.lookup oldSnap ["data", "link2"]
+  let (lookupOldLink1?, _) := Fuse.Provider.Snapshot.lookup oldSnap ["data", "link1"]
+  let oldSnapList := (Fuse.Provider.Snapshot.list oldSnap ["data"]).1
+  let oldSnapNames : List String :=
+    match oldSnapList with
+    | .ok entries => entries.map (fun entry => entry.name)
+    | .error _ => []
+  let (stateRefreshed, report) :=
+    Fuse.Mem.refreshSnapshot run11.mem scopeA run11.mem.provider
+  let (postOldLookupLink2?, _) := Fuse.Provider.Snapshot.lookup oldSnap ["data", "link2"]
+  let (postOldLookupLink1?, _) := Fuse.Provider.Snapshot.lookup oldSnap ["data", "link1"]
+  let run12 := driveRequest run11.session stateRefreshed
+    (lookupRequest 12 2 uid gid "link2")
+  let run13 := driveRequest run12.session run12.mem (readlinkRequest 13 5 uid gid)
+  let run14 := driveRequest run13.session run13.mem (readlinkRequest 14 4 uid gid)
+  let run15 := driveRequest run14.session run14.mem (readlinkRequest 15 3 uid gid)
+  let link1Attr : Attr :=
+    { ino := 3, size := 2, blocks := 0, atime := 1, mtime := 1, ctime := 1,
+      atimensec := 0, mtimensec := 0, ctimensec := 0, mode := 0xA1FF, nlink := 1,
+      uid := 1000, gid := 2000, rdev := 0, blksize := 4096, flags := 0 }
+  let link1EntryOut : EntryOut :=
+    { nodeid := 3, generation := 0, entryValid := 0, attrValid := 0,
+      entryValidNsec := 0, attrValidNsec := 0, attr := link1Attr }
+  let link1AttrOut : AttrOut :=
+    { attrValid := 0, attrValidNsec := 0, dummy := 0, attr := link1Attr }
+  let link2EntryOut : EntryOut :=
+    { nodeid := 4, generation := 0, entryValid := 0, attrValid := 0,
+      entryValidNsec := 0, attrValidNsec := 0,
+      attr :=
+        { ino := 4, size := 2, blocks := 0, atime := 2, mtime := 2, ctime := 2,
+          atimensec := 0, mtimensec := 0, ctimensec := 0, mode := 0xA1FF, nlink := 1,
+          uid := 1000, gid := 2000, rdev := 0, blksize := 4096, flags := 0 } }
+  let refreshedLink2EntryOut : EntryOut :=
+    { nodeid := 5, generation := 0, entryValid := 0, attrValid := 0,
+      entryValidNsec := 0, attrValidNsec := 0,
+      attr :=
+        { ino := 5, size := 2, blocks := 0, atime := 2, mtime := 2, ctime := 2,
+          atimensec := 0, mtimensec := 0, ctimensec := 0, mode := 0xA1FF, nlink := 1,
+          uid := 1000, gid := 2000, rdev := 0, blksize := 4096, flags := 0 } }
+  let link1StoredAttr : NodeAttr :=
+    { ino := 3, size := 2, mode := 0o777, nlink := 1, uid := 1000, gid := 2000,
+      mtime := 1, mtimeNsec := 0, atime := 1, atimeNsec := 0, ctime := 1,
+      ctimeNsec := 0 }
+  let link2StoredAttr : NodeAttr :=
+    { ino := 4, size := 2, mode := 0o777, nlink := 1, uid := 1000, gid := 2000,
+      mtime := 2, mtimeNsec := 0, atime := 2, atimeNsec := 0, ctime := 2,
+      ctimeNsec := 0 }
+  let snapLink1Checks : List CheckCase :=
+    match lookupOldLink1? with
+    | some entry =>
+      [ checkEq "DYN12 snapshot link1 path" ["data", "link1"] entry.path
+      , checkEq "DYN12 snapshot link1 kind"
+          (NodeKind.virtual { version := 1, data := emptyBytes }) entry.kind
+      , checkEq "DYN12 snapshot link1 attr" link1StoredAttr entry.attr
+      , checkEq "DYN12 snapshot link1 openPolicy" OpenPolicy.mode entry.openPolicy
+      , checkEq "DYN12 snapshot link1 writable" false entry.writable
+      , checkEq "DYN12 snapshot link1 contentVersion" (0 : UInt64) entry.contentVersion ]
+    | none =>
+      [ failCase "DYN12 snapshot link1" "expected entry at [data,link1], observed none" ]
+  let liveLink2Checks : List CheckCase :=
+    match Fuse.Provider.findEntry? run7.mem.provider ["data", "link2"] with
+    | some entry =>
+      [ checkEq "DYN12 live link2 path" ["data", "link2"] entry.path
+      , checkEq "DYN12 live link2 kind"
+          (NodeKind.virtual { version := 1, data := emptyBytes }) entry.kind
+      , checkEq "DYN12 live link2 attr" link2StoredAttr entry.attr
+      , checkEq "DYN12 live link2 openPolicy" OpenPolicy.mode entry.openPolicy
+      , checkEq "DYN12 live link2 writable" false entry.writable
+      , checkEq "DYN12 live link2 contentVersion" (0 : UInt64) entry.contentVersion ]
+    | none =>
+      [ failCase "DYN12 live link2" "expected live entry at [data,link2], observed none" ]
+  let cases : List CheckCase :=
+    [ checkEq "DYN12 setup data nodeid 2" (2 : UInt64) (entryNodeIdOf run2.result)
+    , checkEq "DYN12 setup nextNodeId 3" (3 : NodeId) run2.mem.nextNodeId
+    , checkEq "DYN12 setup clock 0" (0 : UInt64) run2.mem.clock ]
+    ++ initRun.checks ++ run2.checks ++ run3.checks
+    ++ okEntryChecks "DYN12 symlink link1" run3.result (fun entry =>
+        [ checkEq "DYN12 symlink link1 entryOut binds exact" link1EntryOut entry ])
+    ++ outHeaderChecks "DYN12 symlink link1" 3
+        (Fuse.outHeaderSize + Fuse.entryOutSize) run3.result
+    ++ [ checkEq "DYN12 symlink link1 clock binds 1" (1 : UInt64) run3.mem.clock
+       , checkEq "DYN12 symlink link1 nextNodeId binds 4" (4 : NodeId)
+           run3.mem.nextNodeId
+       , checkEq "DYN12 symlink link1 nodeId binds 3" (some (3 : NodeId))
+           (Fuse.Mem.nodeId? run3.mem ["data", "link1"])
+       , checkEq "DYN12 symlink link1 nodePath binds path" (some ["data", "link1"])
+           (Fuse.Mem.nodePath? run3.mem 3) ]
+    ++ run4.checks
+    ++ [ checkDataEq "DYN12 readlink link1 returns t1" "t1".toUTF8 run4.result ]
+    ++ outHeaderChecks "DYN12 readlink link1" 4 (Fuse.outHeaderSize + 2) run4.result
+    ++ [ checkEq "DYN12 readlink link1 leaves state unchanged" run3.mem run4.mem ]
+    ++ [ checkEq "DYN12 snapshotFor binds generation 3" (some (3 : UInt64))
+           ((Fuse.Mem.snapshotFor? stateInstalled scopeA).map (fun snapshot =>
+             snapshot.generation))
+       , checkEq "DYN12 snapshotFor binds ofState snapshot" (some snapA)
+           (Fuse.Mem.snapshotFor? stateInstalled scopeA) ]
+    ++ snapLink1Checks
+    ++ run5.checks
+    ++ [ checkDataEq "DYN12 readlink link1 under snapshot returns t1" "t1".toUTF8
+          run5.result ]
+    ++ outHeaderChecks "DYN12 readlink link1 under snapshot" 5
+        (Fuse.outHeaderSize + 2) run5.result
+    ++ [ checkEq "DYN12 readlink under snapshot leaves state unchanged"
+          stateInstalled run5.mem ]
+    ++ run6.checks
+    ++ okAttrChecks "DYN12 getattr link1 under snapshot" run6.result (fun out =>
+        [ checkEq "DYN12 getattr link1 attrOut binds exact" link1AttrOut out ])
+    ++ outHeaderChecks "DYN12 getattr link1 under snapshot" 6
+        (Fuse.outHeaderSize + Fuse.attrOutSize) run6.result
+    ++ [ checkEq "DYN12 getattr under snapshot leaves state unchanged"
+          run5.mem run6.mem
+       , checkEq "DYN12 getattr leaves snapshot set unchanged"
+          stateInstalled.snapshots run6.mem.snapshots ]
+    ++ run7.checks
+    ++ okEntryChecks "DYN12 symlink link2 live" run7.result (fun entry =>
+        [ checkEq "DYN12 symlink link2 entryOut binds exact" link2EntryOut entry ])
+    ++ outHeaderChecks "DYN12 symlink link2 live" 7
+        (Fuse.outHeaderSize + Fuse.entryOutSize) run7.result
+    ++ [ checkEq "DYN12 symlink link2 clock binds 2" (2 : UInt64) run7.mem.clock
+       , checkEq "DYN12 symlink link2 nextNodeId binds 5" (5 : NodeId)
+           run7.mem.nextNodeId
+       , checkEq "DYN12 symlink link2 nodeId binds 4" (some (4 : NodeId))
+           (Fuse.Mem.nodeId? run7.mem ["data", "link2"])
+       , checkEq "DYN12 symlink link2 nodePath binds path" (some ["data", "link2"])
+           (Fuse.Mem.nodePath? run7.mem 4)
+       , checkEq "DYN12 live provider retains link1" true
+           ((Fuse.Provider.findEntry? run7.mem.provider ["data", "link1"]).isSome)
+       , checkEq "DYN12 live symlink keeps installed snapshot set unchanged"
+           stateInstalled.snapshots run7.mem.snapshots ]
+    ++ liveLink2Checks
+    ++ run8.checks
+    ++ errorReplyChecks "DYN12 lookup link2 hidden by snapshot" .noent run8.result
+    ++ outHeaderChecks "DYN12 lookup link2 hidden by snapshot" 8
+        Fuse.outHeaderSize run8.result
+    ++ [ checkEq "DYN12 hidden lookup leaves state unchanged" run7.mem run8.mem ]
+    ++ run9.checks
+    ++ errorReplyChecks "DYN12 readlink node 4 hidden by snapshot" .noent run9.result
+    ++ outHeaderChecks "DYN12 readlink node 4 hidden by snapshot" 9
+        Fuse.outHeaderSize run9.result
+    ++ [ checkEq "DYN12 hidden readlink leaves state unchanged" run8.mem run9.mem ]
+    ++ run10.checks
+    ++ [ checkDataEq "DYN12 readlink link1 still returns t1" "t1".toUTF8
+          run10.result ]
+    ++ outHeaderChecks "DYN12 readlink link1 still" 10 (Fuse.outHeaderSize + 2)
+        run10.result
+    ++ [ checkEq "DYN12 readlink link1 still leaves state unchanged"
+          run9.mem run10.mem ]
+    ++ run11.checks
+    ++ okAttrChecks "DYN12 getattr link1 still" run11.result (fun out =>
+        [ checkEq "DYN12 getattr link1 still attrOut binds exact" link1AttrOut out ])
+    ++ outHeaderChecks "DYN12 getattr link1 still" 11
+        (Fuse.outHeaderSize + Fuse.attrOutSize) run11.result
+    ++ [ checkEq "DYN12 getattr link1 still leaves state unchanged"
+          run10.mem run11.mem
+       , checkEq "DYN12 pre-refresh snapshot set unchanged"
+          stateInstalled.snapshots run11.mem.snapshots ]
+    ++ [ checkEq "DYN12 old snapshot lookup link2 none" (none : Option Entry)
+           lookupOldLink2?
+       , checkEq "DYN12 old snapshot lookup link1 some" true
+           lookupOldLink1?.isSome
+       , checkBool "DYN12 old snapshot list includes link1"
+           (oldSnapNames.contains "link1")
+       , checkBool "DYN12 old snapshot list excludes link2"
+           (!oldSnapNames.contains "link2") ]
+    ++ [ checkEq "DYN12 refresh generation binds 4" (4 : UInt64) report.generation
+       , checkEq "DYN12 refresh changed binds added link2"
+           ([["data", "link2"]] : List Path) report.changed
+       , checkEq "DYN12 refresh removed empty" ([] : List Path) report.removed
+       , checkEq "DYN12 refresh invalidatedCache empty" ([] : List Path)
+           report.invalidatedCache
+       , checkBool "DYN12 refresh rebuiltDirectories positive"
+           (report.rebuiltDirectories > 0)
+       , checkBool "DYN12 refresh copiedEntries positive"
+           (report.copiedEntries > 0) ]
+    ++ [ checkEq "DYN12 refreshed snapshot binds generation 4"
+           (some (4 : UInt64))
+           ((Fuse.Mem.snapshotFor? stateRefreshed scopeA).map (fun snapshot =>
+             snapshot.generation))
+       , checkEq "DYN12 refresh retains link1 binding path" (some (3 : NodeId))
+           (Fuse.Mem.nodeId? stateRefreshed ["data", "link1"])
+       , checkEq "DYN12 refresh retains link1 nodePath" (some ["data", "link1"])
+           (Fuse.Mem.nodePath? stateRefreshed 3)
+       , checkEq "DYN12 refresh link1 not retired" false
+           (Fuse.Mem.isRetiredNodeId stateRefreshed 3)
+       , checkEq "DYN12 refresh drops link2 binding" (none : Option NodeId)
+           (Fuse.Mem.nodeId? stateRefreshed ["data", "link2"])
+       , checkEq "DYN12 refresh drops node 4 path" (none : Option Path)
+           (Fuse.Mem.nodePath? stateRefreshed 4)
+       , checkEq "DYN12 refresh retires node 4" true
+           (Fuse.Mem.isRetiredNodeId stateRefreshed 4) ]
+    ++ [ checkEq "DYN12 old snapshot link2 remains none" (none : Option Entry)
+           postOldLookupLink2?
+       , checkEq "DYN12 old snapshot link1 remains present" true
+           postOldLookupLink1?.isSome
+       , checkEq "DYN12 old snapshot value unchanged" (some snapA)
+           (some oldSnap) ]
+    ++ run12.checks
+    ++ okEntryChecks "DYN12 refreshed lookup link2" run12.result (fun entry =>
+        [ checkEq "DYN12 refreshed lookup entryOut binds exact"
+            refreshedLink2EntryOut entry ])
+    ++ outHeaderChecks "DYN12 refreshed lookup link2" 12
+        (Fuse.outHeaderSize + Fuse.entryOutSize) run12.result
+    ++ [ checkEq "DYN12 refreshed lookup binds fresh node 5" (some (5 : NodeId))
+           (Fuse.Mem.nodeId? run12.mem ["data", "link2"])
+       , checkEq "DYN12 refreshed lookup nodePath binds path"
+           (some ["data", "link2"]) (Fuse.Mem.nodePath? run12.mem 5)
+       , checkEq "DYN12 fresh node 5 not retired" false
+           (Fuse.Mem.isRetiredNodeId run12.mem 5)
+       , checkEq "DYN12 fresh node 4 still retired" true
+           (Fuse.Mem.isRetiredNodeId run12.mem 4)
+       , checkBool "DYN12 nextNodeId monotone after refresh"
+           (run12.mem.nextNodeId > stateRefreshed.nextNodeId)
+       , checkEq "DYN12 refreshed lookup nextNodeId binds 6" (6 : NodeId)
+           run12.mem.nextNodeId ]
+    ++ run13.checks
+    ++ [ checkDataEq "DYN12 readlink fresh node 5 returns t2" "t2".toUTF8
+          run13.result ]
+    ++ outHeaderChecks "DYN12 readlink fresh node 5" 13 (Fuse.outHeaderSize + 2)
+        run13.result
+    ++ [ checkEq "DYN12 readlink fresh node leaves state unchanged"
+          run12.mem run13.mem ]
+    ++ run14.checks
+    ++ errorReplyChecks "DYN12 readlink old node 4 noent" .noent run14.result
+    ++ outHeaderChecks "DYN12 readlink old node 4 noent" 14 Fuse.outHeaderSize
+        run14.result
+    ++ [ checkEq "DYN12 readlink old node leaves state unchanged"
+          run13.mem run14.mem ]
+    ++ run15.checks
+    ++ [ checkDataEq "DYN12 readlink link1 node 3 still returns t1" "t1".toUTF8
+          run15.result ]
+    ++ outHeaderChecks "DYN12 readlink link1 node 3 still" 15
+        (Fuse.outHeaderSize + 2) run15.result
+    ++ [ checkEq "DYN12 readlink link1 still leaves state unchanged"
+          run14.mem run15.mem ]
+  { name := "DYN12", cases := cases }
+
 def main : IO Unit := do
   let groups := [dyn3Group, dyn4Group, dyn1Group, dyn5Group, dyn8Group, dyn9Group,
-    dyn10Group, dyn2Group, dyn6Group, dyn7Group, dyn11Group]
+    dyn10Group, dyn2Group, dyn6Group, dyn7Group, dyn11Group, dyn12Group]
   let ok ← runGroups groups
   if !ok then IO.Process.exit 1
 

@@ -6,9 +6,12 @@ import Fuse.Op
 The pure, transport-neutral projection and authorization model. A projected node is a directory,
 a backing node carrying a kernel backing id, or a virtual node carrying versioned content; each
 node carries its own transport-neutral attributes, open policy, and explicit `writable`
-designation (off by default). Opening a node with read intent evaluates the policy against the
-caller credential and returns a passthrough, virtual, or denied outcome, and a granted virtual
-open pins the node's content as an immutable handle snapshot. Writable open is a separate
+designation (off by default). A symbolic-link node is a virtual node carrying the link's target
+bytes in its optional `symlinkTarget` field (absent by default); opening a node that carries a
+symlink target with either read or write intent is denied `.loop` before directory, policy, or
+writability checks. Opening a node without a symlink target with read intent evaluates the policy
+against the caller credential and returns a passthrough, virtual, or denied outcome, and a granted
+virtual open pins the node's content as an immutable handle snapshot. Writable open is a separate
 authorization path: `HandleTable.openNodeWritable` accepts writable virtual nodes, evaluates
 `.allow`, `.deny errno`, and `.mode` write authorization with owner, group, and other precedence,
 and yields a `.writable content append` outcome with a `.writableVirtual append` handle payload;
@@ -151,14 +154,26 @@ inductive OpenPolicy where
   deriving Repr, BEq, Inhabited
 
 /-- A projected node: identity, kind, attributes, and open policy. `writable` is opt-in and
-defaults off; only writable nodes accept write-intent opens or content mutation. -/
+defaults off; only writable nodes accept write-intent opens or content mutation.
+`symlinkTarget` is the raw symbolic-link target bytes when the node is a symbolic link and
+`none` otherwise; a node carrying a symlink target denies both read and write opens with
+`.loop`. -/
 structure Node where
   id : NodeId
   kind : NodeKind
   attr : NodeAttr
   openPolicy : OpenPolicy := .mode
   writable : Bool := false
-  deriving Repr, BEq, Inhabited
+  symlinkTarget : Option ByteArray := none
+  deriving BEq, Inhabited
+
+instance : Repr Node where
+  reprPrec node _ :=
+    "Node.mk " ++ repr node.id ++ " " ++ repr node.kind ++ " " ++ repr node.attr ++
+      " " ++ repr node.openPolicy ++ " " ++ repr node.writable ++ " " ++
+      (match node.symlinkTarget with
+        | none => "none"
+        | some target => "some " ++ reprBytes target)
 
 /-- The caller's credential read from a request header.
 
@@ -254,25 +269,30 @@ private def grant (table : HandleTable) (node : Node) (payload : HandlePayload)
       handles := table.handles ++ [handle] }
   (table, outcome)
 
-/-- Open a node with a credential. A directory is denied with `.isdir` before policy is
+/-- Open a node with a credential. A node carrying a symlink target is denied with `.loop`
+before any directory or policy check; a directory is denied with `.isdir` before policy is
 evaluated; otherwise the node's open policy is evaluated against the node value supplied here.
 A denial returns the table unchanged and consumes no handle value. A granted open allocates
 `table.nextFh`, appends the handle with the corresponding payload (pinning a virtual node's
 content snapshot), increments `nextFh`, and returns the matching outcome. -/
 def HandleTable.openNode (table : HandleTable) (node : Node) (cred : Credential) :
     HandleTable × OpenOutcome :=
-  match node.kind with
-  | .directory => (table, .denied .isdir)
-  | .backing backingId =>
-    match authorize node cred with
-    | .error errno => (table, .denied errno)
-    | .ok () => grant table node (.passthrough backingId) (.passthrough backingId)
-  | .virtual content =>
-    match authorize node cred with
-    | .error errno => (table, .denied errno)
-    | .ok () => grant table node (.virtual content) (.virtual content)
+  if node.symlinkTarget.isSome then
+    (table, .denied .loop)
+  else
+    match node.kind with
+    | .directory => (table, .denied .isdir)
+    | .backing backingId =>
+      match authorize node cred with
+      | .error errno => (table, .denied errno)
+      | .ok () => grant table node (.passthrough backingId) (.passthrough backingId)
+    | .virtual content =>
+      match authorize node cred with
+      | .error errno => (table, .denied errno)
+      | .ok () => grant table node (.virtual content) (.virtual content)
 
-/-- Open a projected node with write intent. A directory is denied with `.isdir` first; a
+/-- Open a projected node with write intent. A node carrying a symlink target is denied with
+`.loop` before any directory or writability check; a directory is denied with `.isdir` first; a
 backing node and a non-writable virtual node are denied with `.rofs` before policy is evaluated;
 a writable virtual node evaluates its write policy/mode bits against the credential with owner,
 group, and other precedence. When `truncate` is set the accepted content is truncated to empty
@@ -281,18 +301,21 @@ grant stores a `.writableVirtual append` payload, allocates `table.nextFh`, incr
 and returns `.writable content' append`. -/
 def HandleTable.openNodeWritable (table : HandleTable) (node : Node) (cred : Credential)
     (truncate append : Bool) : HandleTable × OpenOutcome :=
-  match node.kind with
-  | .directory => (table, .denied .isdir)
-  | .backing _ => (table, .denied .rofs)
-  | .virtual content =>
-    if !node.writable then
-      (table, .denied .rofs)
-    else
-      match authorizeWrite node cred with
-      | .error errno => (table, .denied errno)
-      | .ok () =>
-        let content' := if truncate then content.truncated 0 else content
-        grant table node (.writableVirtual append) (.writable content' append)
+  if node.symlinkTarget.isSome then
+    (table, .denied .loop)
+  else
+    match node.kind with
+    | .directory => (table, .denied .isdir)
+    | .backing _ => (table, .denied .rofs)
+    | .virtual content =>
+      if !node.writable then
+        (table, .denied .rofs)
+      else
+        match authorizeWrite node cred with
+        | .error errno => (table, .denied errno)
+        | .ok () =>
+          let content' := if truncate then content.truncated 0 else content
+          grant table node (.writableVirtual append) (.writable content' append)
 
 private def findHandleIn : List Handle → UInt64 → Option Handle
   | [], _ => none

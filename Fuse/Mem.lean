@@ -32,9 +32,14 @@ provider's live content.
 
 The request handler serves both read and write operations dispatched by the session: LOOKUP,
 GETATTR, read-intent OPEN, write-intent OPEN, READ (pinned read-only virtual snapshot and live
-writable content), WRITE, RELEASE, OPENDIR, READDIR, RELEASEDIR, SETATTR, CREATE, MKDIR, UNLINK,
-RMDIR, RENAME, RENAME2, FLUSH, FSYNC, ACCESS (read and execute bits plus write authorization),
-and STATFS.
+writable content), WRITE, RELEASE, OPENDIR, READDIR, RELEASEDIR, SETATTR, CREATE, MKDIR,
+SYMLINK, READLINK, MKNOD, UNLINK, RMDIR, RENAME, RENAME2, FLUSH, FSYNC, ACCESS (read and execute
+bits plus write authorization), and STATFS. SYMLINK creates a non-writable virtual entry carrying
+its target bytes and attributes whose size is the target length and whose mode is `0o777`;
+READLINK returns the raw target bytes for a bound symbolic link and refuses non-symlinks with
+`EINVAL`; MKNOD creates a writable empty virtual regular file and refuses non-regular special
+type bits with `EOPNOTSUPP`. Symbolic-link nodes report `S_IFLNK` type bits in wire attributes
+and dirent type 10 in directory listings, and deny read and write opens with `ELOOP`.
 
 A write-intent open resolves the target, refuses directories with `EISDIR`, backing nodes and
 non-writable virtual nodes with `EROFS`, and authorizes a writable virtual node against its write
@@ -226,10 +231,10 @@ private def metadataParent? (storagePath : Provider.Path) : Option Provider.Path
 
 /-- A comparable fingerprint of what a snapshot resolves for one logical path: either the
 resolved target of a synthetic `.metadata.json` path (whose kind carries the versioned content) or
-the stored entry's kind, attributes, policy, and effective content version. A path with no
-resolvable target has fingerprint `none`. -/
+the stored entry's kind, attributes, policy, writability, symbolic-link target, and effective
+content version. A path with no resolvable target has fingerprint `none`. -/
 private def pathFingerprint (snap : Provider.Snapshot) (logicalPath : Provider.Path) :
-    Option (NodeKind × NodeAttr × OpenPolicy × Bool × Option UInt64) :=
+    Option (NodeKind × NodeAttr × OpenPolicy × Bool × Option ByteArray × Option UInt64) :=
   if !Provider.Path.isNormal logicalPath then
     none
   else
@@ -243,7 +248,8 @@ private def pathFingerprint (snap : Provider.Snapshot) (logicalPath : Provider.P
           match (Provider.Snapshot.lookup snap logicalPath).1 with
           | some entry => some entry.effectiveVersion
           | none => none
-      some (target.kind, target.attr, target.openPolicy, target.writable, version?)
+      some (target.kind, target.attr, target.openPolicy, target.writable,
+        target.symlinkTarget, version?)
     | _ => none
 
 private def baselineSnapshot (state : State) (scope : Provider.UserScope)
@@ -305,7 +311,8 @@ private def resolveSnapshotResult (state : State) (path : Provider.Path)
         kind := target.kind
         attr := target.attr
         openPolicy := target.openPolicy
-        writable := target.writable }
+        writable := target.writable
+        symlinkTarget := target.symlinkTarget }
     (state', .found node miss)
   | .pending miss => (state, .pending miss)
   | .notFound => (state, .notFound)
@@ -379,14 +386,18 @@ def openPath (state : State) (scope : Provider.UserScope) (cred : Credential)
     (path : Provider.Path) : OpenResult :=
   openPathWithSnapshot state (snapshotFor? state scope) scope cred path
 
-private def kindTypeBits : NodeKind → UInt32
-  | .directory => 0x4000
-  | .backing _ => 0x8000
-  | .virtual _ => 0x8000
+private def kindTypeBits (node : Node) : UInt32 :=
+  if node.symlinkTarget.isSome then
+    0xA000
+  else
+    match node.kind with
+    | .directory => 0x4000
+    | .backing _ => 0x8000
+    | .virtual _ => 0x8000
 
 /-- Project a projection node into a wire attribute: inode is the node identifier, the file type
-bits encode directory or regular file, and validity/timeout fields not carried by the model are
-zero. -/
+bits encode directory, regular file, or symbolic link, and validity/timeout fields not carried by
+the model are zero. -/
 def wireAttr (node : Node) : Attr :=
   { ino := node.id
     size := node.attr.size
@@ -397,7 +408,7 @@ def wireAttr (node : Node) : Attr :=
     atimensec := node.attr.atimeNsec
     mtimensec := node.attr.mtimeNsec
     ctimensec := node.attr.ctimeNsec
-    mode := node.attr.mode ||| kindTypeBits node.kind
+    mode := node.attr.mode ||| kindTypeBits node
     nlink := node.attr.nlink
     uid := node.attr.uid
     gid := node.attr.gid
@@ -532,7 +543,8 @@ private def nodeFromEntry (nodeId : NodeId) (entry : Provider.Entry) : Node :=
     kind := entry.kind
     attr := entry.attr
     openPolicy := entry.openPolicy
-    writable := entry.writable }
+    writable := entry.writable
+    symlinkTarget := entry.symlinkTarget }
 
 private def entryOutOf (node : Node) : EntryOut :=
   { nodeid := node.id
@@ -737,7 +749,8 @@ private def writeIntentOpen (state : State) (scope : Provider.UserScope)
           kind := target.kind
           attr := target.attr
           openPolicy := target.openPolicy
-          writable := target.writable }
+          writable := target.writable
+          symlinkTarget := target.symlinkTarget }
       let priorNextFh := state.handles.nextFh
       let (handles', outcome) :=
         HandleTable.openNodeWritable state.handles node cred truncate append
@@ -1020,6 +1033,150 @@ private def handleRename (state : State) (scope : Provider.UserScope)
                             { state with provider := provider2 } oldLogical newLogical
                           (state2, .ok .empty)
 
+/-- Create a symbolic link under the request's parent directory. The parent directory is
+resolved and authorized for mutation, the child name is validated, the synthetic metadata name
+and any existing storage child are refused with `EEXIST`, and the link target bytes must be
+non-empty (else `EINVAL`) and at most 4095 bytes (else `ENAMETOOLONG`). The created entry is a
+non-writable virtual node with empty content, storing the target bytes, size equal to the target
+length, mode `0o777`, caller ownership, and the advanced logical clock on `mtime`, `atime`, and
+`ctime`; the logical path is bound to a fresh node identifier and the reply carries the new
+entry with `S_IFLNK` wire type bits. A refusal leaves state unchanged. -/
+private def handleSymlink (state : State) (scope : Provider.UserScope)
+    (cred : Credential) (header : InHeader) (name target : ByteArray) :
+    State × Except Errno Reply :=
+  match resolveDirectoryParent state scope header.nodeid with
+  | .error errno => (state, .error errno)
+  | .ok (parentPath, parentTarget) =>
+    match authorizeDirectoryMutation parentTarget.writable parentTarget.openPolicy
+        parentTarget.attr cred with
+    | .error errno => (state, .error errno)
+    | .ok () =>
+      match decodeMutationName name with
+      | .error errno => (state, .error errno)
+      | .ok childName =>
+        if childName == Provider.metadataFileName then
+          (state, .error .exist)
+        else
+          let childPath := parentPath ++ [childName]
+          let storagePath := Provider.applyRemap state.provider.remaps childPath
+          match Provider.findEntry? state.provider storagePath with
+          | some _ => (state, .error .exist)
+          | none =>
+            if target.size == 0 then
+              (state, .error .inval)
+            else if target.size > 4095 then
+              (state, .error .nametoolong)
+            else
+              let newClock := state.clock + 1
+              let (state1, nodeId) := allocateFreshNodeId state childPath
+              let content : VirtualContent :=
+                { version := 1, data := ByteArray.mk #[] }
+              let attr : NodeAttr :=
+                { ino := nodeId
+                  size := UInt64.ofNat target.size
+                  mode := 0o777
+                  nlink := 1
+                  uid := header.uid
+                  gid := header.gid
+                  mtime := newClock
+                  mtimeNsec := 0
+                  atime := newClock
+                  atimeNsec := 0
+                  ctime := newClock
+                  ctimeNsec := 0 }
+              let entry : Provider.Entry :=
+                { path := storagePath
+                  kind := .virtual content
+                  attr := attr
+                  openPolicy := .mode
+                  writable := false
+                  symlinkTarget := some target }
+              let provider' := Provider.createEntry state1.provider entry
+              let state2 :=
+                { state1 with provider := provider', clock := newClock }
+              let node := nodeFromEntry nodeId entry
+              (state2, .ok (.entry (entryOutOf node)))
+
+/-- Read the target of a symbolic link bound to the request's node identifier. The path is
+resolved through the captured snapshot when one is installed, else the live provider, and a
+bound node resolving to a stored target returns the raw target bytes; a non-symlink target
+returns `EINVAL`. No policy or mode check is performed and state is unchanged. -/
+private def handleReadlink (state : State) (scope : Provider.UserScope)
+    (snapshot? : Option Provider.Snapshot) (nodeid : UInt64) :
+    State × Except Errno Reply :=
+  match nodePath? state nodeid with
+  | none => (state, .error .noent)
+  | some path =>
+    match resolveNodeWithSnapshot state snapshot? scope path with
+    | (state1, .found node _) =>
+      match node.symlinkTarget with
+      | some target => (state1, .ok (.data target))
+      | none => (state1, .error .inval)
+    | (state1, .pending _) => (state1, .error .noent)
+    | (state1, .notFound) => (state1, .error .noent)
+
+/-- Create a node under the request's parent directory. The parent directory is resolved and
+authorized for mutation, the child name is validated, and the synthetic metadata name and any
+existing storage child are refused with `EEXIST`. Type bits `0` or `S_IFREG` (`0x8000`) create a
+writable empty virtual regular file with mode `(mode &&& 0o7777) &&& ~~~umask`, caller ownership,
+and the advanced logical clock on `mtime`, `atime`, and `ctime`; any other type bits are refused
+with `EOPNOTSUPP` and no state mutation. The logical path is bound to a fresh node identifier and
+the reply carries the new entry without allocating a file handle. -/
+private def handleMknod (state : State) (scope : Provider.UserScope)
+    (cred : Credential) (header : InHeader) (mknod : MknodIn) (name : ByteArray) :
+    State × Except Errno Reply :=
+  match resolveDirectoryParent state scope header.nodeid with
+  | .error errno => (state, .error errno)
+  | .ok (parentPath, parentTarget) =>
+    match authorizeDirectoryMutation parentTarget.writable parentTarget.openPolicy
+        parentTarget.attr cred with
+    | .error errno => (state, .error errno)
+    | .ok () =>
+      match decodeMutationName name with
+      | .error errno => (state, .error errno)
+      | .ok childName =>
+        if childName == Provider.metadataFileName then
+          (state, .error .exist)
+        else
+          let childPath := parentPath ++ [childName]
+          let storagePath := Provider.applyRemap state.provider.remaps childPath
+          match Provider.findEntry? state.provider storagePath with
+          | some _ => (state, .error .exist)
+          | none =>
+            let typeBits := mknod.mode &&& 0xF000
+            if typeBits != 0 && typeBits != 0x8000 then
+              (state, .error .notsupp)
+            else
+              let newClock := state.clock + 1
+              let (state1, nodeId) := allocateFreshNodeId state childPath
+              let mode := (mknod.mode &&& 0o7777) &&& ~~~mknod.umask
+              let content : VirtualContent :=
+                { version := 1, data := ByteArray.mk #[] }
+              let attr : NodeAttr :=
+                { ino := nodeId
+                  size := 0
+                  mode := mode
+                  nlink := 1
+                  uid := header.uid
+                  gid := header.gid
+                  mtime := newClock
+                  mtimeNsec := 0
+                  atime := newClock
+                  atimeNsec := 0
+                  ctime := newClock
+                  ctimeNsec := 0 }
+              let entry : Provider.Entry :=
+                { path := storagePath
+                  kind := .virtual content
+                  attr := attr
+                  openPolicy := .mode
+                  writable := true }
+              let provider' := Provider.createEntry state1.provider entry
+              let state2 :=
+                { state1 with provider := provider', clock := newClock }
+              let node := nodeFromEntry nodeId entry
+              (state2, .ok (.entry (entryOutOf node)))
+
 private def decodeLookupName (name : ByteArray) : Except Errno String :=
   match String.fromUTF8? name with
   | none => .error .inval
@@ -1034,6 +1191,7 @@ private def direntTypeOf : Provider.EntryKind → UInt32
   | .directory => 4
   | .backing => 8
   | .virtual => 8
+  | .symlink => 10
 
 private def buildDirents (dirPath : Provider.Path) (entries : List Provider.DirEntry)
     (state : State) : State × List (Nat × Dirent) :=
@@ -1328,8 +1486,14 @@ def handleRequest (state : State) (request : Request) :
           namelen := 255
           frsize := 4096
           padding := 0 } }))
+  | .readlink =>
+    handleReadlink state scope snapshot? request.header.nodeid
+  | .symlink name target =>
+    handleSymlink state scope cred request.header name target
+  | .mknod mknod name =>
+    handleMknod state scope cred request.header mknod name
   | .init _ | .forget _ | .batchForget _ _ | .interrupt _ | .destroy | .unknown _
-  | .readlink | .symlink _ _ | .link _ _ | .mknod _ _ | .setxattr _ _ _
+  | .link _ _ | .setxattr _ _ _
   | .getxattr _ _ | .listxattr _ | .removexattr _ | .fsyncdir _ | .fallocate _
   | .readdirplus _ | .lseek _ | .copyFileRange _ | .statx _ =>
     (state, .error .inval)

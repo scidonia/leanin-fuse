@@ -7948,13 +7948,932 @@ def wm8bGroup : CheckGroup :=
     ++ [ checkEq "final state equals step 30 state" run50.mem run52.mem ]
   { name := "WM8b", cases := cases }
 
+-- WM9 -------------------------------------------------------------------------------------------
+
+def wm9Group : CheckGroup :=
+  let uid : UInt32 := 1000
+  let gid : UInt32 := 2000
+  let emptyBytes : ByteArray := ByteArray.mk #[]
+  let target : ByteArray := "target/file".toUTF8
+  let dataAttr : NodeAttr :=
+    { ino := 10, size := 0, mode := 0o755, nlink := 2, uid := 1000, gid := 2000,
+      mtime := 1, mtimeNsec := 0 }
+  let state : Fuse.Mem.State :=
+    Fuse.Mem.putBaseEntry Fuse.Mem.empty
+      { path := ["data"], kind := .directory, attr := dataAttr,
+        openPolicy := .mode, writable := true }
+  let symlinkRequest (unique nodeid : UInt64) (uid gid : UInt32)
+      (name target : ByteArray) : Request :=
+    { header := memHeader unique nodeid uid gid,
+      body := RequestBody.symlink name target }
+  let initRun := driveInit (initRequest 1)
+  let run2 := driveRequest initRun.session state (lookupRequest 2 1 uid gid "data")
+  let run3 := driveRequest run2.session run2.mem
+    (symlinkRequest 3 2 uid gid "link".toUTF8 target)
+  let run4 := driveRequest run3.session run3.mem (lookupRequest 4 2 uid gid "link")
+  let run5 := driveRequest run4.session run4.mem (getattrRequest 5 3 uid gid)
+  let expectedAttr : Attr :=
+    { ino := 3, size := 11, blocks := 0, atime := 1, mtime := 1, ctime := 1,
+      atimensec := 0, mtimensec := 0, ctimensec := 0, mode := 0xA1FF, nlink := 1,
+      uid := 1000, gid := 2000, rdev := 0, blksize := 4096, flags := 0 }
+  let expectedEntryOut : EntryOut :=
+    { nodeid := 3, generation := 0, entryValid := 0, attrValid := 0,
+      entryValidNsec := 0, attrValidNsec := 0, attr := expectedAttr }
+  let expectedAttrOut : AttrOut :=
+    { attrValid := 0, attrValidNsec := 0, dummy := 0, attr := expectedAttr }
+  let expectedContent : VirtualContent := { version := 1, data := emptyBytes }
+  let expectedStoredAttr : NodeAttr :=
+    { ino := 3, size := 11, mode := 0o777, nlink := 1, uid := 1000, gid := 2000,
+      mtime := 1, mtimeNsec := 0, atime := 1, atimeNsec := 0, ctime := 1,
+      ctimeNsec := 0 }
+  let storedEntryChecks : List CheckCase :=
+    match Fuse.Provider.findEntry? run3.mem.provider ["data", "link"] with
+    | some entry =>
+      [ checkEq "WM9 stored entry path" ["data", "link"] entry.path
+      , checkEq "WM9 stored entry kind" (NodeKind.virtual expectedContent) entry.kind
+      , checkEq "WM9 stored entry attr" expectedStoredAttr entry.attr
+      , checkEq "WM9 stored entry openPolicy" OpenPolicy.mode entry.openPolicy
+      , checkEq "WM9 stored entry writable" false entry.writable
+      , checkEq "WM9 stored entry contentVersion" (0 : UInt64) entry.contentVersion ]
+    | none =>
+      [ failCase "WM9 stored entry" "expected entry at [data,link], observed none" ]
+  let cases : List CheckCase :=
+    [ checkEq "WM9 setup data nodeid binds 2" (2 : UInt64) (entryNodeIdOf run2.result)
+    , checkEq "WM9 setup nextNodeId binds 3" (3 : NodeId) run2.mem.nextNodeId
+    , checkEq "WM9 setup clock binds 0" (0 : UInt64) run2.mem.clock ]
+    ++ initRun.checks ++ run2.checks ++ run3.checks
+    ++ okEntryChecks "WM9 symlink" run3.result (fun entry =>
+        [ checkEq "WM9 symlink entryOut binds exact" expectedEntryOut entry ])
+    ++ outHeaderChecks "WM9 symlink" 3 (Fuse.outHeaderSize + Fuse.entryOutSize) run3.result
+    ++ [ checkEq "WM9 symlink clock binds 1" (1 : UInt64) run3.mem.clock
+       , checkEq "WM9 symlink nextNodeId binds 4" (4 : NodeId) run3.mem.nextNodeId
+       , checkEq "WM9 symlink handles nextFh unchanged" (1 : UInt64)
+           run3.mem.handles.nextFh
+       , checkEq "WM9 symlink handles list unchanged" ([] : List Handle)
+           run3.mem.handles.handles
+       , checkEq "WM9 symlink nodeId binds 3" (some (3 : NodeId))
+           (Fuse.Mem.nodeId? run3.mem ["data", "link"])
+       , checkEq "WM9 symlink nodePath binds path" (some ["data", "link"])
+           (Fuse.Mem.nodePath? run3.mem 3) ]
+    ++ storedEntryChecks
+    ++ run4.checks
+    ++ okEntryChecks "WM9 lookup" run4.result (fun entry =>
+        [ checkEq "WM9 lookup entryOut binds exact" expectedEntryOut entry ])
+    ++ outHeaderChecks "WM9 lookup" 4 (Fuse.outHeaderSize + Fuse.entryOutSize) run4.result
+    ++ [ checkEq "WM9 lookup clock remains 1" (1 : UInt64) run4.mem.clock
+       , checkEq "WM9 lookup handles unchanged" run3.mem.handles run4.mem.handles ]
+    ++ run5.checks
+    ++ okAttrChecks "WM9 getattr" run5.result (fun out =>
+        [ checkEq "WM9 getattr attrOut binds exact" expectedAttrOut out ])
+    ++ outHeaderChecks "WM9 getattr" 5 (Fuse.outHeaderSize + Fuse.attrOutSize) run5.result
+    ++ [ checkEq "WM9 getattr clock remains 1" (1 : UInt64) run5.mem.clock
+       , checkEq "WM9 getattr handles unchanged" run4.mem.handles run5.mem.handles ]
+  { name := "WM9", cases := cases }
+
+-- WM10 ------------------------------------------------------------------------------------------
+
+def wm10Group : CheckGroup :=
+  let uid : UInt32 := 1000
+  let gid : UInt32 := 2000
+  let groupUid : UInt32 := 1500
+  let groupGid : UInt32 := 2000
+  let otherUid : UInt32 := 1500
+  let otherGid : UInt32 := 3000
+  let emptyBytes : ByteArray := ByteArray.mk #[]
+  let dataAttr : NodeAttr :=
+    { ino := 10, size := 0, mode := 0o755, nlink := 2, uid := 1000, gid := 2000,
+      mtime := 1, mtimeNsec := 0 }
+  let fileAttr : NodeAttr :=
+    { ino := 11, size := 0, mode := 0o644, nlink := 1, uid := 1000, gid := 2000,
+      mtime := 1, mtimeNsec := 0 }
+  let existingAttr : NodeAttr :=
+    { ino := 12, size := 0, mode := 0o644, nlink := 1, uid := 1000, gid := 2000,
+      mtime := 1, mtimeNsec := 0 }
+  let roAttr : NodeAttr :=
+    { ino := 13, size := 0, mode := 0o755, nlink := 2, uid := 1000, gid := 2000,
+      mtime := 1, mtimeNsec := 0 }
+  let denyAttr : NodeAttr :=
+    { ino := 14, size := 0, mode := 0o755, nlink := 2, uid := 1000, gid := 2000,
+      mtime := 1, mtimeNsec := 0 }
+  let noexecAttr : NodeAttr :=
+    { ino := 15, size := 0, mode := 0o600, nlink := 2, uid := 1000, gid := 2000,
+      mtime := 1, mtimeNsec := 0 }
+  let otherOwnerAttr : NodeAttr :=
+    { ino := 16, size := 0, mode := 0o700, nlink := 2, uid := 1000, gid := 2000,
+      mtime := 1, mtimeNsec := 0 }
+  let groupOnlyAttr : NodeAttr :=
+    { ino := 17, size := 0, mode := 0o755, nlink := 2, uid := 0, gid := 0,
+      mtime := 1, mtimeNsec := 0 }
+  let emptyContent : VirtualContent := { version := 1, data := emptyBytes }
+  let state : Fuse.Mem.State :=
+    let s0 := Fuse.Mem.empty
+    let s1 := Fuse.Mem.putBaseEntry s0
+      { path := ["data"], kind := .directory, attr := dataAttr,
+        openPolicy := .mode, writable := true }
+    let s2 := Fuse.Mem.putBaseEntry s1
+      { path := ["data", "file"], kind := .virtual emptyContent, attr := fileAttr,
+        openPolicy := .mode, writable := false }
+    let s3 := Fuse.Mem.putBaseEntry s2
+      { path := ["data", "existing"], kind := .virtual emptyContent,
+        attr := existingAttr, openPolicy := .mode, writable := false }
+    let s4 := Fuse.Mem.putBaseEntry s3
+      { path := ["data", "ro"], kind := .directory, attr := roAttr,
+        openPolicy := .allow, writable := false }
+    let s5 := Fuse.Mem.putBaseEntry s4
+      { path := ["data", "deny"], kind := .directory, attr := denyAttr,
+        openPolicy := .deny .perm, writable := true }
+    let s6 := Fuse.Mem.putBaseEntry s5
+      { path := ["data", "noexec"], kind := .directory, attr := noexecAttr,
+        openPolicy := .mode, writable := true }
+    let s7 := Fuse.Mem.putBaseEntry s6
+      { path := ["data", "other-owner"], kind := .directory, attr := otherOwnerAttr,
+        openPolicy := .mode, writable := true }
+    Fuse.Mem.putBaseEntry s7
+      { path := ["data", "group-only"], kind := .directory, attr := groupOnlyAttr,
+        openPolicy := .mode, writable := true }
+  let symlinkRequest (unique nodeid : UInt64) (uid gid : UInt32)
+      (name target : ByteArray) : Request :=
+    { header := memHeader unique nodeid uid gid,
+      body := RequestBody.symlink name target }
+  let initRun := driveInit (initRequest 1)
+  let run2 := driveRequest initRun.session state (lookupRequest 2 1 uid gid "data")
+  let run3 := driveRequest run2.session run2.mem (lookupRequest 3 2 uid gid "file")
+  let run4 := driveRequest run3.session run3.mem (lookupRequest 4 2 uid gid "existing")
+  let run5 := driveRequest run4.session run4.mem (lookupRequest 5 2 uid gid "ro")
+  let run6 := driveRequest run5.session run5.mem (lookupRequest 6 2 uid gid "deny")
+  let run7 := driveRequest run6.session run6.mem (lookupRequest 7 2 uid gid "noexec")
+  let run8 := driveRequest run7.session run7.mem
+    (lookupRequest 8 2 uid gid "other-owner")
+  let run9 := driveRequest run8.session run8.mem
+    (lookupRequest 9 2 uid gid "group-only")
+  let setupState := run9.mem
+  let name255Str : String := String.ofList (List.replicate 255 'a')
+  let name256Str : String := String.ofList (List.replicate 256 'a')
+  let name255 : ByteArray := name255Str.toUTF8
+  let name256 : ByteArray := name256Str.toUTF8
+  let target4095 : ByteArray := bytesOf (List.replicate 4095 116)
+  let target4096 : ByteArray := bytesOf (List.replicate 4096 116)
+  let errorStepChecks (label : String) (unique : UInt64) (expected : Errno)
+      (prior : Fuse.Mem.State) (run : KernelRun) : List CheckCase :=
+    errorReplyChecks label expected run.result
+    ++ outHeaderChecks label unique Fuse.outHeaderSize run.result
+    ++ [ checkEq s!"{label} whole state unchanged" prior run.mem ]
+  let r20 := driveRequest run9.session setupState
+    (symlinkRequest 20 999 uid gid "a/b".toUTF8 target4096)
+  let r21 := driveRequest r20.session setupState
+    (symlinkRequest 21 3 uid gid "a/b".toUTF8 target4096)
+  let r22 := driveRequest r21.session setupState
+    (symlinkRequest 22 5 uid gid "a/b".toUTF8 target4096)
+  let r23 := driveRequest r22.session setupState
+    (symlinkRequest 23 6 uid gid "a/b".toUTF8 target4096)
+  let r24 := driveRequest r23.session setupState
+    (symlinkRequest 24 7 uid gid "a/b".toUTF8 target4096)
+  let r25 := driveRequest r24.session setupState
+    (symlinkRequest 25 8 otherUid otherGid "a/b".toUTF8 target4096)
+  let r26 := driveRequest r25.session setupState
+    (symlinkRequest 26 9 groupUid groupGid "a/b".toUTF8 target4096)
+  let r27 := driveRequest r26.session setupState
+    (symlinkRequest 27 2 uid gid "a/b".toUTF8 target4096)
+  let r28 := driveRequest r27.session setupState
+    (symlinkRequest 28 2 uid gid ".".toUTF8 target4096)
+  let r29 := driveRequest r28.session setupState
+    (symlinkRequest 29 2 uid gid "..".toUTF8 target4096)
+  let r30 := driveRequest r29.session setupState
+    (symlinkRequest 30 2 uid gid (bytesOf [0xff]) target4096)
+  let r31 := driveRequest r30.session setupState
+    (symlinkRequest 31 2 uid gid name256 target4096)
+  let r32 := driveRequest r31.session setupState
+    (symlinkRequest 32 2 uid gid ".metadata.json".toUTF8 target4096)
+  let r33 := driveRequest r32.session setupState
+    (symlinkRequest 33 2 uid gid "existing".toUTF8 target4096)
+  let r34 := driveRequest r33.session setupState
+    (symlinkRequest 34 2 uid gid "ok4096".toUTF8 target4096)
+  let reqEmptyName : Request :=
+    { header := memHeader 60 2 uid gid,
+      body := RequestBody.symlink emptyBytes emptyBytes }
+  let (stateEmptyName, resEmptyName) := Fuse.Mem.handleRequest setupState reqEmptyName
+  let reqEmptyTarget : Request :=
+    { header := memHeader 61 2 uid gid,
+      body := RequestBody.symlink "ok".toUTF8 emptyBytes }
+  let (stateEmptyTarget, resEmptyTarget) :=
+    Fuse.Mem.handleRequest setupState reqEmptyTarget
+  let r80 := driveRequest r34.session setupState
+    (symlinkRequest 80 2 uid gid name255 target4095)
+  let r81 := driveRequest r80.session r80.mem
+    (symlinkRequest 81 2 uid gid "other4096".toUTF8 target4096)
+  let expectedPositiveAttr : Attr :=
+    { ino := 10, size := 4095, blocks := 0, atime := 1, mtime := 1, ctime := 1,
+      atimensec := 0, mtimensec := 0, ctimensec := 0, mode := 0xA1FF, nlink := 1,
+      uid := 1000, gid := 2000, rdev := 0, blksize := 4096, flags := 0 }
+  let expectedPositiveEntryOut : EntryOut :=
+    { nodeid := 10, generation := 0, entryValid := 0, attrValid := 0,
+      entryValidNsec := 0, attrValidNsec := 0, attr := expectedPositiveAttr }
+  let expectedPositiveStoredAttr : NodeAttr :=
+    { ino := 10, size := 4095, mode := 0o777, nlink := 1, uid := 1000, gid := 2000,
+      mtime := 1, mtimeNsec := 0, atime := 1, atimeNsec := 0, ctime := 1,
+      ctimeNsec := 0 }
+  let positiveEntryChecks : List CheckCase :=
+    match Fuse.Provider.findEntry? r80.mem.provider ["data", name255Str] with
+    | some entry =>
+      [ checkEq "WM10 positive entry path" ["data", name255Str] entry.path
+      , checkEq "WM10 positive entry kind"
+          (NodeKind.virtual { version := 1, data := emptyBytes }) entry.kind
+      , checkEq "WM10 positive entry attr" expectedPositiveStoredAttr entry.attr
+      , checkEq "WM10 positive entry openPolicy" OpenPolicy.mode entry.openPolicy
+      , checkEq "WM10 positive entry writable" false entry.writable
+      , checkEq "WM10 positive entry contentVersion" (0 : UInt64)
+          entry.contentVersion ]
+    | none =>
+      [ failCase "WM10 positive stored entry"
+          "expected stored symlink entry, observed none" ]
+  let setupNodeChecks : List CheckCase :=
+    [ checkEq "WM10 setup data nodeid 2" (2 : UInt64) (entryNodeIdOf run2.result)
+    , checkEq "WM10 setup file nodeid 3" (3 : UInt64) (entryNodeIdOf run3.result)
+    , checkEq "WM10 setup existing nodeid 4" (4 : UInt64) (entryNodeIdOf run4.result)
+    , checkEq "WM10 setup ro nodeid 5" (5 : UInt64) (entryNodeIdOf run5.result)
+    , checkEq "WM10 setup deny nodeid 6" (6 : UInt64) (entryNodeIdOf run6.result)
+    , checkEq "WM10 setup noexec nodeid 7" (7 : UInt64) (entryNodeIdOf run7.result)
+    , checkEq "WM10 setup other-owner nodeid 8" (8 : UInt64) (entryNodeIdOf run8.result)
+    , checkEq "WM10 setup group-only nodeid 9" (9 : UInt64) (entryNodeIdOf run9.result)
+    , checkEq "WM10 setup nextNodeId 10" (10 : NodeId) setupState.nextNodeId
+    , checkEq "WM10 setup clock 0" (0 : UInt64) setupState.clock ]
+  let cases : List CheckCase :=
+    setupNodeChecks
+    ++ initRun.checks ++ run2.checks ++ run3.checks ++ run4.checks ++ run5.checks
+    ++ run6.checks ++ run7.checks ++ run8.checks ++ run9.checks
+    ++ r20.checks
+    ++ errorStepChecks "WM10 unbound parent 999" 20 .noent setupState r20
+    ++ r21.checks
+    ++ errorStepChecks "WM10 parent regular file" 21 .notdir setupState r21
+    ++ r22.checks
+    ++ errorStepChecks "WM10 parent rofs precedes policy" 22 .rofs setupState r22
+    ++ r23.checks
+    ++ errorStepChecks "WM10 parent deny policy" 23 .perm setupState r23
+    ++ r24.checks
+    ++ errorStepChecks "WM10 parent noexec owner" 24 .acces setupState r24
+    ++ r25.checks
+    ++ errorStepChecks "WM10 parent other-owner other caller" 25 .acces setupState r25
+    ++ r26.checks
+    ++ errorStepChecks "WM10 parent group-only group caller" 26 .acces setupState r26
+    ++ r27.checks
+    ++ errorStepChecks "WM10 name slash inval" 27 .inval setupState r27
+    ++ r28.checks
+    ++ errorStepChecks "WM10 name dot inval" 28 .inval setupState r28
+    ++ r29.checks
+    ++ errorStepChecks "WM10 name dotdot inval" 29 .inval setupState r29
+    ++ r30.checks
+    ++ errorStepChecks "WM10 name invalid UTF-8 inval" 30 .inval setupState r30
+    ++ r31.checks
+    ++ errorStepChecks "WM10 name 256 bytes nametoolong" 31 .nametoolong setupState r31
+    ++ r32.checks
+    ++ errorStepChecks "WM10 metadata name exist" 32 .exist setupState r32
+    ++ r33.checks
+    ++ errorStepChecks "WM10 existing child exist" 33 .exist setupState r33
+    ++ r34.checks
+    ++ errorStepChecks "WM10 target 4096 nametoolong" 34 .nametoolong setupState r34
+    ++ errorReplyChecks "WM10 direct empty name" .inval resEmptyName
+    ++ outHeaderChecks "WM10 direct empty name" 60 Fuse.outHeaderSize resEmptyName
+    ++ [ checkEq "WM10 direct empty name whole state unchanged" setupState stateEmptyName ]
+    ++ errorReplyChecks "WM10 direct empty target" .inval resEmptyTarget
+    ++ outHeaderChecks "WM10 direct empty target" 61 Fuse.outHeaderSize resEmptyTarget
+    ++ [ checkEq "WM10 direct empty target whole state unchanged" setupState
+          stateEmptyTarget ]
+    ++ r80.checks
+    ++ okEntryChecks "WM10 positive 255-name 4095-target" r80.result (fun entry =>
+        [ checkEq "WM10 positive entryOut binds exact" expectedPositiveEntryOut entry ])
+    ++ outHeaderChecks "WM10 positive" 80 (Fuse.outHeaderSize + Fuse.entryOutSize)
+        r80.result
+    ++ [ checkEq "WM10 positive clock binds 1" (1 : UInt64) r80.mem.clock
+       , checkEq "WM10 positive nextNodeId binds 11" (11 : NodeId) r80.mem.nextNodeId
+       , checkEq "WM10 positive nodeId binds 10" (some (10 : NodeId))
+           (Fuse.Mem.nodeId? r80.mem ["data", name255Str])
+       , checkEq "WM10 positive nodePath binds path" (some ["data", name255Str])
+           (Fuse.Mem.nodePath? r80.mem 10)
+       , checkEq "WM10 positive handles unchanged" setupState.handles r80.mem.handles ]
+    ++ positiveEntryChecks
+    ++ r81.checks
+    ++ errorStepChecks "WM10 post-positive target 4096 nametoolong" 81 .nametoolong
+        r80.mem r81
+  { name := "WM10", cases := cases }
+
+-- WM11 ------------------------------------------------------------------------------------------
+
+def wm11Group : CheckGroup :=
+  let uid : UInt32 := 1000
+  let gid : UInt32 := 2000
+  let emptyBytes : ByteArray := ByteArray.mk #[]
+  let dataAttr : NodeAttr :=
+    { ino := 10, size := 0, mode := 0o755, nlink := 2, uid := 1000, gid := 2000,
+      mtime := 1, mtimeNsec := 0 }
+  let state : Fuse.Mem.State :=
+    Fuse.Mem.putBaseEntry Fuse.Mem.empty
+      { path := ["data"], kind := .directory, attr := dataAttr,
+        openPolicy := .mode, writable := true }
+  let mknodRequest (unique nodeid : UInt64) (uid gid : UInt32)
+      (mknod : MknodIn) (name : ByteArray) : Request :=
+    { header := memHeader unique nodeid uid gid,
+      body := RequestBody.mknod mknod name }
+  let initRun := driveInit (initRequest 1)
+  let run2 := driveRequest initRun.session state (lookupRequest 2 1 uid gid "data")
+  let run3 := driveRequest run2.session run2.mem
+    (mknodRequest 3 2 uid gid
+      { mode := 0o100666, rdev := 0, umask := 0o022, padding := 0 } "reg1".toUTF8)
+  let run4 := driveRequest run3.session run3.mem
+    (mknodRequest 4 2 uid gid
+      { mode := 0o666, rdev := 0x1234, umask := 0o077, padding := 0 } "reg2".toUTF8)
+  let run5 := driveRequest run4.session run4.mem (openFlagsRequest 5 3 0x0 uid gid)
+  let fh1 := openFhOf run5.result
+  let run6 := driveRequest run5.session run5.mem (readRequest 6 fh1 0 16 uid gid)
+  let expectedAttr1 : Attr :=
+    { ino := 3, size := 0, blocks := 0, atime := 1, mtime := 1, ctime := 1,
+      atimensec := 0, mtimensec := 0, ctimensec := 0, mode := 0x81A4, nlink := 1,
+      uid := 1000, gid := 2000, rdev := 0, blksize := 4096, flags := 0 }
+  let expectedEntryOut1 : EntryOut :=
+    { nodeid := 3, generation := 0, entryValid := 0, attrValid := 0,
+      entryValidNsec := 0, attrValidNsec := 0, attr := expectedAttr1 }
+  let expectedAttr2 : Attr :=
+    { ino := 4, size := 0, blocks := 0, atime := 2, mtime := 2, ctime := 2,
+      atimensec := 0, mtimensec := 0, ctimensec := 0, mode := 0x8180, nlink := 1,
+      uid := 1000, gid := 2000, rdev := 0, blksize := 4096, flags := 0 }
+  let expectedEntryOut2 : EntryOut :=
+    { nodeid := 4, generation := 0, entryValid := 0, attrValid := 0,
+      entryValidNsec := 0, attrValidNsec := 0, attr := expectedAttr2 }
+  let expectedEntry1 : Entry :=
+    { path := ["data", "reg1"],
+      kind := .virtual { version := 1, data := emptyBytes },
+      attr :=
+        { ino := 3, size := 0, mode := 0o644, nlink := 1, uid := 1000, gid := 2000,
+          mtime := 1, mtimeNsec := 0, atime := 1, atimeNsec := 0, ctime := 1,
+          ctimeNsec := 0 },
+      openPolicy := .mode, contentVersion := 0, writable := true }
+  let expectedEntry2 : Entry :=
+    { path := ["data", "reg2"],
+      kind := .virtual { version := 1, data := emptyBytes },
+      attr :=
+        { ino := 4, size := 0, mode := 0o600, nlink := 1, uid := 1000, gid := 2000,
+          mtime := 2, mtimeNsec := 0, atime := 2, atimeNsec := 0, ctime := 2,
+          ctimeNsec := 0 },
+      openPolicy := .mode, contentVersion := 0, writable := true }
+  let cases : List CheckCase :=
+    [ checkEq "WM11 setup data nodeid 2" (2 : UInt64) (entryNodeIdOf run2.result)
+    , checkEq "WM11 setup nextNodeId 3" (3 : NodeId) run2.mem.nextNodeId
+    , checkEq "WM11 setup clock 0" (0 : UInt64) run2.mem.clock ]
+    ++ initRun.checks ++ run2.checks ++ run3.checks
+    ++ okEntryChecks "WM11 mknod reg1" run3.result (fun entry =>
+        [ checkEq "WM11 reg1 entryOut binds exact" expectedEntryOut1 entry ])
+    ++ outHeaderChecks "WM11 mknod reg1" 3 (Fuse.outHeaderSize + Fuse.entryOutSize)
+        run3.result
+    ++ [ checkEq "WM11 reg1 clock binds 1" (1 : UInt64) run3.mem.clock
+       , checkEq "WM11 reg1 nextNodeId binds 4" (4 : NodeId) run3.mem.nextNodeId
+       , checkEq "WM11 reg1 handles nextFh unchanged" (1 : UInt64)
+           run3.mem.handles.nextFh
+       , checkEq "WM11 reg1 handles list unchanged" ([] : List Handle)
+           run3.mem.handles.handles
+       , checkEq "WM11 reg1 nodeId binds 3" (some (3 : NodeId))
+           (Fuse.Mem.nodeId? run3.mem ["data", "reg1"])
+       , checkEq "WM11 reg1 nodePath binds path" (some ["data", "reg1"])
+           (Fuse.Mem.nodePath? run3.mem 3)
+       , checkEq "WM11 reg1 provider entry binds exact"
+           (some expectedEntry1)
+           (Fuse.Provider.findEntry? run3.mem.provider ["data", "reg1"]) ]
+    ++ run4.checks
+    ++ okEntryChecks "WM11 mknod reg2" run4.result (fun entry =>
+        [ checkEq "WM11 reg2 entryOut binds exact" expectedEntryOut2 entry ])
+    ++ outHeaderChecks "WM11 mknod reg2" 4 (Fuse.outHeaderSize + Fuse.entryOutSize)
+        run4.result
+    ++ [ checkEq "WM11 reg2 clock binds 2" (2 : UInt64) run4.mem.clock
+       , checkEq "WM11 reg2 nextNodeId binds 5" (5 : NodeId) run4.mem.nextNodeId
+       , checkEq "WM11 reg2 handles unchanged" run3.mem.handles run4.mem.handles
+       , checkEq "WM11 reg2 nodeId binds 4" (some (4 : NodeId))
+           (Fuse.Mem.nodeId? run4.mem ["data", "reg2"])
+       , checkEq "WM11 reg2 nodePath binds path" (some ["data", "reg2"])
+           (Fuse.Mem.nodePath? run4.mem 4)
+       , checkEq "WM11 reg2 provider entry binds exact"
+           (some expectedEntry2)
+           (Fuse.Provider.findEntry? run4.mem.provider ["data", "reg2"]) ]
+    ++ run5.checks
+    ++ okOpenChecks "WM11 read open reg1" run5.result (fun out =>
+        [ checkEq "WM11 read open fh binds 1" (1 : UInt64) out.fh
+        , checkEq "WM11 read open fh binds prior nextFh" (1 : UInt64)
+            run4.mem.handles.nextFh
+        , checkEq "WM11 read open openFlags zero" (0 : UInt32) out.openFlags
+        , checkEq "WM11 read open backingId zero" (0 : Int32) out.backingId ])
+    ++ outHeaderChecks "WM11 read open reg1" 5 (Fuse.outHeaderSize + Fuse.openOutSize)
+        run5.result
+    ++ [ checkEq "WM11 read open stored handle binds node 3 and snapshot"
+          (some ({ fh := 1, nodeId := 3,
+                   payload := .virtual { version := 1, data := emptyBytes } } : Handle))
+          (run5.mem.handles.findHandle? 1)
+       , checkEq "WM11 read open nextFh binds 2" (2 : UInt64) run5.mem.handles.nextFh
+       , checkEq "WM11 read open clock remains 2" (2 : UInt64) run5.mem.clock
+       , checkEq "WM11 read open provider unchanged" run4.mem.provider run5.mem.provider ]
+    ++ run6.checks
+    ++ okDataChecks "WM11 read reg1 empty" run6.result (fun bytes =>
+        [ checkBytesEq "WM11 read reg1 data binds empty" emptyBytes bytes ])
+    ++ outHeaderChecks "WM11 read reg1" 6 Fuse.outHeaderSize run6.result
+    ++ [ checkEq "WM11 read reg1 state unchanged" run5.mem run6.mem ]
+  { name := "WM11", cases := cases }
+
+-- WM12 ------------------------------------------------------------------------------------------
+
+def wm12Group : CheckGroup :=
+  let uid : UInt32 := 1000
+  let gid : UInt32 := 2000
+  let emptyBytes : ByteArray := ByteArray.mk #[]
+  let dataAttr : NodeAttr :=
+    { ino := 10, size := 0, mode := 0o755, nlink := 2, uid := 1000, gid := 2000,
+      mtime := 1, mtimeNsec := 0 }
+  let state : Fuse.Mem.State :=
+    Fuse.Mem.putBaseEntry Fuse.Mem.empty
+      { path := ["data"], kind := .directory, attr := dataAttr,
+        openPolicy := .mode, writable := true }
+  let mknodRequest (unique nodeid : UInt64) (uid gid : UInt32)
+      (mknod : MknodIn) (name : ByteArray) : Request :=
+    { header := memHeader unique nodeid uid gid,
+      body := RequestBody.mknod mknod name }
+  let initRun := driveInit (initRequest 1)
+  let run2 := driveRequest initRun.session state (lookupRequest 2 1 uid gid "data")
+  let setupState := run2.mem
+  let listingNames (st : Fuse.Mem.State) : List String :=
+    match Fuse.Provider.list st.provider ["data"] with
+    | .ok entries => entries.map (fun entry => entry.name)
+    | .error _ => []
+  let deniedChecks (label : String) (unique : UInt64) (name : String)
+      (run : KernelRun) : List CheckCase :=
+    errorReplyChecks label .notsupp run.result
+    ++ outHeaderChecks label unique Fuse.outHeaderSize run.result
+    ++ [ checkEq s!"{label} whole state unchanged" setupState run.mem
+       , checkEq s!"{label} clock unchanged" (0 : UInt64) run.mem.clock
+       , checkEq s!"{label} nextNodeId unchanged" (3 : NodeId) run.mem.nextNodeId
+       , checkEq s!"{label} nodeId absent" (none : Option NodeId)
+           (Fuse.Mem.nodeId? run.mem ["data", name])
+       , checkEq s!"{label} entry absent" (none : Option Entry)
+           (Fuse.Provider.findEntry? run.mem.provider ["data", name])
+       , checkEq s!"{label} listing names unchanged" (listingNames setupState)
+           (listingNames run.mem) ]
+  let r10 := driveRequest run2.session setupState
+    (mknodRequest 10 2 uid gid
+      { mode := 0o10644, rdev := 0, umask := 0o022, padding := 0 } "fifo".toUTF8)
+  let r11 := driveRequest r10.session setupState
+    (mknodRequest 11 2 uid gid
+      { mode := 0o20644, rdev := 0x1234, umask := 0o077, padding := 0 } "chr".toUTF8)
+  let r12 := driveRequest r11.session setupState
+    (mknodRequest 12 2 uid gid
+      { mode := 0o60644, rdev := 0x5678, umask := 0, padding := 0 } "blk".toUTF8)
+  let r13 := driveRequest r12.session setupState
+    (mknodRequest 13 2 uid gid
+      { mode := 0o40644, rdev := 0, umask := 0o022, padding := 0 } "dir".toUTF8)
+  let r14 := driveRequest r13.session setupState
+    (mknodRequest 14 2 uid gid
+      { mode := 0o120777, rdev := 0, umask := 0o077, padding := 0 } "lnk".toUTF8)
+  let r15 := driveRequest r14.session setupState
+    (mknodRequest 15 2 uid gid
+      { mode := 0o140644, rdev := 0, umask := 0, padding := 0 } "sock".toUTF8)
+  let r16 := driveRequest r15.session setupState
+    (mknodRequest 16 2 uid gid
+      { mode := 0o30644, rdev := 0, umask := 0o022, padding := 0 } "unk3".toUTF8)
+  let r17 := driveRequest r16.session setupState
+    (mknodRequest 17 2 uid gid
+      { mode := 0o170644, rdev := 0, umask := 0o077, padding := 0 } "unkf".toUTF8)
+  let r19 := driveRequest r17.session setupState
+    (mknodRequest 19 2 uid gid
+      { mode := 0o100644, rdev := 0, umask := 0, padding := 0 } "reg".toUTF8)
+  let expectedPositiveAttr : Attr :=
+    { ino := 3, size := 0, blocks := 0, atime := 1, mtime := 1, ctime := 1,
+      atimensec := 0, mtimensec := 0, ctimensec := 0, mode := 0x81A4, nlink := 1,
+      uid := 1000, gid := 2000, rdev := 0, blksize := 4096, flags := 0 }
+  let expectedPositiveEntryOut : EntryOut :=
+    { nodeid := 3, generation := 0, entryValid := 0, attrValid := 0,
+      entryValidNsec := 0, attrValidNsec := 0, attr := expectedPositiveAttr }
+  let expectedPositiveEntry : Entry :=
+    { path := ["data", "reg"],
+      kind := .virtual { version := 1, data := emptyBytes },
+      attr :=
+        { ino := 3, size := 0, mode := 0o644, nlink := 1, uid := 1000, gid := 2000,
+          mtime := 1, mtimeNsec := 0, atime := 1, atimeNsec := 0, ctime := 1,
+          ctimeNsec := 0 },
+      openPolicy := .mode, contentVersion := 0, writable := true }
+  let cases : List CheckCase :=
+    [ checkEq "WM12 setup data nodeid 2" (2 : UInt64) (entryNodeIdOf run2.result)
+    , checkEq "WM12 setup nextNodeId 3" (3 : NodeId) run2.mem.nextNodeId
+    , checkEq "WM12 setup clock 0" (0 : UInt64) run2.mem.clock
+    , checkEq "WM12 notsupp errno encodes -95" (-95 : Int32) Errno.notsupp.toInt32 ]
+    ++ initRun.checks ++ run2.checks
+    ++ r10.checks ++ deniedChecks "WM12 fifo S_IFIFO" 10 "fifo" r10
+    ++ r11.checks ++ deniedChecks "WM12 chr S_IFCHR" 11 "chr" r11
+    ++ r12.checks ++ deniedChecks "WM12 blk S_IFBLK" 12 "blk" r12
+    ++ r13.checks ++ deniedChecks "WM12 dir S_IFDIR" 13 "dir" r13
+    ++ r14.checks ++ deniedChecks "WM12 lnk S_IFLNK" 14 "lnk" r14
+    ++ r15.checks ++ deniedChecks "WM12 sock S_IFSOCK" 15 "sock" r15
+    ++ r16.checks ++ deniedChecks "WM12 unknown 0x3000" 16 "unk3" r16
+    ++ r17.checks ++ deniedChecks "WM12 unknown 0xF000" 17 "unkf" r17
+    ++ r19.checks
+    ++ okEntryChecks "WM12 regular control" r19.result (fun entry =>
+        [ checkEq "WM12 regular control entryOut binds exact"
+            expectedPositiveEntryOut entry ])
+    ++ outHeaderChecks "WM12 regular control" 19
+        (Fuse.outHeaderSize + Fuse.entryOutSize) r19.result
+    ++ [ checkEq "WM12 regular control clock binds 1" (1 : UInt64) r19.mem.clock
+       , checkEq "WM12 regular control nextNodeId binds 4" (4 : NodeId)
+           r19.mem.nextNodeId
+       , checkEq "WM12 regular control nodeId binds 3" (some (3 : NodeId))
+           (Fuse.Mem.nodeId? r19.mem ["data", "reg"])
+       , checkEq "WM12 regular control nodePath binds path" (some ["data", "reg"])
+           (Fuse.Mem.nodePath? r19.mem 3)
+       , checkEq "WM12 regular control provider entry binds exact"
+           (some expectedPositiveEntry)
+           (Fuse.Provider.findEntry? r19.mem.provider ["data", "reg"]) ]
+  { name := "WM12", cases := cases }
+
+-- WM13 ------------------------------------------------------------------------------------------
+
+def wm13Group : CheckGroup :=
+  let uid : UInt32 := 1000
+  let gid : UInt32 := 2000
+  let groupUid : UInt32 := 1500
+  let groupGid : UInt32 := 2000
+  let otherUid : UInt32 := 1500
+  let otherGid : UInt32 := 3000
+  let emptyBytes : ByteArray := ByteArray.mk #[]
+  let dataAttr : NodeAttr :=
+    { ino := 10, size := 0, mode := 0o755, nlink := 2, uid := 1000, gid := 2000,
+      mtime := 1, mtimeNsec := 0 }
+  let fileAttr : NodeAttr :=
+    { ino := 11, size := 0, mode := 0o644, nlink := 1, uid := 1000, gid := 2000,
+      mtime := 1, mtimeNsec := 0 }
+  let existingAttr : NodeAttr :=
+    { ino := 12, size := 0, mode := 0o644, nlink := 1, uid := 1000, gid := 2000,
+      mtime := 1, mtimeNsec := 0 }
+  let roAttr : NodeAttr :=
+    { ino := 13, size := 0, mode := 0o755, nlink := 2, uid := 1000, gid := 2000,
+      mtime := 1, mtimeNsec := 0 }
+  let denyAttr : NodeAttr :=
+    { ino := 14, size := 0, mode := 0o755, nlink := 2, uid := 1000, gid := 2000,
+      mtime := 1, mtimeNsec := 0 }
+  let noexecAttr : NodeAttr :=
+    { ino := 15, size := 0, mode := 0o600, nlink := 2, uid := 1000, gid := 2000,
+      mtime := 1, mtimeNsec := 0 }
+  let otherOwnerAttr : NodeAttr :=
+    { ino := 16, size := 0, mode := 0o700, nlink := 2, uid := 1000, gid := 2000,
+      mtime := 1, mtimeNsec := 0 }
+  let groupOnlyAttr : NodeAttr :=
+    { ino := 17, size := 0, mode := 0o755, nlink := 2, uid := 0, gid := 0,
+      mtime := 1, mtimeNsec := 0 }
+  let emptyContent : VirtualContent := { version := 1, data := emptyBytes }
+  let state : Fuse.Mem.State :=
+    let s0 := Fuse.Mem.empty
+    let s1 := Fuse.Mem.putBaseEntry s0
+      { path := ["data"], kind := .directory, attr := dataAttr,
+        openPolicy := .mode, writable := true }
+    let s2 := Fuse.Mem.putBaseEntry s1
+      { path := ["data", "file"], kind := .virtual emptyContent, attr := fileAttr,
+        openPolicy := .mode, writable := false }
+    let s3 := Fuse.Mem.putBaseEntry s2
+      { path := ["data", "existing"], kind := .virtual emptyContent,
+        attr := existingAttr, openPolicy := .mode, writable := false }
+    let s4 := Fuse.Mem.putBaseEntry s3
+      { path := ["data", "ro"], kind := .directory, attr := roAttr,
+        openPolicy := .allow, writable := false }
+    let s5 := Fuse.Mem.putBaseEntry s4
+      { path := ["data", "deny"], kind := .directory, attr := denyAttr,
+        openPolicy := .deny .perm, writable := true }
+    let s6 := Fuse.Mem.putBaseEntry s5
+      { path := ["data", "noexec"], kind := .directory, attr := noexecAttr,
+        openPolicy := .mode, writable := true }
+    let s7 := Fuse.Mem.putBaseEntry s6
+      { path := ["data", "other-owner"], kind := .directory, attr := otherOwnerAttr,
+        openPolicy := .mode, writable := true }
+    Fuse.Mem.putBaseEntry s7
+      { path := ["data", "group-only"], kind := .directory, attr := groupOnlyAttr,
+        openPolicy := .mode, writable := true }
+  let mknodRequest (unique nodeid : UInt64) (uid gid : UInt32)
+      (mknod : MknodIn) (name : ByteArray) : Request :=
+    { header := memHeader unique nodeid uid gid,
+      body := RequestBody.mknod mknod name }
+  let fifoMknod : MknodIn :=
+    { mode := 0o10644, rdev := 0, umask := 0o022, padding := 0 }
+  let initRun := driveInit (initRequest 1)
+  let run2 := driveRequest initRun.session state (lookupRequest 2 1 uid gid "data")
+  let run3 := driveRequest run2.session run2.mem (lookupRequest 3 2 uid gid "file")
+  let run4 := driveRequest run3.session run3.mem (lookupRequest 4 2 uid gid "existing")
+  let run5 := driveRequest run4.session run4.mem (lookupRequest 5 2 uid gid "ro")
+  let run6 := driveRequest run5.session run5.mem (lookupRequest 6 2 uid gid "deny")
+  let run7 := driveRequest run6.session run6.mem (lookupRequest 7 2 uid gid "noexec")
+  let run8 := driveRequest run7.session run7.mem
+    (lookupRequest 8 2 uid gid "other-owner")
+  let run9 := driveRequest run8.session run8.mem
+    (lookupRequest 9 2 uid gid "group-only")
+  let setupState := run9.mem
+  let name255Str : String := String.ofList (List.replicate 255 'a')
+  let name256Str : String := String.ofList (List.replicate 256 'a')
+  let name255 : ByteArray := name255Str.toUTF8
+  let name256 : ByteArray := name256Str.toUTF8
+  let errorStepChecks (label : String) (unique : UInt64) (expected : Errno)
+      (prior : Fuse.Mem.State) (run : KernelRun) : List CheckCase :=
+    errorReplyChecks label expected run.result
+    ++ outHeaderChecks label unique Fuse.outHeaderSize run.result
+    ++ [ checkEq s!"{label} whole state unchanged" prior run.mem ]
+  let r20 := driveRequest run9.session setupState
+    (mknodRequest 20 999 uid gid fifoMknod "valid".toUTF8)
+  let r21 := driveRequest r20.session setupState
+    (mknodRequest 21 3 uid gid fifoMknod "valid".toUTF8)
+  let r22 := driveRequest r21.session setupState
+    (mknodRequest 22 5 uid gid fifoMknod "valid".toUTF8)
+  let r23 := driveRequest r22.session setupState
+    (mknodRequest 23 6 uid gid fifoMknod "valid".toUTF8)
+  let r24 := driveRequest r23.session setupState
+    (mknodRequest 24 7 uid gid fifoMknod "valid".toUTF8)
+  let r25 := driveRequest r24.session setupState
+    (mknodRequest 25 8 otherUid otherGid fifoMknod "valid".toUTF8)
+  let r26 := driveRequest r25.session setupState
+    (mknodRequest 26 9 groupUid groupGid fifoMknod "valid".toUTF8)
+  let r27 := driveRequest r26.session setupState
+    (mknodRequest 27 2 uid gid fifoMknod "a/b".toUTF8)
+  let r28 := driveRequest r27.session setupState
+    (mknodRequest 28 2 uid gid fifoMknod ".".toUTF8)
+  let r29 := driveRequest r28.session setupState
+    (mknodRequest 29 2 uid gid fifoMknod "..".toUTF8)
+  let r30 := driveRequest r29.session setupState
+    (mknodRequest 30 2 uid gid fifoMknod (bytesOf [0xff]))
+  let r31 := driveRequest r30.session setupState
+    (mknodRequest 31 2 uid gid fifoMknod name256)
+  let r32 := driveRequest r31.session setupState
+    (mknodRequest 32 2 uid gid fifoMknod ".metadata.json".toUTF8)
+  let r33 := driveRequest r32.session setupState
+    (mknodRequest 33 2 uid gid fifoMknod "existing".toUTF8)
+  let reqEmptyName : Request :=
+    { header := memHeader 34 2 uid gid,
+      body := RequestBody.mknod
+        { mode := 0o10644, rdev := 0, umask := 0o022, padding := 0 } emptyBytes }
+  let (stateEmptyName, resEmptyName) := Fuse.Mem.handleRequest setupState reqEmptyName
+  let r35 := driveRequest r33.session setupState
+    (mknodRequest 35 2 uid gid
+      { mode := 0o100644, rdev := 0, umask := 0, padding := 0 } name255)
+  let expectedPositiveAttr : Attr :=
+    { ino := 10, size := 0, blocks := 0, atime := 1, mtime := 1, ctime := 1,
+      atimensec := 0, mtimensec := 0, ctimensec := 0, mode := 0x81A4, nlink := 1,
+      uid := 1000, gid := 2000, rdev := 0, blksize := 4096, flags := 0 }
+  let expectedPositiveEntryOut : EntryOut :=
+    { nodeid := 10, generation := 0, entryValid := 0, attrValid := 0,
+      entryValidNsec := 0, attrValidNsec := 0, attr := expectedPositiveAttr }
+  let expectedPositiveEntry : Entry :=
+    { path := ["data", name255Str],
+      kind := .virtual { version := 1, data := emptyBytes },
+      attr :=
+        { ino := 10, size := 0, mode := 0o644, nlink := 1, uid := 1000, gid := 2000,
+          mtime := 1, mtimeNsec := 0, atime := 1, atimeNsec := 0, ctime := 1,
+          ctimeNsec := 0 },
+      openPolicy := .mode, contentVersion := 0, writable := true }
+  let setupNodeChecks : List CheckCase :=
+    [ checkEq "WM13 setup data nodeid 2" (2 : UInt64) (entryNodeIdOf run2.result)
+    , checkEq "WM13 setup file nodeid 3" (3 : UInt64) (entryNodeIdOf run3.result)
+    , checkEq "WM13 setup existing nodeid 4" (4 : UInt64) (entryNodeIdOf run4.result)
+    , checkEq "WM13 setup ro nodeid 5" (5 : UInt64) (entryNodeIdOf run5.result)
+    , checkEq "WM13 setup deny nodeid 6" (6 : UInt64) (entryNodeIdOf run6.result)
+    , checkEq "WM13 setup noexec nodeid 7" (7 : UInt64) (entryNodeIdOf run7.result)
+    , checkEq "WM13 setup other-owner nodeid 8" (8 : UInt64) (entryNodeIdOf run8.result)
+    , checkEq "WM13 setup group-only nodeid 9" (9 : UInt64) (entryNodeIdOf run9.result)
+    , checkEq "WM13 setup nextNodeId 10" (10 : NodeId) setupState.nextNodeId
+    , checkEq "WM13 setup clock 0" (0 : UInt64) setupState.clock ]
+  let cases : List CheckCase :=
+    setupNodeChecks
+    ++ initRun.checks ++ run2.checks ++ run3.checks ++ run4.checks ++ run5.checks
+    ++ run6.checks ++ run7.checks ++ run8.checks ++ run9.checks
+    ++ r20.checks
+    ++ errorStepChecks "WM13 unbound parent 999" 20 .noent setupState r20
+    ++ r21.checks
+    ++ errorStepChecks "WM13 parent regular file" 21 .notdir setupState r21
+    ++ r22.checks
+    ++ errorStepChecks "WM13 parent rofs precedes policy" 22 .rofs setupState r22
+    ++ r23.checks
+    ++ errorStepChecks "WM13 parent deny policy" 23 .perm setupState r23
+    ++ r24.checks
+    ++ errorStepChecks "WM13 parent noexec owner" 24 .acces setupState r24
+    ++ r25.checks
+    ++ errorStepChecks "WM13 parent other-owner other caller" 25 .acces setupState r25
+    ++ r26.checks
+    ++ errorStepChecks "WM13 parent group-only group caller" 26 .acces setupState r26
+    ++ r27.checks
+    ++ errorStepChecks "WM13 name slash inval precedes type" 27 .inval setupState r27
+    ++ r28.checks
+    ++ errorStepChecks "WM13 name dot inval precedes type" 28 .inval setupState r28
+    ++ r29.checks
+    ++ errorStepChecks "WM13 name dotdot inval precedes type" 29 .inval setupState r29
+    ++ r30.checks
+    ++ errorStepChecks "WM13 name invalid UTF-8 inval precedes type" 30 .inval
+        setupState r30
+    ++ r31.checks
+    ++ errorStepChecks "WM13 name 256 bytes nametoolong precedes type" 31 .nametoolong
+        setupState r31
+    ++ r32.checks
+    ++ errorStepChecks "WM13 metadata name exist precedes type" 32 .exist setupState r32
+    ++ r33.checks
+    ++ errorStepChecks "WM13 existing child exist precedes type" 33 .exist setupState r33
+    ++ errorReplyChecks "WM13 direct empty name" .inval resEmptyName
+    ++ outHeaderChecks "WM13 direct empty name" 34 Fuse.outHeaderSize resEmptyName
+    ++ [ checkEq "WM13 direct empty name whole state unchanged" setupState stateEmptyName ]
+    ++ r35.checks
+    ++ okEntryChecks "WM13 positive 255-name regular" r35.result (fun entry =>
+        [ checkEq "WM13 positive entryOut binds exact" expectedPositiveEntryOut entry ])
+    ++ outHeaderChecks "WM13 positive" 35 (Fuse.outHeaderSize + Fuse.entryOutSize)
+        r35.result
+    ++ [ checkEq "WM13 positive clock binds 1" (1 : UInt64) r35.mem.clock
+       , checkEq "WM13 positive nextNodeId binds 11" (11 : NodeId) r35.mem.nextNodeId
+       , checkEq "WM13 positive nodeId binds 10" (some (10 : NodeId))
+           (Fuse.Mem.nodeId? r35.mem ["data", name255Str])
+       , checkEq "WM13 positive nodePath binds path" (some ["data", name255Str])
+           (Fuse.Mem.nodePath? r35.mem 10)
+       , checkEq "WM13 positive handles unchanged" setupState.handles r35.mem.handles
+       , checkEq "WM13 positive provider entry binds exact"
+           (some expectedPositiveEntry)
+           (Fuse.Provider.findEntry? r35.mem.provider ["data", name255Str]) ]
+  { name := "WM13", cases := cases }
+
+-- MEM14 -----------------------------------------------------------------------------------------
+
+def mem14Group : CheckGroup :=
+  let uid : UInt32 := 1000
+  let gid : UInt32 := 2000
+  let emptyBytes : ByteArray := ByteArray.mk #[]
+  let target : ByteArray := "target/path".toUTF8
+  let dataAttr : NodeAttr :=
+    { ino := 10, size := 0, mode := 0o755, nlink := 2, uid := 1000, gid := 2000,
+      mtime := 1, mtimeNsec := 0 }
+  let fileAttr : NodeAttr :=
+    { ino := 11, size := 0, mode := 0o644, nlink := 1, uid := 1000, gid := 2000,
+      mtime := 1, mtimeNsec := 0 }
+  let emptyContent : VirtualContent := { version := 1, data := emptyBytes }
+  let state : Fuse.Mem.State :=
+    let s0 := Fuse.Mem.empty
+    let s1 := Fuse.Mem.putBaseEntry s0
+      { path := ["data"], kind := .directory, attr := dataAttr,
+        openPolicy := .mode, writable := true }
+    Fuse.Mem.putBaseEntry s1
+      { path := ["data", "file"], kind := .virtual emptyContent, attr := fileAttr,
+        openPolicy := .mode, writable := true }
+  let symlinkRequest (unique nodeid : UInt64) (uid gid : UInt32)
+      (name target : ByteArray) : Request :=
+    { header := memHeader unique nodeid uid gid,
+      body := RequestBody.symlink name target }
+  let readlinkRequest (unique nodeid : UInt64) (uid gid : UInt32) : Request :=
+    { header := memHeader unique nodeid uid gid, body := .readlink }
+  let initRun := driveInit (initRequest 1)
+  let run2 := driveRequest initRun.session state (lookupRequest 2 1 uid gid "data")
+  let run3 := driveRequest run2.session run2.mem
+    (symlinkRequest 3 2 uid gid "link".toUTF8 target)
+  let run4 := driveRequest run3.session run3.mem (readlinkRequest 4 3 uid gid)
+  let run5 := driveRequest run4.session run4.mem (getattrRequest 5 3 uid gid)
+  let run6 := driveRequest run5.session run5.mem (lookupRequest 6 2 uid gid "link")
+  let run7 := driveRequest run6.session run6.mem (openFlagsRequest 7 3 0x0 uid gid)
+  let run8 := driveRequest run7.session run7.mem (openFlagsRequest 8 3 0x1 uid gid)
+  let run9 := driveRequest run8.session run8.mem (readlinkRequest 9 2 uid gid)
+  let run10Lookup := driveRequest run9.session run9.mem
+    (lookupRequest 40 2 uid gid "file")
+  let run10Readlink := driveRequest run10Lookup.session run10Lookup.mem
+    (readlinkRequest 10 4 uid gid)
+  let run11 := driveRequest run10Readlink.session run10Readlink.mem
+    (readlinkRequest 11 999 uid gid)
+  let run12 := driveRequest run11.session run11.mem (opendirRequest 12 2 uid gid)
+  let run13 := driveRequest run12.session run12.mem
+    (readdirRequest 13 1 0 4096 uid gid)
+  let run14 := driveRequest run13.session run13.mem (releasedirRequest 14 1 uid gid)
+  let expectedAttr : Attr :=
+    { ino := 3, size := 11, blocks := 0, atime := 1, mtime := 1, ctime := 1,
+      atimensec := 0, mtimensec := 0, ctimensec := 0, mode := 0xA1FF, nlink := 1,
+      uid := 1000, gid := 2000, rdev := 0, blksize := 4096, flags := 0 }
+  let expectedEntryOut : EntryOut :=
+    { nodeid := 3, generation := 0, entryValid := 0, attrValid := 0,
+      entryValidNsec := 0, attrValidNsec := 0, attr := expectedAttr }
+  let expectedAttrOut : AttrOut :=
+    { attrValid := 0, attrValidNsec := 0, dummy := 0, attr := expectedAttr }
+  let expectedDirents : List Dirent :=
+    [ { ino := 5, off := 1, direntType := 8, name := ".metadata.json".toUTF8 }
+    , { ino := 4, off := 2, direntType := 8, name := "file".toUTF8 }
+    , { ino := 3, off := 3, direntType := 10, name := "link".toUTF8 } ]
+  let expectedReaddirLen : Nat :=
+    Fuse.outHeaderSize + Fuse.direntSize ".metadata.json".toUTF8.size
+      + Fuse.direntSize "file".toUTF8.size + Fuse.direntSize "link".toUTF8.size
+  let cases : List CheckCase :=
+    [ checkEq "MEM14 setup data nodeid 2" (2 : UInt64) (entryNodeIdOf run2.result)
+    , checkEq "MEM14 setup nextNodeId 3" (3 : NodeId) run2.mem.nextNodeId
+    , checkEq "MEM14 setup clock 0" (0 : UInt64) run2.mem.clock ]
+    ++ initRun.checks ++ run2.checks ++ run3.checks
+    ++ okEntryChecks "MEM14 symlink link" run3.result (fun entry =>
+        [ checkEq "MEM14 symlink entryOut binds exact" expectedEntryOut entry ])
+    ++ outHeaderChecks "MEM14 symlink link" 3
+        (Fuse.outHeaderSize + Fuse.entryOutSize) run3.result
+    ++ [ checkEq "MEM14 symlink clock binds 1" (1 : UInt64) run3.mem.clock
+       , checkEq "MEM14 symlink nextNodeId binds 4" (4 : NodeId) run3.mem.nextNodeId
+       , checkEq "MEM14 symlink handles nextFh 1" (1 : UInt64)
+           run3.mem.handles.nextFh
+       , checkEq "MEM14 symlink handles list empty" ([] : List Handle)
+           run3.mem.handles.handles
+       , checkEq "MEM14 symlink nodeId binds 3" (some (3 : NodeId))
+           (Fuse.Mem.nodeId? run3.mem ["data", "link"])
+       , checkEq "MEM14 symlink nodePath binds path" (some ["data", "link"])
+           (Fuse.Mem.nodePath? run3.mem 3) ]
+    ++ run4.checks
+    ++ okDataChecks "MEM14 readlink link" run4.result (fun bytes =>
+        [ checkBytesEq "MEM14 readlink target bytes" target bytes ])
+    ++ outHeaderChecks "MEM14 readlink link" 4 (Fuse.outHeaderSize + target.size)
+        run4.result
+    ++ [ checkEq "MEM14 readlink leaves whole state unchanged" run3.mem run4.mem ]
+    ++ run5.checks
+    ++ okAttrChecks "MEM14 getattr link" run5.result (fun out =>
+        [ checkEq "MEM14 getattr attrOut binds exact" expectedAttrOut out ])
+    ++ outHeaderChecks "MEM14 getattr link" 5 (Fuse.outHeaderSize + Fuse.attrOutSize)
+        run5.result
+    ++ [ checkEq "MEM14 getattr leaves state unchanged" run4.mem run5.mem ]
+    ++ run6.checks
+    ++ okEntryChecks "MEM14 lookup link" run6.result (fun entry =>
+        [ checkEq "MEM14 lookup entryOut binds exact" expectedEntryOut entry ])
+    ++ outHeaderChecks "MEM14 lookup link" 6 (Fuse.outHeaderSize + Fuse.entryOutSize)
+        run6.result
+    ++ [ checkEq "MEM14 lookup link state unchanged" run5.mem run6.mem ]
+    ++ run7.checks
+    ++ errorReplyChecks "MEM14 read open symlink" .loop run7.result
+    ++ outHeaderChecks "MEM14 read open symlink" 7 Fuse.outHeaderSize run7.result
+    ++ [ checkEq "MEM14 read open symlink state unchanged" run6.mem run7.mem
+       , checkEq "MEM14 read open symlink nextFh 1" (1 : UInt64)
+           run7.mem.handles.nextFh
+       , checkEq "MEM14 read open symlink handles empty" ([] : List Handle)
+           run7.mem.handles.handles
+       , checkEq "MEM14 read open symlink clock 1" (1 : UInt64) run7.mem.clock ]
+    ++ run8.checks
+    ++ errorReplyChecks "MEM14 write open symlink" .loop run8.result
+    ++ outHeaderChecks "MEM14 write open symlink" 8 Fuse.outHeaderSize run8.result
+    ++ [ checkEq "MEM14 write open symlink state unchanged" run7.mem run8.mem ]
+    ++ run9.checks
+    ++ errorReplyChecks "MEM14 readlink directory" .inval run9.result
+    ++ outHeaderChecks "MEM14 readlink directory" 9 Fuse.outHeaderSize run9.result
+    ++ [ checkEq "MEM14 readlink directory state unchanged" run8.mem run9.mem ]
+    ++ run10Lookup.checks
+    ++ okEntryChecks "MEM14 lookup file" run10Lookup.result (fun entry =>
+        [ checkEq "MEM14 lookup file nodeid binds 4" (4 : UInt64) entry.nodeid ])
+    ++ outHeaderChecks "MEM14 lookup file" 40
+        (Fuse.outHeaderSize + Fuse.entryOutSize) run10Lookup.result
+    ++ [ checkEq "MEM14 lookup file binds node 4" (some (4 : NodeId))
+           (Fuse.Mem.nodeId? run10Lookup.mem ["data", "file"])
+       , checkEq "MEM14 lookup file nextNodeId binds 5" (5 : NodeId)
+           run10Lookup.mem.nextNodeId ]
+    ++ run10Readlink.checks
+    ++ errorReplyChecks "MEM14 readlink regular file" .inval run10Readlink.result
+    ++ outHeaderChecks "MEM14 readlink regular file" 10 Fuse.outHeaderSize
+        run10Readlink.result
+    ++ [ checkEq "MEM14 readlink regular file state unchanged"
+          run10Lookup.mem run10Readlink.mem
+       , checkEq "MEM14 readlink regular file clock 1" (1 : UInt64)
+           run10Readlink.mem.clock
+       , checkEq "MEM14 readlink regular file nextFh 1" (1 : UInt64)
+           run10Readlink.mem.handles.nextFh ]
+    ++ run11.checks
+    ++ errorReplyChecks "MEM14 readlink unbound 999" .noent run11.result
+    ++ outHeaderChecks "MEM14 readlink unbound 999" 11 Fuse.outHeaderSize run11.result
+    ++ [ checkEq "MEM14 readlink unbound state unchanged"
+          run10Readlink.mem run11.mem ]
+    ++ run12.checks
+    ++ okOpenChecks "MEM14 opendir data" run12.result (fun out =>
+        [ checkEq "MEM14 opendir fh binds 1" (1 : UInt64) out.fh
+        , checkEq "MEM14 opendir openFlags zero" (0 : UInt32) out.openFlags
+        , checkEq "MEM14 opendir backingId zero" (0 : Int32) out.backingId ])
+    ++ outHeaderChecks "MEM14 opendir data" 12 (Fuse.outHeaderSize + Fuse.openOutSize)
+        run12.result
+    ++ [ checkEq "MEM14 opendir binds metadata node 5" (some (5 : NodeId))
+           (Fuse.Mem.nodeId? run12.mem ["data", ".metadata.json"])
+       , checkEq "MEM14 opendir nextNodeId binds 6" (6 : NodeId)
+           run12.mem.nextNodeId
+       , checkEq "MEM14 opendir dirHandles binds fh 1 node 2"
+           [{ fh := 1, nodeId := 2 }] run12.mem.dirHandles
+       , checkEq "MEM14 opendir clock stays 1" (1 : UInt64) run12.mem.clock
+       , checkEq "MEM14 opendir handles unchanged" run11.mem.handles run12.mem.handles
+       , checkEq "MEM14 opendir provider unchanged" run11.mem.provider run12.mem.provider ]
+    ++ run13.checks
+    ++ okDirectoryChecks "MEM14 readdir data" run13.result (fun entries =>
+        [ checkEq "MEM14 readdir entries bind exact" expectedDirents entries ])
+    ++ outHeaderChecks "MEM14 readdir data" 13 expectedReaddirLen run13.result
+    ++ [ checkEq "MEM14 readdir leaves state unchanged" run12.mem run13.mem ]
+    ++ run14.checks
+    ++ okEmptyChecks "MEM14 releasedir" run14.result
+    ++ outHeaderChecks "MEM14 releasedir" 14 Fuse.outHeaderSize run14.result
+    ++ [ checkEq "MEM14 releasedir clears dirHandles" ([] : List Fuse.Mem.DirHandle)
+           run14.mem.dirHandles
+       , checkEq "MEM14 releasedir clears dirStreams" ([] : List Fuse.Mem.DirStream)
+           run14.mem.dirStreams
+       , checkEq "MEM14 releasedir clock stays 1" (1 : UInt64) run14.mem.clock
+       , checkEq "MEM14 releasedir handles unchanged" run13.mem.handles
+           run14.mem.handles
+       , checkEq "MEM14 releasedir nextFh 1" (1 : UInt64)
+           run14.mem.handles.nextFh ]
+  { name := "MEM14", cases := cases }
+
 def main : IO Unit := do
   let groups :=
     [ mem1Group, mem2Group, mem3Group, mem4Group, mem5Group, mem6Group,
       mem7Group, mem8Group, mem9Group, mem10Group, mem11Group, mem12Group,
       mem13Group, wm1Group, wm2Group, wm3aGroup, wm3bGroup, wm4aGroup, wm4bGroup,
       wm5aGroup, wm5bGroup, wm6aGroup, wm6bGroup, wm7aGroup, wm7bGroup,
-      wm8aGroup, wm8bGroup ]
+      wm8aGroup, wm8bGroup, wm9Group, wm10Group, wm11Group, wm12Group,
+      wm13Group, mem14Group ]
   let ok ← runGroups groups
   if !ok then IO.Process.exit 1
 

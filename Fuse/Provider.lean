@@ -11,7 +11,11 @@ base entries, and each user scope keeps its own metadata for a storage directory
 metadata is rendered deterministically into the synthetic virtual file `.metadata.json`, which
 takes precedence over a stored entry of the same name at the directory. Entries and resolved
 targets carry an explicit `writable` designation (off by default); resolution propagates it from
-the stored entry, and the synthetic `.metadata.json` target is always non-writable.
+the stored entry, and the synthetic `.metadata.json` target is always non-writable. Entries and
+resolved targets also carry an optional symbolic-link target (`symlinkTarget`, absent by default),
+which resolution propagates from the stored entry; a directory listing reports a stored entry with
+a symlink target as `EntryKind.symlink`, while the synthetic `.metadata.json` target has no
+symlink target.
 
 Resolution reports the target node kind, attributes, effective open policy, and writable flag
 together with the cache-miss action the caller must satisfy: fetching a backing file, generating
@@ -146,10 +150,19 @@ def applyRemap (rules : List RemapRule) (path : Path) : Path :=
     else
       applyRemap rest path
 
+private def reprBytes (b : ByteArray) : String :=
+  "[" ++ String.intercalate ", " (b.toList.map (fun x => toString x.toNat)) ++ "]"
+
+private def reprSymlinkTarget (target : Option ByteArray) : String :=
+  match target with
+  | none => "none"
+  | some bytes => "some " ++ reprBytes bytes
+
 /-- A stored entry at a storage path: its kind, attributes, its default open policy, its
-per-path content version, and opt-in writability (default off; only writable entries accept
-write-intent opens or content mutation). The content version defaults to `0` so existing entry
-constructions remain valid. -/
+per-path content version, opt-in writability (default off; only writable entries accept
+write-intent opens or content mutation), and its optional symbolic-link target (absent by
+default; a stored entry whose target is present is reported as `EntryKind.symlink`). The
+content version defaults to `0` so existing entry constructions remain valid. -/
 structure Entry where
   path : Path
   kind : NodeKind
@@ -157,7 +170,14 @@ structure Entry where
   openPolicy : OpenPolicy := .mode
   contentVersion : UInt64 := 0
   writable : Bool := false
-  deriving Repr, BEq, Inhabited
+  symlinkTarget : Option ByteArray := none
+  deriving BEq, Inhabited
+
+instance : Repr Entry where
+  reprPrec entry _ :=
+    "Entry.mk " ++ repr entry.path ++ " " ++ repr entry.kind ++ " " ++ repr entry.attr ++
+      " " ++ repr entry.openPolicy ++ " " ++ repr entry.contentVersion ++ " " ++
+      repr entry.writable ++ " " ++ reprSymlinkTarget entry.symlinkTarget
 
 /-- The effective content version of a stored entry: a virtual entry carrying content reports
 the content's version when its explicit `contentVersion` is the default `0`; every other entry
@@ -191,14 +211,22 @@ inductive CacheMissAction where
   | generateMetadata (scope : UserScope) (dir : Path)
   deriving Repr, BEq, Inhabited
 
-/-- A resolved target: node kind, attributes, effective open policy, and writability propagated
-from the stored entry (always false for the synthetic `.metadata.json` target). -/
+/-- A resolved target: node kind, attributes, effective open policy, writability, and optional
+symbolic-link target propagated from the stored entry (writability is always false and the
+symlink target absent for the synthetic `.metadata.json` target). -/
 structure ResolvedTarget where
   kind : NodeKind
   attr : NodeAttr
   openPolicy : OpenPolicy
   writable : Bool := false
-  deriving Repr, BEq, Inhabited
+  symlinkTarget : Option ByteArray := none
+  deriving BEq, Inhabited
+
+instance : Repr ResolvedTarget where
+  reprPrec target _ :=
+    "ResolvedTarget.mk " ++ repr target.kind ++ " " ++ repr target.attr ++ " " ++
+      repr target.openPolicy ++ " " ++ repr target.writable ++ " " ++
+      reprSymlinkTarget target.symlinkTarget
 
 /-- The outcome of resolving a logical path for a user scope. -/
 inductive Resolution where
@@ -207,11 +235,13 @@ inductive Resolution where
   | notFound
   deriving Repr, BEq, Inhabited
 
-/-- The kind reported for a directory listing entry. -/
+/-- The kind reported for a directory listing entry. A stored entry carrying a symbolic-link
+target is reported as `symlink`. -/
 inductive EntryKind where
   | directory
   | backing
   | virtual
+  | symlink
   deriving Repr, BEq, Inhabited
 
 /-- One directory listing entry: its child name and kind. -/
@@ -277,7 +307,8 @@ private def resolveStored (state : State) (scope : UserScope)
       { kind := entry.kind
         attr := entry.attr
         openPolicy := effectivePolicy
-        writable := entry.writable }
+        writable := entry.writable
+        symlinkTarget := entry.symlinkTarget }
     let miss : CacheMissAction :=
       match entry.kind with
       | .backing backingId =>
@@ -341,10 +372,14 @@ def resolve (state : State) (scope : UserScope) (path : Path) : Resolution :=
       | none => resolveStored state scope storagePath
     | none => resolveStored state scope storagePath
 
-private def entryKindOf : NodeKind → EntryKind
-  | .directory => .directory
-  | .backing _ => .backing
-  | .virtual _ => .virtual
+private def entryKindOf (entry : Entry) : EntryKind :=
+  match entry.symlinkTarget with
+  | some _ => .symlink
+  | none =>
+    match entry.kind with
+    | .directory => .directory
+    | .backing _ => .backing
+    | .virtual _ => .virtual
 
 private def directChildName? (storageDir : Path) (entryPath : Path) : Option String :=
   if Path.isPrefix storageDir entryPath then
@@ -365,7 +400,7 @@ private def collectChildren (storageDir : Path) (entries : List Entry)
         collectChildren storageDir rest acc
       else
         collectChildren storageDir rest
-          (acc ++ [{ name := name, kind := entryKindOf entry.kind }])
+          (acc ++ [{ name := name, kind := entryKindOf entry }])
     | none => collectChildren storageDir rest acc
 
 private def insertDirEntry (entry : DirEntry) (entries : List DirEntry) : List DirEntry :=
@@ -818,7 +853,8 @@ private def snapshotResolveStored (snap : Snapshot) (storagePath : Path)
     { kind := entry.kind
       attr := entry.attr
       openPolicy := effectivePolicy
-      writable := entry.writable }
+      writable := entry.writable
+      symlinkTarget := entry.symlinkTarget }
     let miss : CacheMissAction :=
       match entry.kind with
       | .backing backingId =>
@@ -919,7 +955,7 @@ def Snapshot.list (snap : Snapshot) (logicalDir : Path) :
           { stats with entriesExamined := stats.entriesExamined + indexChildren.size }
         let children := indexChildren.toList.filterMap fun child =>
           match child.entry? with
-          | some entry => some { name := child.name, kind := entryKindOf entry.kind }
+          | some entry => some { name := child.name, kind := entryKindOf entry }
           | none => none
         let withoutMetadata := children.filter (fun child => child.name != metadataFileName)
         let entries :=
