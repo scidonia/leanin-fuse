@@ -9,13 +9,23 @@ The pure projection provider model. Logical paths are lists of path components: 
 rules rewrite a logical path to a storage path, entries are resolved with shadow precedence over
 base entries, and each user scope keeps its own metadata for a storage directory. A directory's
 metadata is rendered deterministically into the synthetic virtual file `.metadata.json`, which
-takes precedence over a stored entry of the same name at the directory.
+takes precedence over a stored entry of the same name at the directory. Entries and resolved
+targets carry an explicit `writable` designation (off by default); resolution propagates it from
+the stored entry, and the synthetic `.metadata.json` target is always non-writable.
 
-Resolution reports the target node kind, attributes, and effective open policy together with the
-cache-miss action the caller must satisfy: fetching a backing file, generating a directory's
-metadata, or nothing when a matching cache entry is already present. Setup and removal operations
-maintain the entry, remap, metadata, policy, and cache lists and drop the cache entries they
-invalidate.
+Resolution reports the target node kind, attributes, effective open policy, and writable flag
+together with the cache-miss action the caller must satisfy: fetching a backing file, generating
+a directory's metadata, or nothing when a matching cache entry is already present. Setup and
+removal operations maintain the entry, remap, metadata, policy, and cache lists and drop the
+cache entries they invalidate. Public effective-entry and mutation helpers observe and update
+state at exact storage paths: `findEntry?` reads the effective entry with shadow-over-base
+precedence; `updateEntry` replaces the effective entry, preferring the shadow list when it holds
+one, and invalidates that path's cache across every scope; `createEntry` adds or replaces a base
+entry and invalidates caches at or under that path; `removeEntry` removes the exact path from
+both base and shadow lists and invalidates that path's cache; `removeSubtree` removes entries and
+metadata at or below a path and invalidates caches under it; `movePath` rewrites entry and
+metadata paths under an old prefix to a new prefix and invalidates caches at or under either
+prefix.
 
 The module is pure: it imports only `Fuse.Projection`, performs no `IO`, reads no clock, and
 touches no backend, device, or mount.
@@ -122,12 +132,14 @@ def applyRemap (rules : List RemapRule) (path : Path) : Path :=
     else
       applyRemap rest path
 
-/-- A stored entry at a storage path: its kind, attributes, and default open policy. -/
+/-- A stored entry at a storage path: its kind, attributes, default open policy, and opt-in
+writability (default off; only writable entries accept write-intent opens or content mutation). -/
 structure Entry where
   path : Path
   kind : NodeKind
   attr : NodeAttr
   openPolicy : OpenPolicy := .mode
+  writable : Bool := false
   deriving Repr, BEq, Inhabited
 
 /-- A per-path open-policy override, keyed by exact storage path. -/
@@ -151,11 +163,13 @@ inductive CacheMissAction where
   | generateMetadata (scope : UserScope) (dir : Path)
   deriving Repr, BEq, Inhabited
 
-/-- A resolved target: node kind, attributes, and effective open policy. -/
+/-- A resolved target: node kind, attributes, effective open policy, and writability propagated
+from the stored entry (always false for the synthetic `.metadata.json` target). -/
 structure ResolvedTarget where
   kind : NodeKind
   attr : NodeAttr
   openPolicy : OpenPolicy
+  writable : Bool := false
   deriving Repr, BEq, Inhabited
 
 /-- The outcome of resolving a logical path for a user scope. -/
@@ -234,7 +248,8 @@ private def resolveStored (state : State) (scope : UserScope)
     let target : ResolvedTarget :=
       { kind := entry.kind
         attr := entry.attr
-        openPolicy := effectivePolicy }
+        openPolicy := effectivePolicy
+        writable := entry.writable }
     let miss : CacheMissAction :=
       match entry.kind with
       | .backing backingId =>
@@ -290,7 +305,8 @@ def resolve (state : State) (scope : UserScope) (path : Path) : Resolution :=
             let target : ResolvedTarget :=
               { kind := .virtual content
                 attr := attr
-                openPolicy := effectivePolicy }
+                openPolicy := effectivePolicy
+                writable := false }
             .found target miss
         else
           resolveStored state scope storagePath
@@ -358,6 +374,89 @@ def list (state : State) (logicalDir : Path) : Except Errno (List DirEntry) :=
         let entries :=
           withoutMetadata ++ [{ name := metadataFileName, kind := EntryKind.virtual }]
         .ok (sortDirEntries entries)
+
+/-- Observe the effective stored entry at an exact storage path, with shadow entries taking
+precedence over base entries. -/
+def findEntry? (state : State) (storagePath : Path) : Option Entry :=
+  findStoredEntry state storagePath
+
+private def replaceEntryAt (path : Path) (entry : Entry) : List Entry → List Entry
+  | [] => []
+  | existing :: rest =>
+    if existing.path == path then entry :: rest else existing :: replaceEntryAt path entry rest
+
+/-- Replace the effective stored entry at `entry.path` in place, preferring the shadow list when
+it holds an entry there and the base list otherwise, and drop all cache entries at that path
+across every scope. -/
+def updateEntry (state : State) (entry : Entry) : State :=
+  let path := entry.path
+  let hasShadow := state.shadowEntries.any (fun existing => existing.path == path)
+  let shadowEntries :=
+    if hasShadow then replaceEntryAt path entry state.shadowEntries
+    else state.shadowEntries
+  let baseEntries :=
+    if hasShadow then
+      state.baseEntries
+    else if state.baseEntries.any (fun existing => existing.path == path) then
+      replaceEntryAt path entry state.baseEntries
+    else
+      state.baseEntries ++ [entry]
+  { state with
+    shadowEntries := shadowEntries
+    baseEntries := baseEntries
+    cache := state.cache.filter (fun cached => cached.path != path) }
+
+/-- A path is at or below a prefix when the prefix is component-wise a prefix of the path. -/
+private def atOrBelow (pre path : Path) : Bool :=
+  Path.isPrefix pre path
+
+/-- Add a base entry at `entry.path`, replacing any base entry at that exact path, and drop all
+cache entries at or under that path across every scope. -/
+def createEntry (state : State) (entry : Entry) : State :=
+  { state with
+    baseEntries :=
+      state.baseEntries.filter (fun existing => existing.path != entry.path) ++ [entry]
+    cache := state.cache.filter (fun cached => !atOrBelow entry.path cached.path) }
+
+/-- Remove any base and shadow entries at the exact `path` and drop all cache entries at that
+path across every scope. -/
+def removeEntry (state : State) (path : Path) : State :=
+  { state with
+    baseEntries := state.baseEntries.filter (fun entry => entry.path != path)
+    shadowEntries := state.shadowEntries.filter (fun entry => entry.path != path)
+    cache := state.cache.filter (fun cached => cached.path != path) }
+
+/-- Remove every base and shadow entry at `pre` or below, every metadata record for that path
+or below, and every cache entry at or under that path across all scopes. -/
+def removeSubtree (state : State) (pre : Path) : State :=
+  { state with
+    baseEntries := state.baseEntries.filter (fun entry => !atOrBelow pre entry.path)
+    shadowEntries := state.shadowEntries.filter (fun entry => !atOrBelow pre entry.path)
+    metadata := state.metadata.filter (fun record => !atOrBelow pre record.path)
+    cache := state.cache.filter (fun cached => !atOrBelow pre cached.path) }
+
+private def rewritePrefix (oldPrefix newPrefix path : Path) : Path :=
+  if atOrBelow oldPrefix path then
+    newPrefix ++ path.drop oldPrefix.length
+  else
+    path
+
+/-- Move every base and shadow entry at `oldPrefix` or below to the corresponding path under
+`newPrefix`, preserving list order and precedence, rewrite metadata record paths under
+`oldPrefix` the same way, and drop every cache entry at or under either prefix across all
+scopes. Policy records stay keyed to their existing storage paths. -/
+def movePath (state : State) (oldPrefix newPrefix : Path) : State :=
+  let moveEntry (entry : Entry) : Entry :=
+    { entry with path := rewritePrefix oldPrefix newPrefix entry.path }
+  let moveMetadata (record : MetadataRecord) : MetadataRecord :=
+    { record with path := rewritePrefix oldPrefix newPrefix record.path }
+  let keepCache (cached : CacheEntry) : Bool :=
+    !(atOrBelow oldPrefix cached.path || atOrBelow newPrefix cached.path)
+  { state with
+    baseEntries := state.baseEntries.map moveEntry
+    shadowEntries := state.shadowEntries.map moveEntry
+    metadata := state.metadata.map moveMetadata
+    cache := state.cache.filter keepCache }
 
 /-- Replace any base entry at `entry.path` with `entry` appended at the end of the base list,
 and drop all cache entries at that path. -/

@@ -1,4 +1,5 @@
 import Fuse
+import Fuse.Provider
 import Std
 
 /-!
@@ -460,9 +461,205 @@ def prj7Group : CheckGroup :=
     ++ handleChecks "final deny keeps handle 2" h2 (t5.findHandle? 2)
   { name := "PRJ7", cases := cases }
 
+-- WM1P -----------------------------------------------------------------------------------------
+
+def checkBytesEq (label : String) (expected observed : ByteArray) : CheckCase :=
+  if expected == observed then
+    { label, passed := true, detail := "" }
+  else
+    { label, passed := false
+      detail := s!"expected {repr expected.toList}, observed {repr observed.toList}" }
+
+def writableDenialChecks (label : String) (node : Node) (cred : Credential)
+    (errno : Errno) : List CheckCase :=
+  let table : HandleTable := {}
+  let casesFor (suffix : String) (truncate append : Bool) : List CheckCase :=
+    let (table', outcome) := HandleTable.openNodeWritable table node cred truncate append
+    [ checkEq s!"{label}{suffix} outcome" (OpenOutcome.denied errno) outcome
+    , checkEq s!"{label}{suffix} table unchanged" table table'
+    , checkEq s!"{label}{suffix} nextFh unchanged" table.nextFh table'.nextFh
+    , checkEq s!"{label}{suffix} handles unchanged" table.handles table'.handles
+    , checkEq s!"{label}{suffix} no handle at nextFh" (none : Option Handle)
+        (table'.findHandle? table.nextFh)
+    ]
+  casesFor " (false,false)" false false
+  ++ casesFor " (true,false)" true false
+  ++ casesFor " (false,true)" false true
+
+def writableGrantChecks (label : String) (node : Node) (cred : Credential)
+    (truncate append : Bool) : List CheckCase :=
+  let table : HandleTable := {}
+  let (table', outcome) := HandleTable.openNodeWritable table node cred truncate append
+  let content : VirtualContent :=
+    match node.kind with
+    | .virtual content => content
+    | _ => { version := 0, data := ByteArray.mk #[] }
+  let expectedContent := if truncate then content.truncated 0 else content
+  let expectedHandle : Handle :=
+    { fh := 1, nodeId := node.id, payload := .writableVirtual append }
+  [ checkEq s!"{label} outcome" (OpenOutcome.writable expectedContent append) outcome
+  , checkEq s!"{label} nextFh" (2 : UInt64) table'.nextFh
+  , checkEq s!"{label} stored handle" (some expectedHandle) (table'.findHandle? 1)
+  , checkEq s!"{label} handle count" 1 table'.handles.length
+  ]
+
+def writableGrantAllChecks (label : String) (node : Node) (cred : Credential) :
+    List CheckCase :=
+  writableGrantChecks (label ++ " (false,false)") node cred false false
+  ++ writableGrantChecks (label ++ " (true,false)") node cred true false
+  ++ writableGrantChecks (label ++ " (false,true)") node cred false true
+
+def wm1ProjectionGroup : CheckGroup :=
+  let content : VirtualContent := { version := 4, data := bytesOf [1, 2, 3] }
+  let attrDefault : NodeAttr :=
+    { ino := 1, size := 2, mode := 3, nlink := 4, uid := 5, gid := 6, mtime := 7,
+      mtimeNsec := 8 }
+  let attrExplicit : NodeAttr :=
+    { attrDefault with atime := 9, atimeNsec := 10, ctime := 11, ctimeNsec := 12 }
+  let nodeDefault : Node := { id := 1, kind := .virtual content, attr := attrDefault }
+  let entryDefault : Fuse.Provider.Entry :=
+    { path := ["p"], kind := .virtual content, attr := attrDefault }
+  let targetDefault : Fuse.Provider.ResolvedTarget :=
+    { kind := .virtual content, attr := attrDefault, openPolicy := .mode }
+  let owner := mkCred 1000 2000 9001
+  let group := mkCred 1500 2000 9002
+  let other := mkCred 1500 3000 9003
+  let attrOf (ino : UInt64) (mode : UInt32) : NodeAttr :=
+    { ino := ino, size := 3, mode := mode, nlink := 1, uid := 1000, gid := 2000,
+      mtime := 1, mtimeNsec := 0 }
+  let mkVirtualNode (id : UInt64) (mode : UInt32) (policy : OpenPolicy)
+      (writable : Bool) : Node :=
+    { id := id, kind := .virtual content, attr := attrOf id mode, openPolicy := policy,
+      writable := writable }
+  let dirNode : Node :=
+    { id := 101, kind := .directory, attr := attrOf 101 0x1b6, openPolicy := .allow,
+      writable := true }
+  let backingNode : Node :=
+    { id := 102, kind := .backing 8, attr := attrOf 102 0x1b6, openPolicy := .allow }
+  let roVirtualNode : Node := mkVirtualNode 103 0x1b6 .allow false
+  let ownerWriteNode : Node := mkVirtualNode 111 0x80 .mode true
+  let groupWriteNode : Node := mkVirtualNode 112 0x10 .mode true
+  let otherWriteNode : Node := mkVirtualNode 113 0x2 .mode true
+  let ownerPrecedenceNode : Node := mkVirtualNode 114 0x10 .mode true
+  let groupPrecedenceNode : Node := mkVirtualNode 115 0x2 .mode true
+  let zeroNode : Node := mkVirtualNode 116 0x0 .mode true
+  let denyNode : Node := mkVirtualNode 117 0x1b6 (.deny .perm) true
+  let allowNode : Node := mkVirtualNode 118 0x0 .allow true
+  let tc3 := content.truncated 3
+  let tc8 := content.truncated 8
+  let tc0 := content.truncated 0
+  let tc5 := content.truncated 5
+  let cases : List CheckCase :=
+    [ checkEq "NodeAttr default atime" (0 : UInt64) attrDefault.atime
+    , checkEq "NodeAttr default atimeNsec" (0 : UInt32) attrDefault.atimeNsec
+    , checkEq "NodeAttr default ctime" (0 : UInt64) attrDefault.ctime
+    , checkEq "NodeAttr default ctimeNsec" (0 : UInt32) attrDefault.ctimeNsec
+    , checkEq "NodeAttr explicit atime" (9 : UInt64) attrExplicit.atime
+    , checkEq "NodeAttr explicit atimeNsec" (10 : UInt32) attrExplicit.atimeNsec
+    , checkEq "NodeAttr explicit ctime" (11 : UInt64) attrExplicit.ctime
+    , checkEq "NodeAttr explicit ctimeNsec" (12 : UInt32) attrExplicit.ctimeNsec
+    , checkEq "NodeAttr explicit preserves other fields" attrDefault.ino attrExplicit.ino
+    , checkEq "Node writable default false" false nodeDefault.writable
+    , checkEq "Entry writable default false" false entryDefault.writable
+    , checkEq "ResolvedTarget writable default false" false targetDefault.writable
+    , checkEq "truncated 3 version" (5 : UInt64) tc3.version
+    , checkBytesEq "truncated 3 data" (bytesOf [1, 2, 3]) tc3.data
+    , checkEq "truncated 3 size binds data length" (3 : UInt64) tc3.size
+    , checkEq "truncated 8 version" (5 : UInt64) tc8.version
+    , checkBytesEq "truncated 8 data" (bytesOf [1, 2, 3, 0, 0, 0, 0, 0]) tc8.data
+    , checkEq "truncated 8 size binds data length" (8 : UInt64) tc8.size
+    , checkEq "truncated 0 version" (5 : UInt64) tc0.version
+    , checkBytesEq "truncated 0 data" (bytesOf []) tc0.data
+    , checkEq "truncated 0 size binds data length" (0 : UInt64) tc0.size
+    , checkEq "truncated 5 version" (5 : UInt64) tc5.version
+    , checkBytesEq "truncated 5 data" (bytesOf [1, 2, 3, 0, 0]) tc5.data
+    , checkEq "truncated 5 size binds data length" (5 : UInt64) tc5.size
+    ]
+    ++ writableDenialChecks "directory writable allow" dirNode owner .isdir
+    ++ writableDenialChecks "backing allow" backingNode owner .rofs
+    ++ writableDenialChecks "non-writable virtual allow" roVirtualNode owner .rofs
+    ++ writableGrantAllChecks "owner write mode 0x80 owner" ownerWriteNode owner
+    ++ writableDenialChecks "owner write mode 0x80 group" ownerWriteNode group .acces
+    ++ writableDenialChecks "owner write mode 0x80 other" ownerWriteNode other .acces
+    ++ writableDenialChecks "group write mode 0x10 owner" groupWriteNode owner .acces
+    ++ writableGrantAllChecks "group write mode 0x10 group" groupWriteNode group
+    ++ writableDenialChecks "group write mode 0x10 other" groupWriteNode other .acces
+    ++ writableDenialChecks "other write mode 0x2 owner" otherWriteNode owner .acces
+    ++ writableDenialChecks "other write mode 0x2 group" otherWriteNode group .acces
+    ++ writableGrantAllChecks "other write mode 0x2 other" otherWriteNode other
+    ++ writableDenialChecks "owner precedence mode 0x10 owner" ownerPrecedenceNode owner
+        .acces
+    ++ writableDenialChecks "group precedence mode 0x2 group" groupPrecedenceNode group
+        .acces
+    ++ writableDenialChecks "zero mode 0x0 owner" zeroNode owner .acces
+    ++ writableDenialChecks "zero mode 0x0 group" zeroNode group .acces
+    ++ writableDenialChecks "zero mode 0x0 other" zeroNode other .acces
+    ++ writableDenialChecks "deny perm owner" denyNode owner .perm
+    ++ writableDenialChecks "deny perm group" denyNode group .perm
+    ++ writableDenialChecks "deny perm other" denyNode other .perm
+    ++ writableGrantAllChecks "allow mode 0 owner" allowNode owner
+    ++ writableGrantAllChecks "allow mode 0 group" allowNode group
+    ++ writableGrantAllChecks "allow mode 0 other" allowNode other
+  { name := "WM1P", cases := cases }
+
+-- WM2P -----------------------------------------------------------------------------------------
+
+def okContentChecks (label : String) (expected : VirtualContent)
+    (result : Except Errno VirtualContent) : List CheckCase :=
+  match result with
+  | .ok content =>
+    [ checkEq s!"{label} version" expected.version content.version
+    , checkEq s!"{label} size binds data length" (UInt64.ofNat content.data.size) content.size
+    , checkBytesEq s!"{label} data" expected.data content.data
+    ]
+  | .error errno =>
+    [ failCase s!"{label} result"
+        s!"expected ok {repr expected}, observed error {repr errno}" ]
+
+def errorContentChecks (label : String) (expected : Errno)
+    (result : Except Errno VirtualContent) : List CheckCase :=
+  match result with
+  | .error errno => [ checkEq s!"{label} error" expected errno ]
+  | .ok content =>
+    [ failCase s!"{label} result"
+        s!"expected error {repr expected}, observed ok {repr content}" ]
+
+def wm2ProjectionGroup : CheckGroup :=
+  let content : VirtualContent := { version := 1, data := bytesOf [10, 20, 30, 40, 50] }
+  let empty : ByteArray := bytesOf []
+  let b99100 := bytesOf [99, 100]
+  let b5566 := bytesOf [55, 66]
+  let b78 := bytesOf [7, 8]
+  let b1 := bytesOf [1]
+  let b6 := bytesOf [6]
+  let b9999 := bytesOf [9, 9, 9, 9]
+  let maxOffset : UInt64 := 18446744073709551615
+  let cases : List CheckCase :=
+    okContentChecks "written 1 [99,100]"
+        { version := 2, data := bytesOf [10, 99, 100, 40, 50] }
+        (content.written 1 b99100)
+    ++ okContentChecks "written 7 [55,66]"
+        { version := 2, data := bytesOf [10, 20, 30, 40, 50, 0, 0, 55, 66] }
+        (content.written 7 b5566)
+    ++ okContentChecks "written 5 [6]"
+        { version := 2, data := bytesOf [10, 20, 30, 40, 50, 6] }
+        (content.written 5 b6)
+    ++ okContentChecks "written 4 [9,9,9,9]"
+        { version := 2, data := bytesOf [10, 20, 30, 40, 9, 9, 9, 9] }
+        (content.written 4 b9999)
+    ++ okContentChecks "written 0 []" content (content.written 0 empty)
+    ++ okContentChecks "written 3 []" content (content.written 3 empty)
+    ++ errorContentChecks "written overflow" .fbig (content.written maxOffset b1)
+    ++ okContentChecks "appended []" content (content.appended empty)
+    ++ okContentChecks "appended [7,8]"
+        { version := 2, data := bytesOf [10, 20, 30, 40, 50, 7, 8] }
+        (content.appended b78)
+  { name := "WM2P", cases := cases }
+
 def main : IO Unit := do
   let groups :=
-    [ prj1Group, prj2Group, prj3Group, prj4Group, prj5Group, prj6Group, prj7Group ]
+    [ prj1Group, prj2Group, prj3Group, prj4Group, prj5Group, prj6Group, prj7Group,
+      wm1ProjectionGroup, wm2ProjectionGroup ]
   let ok ← runGroups groups
   if !ok then IO.Process.exit 1
 
