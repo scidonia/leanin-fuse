@@ -384,3 +384,81 @@ the outcome that must hold, and the requirement intent. Check groups use the sam
 - **Why:** the example must remain confined to its own package and check paths, pin the
   documented dependencies, and stay free of forbidden nondeterministic or external mechanisms,
   as verified by both the executable and the repository audit.
+
+### WP9
+
+- **Actor:** a fake kernel driving `Service.handleRequestAsync` as scope A (`{ uid := 1000,
+  gid := 1000 }`), with a writable directory `["links"]`, the in-memory fake remote and
+  metadata sources, and the temporary cache root supplied by
+  `WRITABLE_PROJECTION_CACHE_ROOT/WP9`.
+- **Boundary:** `Service.handleRequestAsync`; `Fuse.RequestBody.symlink`, `readlink`, `open`,
+  `rename`, and `unlink`; `RemoteStorage.put`/`delete`/`move` call ledgers and records;
+  persistent cache files under `cachePath?`; `Stats.writeThroughs`, `writeThroughFailures`, and
+  `permissionRefusals`; and the `MetadataSource` call ledger and metadata cache path.
+- **Given:** a fresh Service over `WRITABLE_PROJECTION_CACHE_ROOT/WP9` with a writable directory
+  `["links"]` (mode `0x1ed`, uid/gid `1000`, policy `.mode`), a fake remote and metadata source,
+  and scope A `{ uid := 1000, gid := 1000 }`.
+- **When:** SYMLINK `["links","ln"]` to `"target/file"`; READLINK the new link node; read-intent
+  and write-intent OPEN that node; install `.deny .perm` policy on `["links"]` and SYMLINK
+  `"denied"`, then restore `.mode`; SYMLINK `".metadata.json"` under `["links"]`; SYMLINK `"mv"`
+  to `"t"`, RENAME `"mv"` to `"renamed"`, and UNLINK `"renamed"`; then SYMLINK with an empty
+  target, with a 4096-byte target, and a duplicate name `"ln"`.
+- **Then:** the first SYMLINK returns `.ok (.entry ...)` with size `11`, symlink type bits and
+  mode `0xA1FF`, nlink `1`, uid/gid `1000`, and logical-clock timestamps; it records exactly one
+  `put` call `(A, ["links","ln"], "target/file")`, leaves the remote record equal to those
+  target bytes, writes a regular cache file at `cachePath? config A ["links","ln"]` with those
+  bytes, leaves no temporary cache file, and reports `writeThroughs = 1` and
+  `writeThroughFailures = 0` with no metadata source call. READLINK returns
+  `.ok (.data targetBytes)` with the exact target bytes and performs no additional remote
+  put/delete/move, no metadata source call, and no stats change. Read-intent and write-intent
+  OPEN on the link both return `.error .loop`, leaving remote, cache, and counters at their prior
+  values. The denied SYMLINK returns `.error .perm`, increments `permissionRefusals` by `1`,
+  performs no put or cache write, and makes no metadata source call with `writeThroughs`
+  unchanged; the `.metadata.json` SYMLINK returns `.error .exist` with no metadata source load,
+  no metadata cache file, no put or cache file, and unchanged `writeThroughs`. SYMLINK `"mv"`
+  puts its target bytes and cache file; RENAME returns `.ok .empty`, records the move call
+  `(A, ["links","mv"], ["links","renamed"])`, removes the old cache file and remote record,
+  writes the new cache file with the exact target bytes, and increments `writeThroughs` by `1`;
+  UNLINK returns `.ok .empty`, records the delete call `(A, ["links","renamed"])`, removes the
+  cache file and remote record, performs no extra put, and increments `writeThroughs` by `1`.
+  The empty-target SYMLINK returns `.error .inval`, the 4096-byte-target SYMLINK returns
+  `.error .nametoolong`, and the duplicate SYMLINK returns `.error .exist`; each performs no
+  put, cache write, remote mutation, metadata source call, or counter change, and the existing
+  `"ln"` cache and remote bytes stay `"target/file"`.
+- **Why:** symbolic links must compose with persistent write-through, metadata-name refusal, and
+  fresh per-open policy without changing the existing cache, remote, or permission rules.
+
+### WP11
+
+- **Actor:** a fake kernel driving `Service.handleRequestAsync` as scope A (`{ uid := 1000,
+  gid := 1000 }`), with a writable directory `["nodes"]`, the in-memory fake remote and metadata
+  sources, and the temporary cache root supplied by `WRITABLE_PROJECTION_CACHE_ROOT/WP11`.
+- **Boundary:** `Service.handleRequestAsync`; `Fuse.RequestBody.mknod`, `lookup`, and `getattr`;
+  `RemoteStorage.put` call ledger and records; persistent cache files under `cachePath?`;
+  `Stats.writeThroughs`, `writeThroughFailures`, and `permissionRefusals`; and the
+  `MetadataSource` call ledger and metadata cache path.
+- **Given:** a fresh Service over `WRITABLE_PROJECTION_CACHE_ROOT/WP11` with a writable directory
+  `["nodes"]` (mode `0x1ed`, uid/gid `1000`, policy `.mode`), a fake remote and metadata source,
+  and scope A `{ uid := 1000, gid := 1000 }`.
+- **When:** MKNOD `"reg"` with mode `0x81a4` (`0x8000 + 0o644`) and umask `0`; MKNOD `"reg2"`
+  with mode `0x180` (`0o600`, type bits `0`) and umask `0`; MKNOD FIFO, character, block,
+  directory, symlink, and socket special modes; MKNOD a duplicate `"reg"` and `".metadata.json"`;
+  install `.deny .perm` policy on `["nodes"]` and MKNOD `"denied"`, then restore `.mode`; LOOKUP
+  `"reg"` and GETATTR the `"reg"` node.
+- **Then:** the first MKNOD returns `.ok (.entry ...)` with size `0`, regular mode `0x81a4`,
+  nlink `1`, uid/gid `1000`, and logical-clock timestamps; it records exactly one `put` call
+  `(A, ["nodes","reg"], empty bytes)`, leaves the remote record equal to empty bytes, writes a
+  regular cache file at `cachePath? config A ["nodes","reg"]` with empty bytes, leaves no
+  temporary cache file, and reports `writeThroughs = 1`, `writeThroughFailures = 0`, and no
+  metadata source call. The second MKNOD returns regular mode `0x8180`, puts empty bytes, writes
+  an empty cache file, and increments `writeThroughs` to `2`. Each unsupported special type
+  returns `.error .notsupp` with no put, no cache file, no metadata source call, and unchanged
+  `writeThroughs`. Duplicate `"reg"` and `".metadata.json"` MKNOD return `.error .exist` with no
+  put, no cache file, no metadata source call, and no counter change. The denied MKNOD returns
+  `.error .perm`, increments `permissionRefusals` by `1`, performs no put, cache write, or
+  metadata source call, and leaves `writeThroughs` unchanged. LOOKUP and GETATTR on the created
+  node report empty regular mode `0x81a4` attributes and perform no remote put, metadata work,
+  or `writeThroughs` change.
+- **Why:** node creation must compose with persistent write-through, special-type refusal,
+  metadata-name refusal, and fresh parent policy without changing existing cache or remote
+  rules.

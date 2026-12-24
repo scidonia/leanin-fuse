@@ -13,8 +13,8 @@ import Fuse.Projection
 
 Deterministic in-process checks for the writable-projection example package, its public
 `WritableProjection` API, the per-user cache layout under `WRITABLE_PROJECTION_CACHE_ROOT`, and
-its composition with public `Fuse` primitives. Groups WP1 through WP8 print `ok` or `FAIL` with
-case counts and the process exits nonzero on any failure.
+its composition with public `Fuse` primitives. Check groups print `ok` or `FAIL` with case
+counts and the process exits nonzero on any failure.
 -/
 
 set_option maxRecDepth 4000
@@ -2308,13 +2308,470 @@ private def wp8Group (root : System.FilePath)
   let cases ← LeanIn.Task.Async.ofIO (wp8Cases root)
   pure { name := "WP8", cases := cases }
 
+-- WP9/WP11 request and attribute helpers ---------------------------------------------------
+
+private def symlinkReq (scope : UserScope) (parent : UInt64) (name target : String) : Request :=
+  req scope parent (.symlink (utf8Bytes name) (utf8Bytes target))
+
+private def readlinkReq (scope : UserScope) (nodeid : UInt64) : Request :=
+  req scope nodeid .readlink
+
+private def mknodReq (scope : UserScope) (parent : UInt64) (name : String)
+    (mode : UInt32) (umask : UInt32 := 0) : Request :=
+  req scope parent
+    (.mknod { mode := mode, rdev := 0, umask := umask, padding := 0 } (utf8Bytes name))
+
+private def symlinkWireAttrOk (attr : Attr) (targetSize : Nat) : Bool :=
+  attr.size == UInt64.ofNat targetSize &&
+    attr.mode == 0xA1FF &&
+    attr.nlink == 1 &&
+    attr.uid == 1000 &&
+    attr.gid == 1000 &&
+    attr.mtime != 0 &&
+    attr.atime == attr.mtime &&
+    attr.ctime == attr.mtime &&
+    attr.atimensec == 0 && attr.mtimensec == 0 && attr.ctimensec == 0
+
+private def mknodWireAttrOk (attr : Attr) (expectedMode : UInt32) : Bool :=
+  attr.size == 0 &&
+    attr.mode == expectedMode &&
+    attr.nlink == 1 &&
+    attr.uid == 1000 &&
+    attr.gid == 1000 &&
+    attr.mtime != 0 &&
+    attr.atime == attr.mtime &&
+    attr.ctime == attr.mtime &&
+    attr.atimensec == 0 && attr.mtimensec == 0 && attr.ctimensec == 0
+
+private def symlinkEntryOk (res : Except Fuse.Errno Fuse.Reply) (targetSize : Nat) : Bool :=
+  match entryOut? res with
+  | some e => e.nodeid != 0 && symlinkWireAttrOk e.attr targetSize
+  | none => false
+
+private def mknodEntryOk (res : Except Fuse.Errno Fuse.Reply) (expectedMode : UInt32) : Bool :=
+  match entryOut? res with
+  | some e => e.nodeid != 0 && mknodWireAttrOk e.attr expectedMode
+  | none => false
+
+-- WP9 --------------------------------------------------------------------------------------
+
+private def wp9Cases (root : System.FilePath) : LeanIn.Task.Async (List CheckCase) := do
+  let grpRoot := root / "WP9"
+  LeanIn.Task.Async.ofIO (ensureDir grpRoot)
+  let remote ← LeanIn.Task.Async.ofIO newFakeRemote
+  let metaSrc ← LeanIn.Task.Async.ofIO newFakeMetadata
+  let config : Config := { cacheRoot := grpRoot, blockingWorkers := 2 }
+  let svc ← newService grpRoot remote metaSrc 2
+  let _ ← putEntry svc (dirEntry ["links"] 0x1ed 1000 1000 true .mode)
+  let linksNode ← lookupNode svc scopeA 1 "links"
+  let targetStr := "target/file"
+  let targetBytes := utf8Bytes targetStr
+  let cases0 : List CheckCase := []
+
+  -- SYMLINK creates the link and writes through raw target bytes
+  let rSym ← sendReq svc (symlinkReq scopeA linksNode "ln" targetStr)
+  let symNode := nodeIdOrZero rSym
+  let symCache := (cachePath? config scopeA ["links", "ln"]).getD ""
+  let putSym ← LeanIn.Task.Async.ofIO remote.putCalls
+  let recSym ← LeanIn.Task.Async.ofIO (remote.record? scopeA ["links", "ln"])
+  let symCacheRegular ← LeanIn.Task.Async.ofIO (isRegularFile symCache)
+  let symCacheBytes ← LeanIn.Task.Async.ofIO (fileHasBytes symCache targetBytes)
+  let noTmpSym ← LeanIn.Task.Async.ofIO (noTmpUnder grpRoot)
+  let stSym ← statsOf svc
+  let metaCallsSym ← LeanIn.Task.Async.ofIO metaSrc.calls
+  let cases := cases0 ++
+    [ checkBool "SYMLINK returns symlink entry attrs"
+        (symlinkEntryOk rSym targetBytes.size) (describeResult rSym)
+    , checkEq "SYMLINK performs exactly one put of target bytes"
+        ([{ scope := scopeA, path := ["links", "ln"], data := targetBytes }] : List PutCall)
+        putSym
+    , checkOptBytesEq "SYMLINK remote record holds target bytes"
+        (some targetBytes) recSym
+    , checkBool "SYMLINK cache file is regular with target bytes"
+        (symCacheRegular && symCacheBytes) s!"{symCache}"
+    , checkBool "SYMLINK leaves no temporary cache file" noTmpSym s!"{grpRoot}"
+    , checkEq "SYMLINK writeThroughs is 1" (1 : Nat) stSym.writeThroughs
+    , checkEq "SYMLINK writeThroughFailures is 0" (0 : Nat) stSym.writeThroughFailures
+    , checkEq "SYMLINK performs no metadata source load" (0 : Nat) metaCallsSym.length ]
+
+  -- READLINK returns the stored target without write-through or metadata work
+  let putBeforeReadlink ← LeanIn.Task.Async.ofIO remote.putCalls
+  let delBeforeReadlink ← LeanIn.Task.Async.ofIO remote.deleteCalls
+  let moveBeforeReadlink ← LeanIn.Task.Async.ofIO remote.moveCalls
+  let metaBeforeReadlink ← LeanIn.Task.Async.ofIO metaSrc.calls
+  let stBeforeReadlink ← statsOf svc
+  let rReadlink ← sendReq svc (readlinkReq scopeA symNode)
+  let putAfterReadlink ← LeanIn.Task.Async.ofIO remote.putCalls
+  let delAfterReadlink ← LeanIn.Task.Async.ofIO remote.deleteCalls
+  let moveAfterReadlink ← LeanIn.Task.Async.ofIO remote.moveCalls
+  let metaAfterReadlink ← LeanIn.Task.Async.ofIO metaSrc.calls
+  let stAfterReadlink ← statsOf svc
+  let cases := cases ++
+    [ checkEq "READLINK returns raw target bytes"
+        (some targetBytes) (dataOut? rReadlink)
+    , checkEq "READLINK performs no remote put" putBeforeReadlink putAfterReadlink
+    , checkEq "READLINK performs no remote delete" delBeforeReadlink delAfterReadlink
+    , checkEq "READLINK performs no remote move" moveBeforeReadlink moveAfterReadlink
+    , checkEq "READLINK performs no metadata source call" metaBeforeReadlink metaAfterReadlink
+    , checkEq "READLINK leaves stats unchanged" stBeforeReadlink stAfterReadlink ]
+
+  -- OPEN on a symlink node denies with loop for both read and write intent
+  let symCacheBeforeOpen ← LeanIn.Task.Async.ofIO (readFileBytes? symCache)
+  let rOpenRead ← sendReq svc (openReq scopeA symNode 0)
+  let rOpenWrite ← sendReq svc (openReq scopeA symNode 0x1)
+  let putAfterOpen ← LeanIn.Task.Async.ofIO remote.putCalls
+  let delAfterOpen ← LeanIn.Task.Async.ofIO remote.deleteCalls
+  let moveAfterOpen ← LeanIn.Task.Async.ofIO remote.moveCalls
+  let symCacheAfterOpen ← LeanIn.Task.Async.ofIO (readFileBytes? symCache)
+  let stAfterOpen ← statsOf svc
+  let cases := cases ++
+    [ checkErr "read-intent OPEN on symlink returns loop" .loop rOpenRead
+    , checkErr "write-intent OPEN on symlink returns loop" .loop rOpenWrite
+    , checkEq "symlink OPEN performs no remote put" putAfterReadlink putAfterOpen
+    , checkEq "symlink OPEN performs no remote delete" delAfterReadlink delAfterOpen
+    , checkEq "symlink OPEN performs no remote move" moveAfterReadlink moveAfterOpen
+    , checkOptBytesEq "symlink OPEN leaves cache file unchanged"
+        symCacheBeforeOpen symCacheAfterOpen
+    , checkEq "symlink OPEN leaves writeThroughs unchanged"
+        stAfterReadlink.writeThroughs stAfterOpen.writeThroughs
+    , checkEq "symlink OPEN leaves permissionRefusals unchanged"
+        stAfterReadlink.permissionRefusals stAfterOpen.permissionRefusals ]
+
+  -- denied SYMLINK leaves remote, cache, metadata, and write-through state untouched
+  let _ ← putPolicyCall svc ["links"] (.deny .perm)
+  let stBeforeDeny ← statsOf svc
+  let putBeforeDeny ← LeanIn.Task.Async.ofIO remote.putCalls
+  let metaBeforeDeny ← LeanIn.Task.Async.ofIO metaSrc.calls
+  let rDeny ← sendReq svc (symlinkReq scopeA linksNode "denied" "x")
+  let stAfterDeny ← statsOf svc
+  let putAfterDeny ← LeanIn.Task.Async.ofIO remote.putCalls
+  let metaAfterDeny ← LeanIn.Task.Async.ofIO metaSrc.calls
+  let denyCacheAbsent ← LeanIn.Task.Async.ofIO (pathAbsent
+    ((cachePath? config scopeA ["links", "denied"]).getD ""))
+  let cases := cases ++
+    [ checkErr "denied SYMLINK returns perm" .perm rDeny
+    , checkEq "denied SYMLINK increments permissionRefusals"
+        (stBeforeDeny.permissionRefusals + 1) stAfterDeny.permissionRefusals
+    , checkEq "denied SYMLINK performs no remote put" putBeforeDeny putAfterDeny
+    , checkBool "denied SYMLINK leaves no cache file" denyCacheAbsent "cache file present"
+    , checkEq "denied SYMLINK performs no metadata source load" metaBeforeDeny metaAfterDeny
+    , checkEq "denied SYMLINK leaves writeThroughs unchanged"
+        stBeforeDeny.writeThroughs stAfterDeny.writeThroughs ]
+  let _ ← putPolicyCall svc ["links"] .mode
+
+  -- .metadata.json SYMLINK is refused without metadata or write-through work
+  let metaPathLinks := metadataStoragePath ["links"]
+  let metaCacheLinks := (cachePath? config scopeA metaPathLinks).getD ""
+  let stBeforeMeta ← statsOf svc
+  let putBeforeMeta ← LeanIn.Task.Async.ofIO remote.putCalls
+  let metaCallsBefore ← LeanIn.Task.Async.ofIO metaSrc.calls
+  let rMetaSym ← sendReq svc (symlinkReq scopeA linksNode ".metadata.json" "x")
+  let stAfterMeta ← statsOf svc
+  let putAfterMeta ← LeanIn.Task.Async.ofIO remote.putCalls
+  let metaCallsAfter ← LeanIn.Task.Async.ofIO metaSrc.calls
+  let metaCacheLinksAbsent ← LeanIn.Task.Async.ofIO (pathAbsent metaCacheLinks)
+  let symMetaCacheAbsent ← LeanIn.Task.Async.ofIO (pathAbsent
+    ((cachePath? config scopeA ["links", ".metadata.json"]).getD ""))
+  let cases := cases ++
+    [ checkErr "SYMLINK .metadata.json returns exist" .exist rMetaSym
+    , checkEq "SYMLINK .metadata.json performs no metadata source load"
+        metaCallsBefore metaCallsAfter
+    , checkBool "SYMLINK .metadata.json writes no metadata cache file"
+        metaCacheLinksAbsent s!"{metaCacheLinks}"
+    , checkEq "SYMLINK .metadata.json performs no remote put" putBeforeMeta putAfterMeta
+    , checkBool "SYMLINK .metadata.json leaves no link cache file"
+        symMetaCacheAbsent s!"{metaCacheLinks}"
+    , checkEq "SYMLINK .metadata.json leaves stats unchanged" stBeforeMeta stAfterMeta ]
+
+  -- symlink namespace mutations reconcile with remote move/delete and cache files
+  let mvTargetBytes := utf8Bytes "t"
+  let rSymMv ← sendReq svc (symlinkReq scopeA linksNode "mv" "t")
+  let mvCache := (cachePath? config scopeA ["links", "mv"]).getD ""
+  let renamedCache := (cachePath? config scopeA ["links", "renamed"]).getD ""
+  let putMv ← LeanIn.Task.Async.ofIO remote.putCalls
+  let mvCacheHas ← LeanIn.Task.Async.ofIO (fileHasBytes mvCache mvTargetBytes)
+  let stMv ← statsOf svc
+  let cases := cases ++
+    [ checkBool "SYMLINK mv creates symlink entry"
+        (symlinkEntryOk rSymMv mvTargetBytes.size) (describeResult rSymMv)
+    , checkEq "SYMLINK mv performs one put of target bytes"
+        ([{ scope := scopeA, path := ["links", "mv"], data := mvTargetBytes }] : List PutCall)
+        (List.drop 1 putMv)
+    , checkBool "SYMLINK mv cache file holds target bytes" mvCacheHas s!"{mvCache}"
+    , checkEq "SYMLINK mv increments writeThroughs" (stAfterMeta.writeThroughs + 1)
+        stMv.writeThroughs ]
+
+  let stBeforeRename ← statsOf svc
+  let moveBeforeRename ← LeanIn.Task.Async.ofIO remote.moveCalls
+  let rRename ← sendReq svc (renameReq scopeA linksNode linksNode "mv" "renamed")
+  let moveAfterRename ← LeanIn.Task.Async.ofIO remote.moveCalls
+  let recMvOld ← LeanIn.Task.Async.ofIO (remote.record? scopeA ["links", "mv"])
+  let recMvNew ← LeanIn.Task.Async.ofIO (remote.record? scopeA ["links", "renamed"])
+  let mvCacheAbsent ← LeanIn.Task.Async.ofIO (pathAbsent mvCache)
+  let renamedCacheBytes ← LeanIn.Task.Async.ofIO (fileHasBytes renamedCache mvTargetBytes)
+  let stAfterRename ← statsOf svc
+  let cases := cases ++
+    [ checkOkEmpty "RENAME symlink ok empty" rRename
+    , checkEq "RENAME symlink records move call"
+        ([{ scope := scopeA, fromPath := ["links", "mv"], toPath := ["links", "renamed"] }] :
+          List MoveCall)
+        (List.drop moveBeforeRename.length moveAfterRename)
+    , checkEq "RENAME symlink removes old remote record" (none : Option ByteArray) recMvOld
+    , checkOptBytesEq "RENAME symlink moves target bytes in remote"
+        (some mvTargetBytes) recMvNew
+    , checkBool "RENAME symlink removes old cache file" mvCacheAbsent s!"{mvCache}"
+    , checkBool "RENAME symlink moves target bytes cache file"
+        renamedCacheBytes s!"{renamedCache}"
+    , checkEq "RENAME symlink increments writeThroughs"
+        (stBeforeRename.writeThroughs + 1) stAfterRename.writeThroughs ]
+
+  let stBeforeUnlink ← statsOf svc
+  let delBeforeUnlink ← LeanIn.Task.Async.ofIO remote.deleteCalls
+  let putBeforeUnlink ← LeanIn.Task.Async.ofIO remote.putCalls
+  let rUnlink ← sendReq svc (unlinkReq scopeA linksNode "renamed")
+  let delAfterUnlink ← LeanIn.Task.Async.ofIO remote.deleteCalls
+  let putAfterUnlink ← LeanIn.Task.Async.ofIO remote.putCalls
+  let recRenamedAfter ← LeanIn.Task.Async.ofIO (remote.record? scopeA ["links", "renamed"])
+  let renamedCacheAbsent ← LeanIn.Task.Async.ofIO (pathAbsent renamedCache)
+  let stAfterUnlink ← statsOf svc
+  let cases := cases ++
+    [ checkOkEmpty "UNLINK symlink ok empty" rUnlink
+    , checkEq "UNLINK symlink records delete call"
+        ([{ scope := scopeA, path := ["links", "renamed"] }] : List DeleteCall)
+        (List.drop delBeforeUnlink.length delAfterUnlink)
+    , checkEq "UNLINK symlink removes remote record" (none : Option ByteArray) recRenamedAfter
+    , checkBool "UNLINK symlink removes cache file" renamedCacheAbsent s!"{renamedCache}"
+    , checkEq "UNLINK symlink performs no extra remote put" putBeforeUnlink putAfterUnlink
+    , checkEq "UNLINK symlink increments writeThroughs"
+        (stBeforeUnlink.writeThroughs + 1) stAfterUnlink.writeThroughs ]
+
+  -- SYMLINK refusals leave remote, cache, metadata, and counters unchanged
+  let longTarget := String.ofList (List.replicate 4096 'a')
+  let stBeforeRef ← statsOf svc
+  let putBeforeRef ← LeanIn.Task.Async.ofIO remote.putCalls
+  let delBeforeRef ← LeanIn.Task.Async.ofIO remote.deleteCalls
+  let moveBeforeRef ← LeanIn.Task.Async.ofIO remote.moveCalls
+  let metaBeforeRef ← LeanIn.Task.Async.ofIO metaSrc.calls
+  let lnCacheBefore ← LeanIn.Task.Async.ofIO (readFileBytes? symCache)
+  let lnRecBefore ← LeanIn.Task.Async.ofIO (remote.record? scopeA ["links", "ln"])
+  let rEmpty ← sendReq svc (symlinkReq scopeA linksNode "empty" "")
+  let rLong ← sendReq svc (symlinkReq scopeA linksNode "long" longTarget)
+  let rDupSym ← sendReq svc (symlinkReq scopeA linksNode "ln" "x")
+  let stAfterRef ← statsOf svc
+  let putAfterRef ← LeanIn.Task.Async.ofIO remote.putCalls
+  let delAfterRef ← LeanIn.Task.Async.ofIO remote.deleteCalls
+  let moveAfterRef ← LeanIn.Task.Async.ofIO remote.moveCalls
+  let metaAfterRef ← LeanIn.Task.Async.ofIO metaSrc.calls
+  let emptyCacheAbsent ← LeanIn.Task.Async.ofIO (pathAbsent
+    ((cachePath? config scopeA ["links", "empty"]).getD ""))
+  let longCacheAbsent ← LeanIn.Task.Async.ofIO (pathAbsent
+    ((cachePath? config scopeA ["links", "long"]).getD ""))
+  let lnCacheAfter ← LeanIn.Task.Async.ofIO (readFileBytes? symCache)
+  let lnRecAfter ← LeanIn.Task.Async.ofIO (remote.record? scopeA ["links", "ln"])
+  let cases := cases ++
+    [ checkErr "SYMLINK empty target returns inval" .inval rEmpty
+    , checkErr "SYMLINK overlong target returns nametoolong" .nametoolong rLong
+    , checkErr "SYMLINK duplicate name returns exist" .exist rDupSym
+    , checkBool "refused SYMLINK leaves no cache files"
+        (emptyCacheAbsent && longCacheAbsent) "cache file present"
+    , checkEq "refused SYMLINK performs no remote put" putBeforeRef putAfterRef
+    , checkEq "refused SYMLINK performs no remote delete" delBeforeRef delAfterRef
+    , checkEq "refused SYMLINK performs no remote move" moveBeforeRef moveAfterRef
+    , checkEq "refused SYMLINK performs no metadata source call" metaBeforeRef metaAfterRef
+    , checkEq "refused SYMLINK leaves stats unchanged" stBeforeRef stAfterRef
+    , checkOptBytesEq "duplicate SYMLINK leaves existing cache bytes unchanged"
+        lnCacheBefore lnCacheAfter
+    , checkOptBytesEq "duplicate SYMLINK leaves existing remote bytes unchanged"
+        lnRecBefore lnRecAfter ]
+  pure cases
+
+private def wp9Group (root : System.FilePath)
+    (_push : LeanIn.Task.Item → BaseIO Unit) : LeanIn.Task.Async CheckGroup := do
+  let cases ← wp9Cases root
+  pure { name := "WP9", cases := cases }
+
+-- WP11 -------------------------------------------------------------------------------------
+
+private def wp11Cases (root : System.FilePath) : LeanIn.Task.Async (List CheckCase) := do
+  let grpRoot := root / "WP11"
+  LeanIn.Task.Async.ofIO (ensureDir grpRoot)
+  let remote ← LeanIn.Task.Async.ofIO newFakeRemote
+  let metaSrc ← LeanIn.Task.Async.ofIO newFakeMetadata
+  let config : Config := { cacheRoot := grpRoot, blockingWorkers := 2 }
+  let svc ← newService grpRoot remote metaSrc 2
+  let _ ← putEntry svc (dirEntry ["nodes"] 0x1ed 1000 1000 true .mode)
+  let nodesNode ← lookupNode svc scopeA 1 "nodes"
+  let emptyBytes : ByteArray := ByteArray.mk #[]
+  let cases0 : List CheckCase := []
+
+  -- MKNOD regular file writes through empty bytes and an empty cache file
+  let rReg ← sendReq svc (mknodReq scopeA nodesNode "reg" 0x81a4 0)
+  let regNode := nodeIdOrZero rReg
+  let regCache := (cachePath? config scopeA ["nodes", "reg"]).getD ""
+  let putReg ← LeanIn.Task.Async.ofIO remote.putCalls
+  let recReg ← LeanIn.Task.Async.ofIO (remote.record? scopeA ["nodes", "reg"])
+  let regCacheRegular ← LeanIn.Task.Async.ofIO (isRegularFile regCache)
+  let regCacheBytes ← LeanIn.Task.Async.ofIO (fileHasBytes regCache emptyBytes)
+  let noTmpReg ← LeanIn.Task.Async.ofIO (noTmpUnder grpRoot)
+  let stReg ← statsOf svc
+  let metaCallsReg ← LeanIn.Task.Async.ofIO metaSrc.calls
+  let cases := cases0 ++
+    [ checkBool "MKNOD reg returns empty regular entry attrs"
+        (mknodEntryOk rReg 0x81a4) (describeResult rReg)
+    , checkEq "MKNOD reg performs exactly one put of empty bytes"
+        ([{ scope := scopeA, path := ["nodes", "reg"], data := emptyBytes }] : List PutCall)
+        putReg
+    , checkOptBytesEq "MKNOD reg remote record holds empty bytes"
+        (some emptyBytes) recReg
+    , checkBool "MKNOD reg cache file is regular with empty bytes"
+        (regCacheRegular && regCacheBytes) s!"{regCache}"
+    , checkBool "MKNOD reg leaves no temporary cache file" noTmpReg s!"{grpRoot}"
+    , checkEq "MKNOD reg writeThroughs is 1" (1 : Nat) stReg.writeThroughs
+    , checkEq "MKNOD reg writeThroughFailures is 0" (0 : Nat) stReg.writeThroughFailures
+    , checkEq "MKNOD reg performs no metadata source load" (0 : Nat) metaCallsReg.length ]
+
+  -- MKNOD with type bits zero also creates a regular writable node
+  let rReg2 ← sendReq svc (mknodReq scopeA nodesNode "reg2" 0x180 0)
+  let reg2Cache := (cachePath? config scopeA ["nodes", "reg2"]).getD ""
+  let putReg2 ← LeanIn.Task.Async.ofIO remote.putCalls
+  let recReg2 ← LeanIn.Task.Async.ofIO (remote.record? scopeA ["nodes", "reg2"])
+  let reg2CacheHas ← LeanIn.Task.Async.ofIO (fileHasBytes reg2Cache emptyBytes)
+  let stReg2 ← statsOf svc
+  let cases := cases ++
+    [ checkBool "MKNOD reg2 type-bits-zero returns regular entry"
+        (mknodEntryOk rReg2 0x8180) (describeResult rReg2)
+    , checkEq "MKNOD reg2 performs second empty put"
+        ([{ scope := scopeA, path := ["nodes", "reg2"], data := emptyBytes }] : List PutCall)
+        (List.drop 1 putReg2)
+    , checkOptBytesEq "MKNOD reg2 remote record holds empty bytes"
+        (some emptyBytes) recReg2
+    , checkBool "MKNOD reg2 cache file holds empty bytes" reg2CacheHas s!"{reg2Cache}"
+    , checkEq "MKNOD reg2 writeThroughs is 2" (2 : Nat) stReg2.writeThroughs ]
+
+  -- Unsupported special type modes are refused with no write-through or cache work
+  let stBeforeSpec ← statsOf svc
+  let putBeforeSpec ← LeanIn.Task.Async.ofIO remote.putCalls
+  let metaBeforeSpec ← LeanIn.Task.Async.ofIO metaSrc.calls
+  let rFifo ← sendReq svc (mknodReq scopeA nodesNode "fifo" 0x11a4 0)
+  let rChr ← sendReq svc (mknodReq scopeA nodesNode "chr" 0x21a4 0)
+  let rBlk ← sendReq svc (mknodReq scopeA nodesNode "blk" 0x61a4 0)
+  let rDir ← sendReq svc (mknodReq scopeA nodesNode "dir" 0x41a4 0)
+  let rSym ← sendReq svc (mknodReq scopeA nodesNode "sym" 0xa1a4 0)
+  let rSock ← sendReq svc (mknodReq scopeA nodesNode "sock" 0xc1a4 0)
+  let stAfterSpec ← statsOf svc
+  let putAfterSpec ← LeanIn.Task.Async.ofIO remote.putCalls
+  let metaAfterSpec ← LeanIn.Task.Async.ofIO metaSrc.calls
+  let fifoCacheAbsent ← LeanIn.Task.Async.ofIO (pathAbsent
+    ((cachePath? config scopeA ["nodes", "fifo"]).getD ""))
+  let chrCacheAbsent ← LeanIn.Task.Async.ofIO (pathAbsent
+    ((cachePath? config scopeA ["nodes", "chr"]).getD ""))
+  let blkCacheAbsent ← LeanIn.Task.Async.ofIO (pathAbsent
+    ((cachePath? config scopeA ["nodes", "blk"]).getD ""))
+  let dirCacheAbsent ← LeanIn.Task.Async.ofIO (pathAbsent
+    ((cachePath? config scopeA ["nodes", "dir"]).getD ""))
+  let symCacheAbsent ← LeanIn.Task.Async.ofIO (pathAbsent
+    ((cachePath? config scopeA ["nodes", "sym"]).getD ""))
+  let sockCacheAbsent ← LeanIn.Task.Async.ofIO (pathAbsent
+    ((cachePath? config scopeA ["nodes", "sock"]).getD ""))
+  let noTmpSpec ← LeanIn.Task.Async.ofIO (noTmpUnder grpRoot)
+  let cases := cases ++
+    [ checkErr "MKNOD FIFO mode returns notsupp" .notsupp rFifo
+    , checkErr "MKNOD character mode returns notsupp" .notsupp rChr
+    , checkErr "MKNOD block mode returns notsupp" .notsupp rBlk
+    , checkErr "MKNOD directory mode returns notsupp" .notsupp rDir
+    , checkErr "MKNOD symlink mode returns notsupp" .notsupp rSym
+    , checkErr "MKNOD sock mode returns notsupp" .notsupp rSock
+    , checkBool "unsupported MKNOD leaves no cache files"
+        (fifoCacheAbsent && chrCacheAbsent && blkCacheAbsent && dirCacheAbsent &&
+          symCacheAbsent && sockCacheAbsent) "cache file present"
+    , checkEq "unsupported MKNOD performs no remote put" putBeforeSpec putAfterSpec
+    , checkEq "unsupported MKNOD performs no metadata source load"
+        metaBeforeSpec metaAfterSpec
+    , checkEq "unsupported MKNOD leaves stats unchanged" stBeforeSpec stAfterSpec
+    , checkBool "unsupported MKNOD leaves no temporary cache file" noTmpSpec s!"{grpRoot}" ]
+
+  -- Duplicate and synthetic metadata names are refused without metadata or put work
+  let stBeforeDup ← statsOf svc
+  let putBeforeDup ← LeanIn.Task.Async.ofIO remote.putCalls
+  let metaBeforeDup ← LeanIn.Task.Async.ofIO metaSrc.calls
+  let rDup ← sendReq svc (mknodReq scopeA nodesNode "reg" 0x81a4 0)
+  let rMeta ← sendReq svc (mknodReq scopeA nodesNode ".metadata.json" 0x81a4 0)
+  let stAfterDup ← statsOf svc
+  let putAfterDup ← LeanIn.Task.Async.ofIO remote.putCalls
+  let metaAfterDup ← LeanIn.Task.Async.ofIO metaSrc.calls
+  let metaCacheNodes := (cachePath? config scopeA (metadataStoragePath ["nodes"])).getD ""
+  let metaCacheNodesAbsent ← LeanIn.Task.Async.ofIO (pathAbsent metaCacheNodes)
+  let dupMetaCacheAbsent ← LeanIn.Task.Async.ofIO (pathAbsent
+    ((cachePath? config scopeA ["nodes", ".metadata.json"]).getD ""))
+  let cases := cases ++
+    [ checkErr "MKNOD duplicate reg returns exist" .exist rDup
+    , checkErr "MKNOD .metadata.json returns exist" .exist rMeta
+    , checkEq "MKNOD refusals perform no remote put" putBeforeDup putAfterDup
+    , checkEq "MKNOD refusals perform no metadata source load" metaBeforeDup metaAfterDup
+    , checkBool "MKNOD .metadata.json writes no metadata cache file"
+        metaCacheNodesAbsent s!"{metaCacheNodes}"
+    , checkBool "MKNOD .metadata.json leaves no node cache file"
+        dupMetaCacheAbsent s!"{metaCacheNodes}"
+    , checkEq "MKNOD refusals leave stats unchanged" stBeforeDup stAfterDup ]
+
+  -- denied parent MKNOD increments permissionRefusals without write-through
+  let _ ← putPolicyCall svc ["nodes"] (.deny .perm)
+  let stBeforeDeny ← statsOf svc
+  let putBeforeDeny ← LeanIn.Task.Async.ofIO remote.putCalls
+  let metaBeforeDeny ← LeanIn.Task.Async.ofIO metaSrc.calls
+  let rDeny ← sendReq svc (mknodReq scopeA nodesNode "denied" 0x81a4 0)
+  let stAfterDeny ← statsOf svc
+  let putAfterDeny ← LeanIn.Task.Async.ofIO remote.putCalls
+  let metaAfterDeny ← LeanIn.Task.Async.ofIO metaSrc.calls
+  let denyCacheAbsent ← LeanIn.Task.Async.ofIO (pathAbsent
+    ((cachePath? config scopeA ["nodes", "denied"]).getD ""))
+  let cases := cases ++
+    [ checkErr "denied MKNOD returns perm" .perm rDeny
+    , checkEq "denied MKNOD increments permissionRefusals"
+        (stBeforeDeny.permissionRefusals + 1) stAfterDeny.permissionRefusals
+    , checkEq "denied MKNOD performs no remote put" putBeforeDeny putAfterDeny
+    , checkBool "denied MKNOD leaves no cache file" denyCacheAbsent "cache file present"
+    , checkEq "denied MKNOD performs no metadata source load" metaBeforeDeny metaAfterDeny
+    , checkEq "denied MKNOD leaves writeThroughs unchanged"
+        stBeforeDeny.writeThroughs stAfterDeny.writeThroughs ]
+  let _ ← putPolicyCall svc ["nodes"] .mode
+
+  -- read-side controls report the created regular node without write-through work
+  let rLookupReg ← sendReq svc (lookupReq scopeA nodesNode "reg")
+  let rGetattrReg ← sendReq svc (getattrReq scopeA regNode)
+  let putAfterRead ← LeanIn.Task.Async.ofIO remote.putCalls
+  let metaAfterRead ← LeanIn.Task.Async.ofIO metaSrc.calls
+  let stAfterRead ← statsOf svc
+  let cases := cases ++
+    [ checkBool "LOOKUP mknod node returns empty regular attrs"
+        (match entryOut? rLookupReg with
+          | some e => mknodWireAttrOk e.attr 0x81a4
+          | none => false) (describeResult rLookupReg)
+    , checkBool "GETATTR mknod node returns empty regular attrs"
+        (match attrOut? rGetattrReg with
+          | some a => mknodWireAttrOk a.attr 0x81a4
+          | none => false) (describeResult rGetattrReg)
+    , checkEq "LOOKUP/GETATTR on mknod node perform no remote put"
+        putAfterDup putAfterRead
+    , checkEq "LOOKUP/GETATTR on mknod node perform no metadata source load"
+        metaAfterDup metaAfterRead
+    , checkEq "LOOKUP/GETATTR on mknod node leave writeThroughs unchanged"
+        stAfterDeny.writeThroughs stAfterRead.writeThroughs ]
+  pure cases
+
+private def wp11Group (root : System.FilePath)
+    (_push : LeanIn.Task.Item → BaseIO Unit) : LeanIn.Task.Async CheckGroup := do
+  let cases ← wp11Cases root
+  pure { name := "WP11", cases := cases }
+
 -- Main -------------------------------------------------------------------------------------
 
 private def groupBuilders :
     List (String × (System.FilePath → (LeanIn.Task.Item → BaseIO Unit) →
       LeanIn.Task.Async CheckGroup)) :=
   [ ("WP1", wp1Group), ("WP2", wp2Group), ("WP3", wp3Group), ("WP4", wp4Group),
-    ("WP5", wp5Group), ("WP6", wp6Group), ("WP7", wp7Group), ("WP8", wp8Group) ]
+    ("WP5", wp5Group), ("WP6", wp6Group), ("WP7", wp7Group), ("WP8", wp8Group),
+    ("WP9", wp9Group), ("WP11", wp11Group) ]
 
 def main : IO UInt32 := do
   let root? ← IO.getEnv "WRITABLE_PROJECTION_CACHE_ROOT"
