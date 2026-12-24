@@ -17,14 +17,18 @@ that same link group, and otherwise allocates a fresh identifier that the group'
 then share.
 
 Installing or refreshing a scope snapshot reconciles the logical-path bindings with the new
-snapshot: unchanged surviving paths keep their node identifiers, changed or removed paths drop
-their binding and permanently retire the old identifier, and a changed path allocates a fresh
-identifier on its next found resolution without ever reusing a retired one. When a snapshot is
-installed for a request's scope, one request-handler call captures that snapshot once at entry and
-uses it for every resolution and listing in that request (lookup, getattr, open, opendir, readdir,
-access, readlink, getxattr, and listxattr); when no snapshot is installed for the scope, the
-static provider state is used as before. A removed path fails new lookup and open with `.noent`,
-while an already-open handle keeps reading its pinned virtual content snapshot until release.
+snapshot: unchanged surviving paths keep their node identifiers, while a changed or removed path
+drops its binding; an old identifier is retired permanently only when no kept binding still uses
+it, so an identifier shared by surviving hard links stays live while any linked path using it is
+kept, and a dropped path allocates a fresh identifier on its next found resolution without ever
+reusing a retired one. When a snapshot is installed for a request's scope, one request-handler
+call captures that snapshot once at entry and uses it for request-level resolutions (lookup,
+getattr, read-intent open, opendir, access, readlink, getxattr, listxattr, and statx), while
+write-intent opens resolve the live provider for promotion; directory reads (readdir and
+readdirplus) serve the pinned directory stream captured at opendir. When no snapshot is installed
+for the scope, the static provider state is used as before. A removed path fails new lookup and
+open with `.noent`, while an already-open handle keeps reading its pinned virtual content
+snapshot until release.
 
 Setup operations delegate to the provider model and preserve handles, node bindings, and
 directory handles. Resolution reports the resolved node and cache-miss action, and opening
