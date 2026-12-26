@@ -357,46 +357,110 @@ private def findStoredEntry (state : State) (storagePath : Path) : Option Entry 
 /-- The effective stored entries: shadow entries take precedence over base entries at the same
 storage path. -/
 private def effectiveStoredEntries (state : State) : List Entry :=
-  let shadowPaths := state.shadowEntries.map (fun entry => entry.path)
-  state.shadowEntries ++
-    state.baseEntries.filter (fun entry =>
-      !shadowPaths.any (fun path => path == entry.path))
+  if state.shadowEntries.isEmpty then
+    state.baseEntries
+  else
+    let shadowPaths := state.shadowEntries.map (fun entry => entry.path)
+    state.shadowEntries ++
+      state.baseEntries.filter (fun entry =>
+        !shadowPaths.any (fun path => path == entry.path))
 
-/-- The number of effective non-directory stored entries carrying `linkGroup`. -/
-private def groupMemberCount (entries : List Entry) (linkGroup : UInt64) : Nat :=
-  (entries.filter (fun entry =>
-    entry.linkGroup == some linkGroup && !isDirectoryKind entry.kind)).length
+/-- Build the sorted `linkGroup → effective member count` table for the effective stored entries
+in one pass over a sorted group list, so snapshot construction does not rescan all entries per
+grouped entry. Only effective non-directory entries contribute. -/
+private def buildGroupCounts (entries : List Entry) : Array (UInt64 × Nat) :=
+  let groups :=
+    entries.filterMap fun entry =>
+      if isDirectoryKind entry.kind then none else entry.linkGroup
+  let sorted := groups.mergeSort (fun a b => a ≤ b)
+  let rec go (remaining : List UInt64) (current : Option (UInt64 × Nat))
+      (acc : Array (UInt64 × Nat)) : Array (UInt64 × Nat) :=
+    match remaining with
+    | [] =>
+      match current with
+      | none => acc
+      | some pair => acc.push pair
+    | group :: rest =>
+      match current with
+      | none => go rest (some (group, 1)) acc
+      | some (currentGroup, count) =>
+        if currentGroup == group then
+          go rest (some (currentGroup, count + 1)) acc
+        else
+          go rest (some (group, 1)) (acc.push (currentGroup, count))
+  go sorted none #[]
 
-/-- The derived link count of an effective entry: a grouped non-directory entry with at least two
-effective members reports that member count, while a sole member (or any ungrouped or directory
-entry) retains its authored nlink. -/
-private def effectiveNlink (entries : List Entry) (entry : Entry) : UInt32 :=
-  match entry.linkGroup with
-  | none => entry.attr.nlink
-  | some linkGroup =>
-    if isDirectoryKind entry.kind then
-      entry.attr.nlink
-    else
-      let count := groupMemberCount entries linkGroup
-      if count >= 2 then UInt32.ofNat count else entry.attr.nlink
+/-- Binary search the sorted group count table. -/
+private def groupCountLookup (counts : Array (UInt64 × Nat)) (linkGroup : UInt64) : Nat :=
+  let rec go (lo hi : Nat) : Nat :=
+    if lo < hi then
+      let mid := lo + (hi - lo) / 2
+      match counts[mid]? with
+      | none => 0
+      | some (group, count) =>
+        if group == linkGroup then count
+        else if linkGroup < group then go lo mid
+        else go (mid + 1) hi
+    else 0
+  go 0 counts.size
 
-/-- Normalize an effective entry for resolution and snapshots: directory entries suppress any raw
-link group and keep their authored attributes, while grouped non-directory entries derive their
-nlink from the effective member count. -/
-private def normalizeEntry (entries : List Entry) (entry : Entry) : Entry :=
+/-- Normalize an effective entry given the precomputed group count table: directory entries
+suppress any raw link group and keep their authored attributes, while grouped non-directory
+entries derive their nlink from the effective member count. -/
+private def normalizeEntryWith (counts : Array (UInt64 × Nat)) (entry : Entry) : Entry :=
   if isDirectoryKind entry.kind then
     { entry with linkGroup := none }
   else
     match entry.linkGroup with
     | none => entry
-    | some _ =>
-      { entry with attr := { entry.attr with nlink := effectiveNlink entries entry } }
+    | some linkGroup =>
+      let count := groupCountLookup counts linkGroup
+      if count ≥ 2 then
+        { entry with attr := { entry.attr with nlink := UInt32.ofNat count } }
+      else
+        entry
 
 /-- The effective stored entries in normalized form (shadow precedence, directory link-group
-suppression, and derived grouped nlink). -/
+suppression, and derived grouped nlink), with a single grouping pass. -/
 private def normalizedEffectiveEntries (state : State) : List Entry :=
   let effective := effectiveStoredEntries state
-  effective.map (fun entry => normalizeEntry effective entry)
+  let counts := buildGroupCounts effective
+  effective.map (normalizeEntryWith counts)
+
+/-- Count effective non-directory stored entries in `linkGroup` without materializing the
+normalized effective list; used by single-entry resolution so a state without a snapshot does not
+pay a whole-state grouping pass for an ungrouped or directory entry, and pays one linear pass
+rather than a per-group rescan for a grouped entry. -/
+private def groupMemberCountInState (state : State) (linkGroup : UInt64) : Nat :=
+  let isMember (entry : Entry) : Bool :=
+    entry.linkGroup == some linkGroup && !isDirectoryKind entry.kind
+  let shadowMatches :=
+    state.shadowEntries.foldl (fun count entry => if isMember entry then count + 1 else count) 0
+  let baseMatches :=
+    if state.shadowEntries.isEmpty then
+      state.baseEntries.foldl (fun count entry => if isMember entry then count + 1 else count) 0
+    else
+      let shadowPaths := state.shadowEntries.map (fun entry => entry.path)
+      state.baseEntries.foldl (fun count entry =>
+        if isMember entry && !shadowPaths.any (fun path => path == entry.path) then
+          count + 1
+        else count) 0
+  shadowMatches + baseMatches
+
+/-- Normalize one effective stored entry against the whole state, using the targeted group count
+for a grouped leaf entry and no scan for ungrouped or directory entries. -/
+private def normalizeEntryInState (state : State) (entry : Entry) : Entry :=
+  if isDirectoryKind entry.kind then
+    { entry with linkGroup := none }
+  else
+    match entry.linkGroup with
+    | none => entry
+    | some linkGroup =>
+      let count := groupMemberCountInState state linkGroup
+      if count ≥ 2 then
+        { entry with attr := { entry.attr with nlink := UInt32.ofNat count } }
+      else
+        entry
 
 private def findMetadata? (state : State) (scope : UserScope) (dir : Path) :
     Option Metadata :=
@@ -443,7 +507,7 @@ private def resolveStored (state : State) (scope : UserScope)
   match findStoredEntry state storagePath with
   | none => .notFound
   | some rawEntry =>
-    let entry := normalizeEntry (effectiveStoredEntries state) rawEntry
+    let entry := normalizeEntryInState state rawEntry
     let effectivePolicy :=
       match findPolicy? state storagePath with
       | some policy => policy
