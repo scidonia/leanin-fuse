@@ -96,7 +96,7 @@ wall-clock or monotonic clock is read.
 
 ### Extended-operation composition
 
-All ten extended operations delegate their state change and error semantics to `Fuse.Mem` and add
+All fourteen extended operations delegate their state change and error semantics to `Fuse.Mem` and add
 only example-level composition through the same write-through classifier, metadata target flow,
 and fresh per-open/per-operation policy accounting. Read-side extended operations
 (`READLINK`, xattr reads, `FSYNCDIR`, `READDIRPLUS`, `LSEEK`, `STATX` on regular nodes) never

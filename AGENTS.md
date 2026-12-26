@@ -75,8 +75,10 @@ blocking-pool primitives).
   1220 cases including `XW1–XW9`) and `lake exe fuse-session-check` (the pure session state
   machine driven through encoded request bytes and captured actions/replies, 964 cases including
   `XS1–XS5`), plus `tests/FuseProjectionCheck.lean` (752 cases), `tests/FuseMemCheck.lean`
-  (14936 cases including `ALIAS1–ALIAS9`), `tests/FuseDynamicCheck.lean` (1667 cases), and
-  `tests/FuseNotificationCheck.lean` (136 cases). Adapter checks are `packages/leanin-fuse`
+  (14936 cases including `ALIAS1–ALIAS3`, `ALIAS5`, and `ALIAS7–ALIAS9`),
+  `tests/FuseDynamicCheck.lean` (1667 cases including `ALIAS4` and `ALIAS6`), and
+  `tests/FuseNotificationCheck.lean` (136 cases); the `ALIAS1–ALIAS9` groups span both the
+  memory and dynamic checks. Adapter checks are `packages/leanin-fuse`
   (`leanin-fuse-check`, 562 cases including `ADP19` and `ADP20`); device checks are
   `tests/device/run.sh --deterministic-only` (device check 79 cases, shim contract 101 cases,
   pump contract 757 cases across `PUMP1–PUMP26`: PUMP23 has 14 cases for benign notification

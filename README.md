@@ -255,8 +255,8 @@ Root checks:
 nix develop "path:$PWD" -c lake exe fuse-check                  # 1220 wire-codec and kernel-ABI cases (XW1–XW9)
 nix develop "path:$PWD" -c lake exe fuse-session-check          # 964 fake-kernel session cases (XS1–XS5)
 nix develop "path:$PWD" -c lake env lean --run tests/FuseProjectionCheck.lean    # 752 cases
-nix develop "path:$PWD" -c lake env lean --run tests/FuseMemCheck.lean           # 14936 cases (ALIAS1–ALIAS9)
-nix develop "path:$PWD" -c lake env lean --run tests/FuseDynamicCheck.lean       # 1667 cases
+nix develop "path:$PWD" -c lake env lean --run tests/FuseMemCheck.lean           # 14936 cases (ALIAS1–ALIAS3, ALIAS5, ALIAS7–ALIAS9)
+nix develop "path:$PWD" -c lake env lean --run tests/FuseDynamicCheck.lean       # 1667 cases (ALIAS4, ALIAS6)
 nix develop "path:$PWD" -c lake env lean --run tests/FuseNotificationCheck.lean  # 136 cases
 ```
 

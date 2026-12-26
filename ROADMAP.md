@@ -1074,7 +1074,8 @@ Every LeanIn-dependent package and test pins `v0.34.0` (commit
 `49e73fd50da0d53ab2f9dbf07b659b24ef84397d`). The combined documented check commands and counts on
 the extended-operations tree are the observed runs: root `fuse-check` 1220 (including `XW1–XW9`),
 `fuse-session-check` 964 (including `XS1–XS5`), `FuseProjectionCheck` 752, `FuseMemCheck` 14936
-(including `ALIAS1–ALIAS9`), `FuseDynamicCheck` 1667, `FuseNotificationCheck` 136;
+(including `ALIAS1–ALIAS3`, `ALIAS5`, and `ALIAS7–ALIAS9`), `FuseDynamicCheck` 1667
+(including `ALIAS4` and `ALIAS6`), `FuseNotificationCheck` 136;
 `leanin-fuse-check` 562 (including `ADP19`/`ADP20`); device checks 79, shim contract 101, pump
 contract 757 across `PUMP1–PUMP26` (`PUMP25`/`PUMP26`); passthrough contract 1706 across
 `PASS1–PASS4`, `PASS8–PASS16`, `PASS23–PASS25` (`PASS25`); cached-projection example 866;

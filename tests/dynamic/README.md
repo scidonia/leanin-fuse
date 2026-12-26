@@ -33,8 +33,8 @@ patterns section below gives the downstream-facing guidance.
   (`DYN12`–`DYN17`), where a changed path's binding is dropped and permanently retired while old
   snapshots and pinned handles keep their prior content and attributes. Hard-link and alias-group
   membership and propagated `nlink` are covered with snapshot derivation and refresh in the
-  `tests/mem.contract.md` `ALIAS` groups (`Fuse.Provider.setAliasGroup`, `linkGroup`, and
-  `Snapshot.ofState`/`Snapshot.refresh`).
+  `ALIAS` groups of `tests/mem.contract.md` and `tests/dynamic.contract.md`
+  (`Fuse.Provider.setAliasGroup`, `linkGroup`, and `Snapshot.ofState`/`Snapshot.refresh`).
 - `Snapshot.fillCache` accepts a fill only when its observed generation equals the snapshot's
   generation; a stale or no-snapshot fill is rejected unchanged. An accepted entry records the
   path, version, and generation for later version- and generation-checked hits.
