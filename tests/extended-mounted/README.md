@@ -338,8 +338,21 @@ exit path.
 `scope_audit.sh` is read-only relative to base revision
 `3d59fabf5316d789837286c8fbbd9b61e8086fec`. Static mode checks:
 
-- the base commit is reachable and all changed/untracked paths are confined to
-  `tests/extended-mounted/`; every non-owned path is byte-unchanged relative to the base;
+- the base commit is reachable and all changed/untracked paths are confined to the combined
+  extended-operation and documentation/audit surfaces that legitimately changed since the base:
+  this suite under `tests/extended-mounted/`; the extended core modules and checks
+  (`Fuse/Mem.lean`, `Fuse/Provider.lean`, `tests/FuseMemCheck.lean`,
+  `tests/FuseDynamicCheck.lean`, `tests/mem.contract.md`,
+  `tests/dynamic.contract.md`); the root, package, example, mounted, and dynamic documentation
+  (`README.md`, `AGENTS.md`, `ROADMAP.md`, `packages/leanin-fuse-device/README.md`,
+  `examples/writable-projection/README.md`, `examples/cached-projection/README.md`,
+  `tests/mounted/README.md`, `tests/writable-mounted/README.md`, `tests/dynamic/README.md`); and
+  the shared audit, contract, and integration surfaces (`tests/mounted/scope_audit.sh`,
+  `tests/writable-mounted/scope_audit.sh`, `tests/device/docs_audit.sh`,
+  `tests/device/docs.contract.md`, `tests/example/CachedProjectionCheck.lean`,
+  `tests/integration/run.sh`, and
+  `tests/integration.contract.md`); every path outside that combined set is byte-unchanged
+  relative to the base and no untracked path exists outside it;
 - package files, requires and pins (root `fuse`, `leanin-fuse`, `writable-projection`,
   `leanin-fuse-device`, LeanIn `v0.34.0` manifest pin, Lean `v4.35.0` toolchain), executable
   target and LeanIn/netuv link arguments;
@@ -361,8 +374,8 @@ exit path.
   markers/copy/poweroff/status, `PYTHONDONTWRITEBYTECODE=1`/`-B`, required METRIC scope/op
   coverage, report protocol strings, contract files parse);
 - explicit nonzero failure anchors, no silent-exit dialect, no `|| true` masking of critical
-  commands, no external lock token or host lock path in owned files, no process vocabulary in
-  owned files, README content anchors, no Python bytecode under the owned tree, and unchanged
+  commands, no external lock token or host lock path in the suite files, no process vocabulary in
+  the suite files, README content anchors, no Python bytecode under the suite tree, and unchanged
   repository status across the audit.
 
 `--runtime` adds: host and guest log presence; METRIC schema, READY binding, quantile ordering,

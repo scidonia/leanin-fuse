@@ -576,6 +576,11 @@ private def replyPayloadSize : Fuse.Reply → Nat
   | .statfs _ => Fuse.statfsOutSize
   | .write _ => Fuse.writeOutSize
   | .create _ _ => Fuse.entryOutSize + Fuse.openOutSize
+  | .xattrSize _ => Fuse.getxattrOutSize
+  | .lseek _ => Fuse.lseekOutSize
+  | .readdirplus entries =>
+    entries.foldl (fun acc d => acc + Fuse.direntPlusSize d.name.size) 0
+  | .statx _ => Fuse.statxOutSize
   | .empty => 0
 
 private partial def decodeDirentList (bytes : ByteArray) (off : Nat) :
@@ -652,6 +657,22 @@ private def replyFrameChecks (unique : UInt64)
         match decodeDirentList frame Fuse.outHeaderSize with
         | .ok decoded => [checkEq s!"reply {unique} dirent payload" entries decoded]
         | .error e => [failCase s!"reply {unique} dirent payload decodes" e]
+      | .ok (.xattrSize out) =>
+        match Fuse.decodeGetxattrOut frame Fuse.outHeaderSize with
+        | .ok decoded => [checkEq s!"reply {unique} xattrSize payload" out decoded]
+        | .error e => [failCase s!"reply {unique} xattrSize payload decodes" s!"{repr e}"]
+      | .ok (.lseek out) =>
+        match Fuse.decodeLseekOut frame Fuse.outHeaderSize with
+        | .ok decoded => [checkEq s!"reply {unique} lseek payload" out decoded]
+        | .error e => [failCase s!"reply {unique} lseek payload decodes" s!"{repr e}"]
+      | .ok (.readdirplus entries) =>
+        match Fuse.decodeDirentPlusList frame Fuse.outHeaderSize with
+        | .ok decoded => [checkEq s!"reply {unique} readdirplus payload" entries decoded]
+        | .error e => [failCase s!"reply {unique} readdirplus payload decodes" s!"{repr e}"]
+      | .ok (.statx out) =>
+        match Fuse.decodeStatxOut frame Fuse.outHeaderSize with
+        | .ok decoded => [checkEq s!"reply {unique} statx payload" out decoded]
+        | .error e => [failCase s!"reply {unique} statx payload decodes" s!"{repr e}"]
       | .ok .empty => []
       | .error _ => []
     headerCase :: payloadCases

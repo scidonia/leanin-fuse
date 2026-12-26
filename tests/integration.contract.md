@@ -209,18 +209,19 @@ observable outcome, and why it matters.
   `tests/integration/run.sh`, reading tracked worktree files: every LeanIn-dependent
   `lakefile.lean` and `lake-manifest.json`, owned audit scripts and their pin assertions,
   contract expectations, and owned documentation.
-- **Given:** the combined worktree with eight LeanIn-dependent directories
+- **Given:** the combined worktree with nine LeanIn-dependent directories
   (`packages/leanin-fuse`, `packages/leanin-fuse-device`, `examples/cached-projection`,
   `examples/writable-projection`, `examples/dynamic-projection`, `tests/dynamic`,
-  `tests/mounted`, `tests/writable-mounted`) and temporary detector-control fixtures under
-  `mktemp -d` outside the repository.
+  `tests/mounted`, `tests/writable-mounted`, `tests/extended-mounted`) and temporary
+  detector-control fixtures under `mktemp -d` outside the repository.
 - **When:** run `tests/integration/run.sh`; observe its static phase printing
   `ok IN5/<label>` lines, a final `ok IN5 (5 checks)` line, and exit status. The checks are
   `manifests-exist-and-pin-v0.34.0`, `no-stale-pin-in-pins-audits-contracts-docs`,
   `audit-pin-assertions-target-v0.34.0`, `stale-pin-detector-affirmative-control`, and
   `final-tree-zero-stale-pins`.
 - **Then:**
-  1. all eight directories contain a `lakefile.lean` with the exact line
+  1. all nine directories, including `tests/extended-mounted`, contain a `lakefile.lean` with
+     the exact line
      `require leanin from git "https://github.com/scidonia/leanin" @ "v0.34.0"` and a
      `lake-manifest.json` with `"rev": "49e73fd50da0d53ab2f9dbf07b659b24ef84397d"` and
      `"inputRev": "v0.34.0"`;
@@ -246,9 +247,10 @@ observable outcome, and why it matters.
 - **Given:** the combined worktree with owned static audits
   (`tests/device/docs_audit.sh`, `tests/example/audit.sh`,
   `tests/writable-example/audit.sh`, `tests/dynamic-example/audit.sh`,
-  `tests/passthrough/PassthroughScopeCheck.sh`, `tests/mounted/scope_audit.sh`, and
-  `tests/writable-mounted/scope_audit.sh`), root documents (`README.md`, `AGENTS.md`,
-  `ROADMAP.md`), and temporary detector-control fixtures.
+  `tests/passthrough/PassthroughScopeCheck.sh`, `tests/mounted/scope_audit.sh`,
+  `tests/writable-mounted/scope_audit.sh`, and `tests/extended-mounted/scope_audit.sh`),
+  root documents (`README.md`, `AGENTS.md`, `ROADMAP.md`), the extended suite documentation
+  (`tests/extended-mounted/README.md`), and temporary detector-control fixtures.
 - **When:** run `tests/integration/run.sh`; observe its static phase printing
   `ok IN6/<label>` lines, a final `ok IN6 (8 checks)` line, and exit status. The checks are
   `owned-static-audits-pass`, `combined-docs-name-dynamic-and-writable-surfaces`,
@@ -263,7 +265,8 @@ observable outcome, and why it matters.
   2. `README.md`, `AGENTS.md`, and `ROADMAP.md` each name both a dynamic surface
      (`examples/dynamic-projection`, `tests/dynamic`, or `Fuse.Provider`) and a write-support
      surface (`examples/writable-projection`, `tests/writable-mounted`, and a writable/mount
-     operation or write-intent claim);
+     operation or write-intent claim), and each names the extended surface
+     `tests/extended-mounted` and an extended-operation or `setAliasGroup` claim;
   3. owned documents contain no contradictory read-only claim such as `This remains a
      read-only filesystem; no write-support path is included.`, `(read-only; no write
      support)`, or `includes no write-support path`;
@@ -271,15 +274,19 @@ observable outcome, and why it matters.
      and revision `49e73fd50da0d53ab2f9dbf07b659b24ef84397d`;
   5. `README.md` and `AGENTS.md` document the combined commands
      `tests/integration/run.sh`, `tests/device/run.sh`, `tests/passthrough/run.sh`,
-     `tests/mounted/run.sh`, `tests/writable-mounted/run.sh`, and `tests/dynamic/run.sh`;
+     `tests/mounted/run.sh`, `tests/writable-mounted/run.sh`, `tests/dynamic/run.sh`, and
+     `tests/extended-mounted/run.sh`;
   6. the owned count/claim assertions in `tests/device/docs_audit.sh` and the example and
-     mounted audits agree with the final checks, and owned docs/contracts contain no stale
-     count claim;
+     mounted audits agree with the final checks, owned docs/contracts (including
+     `tests/extended-mounted/README.md`) contain no stale count claim, and the device
+     documentation audit reports `ok DOCS (14 checks)`;
   7. the same stale-claim detector matches a temporary fixture containing a stale read-only
-     sentence or forged count and matches nothing in a temporary clean combined fixture;
+     sentence or a stale count such as `560 cases`, `1108 cases`, `PUMP1–PUMP24`, or
+     `all contract checks passed (1108 cases)` and matches nothing in a temporary clean
+     combined fixture;
   8. the final tree's owned docs are consistent: all root documents carry both surfaces, the
-     current pin and revision, and the combined commands, with no forbidden read-only claim
-     and with all owned static audits passing.
+     extended surface, the current pin and revision, and the combined commands, with no
+     forbidden read-only claim and with all owned static audits passing.
 - **Why:** so the combined tree's documentation, advertised commands, and counts match the
   delivered and verified dynamic plus write-support capabilities without stale or
   contradictory claims.

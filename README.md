@@ -13,23 +13,31 @@ dynamic-example delivery (E1–E2) shipped as `v0.3.0`; and the notification-`EN
 and adapter gaps), A1 (async pump handler and single-runtime execution), W1–W5 (core write
 protocol/session, writable pure provider and in-memory handler, adapter/device write path,
 writable cached-projection example, and mounted writable verification), and D1 (documentation)
-are landed on the combined tree. All LeanIn-dependent packages and tests pin released LeanIn tag
-`v0.34.0` (commit `49e73fd50da0d53ab2f9dbf07b659b24ef84397d`, which provides the `IoSource` and
-blocking-pool primitives).
+are landed on the combined tree. The extended-operations items X1, X2, X3, X4, X5, and X7 are also
+landed: the pure protocol and model add `LINK`, `SYMLINK`, `READLINK`, `MKNOD`, `FALLOCATE`,
+`COPY_FILE_RANGE`, `SETXATTR`, `GETXATTR`, `LISTXATTR`, `REMOVEXATTR`, `FSYNCDIR`, `READDIRPLUS`,
+`LSEEK`, and `STATX`, symbolic links, hard links (`linkGroup`), declarative alias groups
+(`setAliasGroup`), and per-node extended attributes; adapter and device dispatch, the writable
+example, and the mounted `tests/extended-mounted/` verification suite cover the same surface; and
+X6 refreshes the reader-facing documentation and audits. All LeanIn-dependent packages and tests
+pin released LeanIn tag `v0.34.0` (commit `49e73fd50da0d53ab2f9dbf07b659b24ef84397d`, which
+provides the `IoSource` and blocking-pool primitives).
 
 The repository contains:
 
 - the pure `Fuse` library (`Fuse.Wire`, `Fuse.Op`, `Fuse.Session`, `Fuse.Projection`,
-  `Fuse.Provider`, and `Fuse.Mem`), with read and core write protocol support, C kernel-ABI
-  fixtures, deterministic fake-kernel checks, immutable per-scope snapshots, stable and retired
-  node ids, pinned handles and directory streams, versioned `.metadata.json`, and kernel
-  invalidation notification framing;
+  `Fuse.Provider`, and `Fuse.Mem`), with read, core write, and extended operation protocol
+  support, symbolic links and hard links (`linkGroup`, `setAliasGroup`), per-node xattrs,
+  negotiated SETXATTR layouts, C kernel-ABI fixtures, deterministic fake-kernel checks, immutable
+  per-scope snapshots, stable and retired node ids, pinned handles and directory streams,
+  versioned `.metadata.json`, and kernel invalidation notification framing;
 - the transport-neutral `packages/leanin-fuse` adapter core, fake device, and
   `LeanInFuse.Dynamic` state cell/refresher/emission-sink integration;
 - the native `packages/leanin-fuse-device` mount shim (`mount` for read-only mounts and
-  `mountWritable` for writable mounts), async LeanIn `IoSource` pump with dynamic invalidation
-  emission and zero-validity replies, and kernel passthrough backing adapter for read-intent and
-  write-intent backing opens;
+  `mountWritable` for writable mounts), async LeanIn `IoSource` pump with extended-operation
+  dispatch, dynamic invalidation emission, and zero-validity replies (`zeroValidityPolicy`), and
+  kernel passthrough backing adapter for read-intent and write-intent backing opens with extended
+  `LeanInFuseDevice.Passthrough.Stats` classification;
 - the `examples/cached-projection` read-only reference composition showing how to build
   download-on-miss, per-user caching, virtual `.metadata.json` files, and per-open permission
   enforcement from the public `Fuse` and LeanIn primitives without adding cache/download APIs to
@@ -40,37 +48,43 @@ The repository contains:
   files generated from layout metadata paths without adding any `Fuse` or adapter API;
 - the `examples/writable-projection` writable reference composition built on the same public
   primitives: persistent per-user cache, download-on-miss and write-through flow, virtual
-  `.metadata.json` files, per-open permission policy, and the core write operations; and
+  `.metadata.json` files, per-open permission policy, and the core and extended operations; and
 - deterministic, mounted, and integration verification under `tests/`: dynamic contracts and a
   live mounted refresh run (`tests/dynamic/`), dynamic-example check and audit
   (`tests/dynamic-example/`), read-only and writable example checks and audits
   (`tests/example/`, `tests/writable-example/`), mounted read-only and writable host/VM suites
-  (`tests/mounted/`, `tests/writable-mounted/`), and the combined integration runner
+  (`tests/mounted/`, `tests/writable-mounted/`), the mounted extended-operation suite
+  (`tests/extended-mounted/`, XM1–XM11), and the combined integration runner
   (`tests/integration/run.sh`).
 
-Core write support covers `WRITE` (overwrite, zero-filled extension, append), `SETATTR`
+Read and core write support covers `WRITE` (overwrite, zero-filled extension, append), `SETATTR`
 (size/truncate and timestamps), `CREATE`, `MKDIR`, `UNLINK`, `RMDIR`, `RENAME`, `RENAME2`,
 `FLUSH`, `FSYNC`, write-intent `OPEN`, and write-mode kernel passthrough on writable backing
-entries. Extended POSIX operations — `LINK`, `SYMLINK`, `READLINK`, `MKNOD`, `FALLOCATE`,
-`COPY_FILE_RANGE`, and xattrs — remain out of scope; they decode as unknown opcodes and the session
-answers them `ENOSYS`. In the pure model, writable entries are writable virtual files and
-directories; backing nodes are non-writable in `Fuse.Mem` and refuse write-intent opens and writes
-with `EROFS`. Writeback cache is not implemented or negotiated.
+entries. Extended protocol and model support covers `LINK`, `SYMLINK`, `READLINK`, `MKNOD`,
+`FALLOCATE`, `COPY_FILE_RANGE`, `SETXATTR`, `GETXATTR`, `LISTXATTR`, `REMOVEXATTR`, `FSYNCDIR`,
+`READDIRPLUS`, `LSEEK`, and `STATX`, served by userspace handlers in both read-only and writable
+mounts. The remaining out-of-scope operations — `TMPFILE`, file locks (`GETLK`/`SETLK`/`SETLKW`),
+`IOCTL`/`POLL`, `SYNCFS`, and setup/removemapping — decode as unknown opcodes and the session
+answers them `ENOSYS`. Setups that do not activate kernel backing registration likewise refuse a
+backing entry's userspace `READ` with `ENOSYS` rather than serving backing bytes in userspace. In
+the pure model, writable entries are writable virtual files and directories; backing nodes are
+non-writable in `Fuse.Mem` and refuse write-intent opens and writes with `EROFS`. Writeback cache
+is not implemented or negotiated.
 
-`ROADMAP.md` records the exploration, design decisions, and the P1–P7, N1–N4, E1–E2, F1–F2, and
-write-support delivery history.
+`ROADMAP.md` records the exploration, design decisions, and the P1–P7, N1–N4, E1–E2, F1–F2,
+write-support, and extended-operations delivery history.
 
 ## Repository shape
 
 | piece | runtime | role |
 | --- | --- | --- |
-| root `fuse` | none | Linux FUSE wire/session codecs with read and core write operations, projection and provider model with writable virtual entries and namespaces, in-memory reference filesystem (`Fuse.Mem`), proofs |
-| `packages/leanin-fuse` | LeanIn | transport-neutral message device boundary, fake device, per-request LeanIn tasks, bounded request/reply handling, correlation, shutdown drain, `LeanInFuse.Dynamic` state cell/refresher/emission sink |
-| `packages/leanin-fuse-device` | LeanIn + C shim | read-only and writable `/dev/fuse` mount/unmount (`fusermount3`/`SCM_RIGHTS`), async LeanIn `IoSource` pump, stop descriptor, raw-fd ioctl hook, kernel passthrough backing adapter for read-intent and write-intent backing opens, dynamic invalidation emission and zero-validity reply policy |
+| root `fuse` | none | Linux FUSE wire/session codecs with read, core write, and extended operations (`LINK`, `SYMLINK`, `READLINK`, `MKNOD`, `FALLOCATE`, `COPY_FILE_RANGE`, xattrs, `FSYNCDIR`, `READDIRPLUS`, `LSEEK`, `STATX`), projection and provider model with symbolic links, hard links/`linkGroup`/`setAliasGroup`, per-node xattrs, writable virtual entries and namespaces, in-memory reference filesystem (`Fuse.Mem`), proofs |
+| `packages/leanin-fuse` | LeanIn | transport-neutral message device boundary (`Adapter.Config.sessionConfig`), fake device, per-request LeanIn tasks, bounded request/reply handling, correlation, shutdown drain, extended dispatch, `LeanInFuse.Dynamic` state cell/refresher/emission sink |
+| `packages/leanin-fuse-device` | LeanIn + C shim | read-only and writable `/dev/fuse` mount/unmount (`fusermount3`/`SCM_RIGHTS`), async LeanIn `IoSource` pump (`Pump.Config.sessionConfig`) with extended dispatch, stop descriptor, raw-fd ioctl hook, kernel passthrough backing adapter for read-intent and write-intent backing opens, extended sets in `LeanInFuseDevice.Passthrough.Stats` counters, dynamic invalidation emission and zero-validity reply policy |
 | `examples/cached-projection` | LeanIn | read-only consumer reference composition over public `Fuse` and LeanIn primitives: per-user cache store, download-on-miss through `BlockingPool`, virtual `.metadata.json`, per-open policy evaluation — not library API |
 | `examples/dynamic-projection` | LeanIn | dynamic consumer reference composition: per-scope layout install/refresh over one shared `Std.Mutex Fuse.Mem.State` with `StateCell.ofMutex`, `RefreshReport` mapping to content-cache/backing invalidation and open-handle/resource retirement, layout-generated `.metadata.json`, and `Pump.Hooks.onPump`/`Pump.toSink` notification wiring — not library API |
-| `examples/writable-projection` | LeanIn | writable consumer reference composition over public `Fuse` and LeanIn primitives: per-user cache, download-on-miss and write-through flow, virtual `.metadata.json`, per-open policy, core write operations — not library API |
-| `tests/` | varies | wire/session/projection/memory and write-model checks, adapter and device contracts, read-only, dynamic, and writable example composition checks, mounted read-only and writable host/VM suites, dynamic deterministic and mounted suites, combined integration runner, and C fixtures compiled against `<linux/fuse.h>` |
+| `examples/writable-projection` | LeanIn | writable consumer reference composition over public `Fuse` and LeanIn primitives: per-user cache, download-on-miss and write-through flow, virtual `.metadata.json`, per-open policy, core and extended operations — not library API |
+| `tests/` | varies | wire/session/projection/memory and write-model checks including extended wire/session groups, adapter and device contracts including extended dispatch, read-only, dynamic, and writable example composition checks, mounted read-only and writable host/VM suites, the mounted extended-operation suite (`tests/extended-mounted/`), dynamic deterministic and mounted suites, combined integration runner, and C fixtures compiled against `<linux/fuse.h>` |
 
 The core keeps the same split `sc-http-lean` and `leanin-quic` use: the library defines values and
 decisions and performs no I/O; adapters own the device, executor, and tasks.
@@ -166,6 +180,54 @@ snapshots, node bindings, and metadata but per-uid content can differ.
 The full guidance lives in `tests/dynamic/README.md`; the example's own reference is
 `examples/dynamic-projection/README.md`.
 
+## Extended operation API additions
+
+- **Negotiated SETXATTR layout (`Fuse.setxattrExt`).** `Fuse.Wire.setxattrExt` is the init flag
+  bit `29` (`FUSE_SETXATTR_EXT`, value `536870912`). When the session negotiates it,
+  `Fuse.Op.decodeRequest` decodes the extended 16-byte `fuse_setxattr_in` layout with its
+  `setxattr_flags` field; otherwise it decodes the 8-byte compatibility layout. There is no
+  fallback between layouts: a frame matching the other layout is refused as malformed. Wire
+  evidence is in `lake exe fuse-check` groups `XW8` and `XW9` and the session groups `XS3` and
+  `XS4`.
+- **Negotiated flags on request decode and session state.** `Fuse.Op.decodeRequest` takes an
+  optional `negotiatedFlags : UInt32 := 0` selecting the SETXATTR layout (default `0` decodes the
+  legacy layout). `Fuse.Session.State.negotiatedFlags` records the init flags negotiated by the
+  `INIT` exchange, zero before `INIT`; the session passes that value to `decodeRequest`, and `XS5`
+  verifies the recorded state.
+- **Configurable session negotiation.** `LeanInFuse.Adapter.Config.sessionConfig` and
+  `LeanInFuseDevice.Pump.Config.sessionConfig` carry the pure `Fuse.Session.Config` handed to
+  `Fuse.Session.init`. Both default to the conservative configuration with no optional init flags;
+  setting `supportedFlags` (for example `Fuse.setxattrExt` or readdirplus flags) enables the
+  corresponding negotiated layouts.
+- **Zero validity on entry, attribute, readdirplus, and statx replies.** `Fuse.Session.zeroValidityPolicy`
+  is the default zero entry/attribute validity policy, and the adapter and pump encode entry,
+  create, attribute, `READDIRPLUS`, and `STATX` replies with zero validity applied to those fields
+  — including `DirentPlus.entry` and `StatxOut`. `ADP19` and `PUMP25` check that other fields in
+  the replies are preserved.
+- **Extended passthrough statistics.** `LeanInFuseDevice.Passthrough.Stats.writeRequests` counts
+  write-category requests including extended mutations `SYMLINK`, `LINK`, `MKNOD`, `SETXATTR`,
+  `REMOVEXATTR`, `FSYNCDIR`, `FALLOCATE`, and `COPY_FILE_RANGE`.
+  `LeanInFuseDevice.Passthrough.Stats.metadataRequests` counts read-side requests including
+  `READLINK`, `GETXATTR`, `LISTXATTR`, `READDIRPLUS`, `LSEEK`, and `STATX`. Extended operations are
+  served in userspace in both read-only and writable modes, and `PASS25` checks the classification
+  over mixed backing and virtual trees.
+- **Hard links and declarative alias groups.** `Fuse.Provider.Entry.linkGroup` and
+  `ResolvedTarget.linkGroup` carry an optional hard-link group identifier. Effective non-directory
+  entries in one group share node content, attributes, open policy, xattrs, and writability
+  updates; grouped entries derive `attr.nlink` from the effective member count, and snapshot
+  reconciliation keeps a shared node id live while any alias survives and retires it when the last
+  alias leaves. Resources are shared through projected-path identity, so read-only entries continue
+  to refuse `LINK`, `UNLINK`, `RENAME`, and writes. `Fuse.Provider.updateLinkGroup` applies a pure
+  entry update to every effective non-directory member and drops affected caches;
+  `Fuse.Provider.setAliasGroup` declaratively sets or replaces membership from logical member
+  paths, validating non-normal (`.inval`), synthetic metadata (`.rofs`), missing (`.noent`), and
+  directory (`.isdir`) members before mutation, deduplicating storage paths, synchronizing the
+  first canonical member onto the others, clearing stale prior members to `linkGroup := none` and
+  `nlink := 1` (an empty list clears the group), and invalidating affected caches. Directories are
+  never group members and their link groups are suppressed in resolution and snapshots. `ALIAS1`–`ALIAS9`
+  cover membership set/replace, directory rejection, propagation, read-only refusals, unchanged
+  ungrouped entries, and last-alias retirement.
+
 ## Privilege note for kernel read and write passthrough
 
 `FUSE_DEV_IOC_BACKING_OPEN` and `FUSE_DEV_IOC_BACKING_CLOSE` require `CAP_SYS_ADMIN` in the
@@ -176,9 +238,10 @@ mounts, an unprivileged host reports the exact blocker for a writable backing op
 backing file unchanged, and continues serving userspace writes and namespace mutations. The
 privileged passthrough path is verified in a NixOS QEMU VM running as guest root (with
 `CONFIG_FUSE_FS` and `CONFIG_FUSE_PASSTHROUGH` enabled) for both read passthrough and kernel-mapped
-write passthrough to a writable backing file. A microVM container sandbox must expose `/dev/fuse`,
-permit mounting, and run the daemon with initial-guest-namespace `CAP_SYS_ADMIN` for passthrough to
-work.
+write passthrough to a writable backing file. Extended namespace and metadata operations continue
+to be served in userspace when backing registration is blocked by `EPERM`. A microVM container
+sandbox must expose `/dev/fuse`, permit mounting, and run the daemon with
+initial-guest-namespace `CAP_SYS_ADMIN` for passthrough to work.
 
 ## Build and checks
 
@@ -189,23 +252,23 @@ nix develop "path:$PWD" -c lake build
 Root checks:
 
 ```sh
-nix develop "path:$PWD" -c lake exe fuse-check                  # 652 wire-codec and kernel-ABI cases
-nix develop "path:$PWD" -c lake exe fuse-session-check          # 589 fake-kernel session cases
-nix develop "path:$PWD" -c lake env lean --run tests/FuseProjectionCheck.lean    # 674 cases
-nix develop "path:$PWD" -c lake env lean --run tests/FuseMemCheck.lean           # 8103 cases
-nix develop "path:$PWD" -c lake env lean --run tests/FuseDynamicCheck.lean       # 518 cases
+nix develop "path:$PWD" -c lake exe fuse-check                  # 1220 wire-codec and kernel-ABI cases (XW1–XW9)
+nix develop "path:$PWD" -c lake exe fuse-session-check          # 964 fake-kernel session cases (XS1–XS5)
+nix develop "path:$PWD" -c lake env lean --run tests/FuseProjectionCheck.lean    # 752 cases
+nix develop "path:$PWD" -c lake env lean --run tests/FuseMemCheck.lean           # 14936 cases (ALIAS1–ALIAS9)
+nix develop "path:$PWD" -c lake env lean --run tests/FuseDynamicCheck.lean       # 1667 cases
 nix develop "path:$PWD" -c lake env lean --run tests/FuseNotificationCheck.lean  # 136 cases
 ```
 
 Package and composition checks:
 
 ```sh
-nix develop "path:$PWD" -c bash -c '(cd packages/leanin-fuse && lake build && lake exe leanin-fuse-check)'  # 407 cases
+nix develop "path:$PWD" -c bash -c '(cd packages/leanin-fuse && lake build && lake exe leanin-fuse-check)'  # 562 cases (ADP19, ADP20)
 nix develop "path:$PWD" -c bash -c '(cd packages/leanin-fuse-device && lake build)'
-nix develop "path:$PWD" -c bash tests/device/run.sh --deterministic-only       # 79 + 101 + 560 cases across PUMP1–PUMP24
-nix develop "path:$PWD" -c bash tests/passthrough/run.sh --deterministic-only  # 1108 cases
+nix develop "path:$PWD" -c bash tests/device/run.sh --deterministic-only       # 79 + 101 + 757 cases across PUMP1–PUMP26 (PUMP25, PUMP26)
+nix develop "path:$PWD" -c bash tests/passthrough/run.sh --deterministic-only  # 1706 cases across PASS1–PASS4, PASS8–PASS16, PASS23–PASS25 (PASS25)
 nix develop "path:$PWD" -c bash tests/example/run.sh            # 866 cases + audit
-nix develop "path:$PWD" -c bash tests/writable-example/run.sh   # 384 cases + audit
+nix develop "path:$PWD" -c bash tests/writable-example/run.sh   # 1489 cases across WP1–WP19 + 7 audit checks
 nix develop "path:$PWD" -c bash tests/dynamic-example/run.sh    # 577 deterministic example cases + 7 audit checks
 nix develop "path:$PWD" -c bash tests/dynamic/run.sh            # 150 deterministic cases + live mounted dynamic driver
 nix develop "path:$PWD" -c bash tests/integration/run.sh        # 38 integration cases (IN1–IN4) + pin/docs phases (IN5–IN6)
@@ -215,13 +278,20 @@ Mounted checks (each builds and runs the host path; privileged passthrough needs
 `fusermount3`, `/dev/kvm`, and `nix` for the NixOS QEMU VM step):
 
 ```sh
-nix develop "path:$PWD" -c bash tests/device/run.sh            # read-only and writable mounted smokes
+nix develop "path:$PWD" -c bash tests/device/run.sh            # read-only and writable mounted smokes (SMOKE1–SMOKE13; SMOKE12/SMOKE13 extended)
 nix develop "path:$PWD" -c bash tests/passthrough/run.sh       # host read-only/writable + privileged VM
 nix develop "path:$PWD" -c bash tests/mounted/run.sh           # read-only host evidence + privileged VM
 nix develop "path:$PWD" -c bash tests/writable-mounted/run.sh  # writable host evidence + privileged VM
+nix develop "path:$PWD" -c bash tests/extended-mounted/run.sh  # host and privileged VM extended operations, XM1–XM11
+nix develop "path:$PWD" -c bash tests/extended-mounted/scope_audit.sh  # static scope/evidence audit
 ```
 
-The dynamic slice contract executables and their exact counts are listed in
+Extended-operation groups are `XW1–XW9` and `XS1–XS5` in the root wire and session checks,
+`ADP19` and `ADP20` in `leanin-fuse-check`, `ALIAS1–ALIAS9` across `FuseMemCheck` and
+`FuseDynamicCheck`, `PUMP25` and `PUMP26` in the device pump contract, `PASS25` in the passthrough
+contract, `SMOKE12` and `SMOKE13` in the mounted smokes, and `XM1–XM11` in
+`tests/extended-mounted/`; `tests/extended-mounted/scope_audit.sh` is the static scope and
+evidence audit. The dynamic slice contract executables and their exact counts are listed in
 `tests/dynamic/README.md`; the dynamic example's DP1–DP8 groups (577 cases) and DP8 audit checks
 (A1–A7) are listed in `examples/dynamic-projection/README.md`, with the integration guidance in
 `tests/dynamic/README.md`. Heavy build/check series on a shared host should be wrapped in `flock`

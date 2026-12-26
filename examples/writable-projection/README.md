@@ -6,9 +6,10 @@ into a user-scoped writable cached projection. It adds a persistent per-user cac
 `.metadata.json` per directory, fresh per-open permission evaluation, and a `RemoteStorage`
 write-through flow, and it composes the extended operation surface — `SYMLINK`/`READLINK`, hard
 links (`LINK`), `MKNOD`, per-node xattrs, `FALLOCATE`, `COPY_FILE_RANGE`, `FSYNCDIR`,
-`READDIRPLUS`, `LSEEK`, and `STATX` — over those public primitives while keeping `Fuse/`,
-`packages/`, `tests/example/`, and `examples/cached-projection/` unchanged. No cache, download,
-metadata, permission, extended-operation, or write-through backend API is added to the library.
+`READDIRPLUS`, `LSEEK`, and `STATX` — over those public primitives without changing `Fuse/`,
+`packages/`, `tests/example/`, or `examples/cached-projection/`; the library itself carries the
+extended-operation model and provider primitives, and this example adds no cache, download,
+metadata, permission, extended-operation, or write-through backend API to the library.
 
 ## Package layout
 
@@ -118,7 +119,16 @@ changed.
   `COPY_FILE_RANGE` destination) updates every changed group path once; xattr changes update the
   group without a byte write-through. `UNLINK` deletes only that path's key and cache file;
   `RENAME` moves that path's key and cache file. Refused links (directory or synthetic source,
-  existing or `.metadata.json` name, parent denial) mutate nothing.
+  existing or `.metadata.json` name, parent denial) mutate nothing. The public
+  `Fuse.Provider.setAliasGroup` helper declaratively sets or replaces a group's member list from
+  logical paths: every member is validated before mutation (non-normal `.inval`, synthetic
+  `.metadata.json` `.rofs`, missing `.noent`, directories `.isdir`), duplicate storage paths
+  deduplicate in declaration order, the first member is canonical, stale prior effective group
+  members are cleared to `linkGroup := none` and `nlink := 1`, an empty list clears the group, and
+  affected cache entries are dropped across scopes; membership is leaf-only and directories are
+  never group members, and clearing the last alias returns `linkGroup` to `none` and `nlink` to
+  `1`. On read-only projected entries, `LINK`, `UNLINK`, `RENAME`/`RENAME2`, and write-intent
+  requests keep their `EROFS`/policy refusals unchanged.
 - **`MKNOD`.** `MKNOD` creates a writable empty regular virtual entry and returns `.entry`. The
   added path puts empty bytes, writes an empty regular cache file, and increments `writeThroughs`
   by one. Unsupported special type bits, duplicate or `.metadata.json` names, invalid names, and
@@ -269,7 +279,11 @@ through `WRITABLE_PROJECTION_CACHE_ROOT`, an absolute existing directory created
     nodes: a write-intent open shadows only the opened backing path and preserves its
     `symlinkTarget`, `xattrs`, and `linkGroup`, while other backing paths in a shared link group
     remain individually served as backing entries until each is promoted. An atomic grouped
-    promotion would need a library primitive.
+    promotion would need a library primitive. `Fuse.Provider.setAliasGroup` supplies declarative
+    alias-group membership (directory exclusion, `.inval`/`.rofs`/`.noent`/`.isdir` validation,
+    stale-member clearing, and cache invalidation) but does not change per-path promotion or
+    grant write access to read-only projected entries, whose `LINK`, `UNLINK`, `RENAME`/`RENAME2`,
+    and write requests remain `EROFS`/policy refusals.
 11. **Read-side extended policy and cursor gaps.** `Fuse.Mem` does not re-evaluate policy/mode
     after open for `READLINK`, `FSYNCDIR`, `LSEEK`, `STATX`, or `READDIRPLUS`; `LSEEK` has no
     per-handle cursor (`SEEK_CUR` returns the supplied offset); and passthrough backing handles

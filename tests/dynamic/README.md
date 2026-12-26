@@ -27,6 +27,14 @@ patterns section below gives the downstream-facing guidance.
 - A content-version or metadata-version change marks the affected path (including a directory's
   synthetic `.metadata.json`) as changed and drops only that path's cache entry in the refreshed
   scope. Unchanged cache entries and other scopes are retained.
+- Snapshot refresh also observes extended entry state: symbolic-link targets, pinned
+  `READDIRPLUS`/`READDIR` directory streams, `LSEEK` snapshot versus live sizes, xattr and ctime
+  changes from `SETXATTR`/`REMOVEXATTR`, and content mutations from `FALLOCATE`/`COPY_FILE_RANGE`
+  (`DYN12`–`DYN17`), where a changed path's binding is dropped and permanently retired while old
+  snapshots and pinned handles keep their prior content and attributes. Hard-link and alias-group
+  membership and propagated `nlink` are covered with snapshot derivation and refresh in the
+  `tests/mem.contract.md` `ALIAS` groups (`Fuse.Provider.setAliasGroup`, `linkGroup`, and
+  `Snapshot.ofState`/`Snapshot.refresh`).
 - `Snapshot.fillCache` accepts a fill only when its observed generation equals the snapshot's
   generation; a stale or no-snapshot fill is rejected unchanged. An accepted entry records the
   path, version, and generation for later version- and generation-checked hits.
@@ -90,7 +98,9 @@ patterns section below gives the downstream-facing guidance.
   malformed or non-notification framing, and protocol errors remain fatal and abort with later
   queued frames dropped. `SourceFailure` carries `ioErrno (errno : Int32) (message : String)` for
   the libuv errno parsed from a LeanIn `IoSource` OS-failure report. The device pump contract
-  verifies this in PUMP23/PUMP24 (14 + 39 cases) and the adapter in PASS23/PASS24 (18 + 32 cases).
+  verifies this in PUMP23/PUMP24 (14 + 39 cases), with PUMP25/PUMP26 covering zero-validity
+  READDIRPLUS/STATX replies and extended request dispatch, and the adapter in PASS23/PASS24
+  (18 + 32 cases), with PASS25 covering extended-operation statistics and mixed-tree behavior.
 - The pump encodes `EntryOut` and `AttrOut` replies with `Fuse.Session.zeroValidityPolicy`,
   setting `entryValid`, `entryValidNsec`, `attrValid`, and `attrValidNsec` to `0` while
   preserving all other fields. This is the kernel-visible staleness bound: even when a
@@ -392,9 +402,10 @@ nix develop "path:$PWD" -c bash -c '
 | `leanin-fuse-dynamic-delta-contract-check` | `DYNAD10` | 18 |
 
 The five slice executables total 265 deterministic cases. Their behavior contracts are
-`adapter.contract.md` and `pump.contract.md`; `tests/FuseDynamicCheck.lean` (518 cases) and
-`tests/FuseNotificationCheck.lean` (136 cases) cover the pure core layers, and
-`tests/dynamic.contract.md` and `tests/notification.contract.md` record those pure scenarios.
+`adapter.contract.md` and `pump.contract.md`; `tests/FuseDynamicCheck.lean` (1667 cases, including
+the extended-operation and alias-group snapshot checks) and `tests/FuseNotificationCheck.lean`
+(136 cases) cover the pure core layers, and `tests/dynamic.contract.md` and
+`tests/notification.contract.md` record those pure scenarios.
 
 ### Exact blocker-path probe
 

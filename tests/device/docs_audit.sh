@@ -7,7 +7,6 @@ set -u
 
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 root="${LEANIN_FUSE_WORKTREE:-$(cd "$script_dir/../.." && pwd)}"
-BASE="a4d164bd0813801ad49b166dcc1ce298289a488d"
 
 TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/leanin-fuse-docs-audit.XXXXXX")" || {
   echo "FAIL DOCS: mktemp failed" >&2
@@ -73,7 +72,7 @@ STALE_TAG_B_RE="${STALE_TAG_B//./\\.}"
 # 1. pins — lakefile/manifest pins and README pin/rev claims
 for dir in packages/leanin-fuse packages/leanin-fuse-device examples/cached-projection \
     examples/writable-projection examples/dynamic-projection tests/dynamic \
-    tests/mounted tests/writable-mounted; do
+    tests/mounted tests/writable-mounted tests/extended-mounted; do
   if ! grep -qxF 'require leanin from git "https://github.com/scidonia/leanin" @ "v0.34.0"' \
       "$root/$dir/lakefile.lean" 2>/dev/null; then
     add_detail "$dir lakefile missing exact v0.34.0 pin"
@@ -91,12 +90,13 @@ for file in packages/leanin-fuse-device/README.md examples/cached-projection/REA
   require_literal "$file" '49e73fd50da0d53ab2f9dbf07b659b24ef84397d' "$file"
 done
 for file in examples/writable-projection/README.md tests/mounted/README.md \
-    tests/writable-mounted/README.md examples/dynamic-projection/README.md; do
+    tests/writable-mounted/README.md examples/dynamic-projection/README.md \
+    tests/extended-mounted/README.md; do
   require_literal "$file" 'v0.34.0' "$file"
 done
 for file in packages/leanin-fuse-device/README.md examples/cached-projection/README.md \
     examples/writable-projection/README.md tests/mounted/README.md \
-    tests/writable-mounted/README.md; do
+    tests/writable-mounted/README.md tests/extended-mounted/README.md; do
   if grep -qF -- "$STALE_TAG_A" "$root/$file" 2>/dev/null; then
     add_detail "$file contains stale tag $STALE_TAG_A"
   fi
@@ -110,15 +110,18 @@ report pins
 device_readme=packages/leanin-fuse-device/README.md
 for token in 'LeanIn.Task.Async' 'Pump.Handler.ofIO' 'Pump.Handler.ofBlockingIO' \
     'Pump.runBlocking' 'LeanIn.Runtime.BlockingPool' 'Pump.InterruptContext.awaitSignal' \
-    'no dedicated reader or writer threads' '79 cases' '101 cases' '560 cases' \
-    'PUMP1–PUMP24' '1108 cases' 'mountWritable' 'openWritable'; do
+    'no dedicated reader or writer threads' '79 cases' '101 cases' '757 cases' \
+    'PUMP1–PUMP26' '1706 cases' 'mountWritable' 'openWritable' 'PUMP25' 'PUMP26' \
+    'PASS25' 'tests/extended-mounted' 'Fuse.setxattrExt' 'READDIRPLUS' 'STATX' \
+    'writeRequests' 'metadataRequests'; do
   require_literal "$device_readme" "$token" "$device_readme"
 done
 report device-docs
 
 # 3. example-docs — owned example README states direct composition and current counts
 example_readme=examples/cached-projection/README.md
-for token in 'v0.34.0' 'Service.handleRequestAsync' 'BlockingPool' '866 cases total'; do
+for token in 'v0.34.0' 'Service.handleRequestAsync' 'BlockingPool' '866 cases total' \
+    'READLINK' 'READDIRPLUS'; do
   require_literal "$example_readme" "$token" "$example_readme"
 done
 require_clause "$example_readme" 'no bridge, second executor, or carrier set' "$example_readme"
@@ -130,7 +133,7 @@ report example-docs
 # 4. mounted-docs — owned mounted README states single-runtime composition and counts
 mounted_readme=tests/mounted/README.md
 for token in 'v0.34.0' 'Service.handleRequestAsync' 'single pump runtime' 'Pump.Hooks.onStart' \
-    'Pump.BlockingRunner' 'Static mode (44 checks)' '62 total'; do
+    'Pump.BlockingRunner' 'Static mode (44 checks)' '62 total' 'tests/extended-mounted'; do
   require_literal "$mounted_readme" "$token" "$mounted_readme"
 done
 require_clause "$mounted_readme" \
@@ -143,27 +146,31 @@ report mounted-docs
 # 5. contract-counts — owned contracts report current runner case counts
 smoke_contract=tests/device/mounted-smoke.contract.md
 for token in 'all checks passed (79 cases)' 'all contract checks passed (101 cases)' \
-    'all contract checks passed (560 cases)'; do
+    'all contract checks passed (757 cases)'; do
   require_literal "$smoke_contract" "$token" "$smoke_contract"
 done
 for token in 'all checks passed (50 cases)' 'all contract checks passed (56 cases)' \
     'all contract checks passed (208 cases)' 'all contract checks passed (57 cases)' \
-    'all contract checks passed (345 cases)' 'all contract checks passed (507 cases)'; do
+    'all contract checks passed (345 cases)' 'all contract checks passed (507 cases)' \
+    'all checks passed (560 cases)' 'all contract checks passed (560 cases)' \
+    'all contract checks passed (1108 cases)'; do
   if grep -qF -- "$token" "$root/$smoke_contract" 2>/dev/null; then
     add_detail "$smoke_contract contains stale count: $token"
   fi
 done
 passthrough_contract=tests/passthrough/passthrough.contract.md
-require_literal "$passthrough_contract" 'all contract checks passed (1108 cases)' \
+require_literal "$passthrough_contract" 'all contract checks passed (1706 cases)' \
   "$passthrough_contract"
-for token in 'all contract checks passed (666 cases)' 'all contract checks passed (1058 cases)'; do
+for token in 'all contract checks passed (666 cases)' 'all contract checks passed (1058 cases)' \
+    'all checks passed (560 cases)' 'all contract checks passed (560 cases)' \
+    'all contract checks passed (1108 cases)'; do
   if grep -qF -- "$token" "$root/$passthrough_contract" 2>/dev/null; then
     add_detail "$passthrough_contract contains stale count: $token"
   fi
 done
 report contract-counts
 
-STALE_PATTERN="${STALE_TAG_A_RE}|${STALE_REV_A}|${STALE_TAG_B_RE}|${STALE_REV_B}"'|eb4b065|950 cases|266 cases|261 cases|649 cases|a4d164|0a254df|d6e45d|368af2cb|84990a8|599 passthrough|631 wire|565 fake|### `Bridge`|Bridge\.new|Bridge\.handle|Bridge\.close|CachedProjection/Bridge\.lean|dedicated control executor|starts the `Bridge`|Control\.Executor\.new|all checks passed \(50 cases\)|all contract checks passed \(56 cases\)|all contract checks passed \(208 cases\)|all contract checks passed \(57 cases\)|all contract checks passed \(345 cases\)|all contract checks passed \(666 cases\)|all contract checks passed \(507 cases\)|all contract checks passed \(1058 cases\)|34 checks|52 checks'
+STALE_PATTERN="${STALE_TAG_A_RE}|${STALE_REV_A}|${STALE_TAG_B_RE}|${STALE_REV_B}"'|eb4b065|950 cases|266 cases|261 cases|649 cases|a4d164|0a254df|d6e45d|368af2cb|84990a8|599 passthrough|631 wire|565 fake|### `Bridge`|Bridge\.new|Bridge\.handle|Bridge\.close|CachedProjection/Bridge\.lean|dedicated control executor|starts the `Bridge`|Control\.Executor\.new|all checks passed \(50 cases\)|all contract checks passed \(56 cases\)|all contract checks passed \(208 cases\)|all contract checks passed \(57 cases\)|all contract checks passed \(345 cases\)|all contract checks passed \(666 cases\)|all contract checks passed \(507 cases\)|all contract checks passed \(1058 cases\)|34 checks|52 checks|560 cases|1108 cases|652 cases|589 cases|674 cases|8103 cases|518 cases|407 cases|384 cases|PUMP1–PUMP24|remain out of scope: they decode as unknown|out of scope and are answered|Extended POSIX operations remain|all checks passed \(560 cases\)|all contract checks passed \(560 cases\)|all contract checks passed \(1108 cases\)'
 STALE_FILES=(
   README.md
   AGENTS.md
@@ -176,6 +183,7 @@ STALE_FILES=(
   tests/device/mounted-smoke.contract.md
   tests/passthrough/passthrough.contract.md
   packages/leanin-fuse-device/LeanInFuseDevice.lean
+  tests/extended-mounted/README.md
 )
 
 # 6. stale-claims — no stale pin/Bridge/old-count claims in owned READMEs and smoke contract
@@ -221,8 +229,24 @@ report stale-claims
   printf '%s\n' '565 fake'
   printf '%s\n' '34 checks'
   printf '%s\n' '52 checks'
+  printf '%s\n' '560 cases'
+  printf '%s\n' '1108 cases'
+  printf '%s\n' '652 cases'
+  printf '%s\n' '589 cases'
+  printf '%s\n' '674 cases'
+  printf '%s\n' '8103 cases'
+  printf '%s\n' '518 cases'
+  printf '%s\n' '407 cases'
+  printf '%s\n' '384 cases'
+  printf '%s\n' 'PUMP1–PUMP24'
+  printf '%s\n' 'remain out of scope: they decode as unknown'
+  printf '%s\n' 'out of scope and are answered'
+  printf '%s\n' 'Extended POSIX operations remain'
+  printf '%s\n' 'all checks passed (560 cases)'
+  printf '%s\n' 'all contract checks passed (560 cases)'
+  printf '%s\n' 'all contract checks passed (1108 cases)'
 } > "$TMP_DIR/stale.affirm"
-printf '%s\n' 'current documentation with v0.34.0 and 79/101/560/1108 case counts' > "$TMP_DIR/stale.clean"
+printf '%s\n' 'current documentation with v0.34.0 and 79/101/757/1706 case counts' > "$TMP_DIR/stale.clean"
 if ! grep -qE -- "$STALE_PATTERN" "$TMP_DIR/stale.affirm"; then
   add_detail "stale-claims detector failed to match affirmative fixture"
 fi
@@ -335,21 +359,30 @@ for file in README.md AGENTS.md ROADMAP.md; do
 done
 for file in README.md AGENTS.md; do
   for token in 'tests/integration/run.sh' 'tests/writable-mounted' 'ENOSYS' \
-      '652' '589' '674' '8103' '518' '136' '407' '79' '101' '560' '1108' \
-      '866' '384' '577'; do
+      '1220' '964' '752' '14936' '1667' '136' '562' '79' '101' '757' '1706' \
+      '866' '1489' '577' \
+      'LINK' 'SYMLINK' 'READLINK' 'MKNOD' 'FALLOCATE' 'COPY_FILE_RANGE' \
+      'SETXATTR' 'GETXATTR' 'LISTXATTR' 'REMOVEXATTR' 'FSYNCDIR' 'READDIRPLUS' \
+      'LSEEK' 'STATX' 'tests/extended-mounted' 'setAliasGroup' 'linkGroup' \
+      'TMPFILE' 'IOCTL' 'SYNCFS' 'removemapping' 'Fuse.setxattrExt' \
+      'negotiatedFlags' 'sessionConfig' 'zeroValidityPolicy' 'DirentPlus.entry' \
+      'StatxOut' 'ADP19' 'ADP20' 'ALIAS1–ALIAS9' 'XW1–XW9' 'XS1–XS5' \
+      'PUMP25' 'PUMP26' 'PASS25' 'SMOKE12' 'SMOKE13' 'XM1–XM11'; do
     require_literal "$file" "$token" "$file"
   done
 done
-for token in 'write-intent' 'tests/writable-mounted' 'ENOSYS' 'CAP_SYS_ADMIN'; do
+for token in 'write-intent' 'tests/writable-mounted' 'ENOSYS' 'CAP_SYS_ADMIN' \
+    'tests/extended-mounted'; do
   require_literal ROADMAP.md "$token" ROADMAP.md
 done
-for token in 'mountWritable' 'openWritable' '79 cases' '101 cases' '560 cases' '1108 cases'; do
+for token in 'mountWritable' 'openWritable' '79 cases' '101 cases' '757 cases' '1706 cases' \
+    'PUMP1–PUMP26'; do
   require_literal packages/leanin-fuse-device/README.md "$token" \
     packages/leanin-fuse-device/README.md
 done
 for file in README.md AGENTS.md ROADMAP.md; do
   forbid_pattern "$file" \
-    "${STALE_TAG_A_RE}|${STALE_TAG_B_RE}|${STALE_REV_B}|eb4b065|950 cases|266 cases|211 cases|75 wire|631 wire|565 fake" "$file"
+    "${STALE_TAG_A_RE}|${STALE_TAG_B_RE}|${STALE_REV_B}|eb4b065|950 cases|266 cases|211 cases|75 wire|631 wire|565 fake|560 cases|1108 cases|652 cases|589 cases|674 cases|8103 cases|518 cases|407 cases|384 cases|PUMP1–PUMP24|remain out of scope: they decode as unknown|out of scope and are answered|Extended POSIX operations remain" "$file"
 done
 report root-docs
 

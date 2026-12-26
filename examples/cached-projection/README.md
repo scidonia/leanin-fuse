@@ -5,7 +5,10 @@ A consumer example package under `examples/cached-projection/` that composes the
 sync, and blocking-pool primitives into a user-scoped, read-only projection with a persistent
 per-user local cache.
 
-The example adds no cache, download, metadata, or permission backend API to the `Fuse` library. It
+The example adds no cache, download, metadata, permission, or extended-operation backend API to the
+`Fuse` library. The public `Fuse.Provider` model exposes the extended entry fields `symlinkTarget`,
+`xattrs`, and `linkGroup` and the declarative `Fuse.Provider.setAliasGroup` helper; the read-only
+example adds no wrapper or backend over them and delegates extended requests to `Fuse.Mem`. It
 shows that the public primitives suffice for:
 
 - download-on-miss into a persistent per-user cache directory through LeanIn's `BlockingPool`;
@@ -181,14 +184,19 @@ All modules live under the `CachedProjection` namespace.
    - `.generateMetadata` uses the same metadata persistence path.
    - If the miss fails, the allocated handle is released and the error is returned. A successful
      virtual open (including `.metadata.json`) pins its content snapshot in the handle.
-1. **Other read-only operations** (`lookup`, `getattr`, `read`, `release`, `opendir`, `readdir`,
-   `releasedir`, `access`, `statfs`) are delegated to `Fuse.Mem.handleRequest` under the short
-   state mutex and keep `Fuse.Mem` behavior: backing `READ` returns `ENOSYS` (backing data is a
-   kernel-side passthrough concern); virtual `READ` is bounded by the pinned snapshot; `.access`
-   with a write mask is refused `EROFS` on non-writable entries (this example's entries are
-   non-writable), while writable `Fuse.Mem` entries evaluate the write mask against their policy
-   and mode; `init`, `forget`, `batchForget`, `interrupt`, `destroy`, and unknown bodies return
-   `EINVAL` from `Mem` and are handled by the session/pump layer.
+1. **Other read-only and delegated operations** — `lookup`, `getattr`, `read`, `release`,
+   `opendir`, `readdir`, `releasedir`, `access`, `statfs`, and the extended read-side operations
+   (`READLINK`, `GETXATTR`/`LISTXATTR`, `FSYNCDIR`, `READDIRPLUS`, `LSEEK`, `STATX`) are delegated
+   to `Fuse.Mem.handleRequest` under the short state mutex and keep `Fuse.Mem` behavior: backing
+   `READ` returns `ENOSYS` (backing data is a kernel-side passthrough concern); virtual `READ` is
+   bounded by the pinned snapshot; `.access` with a write mask is refused `EROFS` on non-writable
+   entries (this example's entries are non-writable), while writable `Fuse.Mem` entries evaluate
+   the write mask against their policy and mode. Extended mutations delegated to `Fuse.Mem`
+   (`SYMLINK`, `LINK`, `MKNOD`, `SETXATTR`, `REMOVEXATTR`, `FALLOCATE`, `COPY_FILE_RANGE`) remain
+   refused with `EROFS` or the applicable policy/mode errno because the example's entries and
+   directories are non-writable and `.metadata.json` is read-only. `init`, `forget`, `batchForget`,
+   `interrupt`, `destroy`, and unknown bodies return `EINVAL` from `Mem` and are handled by the
+   session/pump layer.
 
 ### Concurrency
 
@@ -244,7 +252,8 @@ bump.
 
 - Write-intent `.open`/`.opendir` → `.rofs` (and `readOnlyRefusals` increments); `.access` write
   masks on non-writable entries → `.rofs` through `Fuse.Mem` (writable entries evaluate policy and
-  mode bits).
+  mode bits); delegated extended mutations on non-writable entries → `.rofs` or the policy/mode
+  errno from `Fuse.Mem`.
 - Policy denials keep the exact `OpenPolicy.deny` errno; denied or cross-scope requests perform
   no fetcher/metadata call and expose no cached data.
 - `Fuse.Mem` errors (`noent`, `isdir`, `notdir`, `badf`, `rofs`, `acces`, `inval`, etc.) pass
@@ -259,6 +268,10 @@ bump.
   passthrough open reply with the backing id; `Fuse.Mem` answers a passthrough `READ` with
   `ENOSYS`. Kernel passthrough data paths, a mount, and the mounted multi-user verification are
   provided by `packages/leanin-fuse-device` and `tests/mounted/`.
+- **No extended-operation backend API.** The read-only example delegates extended read-side
+  requests (`READLINK`, `GETXATTR`/`LISTXATTR`, `FSYNCDIR`, `READDIRPLUS`, `LSEEK`, `STATX`) to
+  `Fuse.Mem` and keeps its entries non-writable, so delegated mutations remain refused
+  `EROFS`/policy; no extended-operation backend API is added to the library or example.
 - **Metadata source loads on every metadata-target request.** The source is called for each
   metadata-target request (`metadataLoads` counts every attempt), even while the model cache
   marker is current; persistence is skipped when the marker is current, or when the persistent

@@ -196,10 +196,11 @@ live outside the repository and are removed on every exit path. It checks:
 
 - all changed/untracked paths are confined to `tests/writable-mounted/` or the combined dynamic
   and write-support surfaces (`README.md`, `AGENTS.md`, `ROADMAP.md`, the package and example
-  READMEs, the core `Fuse/` modules, `packages/`, `examples/`, and the write-support,
-  integration, and documentation test surfaces), and the remaining shared files (`LICENSE`,
-  `NOTICE`, root flake/lock/toolchain files, and unchanged paths) are byte-unchanged relative to
-  the base;
+  READMEs, the core `Fuse/` modules, `packages/`, `examples/`, mounted extended-operation
+  verification in `tests/extended-mounted/`, the shared `tests/dynamic.contract.md` and
+  `tests/projection.contract.md` contracts, and the write-support, integration, and documentation
+  test surfaces), and the remaining shared files (`LICENSE`, `NOTICE`,
+  root flake/lock/toolchain files, and unchanged paths) are byte-unchanged relative to the base;
 - package requires and pins (root `fuse`, `leanin-fuse`, `writable-projection` example,
   `leanin-fuse-device`, LeanIn `v0.34.0`, Lean `v4.35.0`) and the VM flake/lock nixpkgs pin;
 - absence of forbidden server thread/executor/carrier/process tokens (`pthread_create`,
@@ -250,5 +251,9 @@ Limits and known boundaries:
   host path verifies the exact `EPERM` blocker and continued userspace service; privileged kernel
   read and write passthrough are proved in the NixOS QEMU VM.
 - The suite's own change surface is `tests/writable-mounted/`; the combined integration scope
-  audit also permits the documented combined dynamic and write-support surfaces while rejecting
-  out-of-scope changes relative to the integration base.
+  audit also permits the documented combined dynamic and write-support surfaces (including
+  mounted extended-operation verification in `tests/extended-mounted/` and the shared
+  `tests/dynamic.contract.md` and `tests/projection.contract.md` contracts) while rejecting
+  out-of-scope changes relative to the integration base. Extended operations are exercised over
+  the same mounted projection and passthrough modes in `tests/extended-mounted/`, with the same
+  unprivileged `EPERM` blocker and privileged NixOS QEMU guest-root evidence.

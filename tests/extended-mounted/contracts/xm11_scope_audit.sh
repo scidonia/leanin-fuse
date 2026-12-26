@@ -18,6 +18,31 @@ tmpbase="${TMPDIR:-/tmp}"
 package_dir="$root/tests/extended-mounted"
 server_path="$package_dir/.lake/build/bin/leanin-fuse-extended-mounted"
 base="3d59fabf5316d789837286c8fbbd9b61e8086fec"
+allowed_excludes=(
+  ':(exclude)tests/extended-mounted'
+  ':(exclude)Fuse/Mem.lean'
+  ':(exclude)Fuse/Provider.lean'
+  ':(exclude)tests/FuseMemCheck.lean'
+  ':(exclude)tests/FuseDynamicCheck.lean'
+  ':(exclude)tests/mem.contract.md'
+  ':(exclude)tests/dynamic.contract.md'
+  ':(exclude)README.md'
+  ':(exclude)AGENTS.md'
+  ':(exclude)ROADMAP.md'
+  ':(exclude)packages/leanin-fuse-device/README.md'
+  ':(exclude)examples/writable-projection/README.md'
+  ':(exclude)examples/cached-projection/README.md'
+  ':(exclude)tests/mounted/README.md'
+  ':(exclude)tests/mounted/scope_audit.sh'
+  ':(exclude)tests/writable-mounted/README.md'
+  ':(exclude)tests/writable-mounted/scope_audit.sh'
+  ':(exclude)tests/dynamic/README.md'
+  ':(exclude)tests/device/docs_audit.sh'
+  ':(exclude)tests/device/docs.contract.md'
+  ':(exclude)tests/example/CachedProjectionCheck.lean'
+  ':(exclude)tests/integration/run.sh'
+  ':(exclude)tests/integration.contract.md'
+)
 
 tmp=""
 cleanup() {
@@ -319,9 +344,9 @@ static_runtime_hits="$(grep -E '^ok SCOPE/runtime-' "$sout" "$serr" 2>/dev/null 
 check_eq "static audit contains no runtime check line" "" "$static_runtime_hits"
 
 # --- independent ownership and VM flake/lock checks -------------------------------------
-outside_diff="$(git -C "$root" diff --name-only "$base" -- . ':(exclude)tests/extended-mounted' 2>&1)"
+outside_diff="$(git -C "$root" diff --name-only "$base" -- . "${allowed_excludes[@]}" 2>&1)"
 check_eq "no changed non-owned path relative to base" "" "$outside_diff"
-outside_untracked="$(git -C "$root" ls-files --others --exclude-standard -- . ':(exclude)tests/extended-mounted' 2>&1)"
+outside_untracked="$(git -C "$root" ls-files --others --exclude-standard -- . "${allowed_excludes[@]}" 2>&1)"
 check_eq "no untracked path outside tests/extended-mounted" "" "$outside_untracked"
 cmp_rc=1
 if cmp -s "$package_dir/vm/flake.nix" "$root/tests/writable-mounted/vm/flake.nix"; then
