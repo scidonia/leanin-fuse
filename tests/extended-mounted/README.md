@@ -81,9 +81,8 @@ metadata operations are served through the userspace handlers in both modes.
 - `scope_audit.sh`: read-only static and `--runtime` scope and evidence audit (see below).
 - `vm/flake.nix`, `vm/flake.lock`, `vm/guest_test.sh`: privileged NixOS QEMU VM harness (see
   below).
-- `extended-mounted.contract.md`, `contracts/xm1_*.sh` ... `contracts/xm10_*.sh` (and later
-  appended scenarios): behavior scenario records over the public script, mount, report, and
-  audit boundaries.
+- `extended-mounted.contract.md`, `contracts/xm1_*.sh` ... `contracts/xm11_*.sh`: behavior
+  scenario records over the public script, mount, report, and audit boundaries.
 - `README.md`: this file.
 
 ## Fixture tree and constants
