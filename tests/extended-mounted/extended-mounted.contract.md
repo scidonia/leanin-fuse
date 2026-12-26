@@ -658,9 +658,14 @@ actions, the relation that must hold, and the requirement intent.
   invocation; the audit's stdout/stderr/exit and `ok SCOPE/...` lines; the worktree's git
   status/diff relative to base `3d59fabf5316d789837286c8fbbd9b61e8086fec`; VM flake/lock files;
   `README.md`; temp/mount/process state.
-- **Given:** slice-4 build; worktree containing all owned files under
-  `tests/extended-mounted/`; cached VM image and `/dev/kvm`; external serialization of heavy
-  builds supplied by the caller outside the committed scripts; base commit reachable.
+- **Given:** built worktree containing the combined extended-operation and
+  documentation/audit surfaces changed since base (the `tests/extended-mounted/` suite; the
+  extended core files `Fuse/Mem.lean`, `Fuse/Provider.lean`, `tests/FuseMemCheck.lean`,
+  `tests/FuseDynamicCheck.lean`, `tests/mem.contract.md`, and
+  `tests/dynamic.contract.md`; the root, package, example, mounted, and dynamic documentation;
+  and the shared audit, contract, and integration scripts); cached VM image and `/dev/kvm`;
+  external serialization of heavy builds supplied by the caller outside the committed scripts;
+  base commit reachable.
 - **When:** from the worktree root run `timeout 420 bash tests/extended-mounted/run.sh` and
   separately `bash tests/extended-mounted/scope_audit.sh` in static mode, capturing
   stdout/stderr/exit statuses; capture git status/diff, temp/mount, and process state after.
@@ -689,8 +694,19 @@ actions, the relation that must hold, and the requirement intent.
      `^FAIL SCOPE/`, and contains no `^ok SCOPE/runtime-` line (static mode does not run
      runtime artifact checks; the gate-run runtime audit did include them);
   4. **ownership and flake identity:** `git -C "$root" diff --name-only
-     3d59fabf5316d789837286c8fbbd9b61e8086fec -- . ':(exclude)tests/extended-mounted'` is empty;
-     no untracked path outside `tests/extended-mounted/`; `cmp -s
+     3d59fabf5316d789837286c8fbbd9b61e8086fec` restricted to all paths outside the combined
+     permitted extended-operation and documentation/audit surfaces is empty (the audit excludes
+     `tests/extended-mounted`, `Fuse/Mem.lean`, `Fuse/Provider.lean`,
+     `tests/FuseMemCheck.lean`, `tests/FuseDynamicCheck.lean`, `tests/mem.contract.md`,
+     `tests/dynamic.contract.md`, `README.md`, `AGENTS.md`,
+     `ROADMAP.md`, `packages/leanin-fuse-device/README.md`,
+     `examples/writable-projection/README.md`, `examples/cached-projection/README.md`,
+     `tests/mounted/README.md`, `tests/mounted/scope_audit.sh`,
+     `tests/writable-mounted/README.md`, `tests/writable-mounted/scope_audit.sh`,
+     `tests/dynamic/README.md`, `tests/device/docs_audit.sh`, `tests/device/docs.contract.md`,
+     `tests/example/CachedProjectionCheck.lean`, `tests/integration/run.sh`, and
+     `tests/integration.contract.md`); no untracked path
+     outside those same surfaces; `cmp -s
      tests/extended-mounted/vm/flake.nix tests/writable-mounted/vm/flake.nix` and `cmp -s
      tests/extended-mounted/vm/flake.lock tests/writable-mounted/vm/flake.lock` both exit `0`;
      `tests/extended-mounted/README.md` exists and is non-empty;
@@ -716,8 +732,9 @@ actions, the relation that must hold, and the requirement intent.
 - **Mock shape:** none; real repository worktree, base commit, scope audit static/runtime over
   real gate artifacts, real VM flake/lock comparisons, real git status and temp/mount/process
   state; temporary trees outside repository; no network/clock/sleep/double.
-- **Why:** pins the final gate and audit boundary: changes stay confined to
-  `tests/extended-mounted/`, non-owned surfaces and VM flake/lock bytes are preserved, the
+-- **Why:** pins the final gate and audit boundary: changes stay confined to the combined
+  extended-operation and documentation/audit surfaces, non-owned surfaces and VM flake/lock
+  bytes are preserved, the
   server thread/executor/composition/fallback detectors and runtime artifact invariants hold,
   the README documents the final behavior, and no repository write, mount, temp tree, or
   process remains.

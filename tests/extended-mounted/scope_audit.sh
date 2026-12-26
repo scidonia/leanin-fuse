@@ -22,7 +22,49 @@ script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 root="${LEANIN_FUSE_WORKTREE:-$(cd "$script_dir/../.." && pwd)}"
 base="3d59fabf5316d789837286c8fbbd9b61e8086fec"
 base_spec="${base}^{commit}"
-owned_prefix="tests/extended-mounted/"
+is_allowed_path() {
+  case "$1" in
+    tests/extended-mounted/*) return 0 ;;
+    Fuse/Mem.lean|Fuse/Provider.lean|\
+    tests/FuseMemCheck.lean|tests/FuseDynamicCheck.lean|\
+    tests/mem.contract.md|tests/dynamic.contract.md|\
+    README.md|AGENTS.md|ROADMAP.md|\
+    packages/leanin-fuse-device/README.md|\
+    examples/writable-projection/README.md|examples/cached-projection/README.md|\
+    tests/mounted/README.md|tests/mounted/scope_audit.sh|\
+    tests/writable-mounted/README.md|tests/writable-mounted/scope_audit.sh|\
+    tests/dynamic/README.md|\
+    tests/device/docs_audit.sh|tests/device/docs.contract.md|\
+    tests/example/CachedProjectionCheck.lean|\
+    tests/integration/run.sh|tests/integration.contract.md) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+allowed_excludes=(
+  ':(exclude)tests/extended-mounted'
+  ':(exclude)Fuse/Mem.lean'
+  ':(exclude)Fuse/Provider.lean'
+  ':(exclude)tests/FuseMemCheck.lean'
+  ':(exclude)tests/FuseDynamicCheck.lean'
+  ':(exclude)tests/mem.contract.md'
+  ':(exclude)tests/dynamic.contract.md'
+  ':(exclude)README.md'
+  ':(exclude)AGENTS.md'
+  ':(exclude)ROADMAP.md'
+  ':(exclude)packages/leanin-fuse-device/README.md'
+  ':(exclude)examples/writable-projection/README.md'
+  ':(exclude)examples/cached-projection/README.md'
+  ':(exclude)tests/mounted/README.md'
+  ':(exclude)tests/mounted/scope_audit.sh'
+  ':(exclude)tests/writable-mounted/README.md'
+  ':(exclude)tests/writable-mounted/scope_audit.sh'
+  ':(exclude)tests/dynamic/README.md'
+  ':(exclude)tests/device/docs_audit.sh'
+  ':(exclude)tests/device/docs.contract.md'
+  ':(exclude)tests/example/CachedProjectionCheck.lean'
+  ':(exclude)tests/integration/run.sh'
+  ':(exclude)tests/integration.contract.md'
+)
 
 mode="static"
 runtime_host_log=""
@@ -144,16 +186,16 @@ if [ "$base_ok" -eq 1 ]; then
   while IFS= read -r path; do
     [ -z "$path" ] && continue
     changed_count=$((changed_count + 1))
-    if [[ "$path" != "$owned_prefix"* ]]; then
+    if ! is_allowed_path "$path"; then
       outside="${outside}${outside:+ }${path}"
     fi
   done < "$changed_file"
   if [ -z "$outside" ] && [ "$changed_count" -ge 1 ]; then
     ok "scope-path-confinement changed=$changed_count"
   elif [ -n "$outside" ]; then
-    bad "scope-path-confinement" "changed/untracked paths outside ${owned_prefix}: $outside"
+    bad "scope-path-confinement" "changed/untracked paths outside the permitted combined surfaces: $outside"
   else
-    bad "scope-path-confinement" "no changed or untracked paths found under ${owned_prefix}"
+    bad "scope-path-confinement" "no changed or untracked paths found on the permitted combined surfaces"
   fi
 else
   bad "scope-path-confinement" "base revision unavailable"
@@ -161,26 +203,26 @@ fi
 
 # --- 2. unchanged non-owned surfaces ---------------------------------------------------
 if [ "$base_ok" -eq 1 ]; then
-  if git -C "$root" diff --exit-code "$base" -- . ':(exclude)tests/extended-mounted' \
+  if git -C "$root" diff --exit-code "$base" -- . "${allowed_excludes[@]}" \
       >/dev/null 2>&1; then
     ok "non-owned-surfaces-unchanged"
   else
     changed_non_owned="$(git -C "$root" diff --name-only "$base" -- . \
-      ':(exclude)tests/extended-mounted' 2>/dev/null | head -n 10 | tr '\n' ' ')"
+      "${allowed_excludes[@]}" 2>/dev/null | head -n 10 | tr '\n' ' ')"
     bad "non-owned-surfaces-unchanged" "changed non-owned path(s): $changed_non_owned"
   fi
   if [ -s "$changed_file" ]; then
     outside_count=0
     while IFS= read -r path; do
       [ -z "$path" ] && continue
-      if [[ "$path" != "$owned_prefix"* ]]; then
+      if ! is_allowed_path "$path"; then
         outside_count=$((outside_count + 1))
       fi
     done < "$changed_file"
     if [ "$outside_count" -eq 0 ]; then
       ok "non-owned-untracked-absent"
     else
-      bad "non-owned-untracked-absent" "untracked paths outside ${owned_prefix} are present"
+      bad "non-owned-untracked-absent" "paths outside the permitted combined surfaces are present"
     fi
   else
     bad "non-owned-untracked-absent" "changed path list unavailable"

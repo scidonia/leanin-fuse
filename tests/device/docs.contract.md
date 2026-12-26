@@ -15,13 +15,17 @@ the observable outcome, and why it matters.
 - **Boundary:** stdout/stderr and exit status of `bash tests/device/docs_audit.sh`; the owned
   READMEs (`packages/leanin-fuse-device/README.md`, `examples/cached-projection/README.md`,
   `examples/writable-projection/README.md`, `tests/mounted/README.md`,
-  `tests/writable-mounted/README.md`, and the pin claim in `examples/dynamic-projection/README.md`);
+  `tests/writable-mounted/README.md`, `tests/extended-mounted/README.md`, and the pin claim in
+  `examples/dynamic-projection/README.md`);
   the lakefiles/manifests for `packages/leanin-fuse`, `packages/leanin-fuse-device`,
   `examples/cached-projection`, `examples/writable-projection`, `examples/dynamic-projection`,
-  `tests/dynamic`, `tests/mounted`, and `tests/writable-mounted`; the six owned contract files
-  (`tests/example/cached-projection.contract.md`, `tests/device/pump.contract.md`,
-  `tests/device/shim.contract.md`, `tests/device/mounted-smoke.contract.md`,
-  `tests/mounted/mounted.contract.md`, `tests/passthrough/passthrough.contract.md`); the three
+  `tests/dynamic`, `tests/mounted`, `tests/writable-mounted`, and `tests/extended-mounted`; the
+  six owned contract files (`tests/example/cached-projection.contract.md`,
+  `tests/device/pump.contract.md`, `tests/device/shim.contract.md`,
+  `tests/device/mounted-smoke.contract.md`, `tests/mounted/mounted.contract.md`,
+  `tests/passthrough/passthrough.contract.md`), the extended-mounted behavior contract
+  (`tests/extended-mounted/extended-mounted.contract.md`), and the extended suite's
+  static/runtime audit script (`tests/extended-mounted/scope_audit.sh`); the three
   neutralized audit scripts (`tests/example/audit.sh`, `tests/mounted/scope_audit.sh`,
   `tests/passthrough/PassthroughScopeCheck.sh`); the owned source docstrings
   (`packages/leanin-fuse-device/LeanInFuseDevice.lean`,
@@ -45,49 +49,58 @@ the observable outcome, and why it matters.
      `contract-vocabulary-control`, `source-docstrings`, `root-docs`, `readonly-status`;
   2. **pins:** for each of `packages/leanin-fuse`, `packages/leanin-fuse-device`,
      `examples/cached-projection`, `examples/writable-projection`,
-     `examples/dynamic-projection`, `tests/dynamic`, `tests/mounted`, and `tests/writable-mounted`,
-     the `lakefile.lean` contains exactly
+     `examples/dynamic-projection`, `tests/dynamic`, `tests/mounted`, `tests/writable-mounted`,
+     and `tests/extended-mounted`, the `lakefile.lean` contains exactly
      `require leanin from git "https://github.com/scidonia/leanin" @ "v0.34.0"` and
      `lake-manifest.json` contains `"rev": "49e73fd50da0d53ab2f9dbf07b659b24ef84397d"` and
      `"inputRev": "v0.34.0"`; the device and cached-projection READMEs contain `v0.34.0` and the
      rev `49e73fd50da0d53ab2f9dbf07b659b24ef84397d`, and the writable-projection, mounted,
-     writable-mounted, and dynamic-projection READMEs contain `v0.34.0`; none of those READMEs
-     contains a stale pre-`v0.34.0` LeanIn tag or revision;
+     writable-mounted, dynamic-projection, and extended-mounted READMEs contain `v0.34.0`; the
+     device, cached-projection, writable-projection, mounted, writable-mounted, and
+     extended-mounted READMEs scanned for stale pins contain no stale pre-`v0.34.0` LeanIn tag
+     or revision;
   3. **device-docs:** `packages/leanin-fuse-device/README.md` contains
      `LeanIn.Task.Async`, `Pump.Handler.ofIO`, `Pump.Handler.ofBlockingIO`,
      `Pump.runBlocking`, `LeanIn.Runtime.BlockingPool`,
      `Pump.InterruptContext.awaitSignal`, `no dedicated reader or writer threads`, the
-     current counts `79 cases`, `101 cases`, `560 cases`, `PUMP1–PUMP24`, and `1108 cases`, and
+     current counts `79 cases`, `101 cases`, `757 cases`, `PUMP1–PUMP26`, and `1706 cases`, the
+     extended-documentation tokens `PUMP25`, `PUMP26`, `PASS25`, `tests/extended-mounted`,
+     `Fuse.setxattrExt`, `READDIRPLUS`, `STATX`, `writeRequests`, and `metadataRequests`, and
      the writable entries `mountWritable` and `openWritable`;
   4. **example-docs:** `examples/cached-projection/README.md` contains `v0.34.0`,
      `Service.handleRequestAsync`, `BlockingPool`, the clause
-     `no bridge, second executor, or carrier set`, and `866 cases total`; it contains none of
-     `CachedProjection/Bridge.lean`, `Bridge.new`, `Bridge.handle`, `Bridge.close`, or
-     `Sched.Executor`;
+     `no bridge, second executor, or carrier set`, `866 cases total`, `READLINK`, and
+     `READDIRPLUS`; it contains none of `CachedProjection/Bridge.lean`, `Bridge.new`,
+     `Bridge.handle`, `Bridge.close`, or `Sched.Executor`;
   5. **mounted-docs:** `tests/mounted/README.md` contains `v0.34.0`,
      `Service.handleRequestAsync`, `single pump runtime`, `Pump.Hooks.onStart`,
      `Pump.BlockingRunner`, the clause
      `No `Bridge`, control executor, or second executor/carrier set exists`,
-     `Static mode (44 checks)`, and `62 total`; it contains none of `Control.Executor`,
-     `Bridge.new`, `Bridge.handle`, `dedicated control executor`, `34 checks`, or `52 checks`;
+     `Static mode (44 checks)`, `62 total`, and `tests/extended-mounted`; it contains none of
+     `Control.Executor`, `Bridge.new`, `Bridge.handle`, `dedicated control executor`,
+     `34 checks`, or `52 checks`;
   6. **contract-counts:** `tests/device/mounted-smoke.contract.md` contains
      `all checks passed (79 cases)`, `all contract checks passed (101 cases)`, and
-     `all contract checks passed (560 cases)`, and contains none of the stale count lines
-     rejected by the audit; `tests/passthrough/passthrough.contract.md` contains
-     `all contract checks passed (1108 cases)` and none of the stale count lines rejected by the
-     audit;
+     `all contract checks passed (757 cases)`, and contains none of the stale count lines
+     rejected by the audit, including `all checks passed (560 cases)` and
+     `all contract checks passed (560 cases)`; `tests/passthrough/passthrough.contract.md`
+     contains `all contract checks passed (1706 cases)` and none of the stale count lines
+     rejected by the audit, including `all contract checks passed (1108 cases)`;
   7. **stale-claims:** `README.md`, `AGENTS.md`, `ROADMAP.md`, the five package/example/mounted
      READMEs (`packages/leanin-fuse-device/README.md`, `examples/cached-projection/README.md`,
      `examples/writable-projection/README.md`, `tests/mounted/README.md`,
-     `tests/writable-mounted/README.md`), `tests/device/mounted-smoke.contract.md`,
+     `tests/writable-mounted/README.md`), `tests/extended-mounted/README.md`,
+     `tests/device/mounted-smoke.contract.md`,
      `tests/passthrough/passthrough.contract.md`, and
      `packages/leanin-fuse-device/LeanInFuseDevice.lean` contain zero matches for the configured
      stale-claim detector in `tests/device/docs_audit.sh` (covering stale pre-`v0.34.0` pins,
-     removed bridge and executor tokens, old case counts, and pre-combined audit base revisions);
-     the affirmative fixture
-     containing the stale tokens is matched by the same detector and the clean fixture containing
-     current documentation wording with `v0.34.0` and the `79/101/560/1108` counts matches
-     nothing (`stale-claims-control` passes);
+     removed bridge and executor tokens, old case counts such as `560 cases`, `1108 cases`,
+     `652 cases`, `589 cases`, `674 cases`, `8103 cases`, `518 cases`, `407 cases`,
+     `384 cases`, and `PUMP1–PUMP24`, stale out-of-scope operation wording variants, and
+     pre-combined audit base revisions); the affirmative fixture containing every configured
+     stale token is matched by the same detector and the clean fixture containing current
+     documentation wording with `v0.34.0` and the `79/101/757/1706` counts matches nothing
+     (`stale-claims-control` passes);
   8. **neutral-vocabulary:** the three READMEs (`packages/leanin-fuse-device/README.md`,
      `examples/cached-projection/README.md`, `tests/mounted/README.md`) and the three audit scripts
      (`tests/example/audit.sh`, `tests/mounted/scope_audit.sh`,
@@ -113,12 +126,20 @@ the observable outcome, and why it matters.
   11. **root-docs:** `README.md`, `AGENTS.md`, and `ROADMAP.md` each contain `v0.34.0` and the
       LeanIn rev `49e73fd50da0d53ab2f9dbf07b659b24ef84397d`; `README.md` and `AGENTS.md` carry
       `tests/integration/run.sh`, the write-support token `tests/writable-mounted`, `ENOSYS`,
-      and the current counts `652`, `589`, `674`, `8103`, `518`, `136`, `407`, `79`, `101`,
-      `560`, `1108`, `866`, `384`, and `577`; `ROADMAP.md` carries `write-intent`,
-      `tests/writable-mounted`, `ENOSYS`, and `CAP_SYS_ADMIN`;
+      the current counts `1220`, `964`, `752`, `14936`, `1667`, `136`, `562`, `79`, `101`,
+      `757`, `1706`, `866`, `1489`, and `577`, and the extended-operation/API/group tokens
+      `LINK`, `SYMLINK`, `READLINK`, `MKNOD`, `FALLOCATE`, `COPY_FILE_RANGE`, `SETXATTR`,
+      `GETXATTR`, `LISTXATTR`, `REMOVEXATTR`, `FSYNCDIR`, `READDIRPLUS`, `LSEEK`, `STATX`,
+      `tests/extended-mounted`, `setAliasGroup`, `linkGroup`, `TMPFILE`, `IOCTL`, `SYNCFS`,
+      `removemapping`, `Fuse.setxattrExt`, `negotiatedFlags`, `sessionConfig`,
+      `zeroValidityPolicy`, `DirentPlus.entry`, `StatxOut`, `ADP19`, `ADP20`, `ALIAS1–ALIAS9`,
+      `XW1–XW9`, `XS1–XS5`, `PUMP25`, `PUMP26`, `PASS25`, `SMOKE12`, `SMOKE13`, and
+      `XM1–XM11`; `ROADMAP.md` carries `write-intent`, `tests/writable-mounted`, `ENOSYS`,
+      `CAP_SYS_ADMIN`, and `tests/extended-mounted`;
       `packages/leanin-fuse-device/README.md` carries the current device/passthrough counts
-      `79 cases`, `101 cases`, `560 cases`, `1108 cases` and writable mount/open entries; none
-      of the root documents contains a stale pin, count, or scope token rejected by the audit;
+      `79 cases`, `101 cases`, `757 cases`, `1706 cases`, the group range `PUMP1–PUMP26`, and
+      writable mount/open entries; none of the root documents contains a stale pin, count, or
+      scope token rejected by the audit;
   12. **read-only:** `git status --porcelain=v1 -uall` before and after the run is byte-identical;
       the temporary fixture directory is removed by an EXIT trap; the script uses no network,
       clock, sleep, timeout, mount, or `/dev/fuse`.

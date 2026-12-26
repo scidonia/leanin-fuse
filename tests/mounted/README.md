@@ -328,7 +328,9 @@ Static mode (44 checks) verifies that base revision
 `6f29202a51a36c50854e838c79f494f60e66fe84` (the main v0.3.1 integration base) is reachable,
 every changed or untracked path relative to base is inside the combined permitted change
 prefixes (the core `Fuse/` modules, package and example surfaces, the write-support example and
-test suites, the dynamic and integration surfaces, and the documentation and audit files),
+test suites, the dynamic and integration surfaces, mounted extended-operation verification in
+`tests/extended-mounted/`, the shared `tests/dynamic.contract.md` and
+`tests/projection.contract.md` contracts, and the documentation and audit files),
 remaining shared surfaces (`Fuse.lean`, unchanged paths outside the permitted prefixes, flake
 files, Lake files, LICENSE/NOTICE, and toolchain) are byte-unchanged, the nested
 VM flake ref and lock equal the root nixpkgs rev, and symmetric detectors with affirmative
@@ -356,3 +358,9 @@ server compose `Service.handleRequestAsync` on the pump runtime with no second e
 set, that `Pump.Hooks.onStart` registers the fixture, that control-file reads and backing adapter
 open/ioctl/release run through the handler's `BlockingRunner`, and that the removed
 `CachedProjection.Bridge` and the control-module executor do not appear.
+
+Mounted extended-operation verification lives in `tests/extended-mounted/` and shares these
+privilege semantics: the unprivileged host reports the exact `CAP_SYS_ADMIN`/`EPERM`
+backing-registration blocker while continuing userspace extended operations, and the privileged
+NixOS QEMU guest-root run proves kernel read and write passthrough with the host-visible backing
+bytes unchanged on the blocked path.

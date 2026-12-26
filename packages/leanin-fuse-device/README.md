@@ -4,14 +4,24 @@ The native Linux FUSE mount and device shim for the `leanin-fuse` package. It pr
 and writable `/dev/fuse` mount/unmount shims (`mount`/`mountWritable`), a request pump that runs on
 LeanIn's carrier loop over the generic `IoSource` API serving the pure `Fuse` library's
 `Fuse.Session` protocol state machine and the in-memory `Fuse.Mem` provider (including the core
-write operations), and the kernel passthrough backing path: header-derived
+write operations and the extended operations `LINK`, `SYMLINK`, `READLINK`, `MKNOD`, `FALLOCATE`,
+`COPY_FILE_RANGE`, `SETXATTR`, `GETXATTR`, `LISTXATTR`, `REMOVEXATTR`, `FSYNCDIR`, `READDIRPLUS`,
+`LSEEK`, and `STATX`), and the kernel passthrough backing path: header-derived
 `FUSE_DEV_IOC_BACKING_OPEN`/`CLOSE` wrappers over the raw-fd ioctl hook, a per-node
 reference-counted backing-id adapter, a mixed backing/virtual request handler over `Fuse.Mem`,
 and dynamic snapshot invalidation emission with zero-validity reply bounding over
-`LeanInFuse.Dynamic`. It also provides write-intent and write-mode backing opens over the same
-passthrough path: `mountWritable` and the writable backing-open helper (`openWritable`) support
-privileged kernel write passthrough, while writable virtual writes and namespace mutations stay on
-the userspace `Fuse.Mem` path.
+`LeanInFuse.Dynamic`. Extended requests dispatch through `Pump` and `Passthrough` over `Fuse.Mem`
+and remain on the userspace path in both read-only and writable modes. `Pump.Config.sessionConfig`
+(and `LeanInFuse.Adapter.Config.sessionConfig` in `packages/leanin-fuse`) supplies the
+`Fuse.Session.Config` handed to `Fuse.Session.init`; negotiated `SETXATTR` uses `Fuse.setxattrExt`
+and the session's `negotiatedFlags` to select the extended 16-byte layout rather than the 8-byte
+compatibility layout, and reply encoding applies zero validity to entries, attributes, and the
+embedded `DirentPlus.entry` and `StatxOut` validity fields. `Passthrough.Stats` classifies
+extended mutations in `writeRequests` and extended read-side requests in `metadataRequests`. It
+also provides write-intent and write-mode backing opens over the same passthrough path:
+`mountWritable` and the writable backing-open helper (`openWritable`) support privileged kernel
+write passthrough, while writable virtual writes and namespace mutations stay on the userspace
+`Fuse.Mem` path.
 There are no dedicated reader or writer threads: the C shim creates no threads and never enters
 Lean from a foreign thread, and every concurrency step of the pump is a LeanIn task on the carrier
 loop. Request handlers are asynchronous over `LeanIn.Task.Async` and awaited directly on the pump's
@@ -36,8 +46,8 @@ argument — come from the header rather than hardcoded constants.
 | `LeanInFuseDevice/Source.lean` | generic pollable-descriptor boundary and its production adapter over LeanIn `IoSource` |
 | `LeanInFuseDevice/Backing.lean` | raw-fd `FUSE_DEV_IOC_BACKING_OPEN`/`CLOSE` wrappers, injected `Platform` (read-only and writable backing open), passthrough session configuration, and the per-node backing-id `Adapter` |
 | `LeanInFuseDevice/FakeSource.lean` | `ScriptedSource`, the deterministic in-memory `Source` for unmounted checks |
-| `LeanInFuseDevice/Pump.lean` | the FUSE session pump over separate fuse and stop sources, async `Handler`/adapters, blocking runner, cooperative interrupt context, and write-request routing |
-| `LeanInFuseDevice/Passthrough.lean` | async mixed backing/virtual request handler over `Fuse.Mem` and the backing adapter, with optional blocking runner, read and writable `FOPEN_PASSTHROUGH` open replies, writable-backing interception, refusal taxonomy, and statistics |
+| `LeanInFuseDevice/Pump.lean` | the FUSE session pump over separate fuse and stop sources, async `Handler`/adapters, blocking runner, cooperative interrupt context, extended request dispatch and negotiated SETXATTR decoding via `Config.sessionConfig`, zero-validity entry/attribute/`DirentPlus.entry`/`StatxOut` replies, and write-request routing |
+| `LeanInFuseDevice/Passthrough.lean` | async mixed backing/virtual request handler over `Fuse.Mem` and the backing adapter, with optional blocking runner, read and writable `FOPEN_PASSTHROUGH` open replies, writable-backing interception, refusal taxonomy, extended-operation userspace dispatch, and statistics classifying extended mutations in `writeRequests` and extended read-side operations in `metadataRequests` |
 | `LeanInFuseDevice/Device.lean` | mounted and raw-descriptor session entry points for read-only and writable mounts |
 | `c/fuse_device_shim.c` | native read-only and writable mount/unmount, stop eventfd, descriptor and ioctl shim, header-derived passthrough ABI, `fuse_backing_map`/`uint32_t` argument buffers, and read-only and writable path open |
 | `tests/ShimCheck.lean`, `tests/shim_abi.c` | focused package check (`leanin-fuse-device-check`) and its header fixture |
@@ -45,6 +55,7 @@ argument — come from the header rather than hardcoded constants.
 | `../../tests/passthrough/` | deterministic passthrough contract check and ABI fixture, mounted read-only and writable mixed-tree servers and runners (host and privileged VM), and the scope audit script |
 | `../../tests/dynamic/` | deterministic dynamic contract checks, live mounted dynamic server and driver, blocker probe, and `README.md` describing dynamic snapshots, scope model, invalidation/staleness policy, and check commands/counts |
 | `../../tests/writable-mounted/` | mounted writable production-composition suite over the writable example, with host and privileged NixOS VM evidence |
+| `../../tests/extended-mounted/` | mounted extended-operation suite over the writable-projection and mixed passthrough trees, with host blocker evidence, privileged NixOS VM evidence, behavior contracts XM1–XM11, and a static/runtime scope audit |
 
 ## Public API
 
@@ -141,16 +152,24 @@ All modules live under `LeanInFuseDevice`:
   `FLUSH`, `FSYNC`) pass through to `Fuse.Mem` on the userspace path. `RELEASE` removes the Mem
   handle and then releases the adapter mapping, closing the kernel backing id when the node's last
   handle releases, and replies with a mapped error when that close fails while leaving the mapping
-  and entry removed. Metadata, directory, and virtual read requests pass through unchanged; a
-  backing `READ` keeps the Mem `ENOSYS` refusal and is counted rather than served in userspace.
+  and entry removed. Metadata, directory, and virtual read requests pass through unchanged, and
+  extended requests dispatch through `Fuse.Mem` in userspace in both read-only and writable
+  modes; a backing `READ` keeps the Mem `ENOSYS` refusal and is counted rather than served in
+  userspace.
   `errnoToFuse` maps `1` to `.perm`, `2` to `.noent`, `21` to `.isdir`, `22` to `.inval`, `95` to
   `.notsupp`, and every other errno to `.io`; `protocolPassthroughEnabled` applies the
   negotiated-passthrough predicate to a `Pump.ProtocolVersion`; `Stats` counts `opensBacking`
   (including writable backing opens), `opensBackingWritable`, `opensVirtual`, `readsBacking`,
   `readsVirtual`, `writeRequests`, `userspaceWrites`, `backingWriteRefusals`, `metadataRequests`,
   `releases`, `deniedOpens`, `registerFailures`, `releaseFailures`, and the most recent error.
+  `writeRequests` classifies write-category requests, including extended mutations `SYMLINK`,
+  `LINK`, `MKNOD`, `SETXATTR`, `REMOVEXATTR`, `FSYNCDIR`, `FALLOCATE`, and `COPY_FILE_RANGE`;
+  `metadataRequests` classifies the other read-side requests, including `READLINK`, `GETXATTR`,
+  `LISTXATTR`, `READDIRPLUS`, `LSEEK`, and `STATX` alongside directory operations and no-reply
+  forgets.
 - **`Pump`** — `Config` (`maxInFlight` and `maxQueuedReplies`, both default `16` and required
-  positive, plus `sessionConfig : Fuse.Session.Config := {}` handed to `Fuse.Session.init`), `new`,
+  positive, plus `sessionConfig : Fuse.Session.Config := {}` handed to `Fuse.Session.init`, where a
+  caller advertises negotiation flags such as `Fuse.setxattrExt`), `new`,
   `runAsync`, `run`, `snapshot`, `Error`, `Snapshot`, `Handler` (`handle` and `forget`),
   `InterruptContext` (`interrupted`, `signal`), `Hooks` (`onShutdown` once after drain and source
   close; `onNegotiated` on the negotiated `ProtocolVersion`; `onFuseSource` once after
@@ -163,8 +182,13 @@ All modules live under `LeanInFuseDevice`:
   through the session and enqueues accepted complete unique-0 frames into the bounded ordered
   reply queue in input order, returning `LeanInFuse.Dynamic.EmissionSummary` with typed
   suppressions), and `toSink` (views the pump as a `LeanInFuse.Dynamic.Sink`). Entry and attribute
-  replies are encoded with zero entry and attribute validity (`Fuse.Session.zeroValidityPolicy`)
-  while preserving every other field. Shutdown drains admitted emitters and flushes their queued
+  replies are encoded with zero entry and attribute validity (`Fuse.Session.zeroValidityPolicy`),
+  including the embedded `DirentPlus.entry` and `StatxOut` validity fields, while preserving every
+  other field. Request decoding uses `Fuse.Op.decodeRequest` with the session's
+  `negotiatedFlags` (`Fuse.Session.State.negotiatedFlags`), selecting the 16-byte extended
+  SETXATTR layout when `Fuse.setxattrExt` was negotiated and the 8-byte compatibility layout
+  otherwise. Every extended operation dispatches through the same async handler path as core
+  requests. Shutdown drains admitted emitters and flushes their queued
   frames before closing both sources once; post-close emissions are suppressed as `unavailable`
   and write nothing. An invalid configuration is refused with
   `Error.invalidConfig` before any source operation. Each cycle races separate fuse and stop
@@ -262,7 +286,13 @@ unmounted checks and provides the kernel passthrough backing path:
   intercepted for write authorization (`O_TRUNC` and policy refusals make no platform call), and a
   granted open allocates a handle, registers the kernel backing id, and replies
   `FOPEN_PASSTHROUGH`. Writable virtual writes and namespace mutations remain on the userspace
-  `Fuse.Mem` path; `writeRequests` and `userspaceWrites` count them apart from metadata requests.
+  `Fuse.Mem` path, and the extended operations (`SYMLINK`, `LINK`, `MKNOD`, `SETXATTR`,
+  `REMOVEXATTR`, `FSYNCDIR`, `FALLOCATE`, `COPY_FILE_RANGE`, `READLINK`, `GETXATTR`, `LISTXATTR`,
+  `READDIRPLUS`, `LSEEK`, `STATX`) are served through the userspace `Fuse.Mem` path in both
+  read-only and writable modes. `writeRequests` counts write-category requests including `SYMLINK`,
+  `LINK`, `MKNOD`, `SETXATTR`, `REMOVEXATTR`, `FSYNCDIR`, `FALLOCATE`, and `COPY_FILE_RANGE`;
+  `metadataRequests` counts read-side requests including `READLINK`, `GETXATTR`, `LISTXATTR`,
+  `READDIRPLUS`, `LSEEK`, and `STATX`.
 - **Mounted servers and runners.** `tests/passthrough/MountedPassthrough.lean` and its runner serve
   a read-only mixed tree (`backing.txt` bound to a host file, `virtual.txt` from `Fuse.Mem`,
   directory `sub`) and report `READY` with the mount tool, its version, the negotiated protocol,
@@ -275,7 +305,12 @@ unmounted checks and provides the kernel passthrough backing path:
   the unprivileged host reports the exact `BLOCKED phase=backing-open errno=1` line and continues
   serving virtual writes. The mounted smokes in `tests/device/mounted-smoke.sh --writable` cover
   writable `Fuse.Mem` create, overwrite, append, truncate, fsync, mkdir, rename, unlink, rmdir,
-  concurrent writers, and clean unmount. The server passes a handler-owned `Pump.BlockingRunner`
+  concurrent writers, and clean unmount; SMOKE12 and SMOKE13 cover the mounted extended operations
+  in read-only and writable modes. `tests/extended-mounted/` mounts the writable-projection and
+  mixed passthrough trees through the same `Device.runMounted` pump and verifies the extended
+  operations end to end through host blocker and privileged NixOS QEMU guest-root runs (XM1–XM11
+  behavior contracts), with the host backing bytes unchanged and userspace extended operations
+  continuing on the unprivileged blocked path. The server passes a handler-owned `Pump.BlockingRunner`
   to `Passthrough.handlerWithStats` so adapter open, ioctl, and release run on the blocking pool
   and shuts it down at teardown. `tests/passthrough/` also holds the deterministic contract check,
   its independent header fixture, and the scope audit script.
@@ -310,9 +345,10 @@ unmounted checks and provides the kernel passthrough backing path:
   tree with backing reads handled in the kernel (`readsBacking = 0`) and virtual files and
   metadata dispatched through `Fuse.Mem`; the writable mixed tree registers a writable backing
   descriptor and kernel-mapped writes change the host-visible backing bytes exactly. The mounted
-  end-to-end suites `tests/mounted/` and `tests/writable-mounted/` verify these paths in a NixOS
-  QEMU VM running as guest root; unprivileged hosts report the exact `EPERM` blocker without
-  masking it.
+  end-to-end suites `tests/mounted/`, `tests/writable-mounted/`, and `tests/extended-mounted/`
+  verify these paths in a NixOS QEMU VM running as guest root; unprivileged hosts report the exact
+  `EPERM` blocker without masking it. Extended operations remain served by the userspace handlers
+  even when backing registration is blocked.
 
 The user-scoped cached-projection compositions live in `examples/cached-projection` (read-only),
 `examples/dynamic-projection` (dynamic refresh), and `examples/writable-projection` (writable); no
@@ -342,8 +378,10 @@ nix develop "path:$PWD" -c tests/device/run.sh --deterministic-only
 
 `run.sh` runs, in order: package build, `leanin-fuse-device-check` (79 cases), the shim contract
 check (`leanin-fuse-shim-contract-check`, 101 cases), the pump contract check
-(`leanin-fuse-pump-contract-check`, 560 cases across groups PUMP1–PUMP24: PUMP23 has 14 cases
-for benign notification-`ENOENT` suppression and PUMP24 has 39 for fatal write regressions), the
+(`leanin-fuse-pump-contract-check`, 757 cases across groups PUMP1–PUMP26: PUMP23 has 14 cases
+for benign notification-`ENOENT` suppression, PUMP24 has 39 for fatal write regressions, PUMP25
+covers zero-validity READDIRPLUS/STATX replies, and PUMP26 covers extended request dispatch with
+bounded admission, interrupt, and drain), the
 read-only mounted smoke (`leanin-fuse-mounted-smoke` driven by `tests/device/mounted-smoke.sh`),
 and the writable mounted smoke (`mounted-smoke.sh --writable`, which covers create, overwrite,
 append, truncate, fsync, mkdir, rename, unlink, rmdir, concurrent writers, and clean unmount).
@@ -366,9 +404,9 @@ nix develop "path:$PWD" -c tests/passthrough/run.sh --vm-only
 The default runs the deterministic contract check, the mounted read-only host check, the mounted
 writable host check, and the privileged writable VM harness, and exits nonzero if any step fails,
 including the exact mounted blocker on a host that refuses backing registration.
-`--deterministic-only` runs the contract check (1108 cases: PASS1 92, PASS2 217, PASS3 67, PASS4
-179, PASS8 44, PASS9 67, PASS10 54, PASS11 41, PASS12 75, PASS13 71, PASS14 76, PASS15 54, PASS16
-21, PASS23 18, PASS24 32) and prints explicit skip lines for the mounted checks;
+`--deterministic-only` runs the contract check (1706 cases across PASS1–PASS4, PASS8–PASS16,
+PASS23–PASS25: PASS23 has 18 cases, PASS24 has 32, and PASS25 covers passthrough statistics and
+mixed-tree extended-operation behavior) and prints explicit skip lines for the mounted checks;
 `--mounted-only` runs only the mounted read-only host step; `--writable-only` runs only the mounted
 writable host step; `--vm-only` runs only the privileged writable VM harness. Like the device
 runner, `run.sh` re-executes itself through `nix develop "path:<root>"` when `lake` is not on
@@ -438,7 +476,9 @@ The behavior contracts live with their checks:
   with losing-wait withdrawal, bounded in-flight work, per-request tasks and reply correlation,
   interrupt handling, shutdown drain, the production `IoSource` bridge over real
   pipe/socketpair/eventfd descriptors without a mount, async handlers and blocking-runner
-  adapters, `Pump.Hooks.onStart` startup lifecycle, write-request routing, notification-`ENOENT`
+  adapters, `Pump.Hooks.onStart` startup lifecycle, write-request routing, zero-validity
+  READDIRPLUS/STATX replies (PUMP25), extended request dispatch through `Pump.Handler` and
+  `Pump.newMemHandler` (PUMP26), notification-`ENOENT`
   suppression continuing later frames (PUMP23, 14 cases), and fatal write regressions dropping
   later queued frames (PUMP24, 39 cases).
 - `../../tests/device/mounted-smoke.contract.md` — the live read-only and writable mounts through
@@ -447,8 +487,13 @@ The behavior contracts live with their checks:
   status), `ls` and exact-byte `cat` over the `Fuse.Mem` trees, twelve concurrent readers,
   read-only write refusal, writable create/overwrite/append/truncate/fsync and namespace
   mutations (`mkdir`, `rename`, `unlink`, `rmdir`), eight concurrent writers, SIGTERM stop and
-  clean unmount, and the runner integration.
-- `../../tests/passthrough/passthrough.contract.md` — scenarios PASS1–PASS16 and PASS23–PASS24
+  clean unmount, the runner integration, and the mounted extended-operation smokes SMOKE12 and
+  SMOKE13.
+- `../../tests/extended-mounted/extended-mounted.contract.md` — scenarios XM1–XM11 over the
+  mounted extended-operation suite's host blocker, privileged VM, report, contract, and scope
+  boundaries.
+- `../../tests/passthrough/passthrough.contract.md` — scenarios PASS1–PASS4, PASS8–PASS16, and
+  PASS23–PASS25
   over the passthrough surfaces: header-derived passthrough constants and raw-fd ioctl wrappers
   against an independent `<linux/fuse.h>` fixture (`tests/passthrough/passthrough_abi.c`),
   passthrough session configuration and `INIT` negotiation propagation, backing-id
@@ -457,11 +502,12 @@ The behavior contracts live with their checks:
   open, metadata and virtual read pass-through, backing read `ENOSYS`, rollback, release failure,
   statistics), the mounted mixed-tree passthrough run with exact bytes and `readsBacking = 0`, the
   exact unprivileged-host `BLOCKED phase=backing-open errno=1` path with deterministic checks
-  green, the scope audit, transition write path and statistics (PASS10–PASS16), adapter
+  green, the scope audit, transition write path and statistics (PASS10–PASS16), extended-operation
+  statistics and mixed-tree behavior (PASS25), adapter
   notification-`ENOENT` suppression continuing later frames (PASS23, 18 cases), and fatal adapter
   write regressions dropping later queued frames (PASS24, 32 cases).
   `tests/passthrough/PassthroughContractCheck.lean` is the deterministic executable for these
-  groups (1108 cases) with no mount, clock, sleep, timeout, or network dependence; the mounted
+  groups (1706 cases) with no mount, clock, sleep, timeout, or network dependence; the mounted
   server and runners live beside it.
 - `../../tests/dynamic/adapter.contract.md` — DYNAD1–DYNAD10 behavioral scenarios for dynamic
   state-cell refresh, invalidation derivation, generation-checked fills, blocking-pool refresher,
@@ -496,3 +542,12 @@ with `status=ok`, `cleanUnmount=ok`, and `readsBacking=0`; the privileged writab
 additionally verifies a writable backing open registers a kernel backing descriptor and
 kernel-mapped writes produce the exact expected host-visible backing bytes, and the runner exits
 `0` after confirming the mountpoint is no longer listed.
+
+The mounted extended-operation suite in `tests/extended-mounted/` verifies the extended
+operations over both mounted modes with the same privilege semantics, and its static/runtime
+audit checks the combined extended-operation surfaces:
+
+```sh
+nix develop "path:$PWD" -c bash tests/extended-mounted/run.sh
+nix develop "path:$PWD" -c bash tests/extended-mounted/scope_audit.sh
+```

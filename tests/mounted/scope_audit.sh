@@ -103,6 +103,7 @@ is_owned_path() {
     tests/writable-mounted/*) return 0 ;;
     tests/dynamic-example/*) return 0 ;;
     tests/dynamic/DeterministicCheck.lean|tests/dynamic/README.md) return 0 ;;
+    tests/dynamic.contract.md|tests/projection.contract.md|tests/extended-mounted/*) return 0 ;;
     tests/integration/*|tests/integration.contract.md) return 0 ;;
     *) return 1 ;;
   esac
@@ -187,6 +188,9 @@ owned_excludes=(
   ':(exclude)tests/dynamic-example'
   ':(exclude)tests/dynamic/DeterministicCheck.lean'
   ':(exclude)tests/dynamic/README.md'
+  ':(exclude)tests/dynamic.contract.md'
+  ':(exclude)tests/projection.contract.md'
+  ':(exclude)tests/extended-mounted'
   ':(exclude)tests/integration.contract.md'
   ':(exclude)tests/integration'
 )

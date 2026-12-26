@@ -78,7 +78,7 @@ in5_report() {
   fi
 }
 
-# IN5/1: all eight LeanIn-dependent directories exist and pin v0.34.0.
+# IN5/1: all nine LeanIn-dependent directories exist and pin v0.34.0.
 in5_detail=""
 leanin_dirs=(
   packages/leanin-fuse
@@ -89,6 +89,7 @@ leanin_dirs=(
   tests/dynamic
   tests/mounted
   tests/writable-mounted
+  tests/extended-mounted
 )
 for dir in "${leanin_dirs[@]}"; do
   lakefile="$root/$dir/lakefile.lean"
@@ -136,6 +137,7 @@ audit_pin_files=(
   tests/writable-example/audit.sh
   tests/dynamic-example/audit.sh
   tests/writable-mounted/scope_audit.sh
+  tests/extended-mounted/scope_audit.sh
 )
 for file in "${audit_pin_files[@]}"; do
   [ -f "$root/$file" ] || { in5_detail="${in5_detail:+$in5_detail; }$file missing"; continue; }
@@ -216,10 +218,11 @@ owned_docs=(
   tests/mounted/README.md
   tests/writable-mounted/README.md
   tests/dynamic/README.md
+  tests/extended-mounted/README.md
 )
 
 READONLY_PATTERN='This remains a read-only filesystem; no write-support path is included\.|\(read-only; no write support\)|includes no write-support path'
-STALE_COUNT_PATTERN='all checks passed \(50 cases\)|all contract checks passed \(56 cases\)|all contract checks passed \(208 cases\)|all contract checks passed \(57 cases\)|all contract checks passed \(345 cases\)|all contract checks passed \(666 cases\)|950 cases'
+STALE_COUNT_PATTERN='all checks passed \(50 cases\)|all contract checks passed \(56 cases\)|all contract checks passed \(208 cases\)|all contract checks passed \(57 cases\)|all contract checks passed \(345 cases\)|all contract checks passed \(666 cases\)|950 cases|560 cases|1108 cases|384 cases|652 wire|589 cases|674 cases|8103 cases|518 cases|407 cases|PUMP1–PUMP24|all checks passed \(560 cases\)|all contract checks passed \(560 cases\)|all contract checks passed \(1108 cases\)'
 DOCS_FORBIDDEN_PATTERN="${READONLY_PATTERN}|${STALE_COUNT_PATTERN}"
 
 # IN6/1: owned static audits pass with no FAIL line.
@@ -231,6 +234,7 @@ audit_scripts=(
   tests/passthrough/PassthroughScopeCheck.sh
   tests/mounted/scope_audit.sh
   tests/writable-mounted/scope_audit.sh
+  tests/extended-mounted/scope_audit.sh
 )
 in6_detail=""
 audits_ok=1
@@ -270,6 +274,10 @@ for file in README.md AGENTS.md ROADMAP.md; do
     || in6_detail="${in6_detail:+$in6_detail; }$file missing tests/writable-mounted"
   grep -qE 'mountWritable|openWritable|write-intent|WRITE' "$root/$file" \
     || in6_detail="${in6_detail:+$in6_detail; }$file missing writable operation claim"
+  grep -qF -- 'tests/extended-mounted' "$root/$file" \
+    || in6_detail="${in6_detail:+$in6_detail; }$file missing tests/extended-mounted"
+  grep -qE 'setAliasGroup|extended[ -]operation' "$root/$file" \
+    || in6_detail="${in6_detail:+$in6_detail; }$file missing extended operation claim"
 done
 in6_report combined-docs-name-dynamic-and-writable-surfaces "$in6_detail"
 
@@ -303,7 +311,8 @@ in6_report pin-and-rev-stated-in-readme-agents-roadmap "$in6_detail"
 in6_detail=""
 for file in README.md AGENTS.md; do
   for cmd in tests/integration/run.sh tests/device/run.sh tests/passthrough/run.sh \
-      tests/mounted/run.sh tests/writable-mounted/run.sh tests/dynamic/run.sh; do
+      tests/mounted/run.sh tests/writable-mounted/run.sh tests/dynamic/run.sh \
+      tests/extended-mounted/run.sh; do
     grep -qF -- "$cmd" "$root/$file" \
       || in6_detail="${in6_detail:+$in6_detail; }$file missing command $cmd"
   done
@@ -314,7 +323,8 @@ in6_report integration-and-combined-commands-documented "$in6_detail"
 in6_detail=""
 for script in tests/device/docs_audit.sh tests/example/audit.sh \
     tests/writable-example/audit.sh tests/dynamic-example/audit.sh \
-    tests/mounted/scope_audit.sh tests/writable-mounted/scope_audit.sh; do
+    tests/mounted/scope_audit.sh tests/writable-mounted/scope_audit.sh \
+    tests/extended-mounted/scope_audit.sh; do
   [ "${audit_status["$script"]:-1}" -eq 0 ] \
     || in6_detail="${in6_detail:+$in6_detail; }$script did not pass"
 done
@@ -327,6 +337,7 @@ count_files=(
   examples/writable-projection/README.md
   tests/mounted/README.md
   tests/writable-mounted/README.md
+  tests/extended-mounted/README.md
   tests/device/mounted-smoke.contract.md
   tests/passthrough/passthrough.contract.md
 )
@@ -350,6 +361,12 @@ in6_detail=""
   printf '%s\n' 'includes no write-support path'
   printf '%s\n' 'all contract checks passed (666 cases)'
   printf '%s\n' 'all checks passed (50 cases)'
+  printf '%s\n' '560 cases'
+  printf '%s\n' '1108 cases'
+  printf '%s\n' 'PUMP1–PUMP24'
+  printf '%s\n' 'all checks passed (560 cases)'
+  printf '%s\n' 'all contract checks passed (560 cases)'
+  printf '%s\n' 'all contract checks passed (1108 cases)'
 } | tr '\n' ' ' > "$tmp/docs.affirm"
 tr '\n' ' ' <<EOF > "$tmp/docs.clean"
 combined dynamic and writable tree with v0.34.0 and current counts

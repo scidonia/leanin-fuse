@@ -9,39 +9,52 @@ guidance for `v0.3.1`. The write-support items U1 (LeanIn `v0.34.0` pin), G1 (ea
 adapter gaps), A1 (async pump handler and single-runtime execution), W1–W5 (core write
 protocol/session, writable pure provider and in-memory handler, adapter/device write path,
 writable cached-projection example, and mounted writable verification), and D1 (documentation)
-are landed, and the combined tree pins every LeanIn-dependent package and test at released tag
-`v0.34.0` (commit `49e73fd50da0d53ab2f9dbf07b659b24ef84397d`).
+are landed. The extended-operations items X1 (protocol and session core), X2 (pure provider and
+in-memory handler), X3 (adapter/device dispatch), X4 (writable-projection composition), X5
+(mounted extended verification), and X7 (declarative alias-group helper) are landed with the X6
+documentation refresh, and the combined tree pins every LeanIn-dependent package and test at
+released tag `v0.34.0` (commit `49e73fd50da0d53ab2f9dbf07b659b24ef84397d`).
 
-The pure `Fuse` library provides wire/session codecs with read and core write operations, the
-projection and provider model with immutable per-scope dynamic snapshots, writable virtual
-entries and namespaces, stable/retired node lifecycle, pinned handles and directory streams, and
-the in-memory reference filesystem (`Fuse.Wire`, `Fuse.Op`, `Fuse.Session`, `Fuse.Projection`,
-`Fuse.Provider`, `Fuse.Mem`); `packages/leanin-fuse` provides the transport-neutral adapter, fake
-device, and `LeanInFuse.Dynamic` state cell/refresher/sink integration;
-`packages/leanin-fuse-device` provides the native read-only/writable mount shim, async LeanIn
-`IoSource` pump with dynamic invalidation emission and zero-validity replies, and kernel
-passthrough backing adapter for read-intent and write-intent backing opens;
-`examples/cached-projection`, `examples/dynamic-projection`, and
+The pure `Fuse` library provides wire/session codecs with read, core write, and extended
+operations, the projection and provider model with symbolic links, hard links (`linkGroup`),
+declarative alias groups (`setAliasGroup`), per-node xattrs, immutable per-scope dynamic
+snapshots, writable virtual entries and namespaces, stable/retired node lifecycle, pinned handles
+and directory streams, and the in-memory reference filesystem (`Fuse.Wire`, `Fuse.Op`,
+`Fuse.Session`, `Fuse.Projection`, `Fuse.Provider`, `Fuse.Mem`); `packages/leanin-fuse` provides
+the transport-neutral adapter with `Adapter.Config.sessionConfig`, fake device, and
+`LeanInFuse.Dynamic` state cell/refresher/sink integration; `packages/leanin-fuse-device`
+provides the native read-only/writable mount shim, async LeanIn `IoSource` pump with
+`Pump.Config.sessionConfig`, extended-operation dispatch, dynamic invalidation emission and
+zero-validity replies (`zeroValidityPolicy`), and kernel passthrough backing adapter for
+read-intent and write-intent backing opens with extended `LeanInFuseDevice.Passthrough.Stats`
+classification; `examples/cached-projection`, `examples/dynamic-projection`, and
 `examples/writable-projection` are the read-only, dynamic-refresh, and writable consumer
 reference compositions; `tests/mounted/` verifies the read-only unprivileged host blocker and
 the privileged NixOS QEMU guest-root path; `tests/writable-mounted/` verifies the writable host
-and privileged VM path, including kernel read and write passthrough; `tests/dynamic/` verifies
-deterministic dynamic contracts and the live mounted refresh path (see
-`tests/dynamic/README.md`); `tests/dynamic-example/` verifies the dynamic example with 577
+and privileged VM path, including kernel read and write passthrough; `tests/extended-mounted/`
+verifies mounted extended operations (XM1–XM11) on the unprivileged host and the privileged VM
+path; `tests/dynamic/` verifies deterministic dynamic contracts and the live mounted refresh path
+(see `tests/dynamic/README.md`); `tests/dynamic-example/` verifies the dynamic example with 577
 deterministic cases and 7 audit checks; and `tests/integration/run.sh` verifies the combined
-dynamic and write-support tree with 38 integration cases (IN1–IN4) plus static pin and
-documentation/audit phases (IN5–IN6). This note records what the Linux FUSE kernel interface
-requires, the pure model and its verification, the LeanIn adapter shape, and the delivered
-roadmap.
+tree with 38 integration cases (IN1–IN4) plus static pin and documentation/audit phases
+(IN5–IN6). This note records what the Linux FUSE kernel interface requires, the pure model and
+its verification, the LeanIn adapter shape, and the delivered roadmap.
 
-Core write support: `WRITE` (overwrite, zero-filled extension, append), `SETATTR` (size/truncate
-and timestamps), `CREATE`, `MKDIR`, `UNLINK`, `RMDIR`, `RENAME`, `RENAME2`, `FLUSH`, `FSYNC`,
-write-intent `OPEN`, and write-mode kernel passthrough on writable backing entries. Extended POSIX
-operations — `LINK`, `SYMLINK`, `READLINK`, `MKNOD`, `FALLOCATE`, `COPY_FILE_RANGE`, and xattrs —
-remain out of scope: they decode as unknown opcodes and the session answers them `ENOSYS`.
-Writeback cache is not implemented or negotiated. Kernel backing passthrough (read and write)
-requires initial-namespace `CAP_SYS_ADMIN`; unprivileged hosts report the exact `EPERM` blocker
-and serve userspace operations (including userspace writes and namespace mutations).
+Read and core write support: `WRITE` (overwrite, zero-filled extension, append), `SETATTR`
+(size/truncate and timestamps), `CREATE`, `MKDIR`, `UNLINK`, `RMDIR`, `RENAME`, `RENAME2`,
+`FLUSH`, `FSYNC`, write-intent `OPEN`, and write-mode kernel passthrough on writable backing
+entries. Extended support: `LINK`, `SYMLINK`, `READLINK`, `MKNOD`, `FALLOCATE`,
+`COPY_FILE_RANGE`, `SETXATTR`, `GETXATTR`, `LISTXATTR`, `REMOVEXATTR`, `FSYNCDIR`, `READDIRPLUS`,
+`LSEEK`, and `STATX`, with `Fuse.setxattrExt` selecting the negotiated 16-byte SETXATTR layout
+against the 8-byte compatibility layout (`Fuse.Op.decodeRequest` takes `negotiatedFlags`, and
+`Fuse.Session.State.negotiatedFlags` records the negotiated `INIT` flags). The remaining
+out-of-scope operations — `TMPFILE`, file locks (`GETLK`/`SETLK`/`SETLKW`), `IOCTL`/`POLL`,
+`SYNCFS`, and setup/removemapping — decode as unknown opcodes and the session answers them
+`ENOSYS`; a backing entry's userspace `READ` is also refused with `ENOSYS` where kernel backing is
+not registered. Writeback cache is not implemented or negotiated. Kernel backing passthrough
+(read and write) requires initial-namespace `CAP_SYS_ADMIN`; unprivileged hosts report the exact
+`EPERM` blocker and serve userspace operations (including userspace writes, namespace mutations,
+and extended operations).
 
 End goal: a FUSE filesystem serving a user-scoped file cache, with dynamic permissions checked on
 every open, over read-only and writable projections. One mount mixes backing files (which can use
@@ -127,8 +140,10 @@ Required protocol pieces:
   and `DESTROY`. `READ` is required for virtual files even when backing files use passthrough.
   The landed core write surface adds `WRITE`, `SETATTR` (size/truncate and timestamps), `CREATE`,
   `MKDIR`, `UNLINK`, `RMDIR`, `RENAME`, `RENAME2`, `FLUSH`, `FSYNC`, and write-intent `OPEN`.
-  `READDIRPLUS`, `STATX`, and the extended POSIX operations (`LINK`, `SYMLINK`, `READLINK`,
-  `MKNOD`, `FALLOCATE`, `COPY_FILE_RANGE`, and xattrs) remain out of scope; they decode as unknown
+  The extended surface adds `LINK`, `SYMLINK`, `READLINK`, `MKNOD`, `FALLOCATE`,
+  `COPY_FILE_RANGE`, `SETXATTR`, `GETXATTR`, `LISTXATTR`, `REMOVEXATTR`, `FSYNCDIR`,
+  `READDIRPLUS`, `LSEEK`, and `STATX`. `TMPFILE`, file locks (`GETLK`/`SETLK`/`SETLKW`),
+  `IOCTL`/`POLL`, `SYNCFS`, and setup/removemapping remain out of scope; they decode as unknown
   opcodes and are answered `ENOSYS` at session level.
 - **Names and inodes.** Node id `1` is the root. `LOOKUP` returns a `fuse_entry_out` with a node
   id, generation, validity times and `fuse_attr`; lookup counts are incremented and `FORGET` /
@@ -157,34 +172,43 @@ The root `fuse` package contains no `LeanIn`, no `Std.Async`, no `IO`, no clock,
 operations. Proposed modules:
 
 - **`Fuse.Wire`** — explicit little-endian codecs for the supported kernel structures and
-  headers, including the read and core write request/reply structs, with fixed offsets and total
-  checked decoders. A short or malformed buffer returns a typed error rather than indexing
-  unchecked. (Landed; `DecodeError.malformed` covers structurally invalid framing, and the kernel
-  ABI fixture binds every added struct layout.)
+  headers, including the read, core write, and extended request/reply structs, with fixed offsets
+  and total checked decoders. A short or malformed buffer returns a typed error rather than
+  indexing unchecked. (Landed; `DecodeError.malformed` covers structurally invalid framing,
+  `Fuse.setxattrExt` is the `FUSE_SETXATTR_EXT` init flag bit 29, and the kernel ABI fixture binds
+  every added struct layout.)
 - **`Fuse.Op`** — typed requests and replies for the supported operation subset, plus the
   negative-errno representation. Wire codecs translate between these values and `ByteArray`.
-  (Landed; read-only and core write typed requests/replies, write-intent open flags, total checked
-  `decodeRequest`, canonical `encodeRequest`, and `encodeReply`; out-of-scope opcodes decode as
-  unknown and are answered `ENOSYS` at session level.)
+  (Landed; read, core write, and extended typed requests/replies, write-intent open flags, total
+  checked `decodeRequest` with `negotiatedFlags` selecting the 16-byte extended or 8-byte
+  compatibility SETXATTR layout with no fallback, canonical `encodeRequest`, and `encodeReply`;
+  out-of-scope opcodes decode as unknown and are answered `ENOSYS` at session level.)
 - **`Fuse.Session`** — pure protocol state machine. It starts uninitialized, negotiates `INIT`
   parameters once, tracks pending request ids for `INTERRUPT` and reply correlation, emits typed
   actions (dispatch an operation, encode a reply, close), handles `FORGET` with no reply, answers
   unknown opcodes with `ENOSYS`, and moves to destroyed after `DESTROY`. (Landed; `Fuse.Session`
   exports `Config`, `Phase`, `State`, `Action`, `StepResult`, `init`, `onMessage`, `onReply`, and
-  state observations, and dispatches the read and core write operation subsets.)
+  state observations, records `State.negotiatedFlags` for request layout selection, and dispatches
+  the read, core write, and extended operation subsets.)
 - **Projection model** — mixed node kinds in one tree: directory, backing file (passthrough
   eligible), and virtual file (served by userspace `READ`; for example generated `.metadata.json`).
-  Each node carries `uid`, `gid`, `mode`, timestamps, validity, and writability. `OPEN` is the
-  authorization and routing decision point: allow as passthrough, allow as a read-only snapshot or
-  writable virtual handle, or deny. Read-only virtual handles pin a snapshot so `GETATTR` size and
-  `READ` offsets agree; writable virtual handles see live content and record `O_APPEND` state.
-  (Landed.)
+  Each node carries `uid`, `gid`, `mode`, timestamps, validity, and writability. Symbolic links
+  carry `symlinkTarget`; hard links (`linkGroup`) share content, attributes, open policy, xattrs,
+  and writability updates with `nlink` derived from effective members; `setAliasGroup`
+  declaratively sets or replaces alias-group membership while rejecting directory members and
+  retiring the shared node id when the last alias leaves. `OPEN` is the authorization and routing
+  decision point: allow as passthrough, allow as a read-only snapshot or writable virtual handle,
+  or deny. Read-only virtual handles pin a snapshot so `GETATTR` size and `READ` offsets agree;
+  writable virtual handles see live content and record `O_APPEND` state. (Landed.)
 - **`Fuse.Mem`** — pure in-memory reference filesystem and provider over explicit state: inode
   table, directory entries, backing and virtual nodes, file bytes, open handles, offsets, policy
   decisions, and lookup counts. It performs no real filesystem access. (Landed; writable virtual
   files and directories support `WRITE`, `SETATTR` truncate/timestamps, `CREATE`, `MKDIR`,
-  `UNLINK`, `RMDIR`, `RENAME`, `RENAME2`, `FLUSH`, `FSYNC`, write-intent authorization, and
-  per-operation permission refusals; non-writable and backing entries refuse writes with `EROFS`.)
+  `UNLINK`, `RMDIR`, `RENAME`, `RENAME2`, `FLUSH`, `FSYNC`, and the extended operations `LINK`,
+  `SYMLINK`, `READLINK`, `MKNOD`, `FALLOCATE`, `COPY_FILE_RANGE`, xattrs (`SETXATTR`/`GETXATTR`/
+  `LISTXATTR`/`REMOVEXATTR`), `FSYNCDIR`, `READDIRPLUS`, `LSEEK`, and `STATX`, with write-intent
+  authorization and per-operation permission refusals; non-writable and backing entries refuse
+  writes with `EROFS`.)
 - **Fake kernel harness** — a deterministic driver that sends encoded requests into the session
   and asserts on the captured reply bytes. It drives `Session` plus `Mem` and the projection
   provider without `/dev/fuse` and without a mount. (Landed: `fuse-session-check`,
@@ -336,8 +360,10 @@ dependency-ordered items below are the delivery record.
 Dependency shape: P1 is foundational; P2 and P3 can run in parallel after P1; P4 follows P2 and
 P3; P5 follows P1, P2, and P4; P6 follows P2; P7 follows P4, P5, and P6. This original goal left
 write operations, full POSIX ACLs, and cache writeback outside scope; the follow-on write-support
-items add the core write surface described above, while full POSIX ACLs, extended POSIX
-operations, and cache writeback remain out of scope.
+items add the core write surface described above, and the extended-operations delivery adds the
+named extended FUSE operations and the declarative alias-group helper. Full POSIX ACLs and cache
+writeback remain out of scope separately from the named unsupported operations `TMPFILE`, file
+locks, `IOCTL`/`POLL`, `SYNCFS`, and setup/removemapping.
 
 Dynamic-follow-on delivery: N1 added immutable per-scope `Fuse.Provider.Snapshot` values,
 indexed lookup/listing, refresh reports, generation-checked cache fills, `Fuse.Mem` snapshot
@@ -368,10 +394,13 @@ FUSE notification frame as a benign suppression (frame dropped, capacity release
 later queued frames continue in FIFO order), while non-notification replies (including `ENOENT`),
 non-`ENOENT` notification failures, short or over-accepted writes, malformed/non-notification
 framing, and protocol errors remain fatal; `SourceFailure` gained additive `ioErrno` and
-`enoent?`. On the combined tree the device pump contract is 560 cases across PUMP1–PUMP24, where
-PUMP23 has the 14 notification-`ENOENT` suppression cases and PUMP24 has the 39 fatal-regression
-cases; the passthrough adapter contract is 1108 cases, where PASS23 has 18 suppression cases and
-PASS24 has 32 fatal-regression cases. F2 documented the suppression, the shared
+`enoent?`. On the combined tree the device pump contract is 757 cases across PUMP1–PUMP26, where
+PUMP23 has the 14 notification-`ENOENT` suppression cases, PUMP24 has the 39 fatal-regression
+cases, PUMP25 covers zero-validity `READDIRPLUS`/`STATX` replies, and PUMP26 covers extended
+request dispatch; the passthrough adapter contract is 1706 cases across PASS1–PASS4,
+PASS8–PASS16, and PASS23–PASS25, where PASS23 has 18 suppression cases, PASS24 has 32
+fatal-regression cases, and PASS25 covers extended statistics and mixed-tree behavior. F2
+documented the suppression, the shared
 busy-flag pattern for concurrent synchronous and asynchronous refresh across channels, and the
 per-`UserScope` provider-state versus coarser consumer cache-root guidance, targeting v0.3.1.
 
@@ -394,9 +423,11 @@ per-`UserScope` provider-state versus coarser consumer cache-root guidance, targ
   `v0.34.0` (commit `49e73fd50da0d53ab2f9dbf07b659b24ef84397d`) rather than depending on `main`.
 - **Write scope boundaries.** The pure model supports writable virtual entries and directories;
   backing entries stay read-only in `Fuse.Mem` and are writable only through the device package's
-  kernel passthrough path. Extended POSIX operations remain `ENOSYS`, and write passthrough on a
-  writable backing entry requires initial-namespace `CAP_SYS_ADMIN` (the unprivileged host keeps
-  the exact `EPERM` blocker and serves userspace writes).
+  kernel passthrough path. The named extended operations are served in userspace, while
+  `TMPFILE`, file locks (`GETLK`/`SETLK`/`SETLKW`), `IOCTL`/`POLL`, `SYNCFS`, and
+  setup/removemapping remain `ENOSYS` as unknown opcodes, and write passthrough on a writable
+  backing entry requires initial-namespace `CAP_SYS_ADMIN` (the unprivileged host keeps the exact
+  `EPERM` blocker and serves userspace writes and extended operations).
 
 ## 7. Work-DAG manifests
 
@@ -1040,13 +1071,18 @@ reconcile snapshot-pinned reads with live writable mutations, write protocol req
 with notification framing, the async pump handler with dynamic emission and benign notification
 `ENOENT` suppression, and read passthrough with write-intent backing opens and userspace writes.
 Every LeanIn-dependent package and test pins `v0.34.0` (commit
-`49e73fd50da0d53ab2f9dbf07b659b24ef84397d`). The combined documented check commands and counts are
-the observed runs: root `fuse-check` 652, `fuse-session-check` 589, `FuseProjectionCheck` 674,
-`FuseMemCheck` 8103, `FuseDynamicCheck` 518, `FuseNotificationCheck` 136; `leanin-fuse-check` 407;
-device checks 79, shim contract 101, pump contract 560 across PUMP1–PUMP24; passthrough contract
-1108; cached-projection example 866; writable-projection example 384; dynamic-projection example
-577 plus 7 audit checks; and the combined integration runner 38 cases (IN1 10, IN2 10, IN3 9,
-IN4 9) plus IN5–IN6 static audit phases. The unprivileged-host `EPERM` blocker for kernel backing
+`49e73fd50da0d53ab2f9dbf07b659b24ef84397d`). The combined documented check commands and counts on
+the extended-operations tree are the observed runs: root `fuse-check` 1220 (including `XW1–XW9`),
+`fuse-session-check` 964 (including `XS1–XS5`), `FuseProjectionCheck` 752, `FuseMemCheck` 14936
+(including `ALIAS1–ALIAS3`, `ALIAS5`, and `ALIAS7–ALIAS9`), `FuseDynamicCheck` 1667
+(including `ALIAS4` and `ALIAS6`), `FuseNotificationCheck` 136;
+`leanin-fuse-check` 562 (including `ADP19`/`ADP20`); device checks 79, shim contract 101, pump
+contract 757 across `PUMP1–PUMP26` (`PUMP25`/`PUMP26`); passthrough contract 1706 across
+`PASS1–PASS4`, `PASS8–PASS16`, `PASS23–PASS25` (`PASS25`); cached-projection example 866;
+writable-projection example 1489 across `WP1–WP19` plus audit; dynamic-projection example 577
+plus 7 audit checks; combined integration runner 38 cases (IN1 10, IN2 10, IN3 9, IN4 9) plus
+IN5–IN6 static audit phases; and the mounted extended suite `tests/extended-mounted/` with
+`XM1–XM11` and its static scope audit. The unprivileged-host `EPERM` blocker for kernel backing
 registration remains reported exactly, while privileged read and write passthrough are verified in
 the NixOS QEMU guest-root runs.
 
@@ -1062,7 +1098,7 @@ X1 -> X2 -> X3 and the join X5 -> X6 are genuine consumption edges — each laye
 preceding layer's API and the mounted suite consumes adapter and example behavior — so the
 frontier is width 1 there by design; X3 (adapter/device dispatch), X4 (reference composition),
 and X7 (declarative alias-group helper for tv-fuse hard-linked paths) run in parallel once X2
-lands. The single JSON block below is the plan of record for this DAG:
+lands. The single JSON block below records the manifest and item outcomes as history:
 
 ```json
 {
@@ -1307,3 +1343,18 @@ lands. The single JSON block below is the plan of record for this DAG:
   ]
 }
 ```
+
+Extended-operations delivery: X1 added the extended wire/operation/session protocol surface and
+`Fuse.setxattrExt`/`negotiatedFlags` SETXATTR layout selection, X2 added the pure provider and
+in-memory handler support for symbolic links, hard links (`linkGroup`), per-node xattrs,
+`MKNOD`, `FALLOCATE`, `COPY_FILE_RANGE`, `FSYNCDIR`, `READDIRPLUS`, `LSEEK`, and `STATX`, X3
+dispatched the extended operations through the LeanIn adapter and native pump, X4 composed them in
+`examples/writable-projection`, X5 added the mounted `tests/extended-mounted/` suite with
+`XM1–XM11`, and X7 added the declarative `Fuse.Provider.setAliasGroup` helper over `linkGroup` with
+nlink recount, propagation, read-only refusals, directory rejection, and last-alias retirement.
+X6 refreshed the reader-facing root, package, example, and mounted documentation and the combined
+scope/documentation audits, including the remaining unsupported boundary (`TMPFILE`, file locks
+`GETLK`/`SETLK`/`SETLKW`, `IOCTL`/`POLL`, `SYNCFS`, setup/removemapping) and the unchanged
+`CAP_SYS_ADMIN` privilege requirements, with extended operations continuing in userspace when
+backing registration is blocked. Full POSIX ACLs and cache writeback remain out of scope
+separately from the named unsupported operations.
