@@ -15119,6 +15119,1339 @@ def wm28Group : CheckGroup :=
         { allowAttr with mtime := 6, ctime := 6 } OpenPolicy.allow true
   { name := "WM28", cases := cases }
 
+-- ALIAS1 ----------------------------------------------------------------------------------------
+
+def alias1Group : CheckGroup :=
+  let scopeA : UserScope := { uid := 1000, gid := 2000 }
+  let scopeB : UserScope := { uid := 1001, gid := 2001 }
+  let canonContent : VirtualContent := { version := 4, data := bytesOf [1, 2, 3] }
+  let canonXattrs : List (ByteArray × ByteArray) :=
+    [("user.a".toUTF8, bytesOf [1]), ("user.b".toUTF8, bytesOf [2])]
+  let canonAttr : NodeAttr :=
+    { ino := 20, size := 3, mode := 0o644, nlink := 5, uid := 1000, gid := 2000,
+      mtime := 10, mtimeNsec := 5, atime := 7, atimeNsec := 8, ctime := 11,
+      ctimeNsec := 12 }
+  let mkDir (path : Path) (ino mtime : UInt64) : Entry :=
+    { path := path, kind := .directory,
+      attr :=
+        { ino := ino, size := 0, mode := 0o755, nlink := 2, uid := 1000, gid := 2000,
+          mtime := mtime, mtimeNsec := 0 },
+      openPolicy := .mode, writable := false }
+  let entryA : Entry :=
+    { path := ["a", "f"], kind := .virtual canonContent, attr := canonAttr,
+      openPolicy := .allow, contentVersion := 2, writable := false,
+      symlinkTarget := none, xattrs := canonXattrs, linkGroup := none }
+  let entryB : Entry :=
+    { path := ["b", "g"], kind := .virtual { version := 1, data := bytesOf [9] },
+      attr :=
+        { ino := 21, size := 1, mode := 0o444, nlink := 1, uid := 1000, gid := 2000,
+          mtime := 20, mtimeNsec := 0 },
+      openPolicy := .mode, contentVersion := 0, writable := false,
+      symlinkTarget := none, xattrs := [], linkGroup := none }
+  let entryC : Entry :=
+    { path := ["c", "h"], kind := .virtual { version := 1, data := bytesOf [9] },
+      attr :=
+        { ino := 22, size := 1, mode := 0o444, nlink := 1, uid := 1000, gid := 2000,
+          mtime := 30, mtimeNsec := 0 },
+      openPolicy := .deny .perm, contentVersion := 0, writable := false,
+      symlinkTarget := none, xattrs := [("user.z".toUTF8, bytesOf [9])],
+      linkGroup := none }
+  let state0 : Fuse.Provider.State :=
+    let s0 : Fuse.Provider.State := {}
+    let s1 := putBaseEntry s0 (mkDir ["a"] 10 1)
+    let s2 := putBaseEntry s1 (mkDir ["b"] 11 2)
+    let s3 := putBaseEntry s2 (mkDir ["c"] 12 3)
+    let s4 := putBaseEntry s3 entryA
+    let s5 := putBaseEntry s4 entryB
+    putBaseEntry s5 entryC
+  let stateRemap := addRemap state0 { source := ["link"], target := ["b"] }
+  let cachedState : Fuse.Provider.State :=
+    let s1 := markCached stateRemap scopeA ["a", "f"] 1
+    let s2 := markCached s1 scopeA ["b", "g"] 1
+    let s3 := markCached s2 scopeA ["a", "keep"] 1
+    let s4 := markCached s3 scopeB ["b", "g"] 1
+    markCached s4 scopeB ["z", "other"] 1
+  let syncTo (canonical : Entry) (path : Path) (nlink : UInt32)
+      (group : Option UInt64) : Entry :=
+    let attr' := { canonical.attr with nlink := nlink }
+    { canonical with path := path, attr := attr', linkGroup := group }
+  let groupedResult :=
+    Fuse.Provider.setAliasGroup cachedState 7
+      [["a", "f"], ["link", "g"], ["a", "f"], ["link", "g"]]
+  let groupedState : Fuse.Provider.State :=
+    match groupedResult with
+    | .ok state => state
+    | .error _ => cachedState
+  let isOk (result : Except Errno Fuse.Provider.State) : Bool :=
+    match result with
+    | .ok _ => true
+    | .error _ => false
+  let entryFieldsChecks (label : String) (state : Fuse.Provider.State) (path : Path)
+      (expected : Entry) : List CheckCase :=
+    match findEntry? state path with
+    | some entry =>
+      [ checkEq s!"{label} whole entry" expected entry
+      , checkEq s!"{label} path" path entry.path
+      , checkEq s!"{label} kind binds canonical content" expected.kind entry.kind
+      , checkEq s!"{label} attr binds canonical attr with nlink" expected.attr entry.attr
+      , checkEq s!"{label} nlink binds effective count" expected.attr.nlink entry.attr.nlink
+      , checkEq s!"{label} openPolicy binds canonical" expected.openPolicy entry.openPolicy
+      , checkEq s!"{label} contentVersion binds canonical" expected.contentVersion
+          entry.contentVersion
+      , checkEq s!"{label} writable binds canonical" expected.writable entry.writable
+      , checkBool s!"{label} symlinkTarget binds canonical"
+          (expected.symlinkTarget == entry.symlinkTarget)
+      , checkBool s!"{label} xattrs binds canonical" (expected.xattrs == entry.xattrs)
+      , checkEq s!"{label} linkGroup binds group" expected.linkGroup entry.linkGroup ]
+    | none =>
+      [ failCase s!"{label} stored entry"
+          s!"expected entry at {repr path}, observed none" ]
+  let resolveChecks (label : String) (state : Fuse.Provider.State) (logical : Path)
+      (expected : Entry) : List CheckCase :=
+    let expectedTarget : ResolvedTarget :=
+      { kind := expected.kind, attr := expected.attr,
+        openPolicy := expected.openPolicy, writable := expected.writable,
+        symlinkTarget := expected.symlinkTarget, xattrs := expected.xattrs,
+        linkGroup := expected.linkGroup }
+    match resolve state scopeA logical with
+    | .found target miss =>
+      [ checkEq s!"{label} target whole" expectedTarget target
+      , checkEq s!"{label} target linkGroup" expected.linkGroup target.linkGroup
+      , checkEq s!"{label} target nlink" expected.attr.nlink target.attr.nlink
+      , checkEq s!"{label} miss none" CacheMissAction.none miss ]
+    | other =>
+      [ failCase s!"{label} resolution" s!"expected found, observed {repr other}" ]
+  let snap := Snapshot.ofState groupedState scopeA 1
+  let snapshotChecks (label : String) (logical : Path) (expected : Entry) :
+      List CheckCase :=
+    let expectedTarget : ResolvedTarget :=
+      { kind := expected.kind, attr := expected.attr,
+        openPolicy := expected.openPolicy, writable := expected.writable,
+        symlinkTarget := expected.symlinkTarget, xattrs := expected.xattrs,
+        linkGroup := expected.linkGroup }
+    let lookupCase :=
+      match (Snapshot.lookup snap logical).1 with
+      | some entry => [ checkEq s!"{label} snapshot lookup entry" expected entry ]
+      | none =>
+        [ failCase s!"{label} snapshot lookup" "expected entry, observed none" ]
+    let resolveCase :=
+      match (Snapshot.resolve snap logical).1 with
+      | .found target miss =>
+        [ checkEq s!"{label} snapshot resolve target" expectedTarget target
+        , checkEq s!"{label} snapshot resolve miss" CacheMissAction.none miss ]
+      | other =>
+        [ failCase s!"{label} snapshot resolve"
+            s!"expected found, observed {repr other}" ]
+    lookupCase ++ resolveCase
+  let affectedPaths : List Path := [["a", "f"], ["b", "g"]]
+  let hasAffectedCache (state : Fuse.Provider.State) : Bool :=
+    state.cache.any (fun cached =>
+      affectedPaths.any (fun path => cached.path == path))
+  let expectedA2 := syncTo entryA ["a", "f"] 2 (some 7)
+  let expectedB2 := syncTo entryA ["b", "g"] 2 (some 7)
+  let expectedA3 := syncTo entryA ["a", "f"] 3 (some 7)
+  let expectedB3 := syncTo entryA ["b", "g"] 3 (some 7)
+  let expectedC3 := syncTo entryA ["c", "h"] 3 (some 7)
+  let expectedCDrop := syncTo entryA ["c", "h"] 1 none
+  let cachedGrouped : Fuse.Provider.State :=
+    let s1 := markCached groupedState scopeA ["a", "f"] 1
+    let s2 := markCached s1 scopeA ["b", "g"] 1
+    let s3 := markCached s2 scopeA ["c", "h"] 1
+    markCached s3 scopeA ["a", "keep"] 1
+  let grouped3Result :=
+    Fuse.Provider.setAliasGroup cachedGrouped 7
+      [["a", "f"], ["link", "g"], ["c", "h"]]
+  let grouped3State : Fuse.Provider.State :=
+    match grouped3Result with
+    | .ok state => state
+    | .error _ => cachedGrouped
+  let affected3Paths : List Path := [["a", "f"], ["b", "g"], ["c", "h"]]
+  let hasAffected3Cache (state : Fuse.Provider.State) : Bool :=
+    state.cache.any (fun cached =>
+      affected3Paths.any (fun path => cached.path == path))
+  let cachedGrouped3 : Fuse.Provider.State :=
+    let s1 := markCached grouped3State scopeA ["a", "f"] 1
+    let s2 := markCached s1 scopeA ["b", "g"] 1
+    let s3 := markCached s2 scopeA ["c", "h"] 1
+    markCached s3 scopeA ["a", "keep"] 1
+  let grouped2Result :=
+    Fuse.Provider.setAliasGroup cachedGrouped3 7 [["a", "f"], ["link", "g"]]
+  let grouped2State : Fuse.Provider.State :=
+    match grouped2Result with
+    | .ok state => state
+    | .error _ => cachedGrouped3
+  let cases : List CheckCase :=
+    [ checkEq "ALIAS1 setup grouping returns ok" true (isOk groupedResult) ]
+    ++ entryFieldsChecks "ALIAS1 grouped a/f" groupedState ["a", "f"] expectedA2
+    ++ entryFieldsChecks "ALIAS1 grouped b/g" groupedState ["b", "g"] expectedB2
+    ++ [ checkEq "ALIAS1 grouped a/f linkGroup binds 7" (some (some 7))
+          ((findEntry? groupedState ["a", "f"]).map (fun entry => entry.linkGroup))
+       , checkEq "ALIAS1 grouped b/g linkGroup binds 7" (some (some 7))
+          ((findEntry? groupedState ["b", "g"]).map (fun entry => entry.linkGroup))
+       , checkEq "ALIAS1 dedup repeated member nlink binds 2" (some 2)
+          ((findEntry? groupedState ["b", "g"]).map
+            (fun entry => entry.attr.nlink))
+       , checkEq "ALIAS1 cache drops affected paths" false
+          (hasAffectedCache groupedState)
+       , checkEq "ALIAS1 cache keeps unrelated scope A" true
+          (groupedState.cache.any (fun cached =>
+            cached.scope == scopeA && cached.path == ["a", "keep"]))
+       , checkEq "ALIAS1 cache keeps unrelated scope B" true
+          (groupedState.cache.any (fun cached =>
+            cached.scope == scopeB && cached.path == ["z", "other"])) ]
+    ++ resolveChecks "ALIAS1 resolve a/f" groupedState ["a", "f"] expectedA2
+    ++ resolveChecks "ALIAS1 resolve b/g" groupedState ["b", "g"] expectedB2
+    ++ resolveChecks "ALIAS1 resolve link/g" groupedState ["link", "g"] expectedB2
+    ++ snapshotChecks "ALIAS1 snapshot a/f" ["a", "f"] expectedA2
+    ++ snapshotChecks "ALIAS1 snapshot link/g" ["link", "g"] expectedB2
+    ++ [ checkEq "ALIAS1 setup three-member grouping returns ok" true
+          (isOk grouped3Result) ]
+    ++ entryFieldsChecks "ALIAS1 grouped3 a/f" grouped3State ["a", "f"] expectedA3
+    ++ entryFieldsChecks "ALIAS1 grouped3 b/g" grouped3State ["b", "g"] expectedB3
+    ++ entryFieldsChecks "ALIAS1 grouped3 c/h" grouped3State ["c", "h"] expectedC3
+    ++ [ checkEq "ALIAS1 grouped3 cache drops affected paths" false
+          (hasAffected3Cache grouped3State)
+       , checkEq "ALIAS1 grouped3 cache keeps unrelated scope A" true
+          (grouped3State.cache.any (fun cached =>
+            cached.scope == scopeA && cached.path == ["a", "keep"]))
+       , checkEq "ALIAS1 grouped3 cache keeps unrelated scope B" true
+          (grouped3State.cache.any (fun cached =>
+            cached.scope == scopeB && cached.path == ["z", "other"])) ]
+    ++ [ checkEq "ALIAS1 setup two-member replacement returns ok" true
+          (isOk grouped2Result) ]
+    ++ entryFieldsChecks "ALIAS1 grouped2 a/f" grouped2State ["a", "f"] expectedA2
+    ++ entryFieldsChecks "ALIAS1 grouped2 b/g" grouped2State ["b", "g"] expectedB2
+    ++ entryFieldsChecks "ALIAS1 dropped c/h" grouped2State ["c", "h"] expectedCDrop
+    ++ [ checkEq "ALIAS1 dropped c/h linkGroup none" (some none)
+          ((findEntry? grouped2State ["c", "h"]).map (fun entry => entry.linkGroup))
+       , checkEq "ALIAS1 dropped c/h nlink binds 1" (some 1)
+          ((findEntry? grouped2State ["c", "h"]).map
+            (fun entry => entry.attr.nlink))
+       , checkEq "ALIAS1 grouped2 cache drops affected paths" false
+          (hasAffected3Cache grouped2State)
+       , checkEq "ALIAS1 grouped2 cache keeps unrelated scope A" true
+          (grouped2State.cache.any (fun cached =>
+            cached.scope == scopeA && cached.path == ["a", "keep"]))
+       , checkEq "ALIAS1 grouped2 cache keeps unrelated scope B" true
+          (grouped2State.cache.any (fun cached =>
+            cached.scope == scopeB && cached.path == ["z", "other"])) ]
+  { name := "ALIAS1", cases := cases }
+
+-- ALIAS2 ----------------------------------------------------------------------------------------
+
+def alias2Group : CheckGroup :=
+  let scopeA : UserScope := { uid := 1000, gid := 2000 }
+  let mkDir (path : Path) (ino mtime : UInt64) : Entry :=
+    { path := path, kind := .directory,
+      attr :=
+        { ino := ino, size := 0, mode := 0o755, nlink := 2, uid := 1000, gid := 2000,
+          mtime := mtime, mtimeNsec := 0 },
+      openPolicy := .mode, writable := false }
+  let mkFile (path : Path) (ino : UInt64) (data : List Nat) : Entry :=
+    { path := path, kind := .virtual { version := 1, data := bytesOf data },
+      attr :=
+        { ino := ino, size := UInt64.ofNat data.length, mode := 0o644, nlink := 1,
+          uid := 1000, gid := 2000, mtime := 10, mtimeNsec := 0 },
+      openPolicy := .mode, writable := false }
+  let dirD := mkDir ["d"] 12 3
+  let fileDF := mkFile ["d", "f"] 22 [1, 2]
+  let fileBG := mkFile ["b", "g"] 21 [7]
+  let state0 : Fuse.Provider.State :=
+    let s0 : Fuse.Provider.State := {}
+    let s1 := putBaseEntry s0 (mkDir ["a"] 10 1)
+    let s2 := putBaseEntry s1 (mkDir ["b"] 11 2)
+    let s3 := putBaseEntry s2 dirD
+    let s4 := putBaseEntry s3 (mkFile ["a", "f"] 20 [3])
+    let s5 := putBaseEntry s4 fileBG
+    putBaseEntry s5 fileDF
+  let cachedState0 := markCached state0 scopeA ["d", "f"] 1
+  let isIsdirError (result : Except Errno Fuse.Provider.State) : Bool :=
+    match result with
+    | .error .isdir => true
+    | _ => false
+  let rejectDirResult :=
+    Fuse.Provider.setAliasGroup cachedState0 7 [["d", "f"], ["d"]]
+  let singleResult :=
+    Fuse.Provider.setAliasGroup state0 7 [["b", "g"]]
+  let groupedState : Fuse.Provider.State :=
+    match singleResult with
+    | .ok state => state
+    | .error _ => state0
+  let expectedSingle : Entry :=
+    { fileBG with linkGroup := some 7, attr := { fileBG.attr with nlink := 1 } }
+  let cachedGroup :=
+    markCached (markCached groupedState scopeA ["b", "g"] 1) scopeA ["d", "f"] 1
+  let replaceDirResult :=
+    Fuse.Provider.setAliasGroup cachedGroup 7 [["b", "g"], ["d"]]
+  let entryChecks (label : String) (state : Fuse.Provider.State) (path : Path)
+      (expected : Entry) : List CheckCase :=
+    match findEntry? state path with
+    | some entry =>
+      [ checkEq s!"{label} whole entry" expected entry
+      , checkEq s!"{label} attr" expected.attr entry.attr
+      , checkEq s!"{label} linkGroup" expected.linkGroup entry.linkGroup ]
+    | none =>
+      [ failCase s!"{label} stored entry"
+          s!"expected entry at {repr path}, observed none" ]
+  let cases : List CheckCase :=
+    [ checkEq "ALIAS2 directory member rejected isdir" true
+        (isIsdirError rejectDirResult)
+    , checkEq "ALIAS2 directory member returns no ok state" false
+        (match rejectDirResult with | .ok _ => true | .error _ => false)
+    , checkEq "ALIAS2 rejected state preserves d/f cache" true
+        (cachedState0.cache.any (fun cached =>
+          cached.scope == scopeA && cached.path == ["d", "f"])) ]
+    ++ entryChecks "ALIAS2 rejected state d/f unchanged" cachedState0 ["d", "f"]
+        fileDF
+    ++ entryChecks "ALIAS2 rejected state d unchanged" cachedState0 ["d"] dirD
+    ++ [ checkEq "ALIAS2 valid single member grouping ok" true
+          (match singleResult with | .ok _ => true | .error _ => false) ]
+    ++ entryChecks "ALIAS2 prior valid group b/g" cachedGroup ["b", "g"]
+        expectedSingle
+    ++ [ checkEq "ALIAS2 replacement with directory rejected isdir" true
+          (isIsdirError replaceDirResult)
+    , checkEq "ALIAS2 replacement returns no ok state" false
+          (match replaceDirResult with | .ok _ => true | .error _ => false)
+    , checkEq "ALIAS2 replacement preserves prior b/g cache" true
+          (cachedGroup.cache.any (fun cached =>
+            cached.scope == scopeA && cached.path == ["b", "g"]))
+    , checkEq "ALIAS2 replacement preserves d/f cache" true
+          (cachedGroup.cache.any (fun cached =>
+            cached.scope == scopeA && cached.path == ["d", "f"])) ]
+    ++ entryChecks "ALIAS2 replacement preserves prior group b/g" cachedGroup
+        ["b", "g"] expectedSingle
+    ++ entryChecks "ALIAS2 replacement leaves d/f ungrouped" cachedGroup ["d", "f"]
+        fileDF
+    ++ entryChecks "ALIAS2 replacement leaves directory unchanged" cachedGroup
+        ["d"] dirD
+  { name := "ALIAS2", cases := cases }
+
+-- ALIAS3 ----------------------------------------------------------------------------------------
+
+def alias3Group : CheckGroup :=
+  let uid : UInt32 := 1000
+  let gid : UInt32 := 2000
+  let scopeA : UserScope := { uid := 1000, gid := 2000 }
+  let d1Attr : NodeAttr :=
+    { ino := 10, size := 0, mode := 0o755, nlink := 7, uid := 1000, gid := 2000,
+      mtime := 1, mtimeNsec := 0 }
+  let d2Attr : NodeAttr :=
+    { ino := 11, size := 0, mode := 0o755, nlink := 4, uid := 1000, gid := 2000,
+      mtime := 2, mtimeNsec := 0 }
+  let state0 : Fuse.Mem.State :=
+    let s0 := Fuse.Mem.empty
+    let s1 := Fuse.Mem.putBaseEntry s0
+      { path := ["d1"], kind := .directory, attr := d1Attr,
+        openPolicy := .mode, writable := false, linkGroup := some 9 }
+    Fuse.Mem.putBaseEntry s1
+      { path := ["d2"], kind := .directory, attr := d2Attr,
+        openPolicy := .mode, writable := false, linkGroup := some 9 }
+  let providerRes1 := Fuse.Provider.resolve state0.provider scopeA ["d1"]
+  let providerRes2 := Fuse.Provider.resolve state0.provider scopeA ["d2"]
+  let snap := Fuse.Provider.Snapshot.ofState state0.provider scopeA 1
+  let snapRes1 := (Fuse.Provider.Snapshot.resolve snap ["d1"]).1
+  let snapRes2 := (Fuse.Provider.Snapshot.resolve snap ["d2"]).1
+  let snapLookup1? := (Fuse.Provider.Snapshot.lookup snap ["d1"]).1
+  let snapLookup2? := (Fuse.Provider.Snapshot.lookup snap ["d2"]).1
+  let (memState1, memRes1) := Fuse.Mem.resolveNode state0 scopeA ["d1"]
+  let (memState2, memRes2) := Fuse.Mem.resolveNode memState1 scopeA ["d2"]
+  let nodeIdOf (result : Fuse.Mem.ResolveResult) : UInt64 :=
+    match result with
+    | .found node _ => node.id
+    | _ => 0
+  let initRun := driveInit (initRequest 1)
+  let look1 := driveRequest initRun.session state0 (lookupRequest 2 1 uid gid "d1")
+  let look2 := driveRequest look1.session look1.mem (lookupRequest 3 1 uid gid "d2")
+  let openRoot := driveRequest look2.session look2.mem (opendirRequest 4 1 uid gid)
+  let listRoot := driveRequest openRoot.session openRoot.mem
+    (readdirplusRequest 5 1 0 4096 uid gid)
+  let dirNodeChecks (label : String) (result : Fuse.Mem.ResolveResult)
+      (expectedAttr : NodeAttr) : List CheckCase :=
+    match result with
+    | .found node miss =>
+      [ checkEq s!"{label} node kind binds directory" NodeKind.directory node.kind
+      , checkEq s!"{label} node attr binds authored directory attr" expectedAttr node.attr
+      , checkEq s!"{label} miss binds none" CacheMissAction.none miss ]
+    | other =>
+      [ failCase s!"{label} resolution" s!"expected found, observed {repr other}" ]
+  let providerTargetChecks (label : String)
+      (resolution : Fuse.Provider.Resolution) (expectedAttr : NodeAttr) :
+      List CheckCase :=
+    match resolution with
+    | .found target miss =>
+      [ checkEq s!"{label} target kind binds directory" NodeKind.directory target.kind
+      , checkEq s!"{label} target attr binds authored directory attr" expectedAttr
+          target.attr
+      , checkEq s!"{label} target linkGroup suppressed none" (none : Option UInt64)
+          target.linkGroup
+      , checkEq s!"{label} miss binds none" CacheMissAction.none miss ]
+    | other =>
+      [ failCase s!"{label} resolution" s!"expected found, observed {repr other}" ]
+  let findPlus (name : String) (entries : List DirentPlus) : Option DirentPlus :=
+    entries.find? (fun entry => entry.name == name.toUTF8)
+  let d1Plus? :=
+    match replyReaddirplus? listRoot.result with
+    | some entries => findPlus "d1" entries
+    | none => none
+  let d2Plus? :=
+    match replyReaddirplus? listRoot.result with
+    | some entries => findPlus "d2" entries
+    | none => none
+  let plusNames (entries : List DirentPlus) : List (List UInt8) :=
+    entries.map (fun entry => entry.name.toList)
+  let d1Name := "d1".toUTF8.toList
+  let d2Name := "d2".toUTF8.toList
+  let cases : List CheckCase :=
+    providerTargetChecks "ALIAS3 provider d1" providerRes1 d1Attr
+    ++ providerTargetChecks "ALIAS3 provider d2" providerRes2 d2Attr
+    ++ (match snapRes1 with
+        | .found target _ =>
+          [ checkEq "ALIAS3 snapshot d1 target linkGroup suppressed none"
+              (none : Option UInt64) target.linkGroup
+          , checkEq "ALIAS3 snapshot d1 target attr binds authored attr"
+              d1Attr target.attr ]
+        | other =>
+          [ failCase "ALIAS3 snapshot d1 resolution"
+              s!"expected found, observed {repr other}" ])
+    ++ (match snapRes2 with
+        | .found target _ =>
+          [ checkEq "ALIAS3 snapshot d2 target linkGroup suppressed none"
+              (none : Option UInt64) target.linkGroup
+          , checkEq "ALIAS3 snapshot d2 target attr binds authored attr"
+              d2Attr target.attr ]
+        | other =>
+          [ failCase "ALIAS3 snapshot d2 resolution"
+              s!"expected found, observed {repr other}" ])
+    ++ (match snapLookup1? with
+        | some entry =>
+          [ checkEq "ALIAS3 snapshot d1 lookup attr binds authored attr"
+              d1Attr entry.attr ]
+        | none =>
+          [ failCase "ALIAS3 snapshot d1 lookup" "expected entry, observed none" ])
+    ++ (match snapLookup2? with
+        | some entry =>
+          [ checkEq "ALIAS3 snapshot d2 lookup attr binds authored attr"
+              d2Attr entry.attr ]
+        | none =>
+          [ failCase "ALIAS3 snapshot d2 lookup" "expected entry, observed none" ])
+    ++ dirNodeChecks "ALIAS3 mem d1" memRes1 d1Attr
+    ++ dirNodeChecks "ALIAS3 mem d2" memRes2 d2Attr
+    ++ [ checkEq "ALIAS3 mem d1 and d2 node ids distinct and nonzero" true
+          (nodeIdOf memRes1 != 0 && nodeIdOf memRes2 != 0 &&
+            nodeIdOf memRes1 != nodeIdOf memRes2)
+       , checkEq "ALIAS3 mem d1 binding binds d1 id" (some (nodeIdOf memRes1))
+          (Fuse.Mem.nodeId? memState2 ["d1"])
+       , checkEq "ALIAS3 mem d2 binding binds d2 id" (some (nodeIdOf memRes2))
+          (Fuse.Mem.nodeId? memState2 ["d2"])
+       , checkEq "ALIAS3 mem nodePath d1 id binds d1" (some ["d1"])
+          (Fuse.Mem.nodePath? memState2 (nodeIdOf memRes1))
+       , checkEq "ALIAS3 mem nodePath d2 id binds d2" (some ["d2"])
+          (Fuse.Mem.nodePath? memState2 (nodeIdOf memRes2)) ]
+    ++ initRun.checks ++ look1.checks ++ look2.checks
+    ++ okEntryChecks "ALIAS3 lookup d1 entry" look1.result (fun entry =>
+        [ checkEq "ALIAS3 lookup d1 attr nlink authored" (7 : UInt32)
+            entry.attr.nlink ])
+    ++ okEntryChecks "ALIAS3 lookup d2 entry" look2.result (fun entry =>
+        [ checkEq "ALIAS3 lookup d2 attr nlink authored" (4 : UInt32)
+            entry.attr.nlink ])
+    ++ [ checkEq "ALIAS3 lookup d1 d2 nodeids distinct" true
+          (entryNodeIdOf look1.result != 0 &&
+            entryNodeIdOf look1.result != entryNodeIdOf look2.result) ]
+    ++ openRoot.checks
+    ++ okOpenChecks "ALIAS3 opendir root" openRoot.result (fun out =>
+        [ checkEq "ALIAS3 opendir root fh binds 1" (1 : UInt64) out.fh ])
+    ++ listRoot.checks
+    ++ okReaddirplusChecks "ALIAS3 readdirplus root" listRoot.result (fun entries =>
+        let d1Node? : Option UInt64 :=
+          d1Plus?.map (fun entry => entry.entry.nodeid)
+        let d2Node? : Option UInt64 :=
+          d2Plus?.map (fun entry => entry.entry.nodeid)
+        [ checkEq "ALIAS3 readdirplus names bind d1 and d2"
+            ([d1Name, d2Name] : List (List UInt8))
+            ((plusNames entries).filter (fun name =>
+              name == d1Name || name == d2Name))
+        , checkEq "ALIAS3 readdirplus d1 and d2 distinct nodeids" true
+            (match d1Node?, d2Node? with
+             | some a, some b => a != (0 : UInt64) && a != b
+             | _, _ => false)
+        , checkEq "ALIAS3 readdirplus d1 ino binds nodeid" true
+            (match d1Plus? with
+             | some entry => entry.ino == entry.entry.nodeid
+             | none => false)
+        , checkEq "ALIAS3 readdirplus d2 ino binds nodeid" true
+            (match d2Plus? with
+             | some entry => entry.ino == entry.entry.nodeid
+             | none => false)
+        , checkEq "ALIAS3 readdirplus d1 attr nlink authored" (some (7 : UInt32))
+            (d1Plus?.map (fun entry => entry.entry.attr.nlink))
+        , checkEq "ALIAS3 readdirplus d2 attr nlink authored" (some (4 : UInt32))
+            (d2Plus?.map (fun entry => entry.entry.attr.nlink))
+        , checkEq "ALIAS3 readdirplus leaves state unchanged" openRoot.mem
+            listRoot.mem ])
+  { name := "ALIAS3", cases := cases }
+
+-- ALIAS5 ----------------------------------------------------------------------------------------
+
+def alias5Group : CheckGroup :=
+  let scopeA : UserScope := { uid := 1000, gid := 2000 }
+  let scopeB : UserScope := { uid := 1001, gid := 2001 }
+  let mkDir (path : Path) (ino mtime : UInt64) : Entry :=
+    { path := path, kind := .directory,
+      attr :=
+        { ino := ino, size := 0, mode := 0o755, nlink := 2, uid := 1000, gid := 2000,
+          mtime := mtime, mtimeNsec := 0 },
+      openPolicy := .mode, writable := false }
+  let canonContent : VirtualContent := { version := 2, data := bytesOf [1, 2, 3] }
+  let canonAttr : NodeAttr :=
+    { ino := 20, size := 3, mode := 0o644, nlink := 1, uid := 1000, gid := 2000,
+      mtime := 10, mtimeNsec := 2, atime := 3, atimeNsec := 4, ctime := 5,
+      ctimeNsec := 6 }
+  let canonXattrs : List (ByteArray × ByteArray) :=
+    [("user.a".toUTF8, bytesOf [1]), ("user.b".toUTF8, bytesOf [2])]
+  let entryA : Entry :=
+    { path := ["a", "f"], kind := .virtual canonContent, attr := canonAttr,
+      openPolicy := .allow, contentVersion := 2, writable := false,
+      symlinkTarget := none, xattrs := canonXattrs, linkGroup := none }
+  let entryBHidden : Entry :=
+    { path := ["b", "g"], kind := .virtual { version := 9, data := bytesOf [6] },
+      attr :=
+        { ino := 91, size := 1, mode := 0o444, nlink := 1, uid := 1000, gid := 2000,
+          mtime := 90, mtimeNsec := 0 },
+      openPolicy := .mode, contentVersion := 0, writable := false,
+      symlinkTarget := none, xattrs := [], linkGroup := none }
+  let entryBShadow : Entry :=
+    { path := ["b", "g"], kind := .virtual { version := 3, data := bytesOf [4, 5] },
+      attr :=
+        { ino := 21, size := 2, mode := 0o600, nlink := 1, uid := 1000, gid := 2000,
+          mtime := 20, mtimeNsec := 0 },
+      openPolicy := .mode, contentVersion := 0, writable := false,
+      symlinkTarget := none, xattrs := [], linkGroup := none }
+  let entryC : Entry :=
+    { path := ["c", "h"], kind := .virtual { version := 1, data := bytesOf [9] },
+      attr :=
+        { ino := 22, size := 1, mode := 0o444, nlink := 1, uid := 1000, gid := 2000,
+          mtime := 30, mtimeNsec := 0 },
+      openPolicy := .mode, contentVersion := 0, writable := false,
+      symlinkTarget := none, xattrs := [], linkGroup := none }
+  let state0 : Fuse.Provider.State :=
+    let s0 : Fuse.Provider.State := {}
+    let s1 := putBaseEntry s0 (mkDir ["a"] 10 1)
+    let s2 := putBaseEntry s1 (mkDir ["b"] 11 2)
+    let s3 := putBaseEntry s2 (mkDir ["c"] 12 3)
+    let s4 := putBaseEntry s3 entryA
+    let s5 := putBaseEntry s4 entryBHidden
+    let s6 := putBaseEntry s5 entryC
+    putShadowEntry s6 entryBShadow
+  let stateRemapped := addRemap state0 { source := ["link"], target := ["c"] }
+  let syncTo (canonical : Entry) (path : Path) (nlink : UInt32)
+      (group : Option UInt64) : Entry :=
+    let attr' := { canonical.attr with nlink := nlink }
+    { canonical with path := path, attr := attr', linkGroup := group }
+  let groupResult :=
+    Fuse.Provider.setAliasGroup stateRemapped 11
+      [["a", "f"], ["b", "g"], ["link", "h"]]
+  let groupedState : Fuse.Provider.State :=
+    match groupResult with
+    | .ok state => state
+    | .error _ => stateRemapped
+  let isOk (result : Except Errno Fuse.Provider.State) : Bool :=
+    match result with
+    | .ok _ => true
+    | .error _ => false
+  let entryFieldsChecks (label : String) (state : Fuse.Provider.State) (path : Path)
+      (expected : Entry) : List CheckCase :=
+    match findEntry? state path with
+    | some entry =>
+      [ checkEq s!"{label} whole entry" expected entry
+      , checkEq s!"{label} kind" expected.kind entry.kind
+      , checkEq s!"{label} attr" expected.attr entry.attr
+      , checkEq s!"{label} nlink" expected.attr.nlink entry.attr.nlink
+      , checkEq s!"{label} openPolicy" expected.openPolicy entry.openPolicy
+      , checkEq s!"{label} contentVersion" expected.contentVersion
+          entry.contentVersion
+      , checkBool s!"{label} xattrs" (expected.xattrs == entry.xattrs)
+      , checkEq s!"{label} linkGroup" expected.linkGroup entry.linkGroup ]
+    | none =>
+      [ failCase s!"{label} stored entry"
+          s!"expected entry at {repr path}, observed none" ]
+  let targetChecks (label : String) (resolution : Fuse.Provider.Resolution)
+      (expected : Entry) : List CheckCase :=
+    let expectedTarget : ResolvedTarget :=
+      { kind := expected.kind, attr := expected.attr,
+        openPolicy := expected.openPolicy, writable := expected.writable,
+        symlinkTarget := expected.symlinkTarget, xattrs := expected.xattrs,
+        linkGroup := expected.linkGroup }
+    match resolution with
+    | .found target miss =>
+      [ checkEq s!"{label} target whole" expectedTarget target
+      , checkEq s!"{label} target nlink" expected.attr.nlink target.attr.nlink
+      , checkBool s!"{label} target xattrs" (expected.xattrs == target.xattrs)
+      , checkEq s!"{label} miss none" CacheMissAction.none miss ]
+    | other =>
+      [ failCase s!"{label} resolution" s!"expected found, observed {repr other}" ]
+  let expectedA3 := syncTo entryA ["a", "f"] 3 (some 11)
+  let expectedB3 := syncTo entryA ["b", "g"] 3 (some 11)
+  let expectedC3 := syncTo entryA ["c", "h"] 3 (some 11)
+  let snapGrouped := Snapshot.ofState groupedState scopeA 1
+  let cachedProvider : Fuse.Provider.State :=
+    let p1 := markCached groupedState scopeA ["a", "f"] 1
+    let p2 := markCached p1 scopeA ["b", "g"] 1
+    let p3 := markCached p2 scopeA ["c", "h"] 1
+    let p4 := markCached p3 scopeB ["c", "h"] 1
+    markCached p4 scopeA ["a", "keep"] 1
+  let snapBefore := Snapshot.ofState cachedProvider scopeA 1
+  let newContent : VirtualContent := { version := 5, data := bytesOf [9, 8, 7, 6] }
+  let mutate (entry : Entry) : Entry :=
+    { entry with
+      kind := .virtual newContent
+      attr :=
+        { entry.attr with
+          size := 4
+          mode := 0o600
+          mtime := 30
+          mtimeNsec := 13
+          ctime := 31
+          ctimeNsec := 14 }
+      openPolicy := .deny .perm
+      contentVersion := 6
+      xattrs :=
+        xattrSet (xattrRemove entry.xattrs "user.b".toUTF8) "user.c".toUTF8
+          (bytesOf [3]) }
+  let updatedProvider := updateLinkGroup cachedProvider 11 mutate
+  let updatedCanon : Entry :=
+    { entryA with
+      kind := .virtual newContent
+      attr :=
+        { canonAttr with
+          size := 4
+          mode := 0o600
+          mtime := 30
+          mtimeNsec := 13
+          ctime := 31
+          ctimeNsec := 14
+          nlink := 3 }
+      openPolicy := .deny .perm
+      contentVersion := 6
+      xattrs :=
+        [("user.a".toUTF8, bytesOf [1]), ("user.c".toUTF8, bytesOf [3])]
+      linkGroup := some 11 }
+  let updatedA := { updatedCanon with path := ["a", "f"] }
+  let updatedB := { updatedCanon with path := ["b", "g"] }
+  let updatedC := { updatedCanon with path := ["c", "h"] }
+  let memberPaths : List Path := [["a", "f"], ["b", "g"], ["c", "h"]]
+  let hasMemberCache (state : Fuse.Provider.State) : Bool :=
+    state.cache.any (fun cached =>
+      memberPaths.any (fun path => cached.path == path))
+  let (snapRefreshed, report) := Snapshot.refresh snapBefore updatedProvider
+  let snapshotTargetChecks (label : String) (logical : Path)
+      (expected : Entry) : List CheckCase :=
+    let expectedTarget : ResolvedTarget :=
+      { kind := expected.kind, attr := expected.attr,
+        openPolicy := expected.openPolicy, writable := expected.writable,
+        symlinkTarget := expected.symlinkTarget, xattrs := expected.xattrs,
+        linkGroup := expected.linkGroup }
+    let lookupCase :=
+      match (Snapshot.lookup snapRefreshed logical).1 with
+      | some entry => [ checkEq s!"{label} snapshot lookup" expected entry ]
+      | none => [ failCase s!"{label} snapshot lookup" "expected entry, observed none" ]
+    let resolveCase :=
+      match (Snapshot.resolve snapRefreshed logical).1 with
+      | .found target miss =>
+        [ checkEq s!"{label} snapshot resolve target" expectedTarget target
+        , checkEq s!"{label} snapshot resolve miss" CacheMissAction.none miss ]
+      | other =>
+        [ failCase s!"{label} snapshot resolve"
+            s!"expected found, observed {repr other}" ]
+    lookupCase ++ resolveCase
+  let oldLookupA? := (Snapshot.lookup snapBefore ["a", "f"]).1
+  let cases : List CheckCase :=
+    [ checkEq "ALIAS5 setup grouping returns ok" true (isOk groupResult) ]
+    ++ entryFieldsChecks "ALIAS5 grouped a/f" groupedState ["a", "f"] expectedA3
+    ++ entryFieldsChecks "ALIAS5 grouped b/g shadow" groupedState ["b", "g"]
+        expectedB3
+    ++ entryFieldsChecks "ALIAS5 grouped c/h" groupedState ["c", "h"] expectedC3
+    ++ targetChecks "ALIAS5 grouped resolve a/f" (Provider.resolve groupedState scopeA ["a", "f"]) expectedA3
+    ++ targetChecks "ALIAS5 grouped resolve b/g" (Provider.resolve groupedState scopeA ["b", "g"]) expectedB3
+    ++ targetChecks "ALIAS5 grouped resolve link/h" (Provider.resolve groupedState scopeA ["link", "h"]) expectedC3
+    ++ targetChecks "ALIAS5 grouped snapshot resolve a/f" (Snapshot.resolve snapGrouped ["a", "f"]).1 expectedA3
+    ++ targetChecks "ALIAS5 grouped snapshot resolve b/g" (Snapshot.resolve snapGrouped ["b", "g"]).1 expectedB3
+    ++ targetChecks "ALIAS5 grouped snapshot resolve link/h" (Snapshot.resolve snapGrouped ["link", "h"]).1 expectedC3
+    ++ entryFieldsChecks "ALIAS5 updated a/f" updatedProvider ["a", "f"] updatedA
+    ++ entryFieldsChecks "ALIAS5 updated b/g" updatedProvider ["b", "g"] updatedB
+    ++ entryFieldsChecks "ALIAS5 updated c/h" updatedProvider ["c", "h"] updatedC
+    ++ [ checkEq "ALIAS5 update drops member caches across scopes" false
+          (hasMemberCache updatedProvider)
+       , checkEq "ALIAS5 update keeps unrelated scope A cache" true
+          (updatedProvider.cache.any (fun cached =>
+            cached.scope == scopeA && cached.path == ["a", "keep"])) ]
+    ++ (match oldLookupA? with
+        | some entry =>
+          [ checkEq "ALIAS5 old snapshot keeps pre-mutation entry"
+              (syncTo entryA ["a", "f"] 3 (some 11)) entry ]
+        | none =>
+          [ failCase "ALIAS5 old snapshot lookup" "expected entry, observed none" ])
+    ++ [ checkEq "ALIAS5 refresh generation increments" (2 : UInt64)
+          report.generation
+       , checkEq "ALIAS5 refresh changed binds all members"
+          ([["a", "f"], ["b", "g"], ["c", "h"]] : List Path) report.changed
+       , checkEq "ALIAS5 refresh removed empty" ([] : List Path) report.removed
+       , checkEq "ALIAS5 refresh invalidated cache binds all members"
+          ([["a", "f"], ["b", "g"], ["c", "h"]] : List Path)
+          report.invalidatedCache
+       , checkEq "ALIAS5 refreshed snapshot drops member caches" true
+          (([["a", "f"], ["b", "g"], ["c", "h"]] : List Path).all (fun path =>
+            (Snapshot.cacheEntry? snapRefreshed path).isNone))
+       , checkEq "ALIAS5 refreshed snapshot keeps unrelated cache" true
+          ((Snapshot.cacheEntry? snapRefreshed ["a", "keep"]).isSome) ]
+    ++ snapshotTargetChecks "ALIAS5 refreshed a/f" ["a", "f"] updatedA
+    ++ snapshotTargetChecks "ALIAS5 refreshed b/g" ["b", "g"] updatedB
+    ++ snapshotTargetChecks "ALIAS5 refreshed link/h" ["link", "h"] updatedC
+  { name := "ALIAS5", cases := cases }
+
+-- ALIAS7 ----------------------------------------------------------------------------------------
+
+def alias7Group : CheckGroup :=
+  let uid : UInt32 := 1000
+  let gid : UInt32 := 2000
+  let dirA : NodeAttr :=
+    { ino := 10, size := 0, mode := 0o755, nlink := 2, uid := 1000, gid := 2000,
+      mtime := 1, mtimeNsec := 0 }
+  let dirB : NodeAttr :=
+    { ino := 11, size := 0, mode := 0o755, nlink := 2, uid := 1000, gid := 2000,
+      mtime := 2, mtimeNsec := 0 }
+  let fContent : VirtualContent := { version := 2, data := bytesOf [1, 2, 3] }
+  let gContent : VirtualContent := { version := 1, data := bytesOf [4, 5] }
+  let fAttr : NodeAttr :=
+    { ino := 20, size := 3, mode := 0o644, nlink := 1, uid := 1000, gid := 2000,
+      mtime := 10, mtimeNsec := 0 }
+  let gAttr : NodeAttr :=
+    { ino := 21, size := 2, mode := 0o600, nlink := 1, uid := 1000, gid := 2000,
+      mtime := 11, mtimeNsec := 0 }
+  let mem0 : Fuse.Mem.State :=
+    let s0 := Fuse.Mem.empty
+    let s1 := Fuse.Mem.putBaseEntry s0
+      { path := ["a"], kind := .directory, attr := dirA,
+        openPolicy := .mode, writable := false }
+    let s2 := Fuse.Mem.putBaseEntry s1
+      { path := ["b"], kind := .directory, attr := dirB,
+        openPolicy := .mode, writable := false }
+    let s3 := Fuse.Mem.putBaseEntry s2
+      { path := ["a", "f"], kind := .virtual fContent, attr := fAttr,
+        openPolicy := .mode, writable := false,
+        xattrs := [("user.k".toUTF8, bytesOf [7])] }
+    Fuse.Mem.putBaseEntry s3
+      { path := ["b", "g"], kind := .virtual gContent, attr := gAttr,
+        openPolicy := .deny .perm, writable := false,
+        xattrs := [("user.g".toUTF8, bytesOf [8])] }
+  let groupResult :=
+    Fuse.Provider.setAliasGroup mem0.provider 7 [["a", "f"], ["b", "g"]]
+  let groupedProvider : Fuse.Provider.State :=
+    match groupResult with
+    | .ok provider => provider
+    | .error _ => mem0.provider
+  let stateGrouped : Fuse.Mem.State := { mem0 with provider := groupedProvider }
+  let initRun := driveInit (initRequest 1)
+  let lookupA := driveRequest initRun.session stateGrouped
+    (lookupRequest 2 1 uid gid "a")
+  let lookupF := driveRequest lookupA.session lookupA.mem
+    (lookupRequest 3 2 uid gid "f")
+  let lookupB := driveRequest lookupF.session lookupF.mem
+    (lookupRequest 4 1 uid gid "b")
+  let lookupG := driveRequest lookupB.session lookupB.mem
+    (lookupRequest 5 4 uid gid "g")
+  let stateBefore := lookupG.mem
+  let getattrRun := driveRequest lookupG.session stateBefore
+    (getattrRequest 6 3 uid gid)
+  let sa0 : SetattrIn :=
+    { valid := 0, padding := 0, fh := 0, size := 0, lockOwner := 0, atime := 0,
+      mtime := 0, ctime := 0, atimensec := 0, mtimensec := 0, ctimensec := 0,
+      mode := 0, unused4 := 0, uid := 0, gid := 0, unused5 := 0 }
+  let linkRun := driveRequest lookupG.session stateBefore
+    (linkRequest 10 2 3 uid gid "newlink".toUTF8)
+  let unlinkRun := driveRequest linkRun.session stateBefore
+    (unlinkRequest 11 2 uid gid "f".toUTF8)
+  let renameRun := driveRequest unlinkRun.session stateBefore
+    (renameRequest 12 2 2 uid gid "f".toUTF8 "f2".toUTF8)
+  let rename2Run := driveRequest renameRun.session stateBefore
+    (rename2Request 13 2 2 uid gid 0 "f".toUTF8 "f3".toUTF8)
+  let writeOpenRun := driveRequest rename2Run.session stateBefore
+    (openFlagsRequest 14 3 0x1 uid gid)
+  let setxattrRun := driveRequest writeOpenRun.session stateBefore
+    (xattrSetRequest 15 3 uid gid
+      { size := 1, flags := 0, setxattrFlags := 0, padding := 0 }
+      "user.x".toUTF8 (bytesOf [1]))
+  let removexattrRun := driveRequest setxattrRun.session stateBefore
+    (xattrRemoveRequest 16 3 uid gid "user.k".toUTF8)
+  let setattrRun := driveRequest removexattrRun.session stateBefore
+    (setattrRequest 17 3 uid gid { sa0 with valid := fattrSize, size := 1 })
+  let refusalChecks (label : String) (unique : UInt64) (run : KernelRun) :
+      List CheckCase :=
+    run.checks
+    ++ errorReplyChecks label .rofs run.result
+    ++ outHeaderChecks label unique Fuse.outHeaderSize run.result
+    ++ [ checkEq s!"{label} whole state unchanged" stateBefore run.mem ]
+  let readOpen := driveRequest setattrRun.session stateBefore
+    (openFlagsRequest 20 3 0x0 uid gid)
+  let readRun := driveRequest readOpen.session readOpen.mem
+    (readRequest 21 1 0 16 uid gid)
+  let listSize := driveRequest readRun.session readRun.mem
+    (xattrListRequest 22 3 uid gid 0)
+  let listData := driveRequest listSize.session listSize.mem
+    (xattrListRequest 23 3 uid gid 7)
+  let getattrAfter := driveRequest listData.session listData.mem
+    (getattrRequest 24 3 uid gid)
+  let expectedKPayload : ByteArray :=
+    ("user.k".toUTF8).append (ByteArray.mk #[(0 : UInt8)])
+  let cases : List CheckCase :=
+    [ checkEq "ALIAS7 setup grouping returns ok" true
+        (match groupResult with | .ok _ => true | .error _ => false)
+    , checkEq "ALIAS7 setup lookup a binds node 2" (2 : UInt64)
+        (entryNodeIdOf lookupA.result)
+    , checkEq "ALIAS7 setup lookup f binds shared node 3" (3 : UInt64)
+        (entryNodeIdOf lookupF.result)
+    , checkEq "ALIAS7 setup lookup b binds node 4" (4 : UInt64)
+        (entryNodeIdOf lookupB.result)
+    , checkEq "ALIAS7 setup lookup g reuses shared node 3" (3 : UInt64)
+        (entryNodeIdOf lookupG.result)
+    , checkEq "ALIAS7 setup nodeId a/f binds 3" (some (3 : NodeId))
+        (Fuse.Mem.nodeId? stateBefore ["a", "f"])
+    , checkEq "ALIAS7 setup nodeId b/g binds 3" (some (3 : NodeId))
+        (Fuse.Mem.nodeId? stateBefore ["b", "g"])
+    , checkEq "ALIAS7 setup nodePath 3 binds a/f" (some ["a", "f"])
+        (Fuse.Mem.nodePath? stateBefore 3)
+    , checkEq "ALIAS7 setup clock 0" (0 : UInt64) stateBefore.clock ]
+    ++ initRun.checks ++ lookupA.checks ++ lookupF.checks ++ lookupB.checks
+    ++ lookupG.checks
+    ++ getattrRun.checks
+    ++ okAttrChecks "ALIAS7 getattr shared node" getattrRun.result (fun out =>
+        [ checkEq "ALIAS7 getattr shared nlink binds 2" (2 : UInt32)
+            out.attr.nlink
+        , checkEq "ALIAS7 getattr shared ino binds node id 3" (3 : UInt64)
+            out.attr.ino
+        , checkEq "ALIAS7 getattr shared mode binds 0x81A4" (0x81A4 : UInt32)
+            out.attr.mode
+        , checkEq "ALIAS7 getattr shared size binds 3" (3 : UInt64)
+            out.attr.size
+        , checkEq "ALIAS7 getattr shared uid binds 1000" (1000 : UInt32)
+            out.attr.uid
+        , checkEq "ALIAS7 getattr shared gid binds 2000" (2000 : UInt32)
+            out.attr.gid ])
+    ++ outHeaderChecks "ALIAS7 getattr shared node" 6
+        (Fuse.outHeaderSize + Fuse.attrOutSize) getattrRun.result
+    ++ [ checkEq "ALIAS7 getattr shared leaves state unchanged" stateBefore
+          getattrRun.mem ]
+    ++ refusalChecks "ALIAS7 link under read-only dir" 10 linkRun
+    ++ refusalChecks "ALIAS7 unlink under read-only dir" 11 unlinkRun
+    ++ refusalChecks "ALIAS7 rename under read-only dir" 12 renameRun
+    ++ refusalChecks "ALIAS7 rename2 under read-only dir" 13 rename2Run
+    ++ refusalChecks "ALIAS7 write-intent open shared node" 14 writeOpenRun
+    ++ refusalChecks "ALIAS7 setxattr shared node" 15 setxattrRun
+    ++ refusalChecks "ALIAS7 removexattr shared node" 16 removexattrRun
+    ++ refusalChecks "ALIAS7 setattr size shared node" 17 setattrRun
+    ++ readOpen.checks
+    ++ okOpenChecks "ALIAS7 read-intent open shared node" readOpen.result
+        (fun out =>
+          [ checkEq "ALIAS7 read-intent open fh binds 1" (1 : UInt64) out.fh ])
+    ++ outHeaderChecks "ALIAS7 read-intent open shared node" 20
+        (Fuse.outHeaderSize + Fuse.openOutSize) readOpen.result
+    ++ [ checkEq "ALIAS7 read-intent open handle binds virtual content"
+          (some { fh := 1, nodeId := 3, payload := .virtual fContent })
+          (readOpen.mem.handles.findHandle? 1)
+       , checkEq "ALIAS7 read-intent open nextFh binds 2" (2 : UInt64)
+          readOpen.mem.handles.nextFh ]
+    ++ readRun.checks
+    ++ okDataChecks "ALIAS7 read shared handle" readRun.result (fun bytes =>
+        [ checkBytesEq "ALIAS7 read binds canonical bytes"
+            fContent.data bytes ])
+    ++ outHeaderChecks "ALIAS7 read shared handle" 21
+        (Fuse.outHeaderSize + 3) readRun.result
+    ++ [ checkEq "ALIAS7 read leaves state unchanged" readOpen.mem readRun.mem ]
+    ++ listSize.checks
+    ++ okXattrSizeChecks "ALIAS7 listxattr size shared node" 7 listSize.result
+    ++ outHeaderChecks "ALIAS7 listxattr size shared node" 22
+        (Fuse.outHeaderSize + Fuse.getxattrOutSize) listSize.result
+    ++ [ checkEq "ALIAS7 listxattr size leaves state unchanged" readRun.mem
+          listSize.mem ]
+    ++ listData.checks
+    ++ okDataChecks "ALIAS7 listxattr data shared node" listData.result
+        (fun bytes =>
+          [ checkBytesEq "ALIAS7 listxattr binds user.k NUL payload"
+              expectedKPayload bytes ])
+    ++ outHeaderChecks "ALIAS7 listxattr data shared node" 23
+        (Fuse.outHeaderSize + 7) listData.result
+    ++ [ checkEq "ALIAS7 listxattr data leaves state unchanged" listSize.mem
+          listData.mem ]
+    ++ getattrAfter.checks
+    ++ okAttrChecks "ALIAS7 getattr after reads" getattrAfter.result (fun out =>
+        [ checkEq "ALIAS7 getattr after reads nlink binds 2" (2 : UInt32)
+            out.attr.nlink ])
+    ++ outHeaderChecks "ALIAS7 getattr after reads" 24
+        (Fuse.outHeaderSize + Fuse.attrOutSize) getattrAfter.result
+    ++ [ checkEq "ALIAS7 getattr after reads leaves state unchanged"
+          listData.mem getattrAfter.mem
+       , checkEq "ALIAS7 reads keep a/f binding" (some (3 : NodeId))
+          (Fuse.Mem.nodeId? getattrAfter.mem ["a", "f"])
+       , checkEq "ALIAS7 reads keep b/g binding" (some (3 : NodeId))
+          (Fuse.Mem.nodeId? getattrAfter.mem ["b", "g"]) ]
+  { name := "ALIAS7", cases := cases }
+
+-- ALIAS8 ----------------------------------------------------------------------------------------
+
+def alias8Group : CheckGroup :=
+  let scopeA : UserScope := { uid := 1000, gid := 2000 }
+  let mkDir (path : Path) (ino mtime : UInt64) : Entry :=
+    { path := path, kind := .directory,
+      attr :=
+        { ino := ino, size := 0, mode := 0o755, nlink := 2, uid := 1000, gid := 2000,
+          mtime := mtime, mtimeNsec := 0 },
+      openPolicy := .mode, writable := false }
+  let soloDir := mkDir ["solo"] 10 1
+  let dirA := mkDir ["a"] 11 2
+  let dirB := mkDir ["b"] 12 3
+  let soloAttr : NodeAttr :=
+    { ino := 30, size := 2, mode := 0o644, nlink := 7, uid := 1000, gid := 2000,
+      mtime := 20, mtimeNsec := 0, atime := 21, atimeNsec := 22, ctime := 23,
+      ctimeNsec := 24 }
+  let soloContent : VirtualContent := { version := 3, data := bytesOf [42, 43] }
+  let soloXattrs : List (ByteArray × ByteArray) :=
+    [("user.solo".toUTF8, bytesOf [5])]
+  let soloEntry : Entry :=
+    { path := ["solo", "s"], kind := .virtual soloContent, attr := soloAttr,
+      openPolicy := .allow, contentVersion := 4, writable := false,
+      symlinkTarget := none, xattrs := soloXattrs, linkGroup := none }
+  let entryAF : Entry :=
+    { path := ["a", "f"], kind := .virtual { version := 1, data := bytesOf [1] },
+      attr :=
+        { ino := 20, size := 1, mode := 0o644, nlink := 1, uid := 1000, gid := 2000,
+          mtime := 10, mtimeNsec := 0 },
+      openPolicy := .mode, writable := false }
+  let entryBG : Entry :=
+    { path := ["b", "g"], kind := .virtual { version := 1, data := bytesOf [2] },
+      attr :=
+        { ino := 21, size := 1, mode := 0o644, nlink := 1, uid := 1000, gid := 2000,
+          mtime := 11, mtimeNsec := 0 },
+      openPolicy := .mode, writable := false }
+  let provider0 : Fuse.Provider.State :=
+    let s0 : Fuse.Provider.State := {}
+    let s1 := putBaseEntry s0 soloDir
+    let s2 := putBaseEntry s1 dirA
+    let s3 := putBaseEntry s2 dirB
+    let s4 := putBaseEntry s3 soloEntry
+    let s5 := putBaseEntry s4 entryAF
+    putBaseEntry s5 entryBG
+  let groupResult :=
+    Fuse.Provider.setAliasGroup provider0 3 [["a", "f"], ["b", "g"]]
+  let groupedProvider : Fuse.Provider.State :=
+    match groupResult with
+    | .ok provider => provider
+    | .error _ => provider0
+  let expectedTarget : ResolvedTarget :=
+    { kind := soloEntry.kind, attr := soloAttr, openPolicy := .allow,
+      writable := false, symlinkTarget := none, xattrs := soloXattrs,
+      linkGroup := none }
+  let storedEntryChecks (label : String) (state : Fuse.Provider.State)
+      (path : Path) (expected : Entry) : List CheckCase :=
+    match findEntry? state path with
+    | some entry =>
+      [ checkEq s!"{label} whole entry" expected entry
+      , checkEq s!"{label} path" path entry.path
+      , checkEq s!"{label} kind" expected.kind entry.kind
+      , checkEq s!"{label} attr" expected.attr entry.attr
+      , checkEq s!"{label} nlink" expected.attr.nlink entry.attr.nlink
+      , checkEq s!"{label} openPolicy" expected.openPolicy entry.openPolicy
+      , checkEq s!"{label} contentVersion" expected.contentVersion
+          entry.contentVersion
+      , checkEq s!"{label} writable" expected.writable entry.writable
+      , checkBool s!"{label} symlinkTarget"
+          (expected.symlinkTarget == entry.symlinkTarget)
+      , checkBool s!"{label} xattrs" (expected.xattrs == entry.xattrs)
+      , checkEq s!"{label} linkGroup" expected.linkGroup entry.linkGroup ]
+    | none =>
+      [ failCase s!"{label} stored entry"
+          s!"expected entry at {repr path}, observed none" ]
+  let resolveChecks (label : String) (state : Fuse.Provider.State) (logical : Path) :
+      List CheckCase :=
+    match resolve state scopeA logical with
+    | .found target miss =>
+      [ checkEq s!"{label} target whole" expectedTarget target
+      , checkEq s!"{label} target nlink" (7 : UInt32) target.attr.nlink
+      , checkEq s!"{label} target linkGroup none" (none : Option UInt64)
+          target.linkGroup
+      , checkEq s!"{label} miss none" CacheMissAction.none miss ]
+    | other =>
+      [ failCase s!"{label} resolution" s!"expected found, observed {repr other}" ]
+  let snap1 := Snapshot.ofState groupedProvider scopeA 1
+  let snapshotChecks (label : String) (snap : Snapshot) : List CheckCase :=
+    let lookupCase :=
+      match (Snapshot.lookup snap ["solo", "s"]).1 with
+      | some entry => [ checkEq s!"{label} snapshot lookup" soloEntry entry ]
+      | none =>
+        [ failCase s!"{label} snapshot lookup" "expected entry, observed none" ]
+    let resolveCase :=
+      match (Snapshot.resolve snap ["solo", "s"]).1 with
+      | .found target miss =>
+        [ checkEq s!"{label} snapshot resolve target" expectedTarget target
+        , checkEq s!"{label} snapshot resolve miss" CacheMissAction.none miss ]
+      | other =>
+        [ failCase s!"{label} snapshot resolve"
+            s!"expected found, observed {repr other}" ]
+    lookupCase ++ resolveCase
+  let mem0 : Fuse.Mem.State :=
+    let s0 := Fuse.Mem.empty
+    let s1 := Fuse.Mem.putBaseEntry s0 soloDir
+    let s2 := Fuse.Mem.putBaseEntry s1 dirA
+    let s3 := Fuse.Mem.putBaseEntry s2 dirB
+    let s4 := Fuse.Mem.putBaseEntry s3 soloEntry
+    let s5 := Fuse.Mem.putBaseEntry s4 entryAF
+    Fuse.Mem.putBaseEntry s5 entryBG
+  let memGroupResult :=
+    Fuse.Provider.setAliasGroup mem0.provider 3 [["a", "f"], ["b", "g"]]
+  let memGroupedProvider : Fuse.Provider.State :=
+    match memGroupResult with
+    | .ok provider => provider
+    | .error _ => mem0.provider
+  let stateGrouped : Fuse.Mem.State :=
+    { mem0 with provider := memGroupedProvider }
+  let snapM := Snapshot.ofState memGroupedProvider scopeA 1
+  let stateInstalled := Fuse.Mem.installSnapshot stateGrouped snapM
+  let (stateSolo, resSolo) :=
+    Fuse.Mem.resolveNode stateInstalled scopeA ["solo", "s"]
+  let soloId : UInt64 :=
+    match resSolo with
+    | .found node _ => node.id
+    | _ => 0
+  let expectedSoloNode (id : UInt64) : Node :=
+    { id := id, kind := soloEntry.kind, attr := soloEntry.attr,
+      openPolicy := soloEntry.openPolicy, writable := soloEntry.writable,
+      symlinkTarget := soloEntry.symlinkTarget }
+  let nodeResolveChecks (label : String) (state : Fuse.Mem.State)
+      (result : Fuse.Mem.ResolveResult) (expectedId : UInt64) : List CheckCase :=
+    match result with
+    | .found node miss =>
+      [ checkEq s!"{label} node whole" (expectedSoloNode expectedId) node
+      , checkEq s!"{label} node id binds solo id" expectedId node.id
+      , checkEq s!"{label} node nlink binds authored 7" (7 : UInt32)
+          node.attr.nlink
+      , checkEq s!"{label} miss none" CacheMissAction.none miss ]
+    | other =>
+      [ failCase s!"{label} resolution" s!"expected found, observed {repr other}" ]
+  let (stateRefreshed, report1) :=
+    Fuse.Mem.refreshSnapshot stateSolo scopeA stateSolo.provider
+  let removalResult :=
+    Fuse.Provider.setAliasGroup stateRefreshed.provider 3 [["a", "f"]]
+  let providerRemoved : Fuse.Provider.State :=
+    match removalResult with
+    | .ok provider => provider
+    | .error _ => stateRefreshed.provider
+  let (stateAfter, report2) :=
+    Fuse.Mem.refreshSnapshot stateRefreshed scopeA providerRemoved
+  let snapAfter? := Fuse.Mem.snapshotFor? stateAfter scopeA
+  let snapAfter : Snapshot := snapAfter?.getD snapM
+  let resolveAfter := Fuse.Mem.resolveNode stateAfter scopeA ["solo", "s"]
+  let isOkGroup (result : Except Errno Fuse.Provider.State) : Bool :=
+    match result with
+    | .ok _ => true
+    | .error _ => false
+  let cases : List CheckCase :=
+    [ checkEq "ALIAS8 setup provider grouping ok" true (isOkGroup groupResult)
+    , checkEq "ALIAS8 setup group member linkGroup binds 3" (some (some 3))
+        ((findEntry? groupedProvider ["a", "f"]).map (fun entry => entry.linkGroup))
+    , checkEq "ALIAS8 setup group member nlink binds 2" (some 2)
+        ((findEntry? groupedProvider ["a", "f"]).map
+          (fun entry => entry.attr.nlink)) ]
+    ++ storedEntryChecks "ALIAS8 grouped solo" groupedProvider ["solo", "s"]
+        soloEntry
+    ++ storedEntryChecks "ALIAS8 grouped solo dir" groupedProvider ["solo"]
+        soloDir
+    ++ storedEntryChecks "ALIAS8 grouped dir a" groupedProvider ["a"] dirA
+    ++ storedEntryChecks "ALIAS8 grouped dir b" groupedProvider ["b"] dirB
+    ++ resolveChecks "ALIAS8 grouped provider resolve solo" groupedProvider
+        ["solo", "s"]
+    ++ snapshotChecks "ALIAS8 grouped" snap1
+    ++ [ checkEq "ALIAS8 setup mem grouping ok" true (isOkGroup memGroupResult)
+       , checkEq "ALIAS8 solo node id nonzero" true (soloId != 0)
+       , checkEq "ALIAS8 solo nodeId binds solo" (some soloId)
+          (Fuse.Mem.nodeId? stateSolo ["solo", "s"])
+       , checkEq "ALIAS8 solo nodePath binds solo" (some ["solo", "s"])
+          (Fuse.Mem.nodePath? stateSolo soloId)
+       , checkEq "ALIAS8 solo node not retired" false
+          (Fuse.Mem.isRetiredNodeId stateSolo soloId) ]
+    ++ nodeResolveChecks "ALIAS8 solo first resolution" stateSolo resSolo soloId
+    ++ [ checkEq "ALIAS8 unchanged refresh report changed empty" ([] : List Path)
+          report1.changed
+       , checkEq "ALIAS8 unchanged refresh report removed empty" ([] : List Path)
+          report1.removed
+       , checkEq "ALIAS8 unchanged refresh report generation 1" (1 : UInt64)
+          report1.generation
+       , checkEq "ALIAS8 unchanged refresh keeps solo node id" (some soloId)
+          (Fuse.Mem.nodeId? stateRefreshed ["solo", "s"])
+       , checkEq "ALIAS8 unchanged refresh keeps solo nodePath" (some ["solo", "s"])
+          (Fuse.Mem.nodePath? stateRefreshed soloId)
+       , checkEq "ALIAS8 unchanged refresh solo not retired" false
+          (Fuse.Mem.isRetiredNodeId stateRefreshed soloId)
+       , checkEq "ALIAS8 unchanged refresh keeps provider entry"
+          (some soloEntry) (findEntry? stateRefreshed.provider ["solo", "s"]) ]
+    ++ nodeResolveChecks "ALIAS8 unchanged refresh resolution"
+        stateRefreshed (Fuse.Mem.resolveNode stateRefreshed scopeA ["solo", "s"]).2
+        soloId
+    ++ [ checkEq "ALIAS8 setup membership removal ok" true
+          (isOkGroup removalResult)
+       , checkEq "ALIAS8 changed refresh increments generation" (2 : UInt64)
+          report2.generation ]
+    ++ storedEntryChecks "ALIAS8 after removal solo" stateAfter.provider
+        ["solo", "s"] soloEntry
+    ++ storedEntryChecks "ALIAS8 after removal solo dir" stateAfter.provider
+        ["solo"] soloDir
+    ++ storedEntryChecks "ALIAS8 after removal dir a" stateAfter.provider
+        ["a"] dirA
+    ++ storedEntryChecks "ALIAS8 after removal dir b" stateAfter.provider
+        ["b"] dirB
+    ++ resolveChecks "ALIAS8 after removal provider resolve solo"
+        stateAfter.provider ["solo", "s"]
+    ++ snapshotChecks "ALIAS8 after removal refreshed" snapAfter
+    ++ [ checkEq "ALIAS8 after removal snapshot installed" true
+          snapAfter?.isSome
+       , checkEq "ALIAS8 after removal keeps solo node id" (some soloId)
+          (Fuse.Mem.nodeId? stateAfter ["solo", "s"])
+       , checkEq "ALIAS8 after removal keeps solo nodePath" (some ["solo", "s"])
+          (Fuse.Mem.nodePath? stateAfter soloId)
+       , checkEq "ALIAS8 after removal solo not retired" false
+          (Fuse.Mem.isRetiredNodeId stateAfter soloId)
+       , checkEq "ALIAS8 after removal nextNodeId unchanged"
+          stateSolo.nextNodeId stateAfter.nextNodeId ]
+    ++ nodeResolveChecks "ALIAS8 after removal resolution" stateAfter
+        resolveAfter.2 soloId
+  { name := "ALIAS8", cases := cases }
+
+-- ALIAS9 ----------------------------------------------------------------------------------------
+
+def alias9Group : CheckGroup :=
+  let scopeA : UserScope := { uid := 1000, gid := 2000 }
+  let scopeB : UserScope := { uid := 1001, gid := 2001 }
+  let mkDir (path : Path) (ino mtime : UInt64) : Entry :=
+    { path := path, kind := .directory,
+      attr :=
+        { ino := ino, size := 0, mode := 0o755, nlink := 2, uid := 1000, gid := 2000,
+          mtime := mtime, mtimeNsec := 0 },
+      openPolicy := .mode, writable := false }
+  let dirA := mkDir ["a"] 10 1
+  let dirB := mkDir ["b"] 11 2
+  let dirD := mkDir ["d"] 12 3
+  let dirU := mkDir ["u"] 13 4
+  let canonContent : VirtualContent := { version := 4, data := bytesOf [1, 2, 3] }
+  let canonXattrs : List (ByteArray × ByteArray) :=
+    [("user.a".toUTF8, bytesOf [1]), ("user.b".toUTF8, bytesOf [2])]
+  let canonAttr : NodeAttr :=
+    { ino := 20, size := 3, mode := 0o644, nlink := 1, uid := 1000, gid := 2000,
+      mtime := 10, mtimeNsec := 5, atime := 7, atimeNsec := 8, ctime := 11,
+      ctimeNsec := 12 }
+  let entryAF : Entry :=
+    { path := ["a", "f"], kind := .virtual canonContent, attr := canonAttr,
+      openPolicy := .allow, contentVersion := 2, writable := false,
+      symlinkTarget := none, xattrs := canonXattrs, linkGroup := none }
+  let entryBG : Entry :=
+    { path := ["b", "g"], kind := .virtual { version := 1, data := bytesOf [9] },
+      attr :=
+        { ino := 21, size := 1, mode := 0o444, nlink := 1, uid := 1000, gid := 2000,
+          mtime := 20, mtimeNsec := 0 },
+      openPolicy := .mode, contentVersion := 0, writable := false,
+      symlinkTarget := none, xattrs := [], linkGroup := none }
+  let entryUH : Entry :=
+    { path := ["u", "h"], kind := .virtual { version := 2, data := bytesOf [7, 8] },
+      attr :=
+        { ino := 22, size := 2, mode := 0o444, nlink := 1, uid := 1000, gid := 2000,
+          mtime := 30, mtimeNsec := 0 },
+      openPolicy := .mode, contentVersion := 0, writable := false,
+      symlinkTarget := none, xattrs := [], linkGroup := none }
+  let baseState : Fuse.Provider.State :=
+    let s0 : Fuse.Provider.State := {}
+    let s1 := putBaseEntry s0 dirA
+    let s2 := putBaseEntry s1 dirB
+    let s3 := putBaseEntry s2 dirD
+    let s4 := putBaseEntry s3 dirU
+    let s5 := putBaseEntry s4 entryAF
+    let s6 := putBaseEntry s5 entryBG
+    putBaseEntry s6 entryUH
+  let state0 : Fuse.Provider.State :=
+    markCached (markCached baseState scopeA ["a", "f"] 1) scopeB ["a", "f"] 1
+  let groupResult :=
+    Fuse.Provider.setAliasGroup state0 7 [["a", "f"], ["b", "g"]]
+  let groupedState : Fuse.Provider.State :=
+    match groupResult with
+    | .ok state => state
+    | .error _ => state0
+  let groupedCached : Fuse.Provider.State :=
+    let s1 := markCached groupedState scopeA ["a", "f"] 1
+    let s2 := markCached s1 scopeB ["a", "f"] 1
+    let s3 := markCached s2 scopeA ["b", "g"] 1
+    let s4 := markCached s3 scopeB ["b", "g"] 1
+    markCached s4 scopeA ["u", "h"] 1
+  let invalList : List Path := [["a", "f"], ["a", "..", "f"]]
+  let rofsList : List Path := [["a", "f"], ["a", ".metadata.json"]]
+  let noentList : List Path := [["a", "f"], ["a", "missing"]]
+  let ungroupedInval := Fuse.Provider.setAliasGroup state0 7 invalList
+  let ungroupedRofs := Fuse.Provider.setAliasGroup state0 7 rofsList
+  let ungroupedNoent := Fuse.Provider.setAliasGroup state0 7 noentList
+  let groupedInval := Fuse.Provider.setAliasGroup groupedCached 7 invalList
+  let groupedRofs := Fuse.Provider.setAliasGroup groupedCached 7 rofsList
+  let groupedNoent := Fuse.Provider.setAliasGroup groupedCached 7 noentList
+  let clearResult := Fuse.Provider.setAliasGroup groupedCached 7 []
+  let clearedState : Fuse.Provider.State :=
+    match clearResult with
+    | .ok state => state
+    | .error _ => groupedCached
+  let isOk (result : Except Errno Fuse.Provider.State) : Bool :=
+    match result with
+    | .ok _ => true
+    | .error _ => false
+  let errorChecks (label : String) (expected : Errno)
+      (result : Except Errno Fuse.Provider.State) : List CheckCase :=
+    [ checkEq s!"{label} returns exact error" true
+        (match result with
+         | .error errno => errno == expected
+         | .ok _ => false)
+    , checkEq s!"{label} returns not ok" true
+        (match result with
+         | .error _ => true
+         | .ok _ => false) ]
+  let hasCache (state : Fuse.Provider.State) (scope : UserScope)
+      (path : Path) : Bool :=
+    state.cache.any (fun cached =>
+      cached.scope == scope && cached.path == path)
+  let storedEntryChecks (label : String) (state : Fuse.Provider.State) (path : Path)
+      (expected : Entry) : List CheckCase :=
+    match findEntry? state path with
+    | some entry =>
+      [ checkEq s!"{label} whole entry" expected entry
+      , checkEq s!"{label} path" path entry.path
+      , checkEq s!"{label} kind" expected.kind entry.kind
+      , checkEq s!"{label} attr" expected.attr entry.attr
+      , checkEq s!"{label} nlink" expected.attr.nlink entry.attr.nlink
+      , checkEq s!"{label} openPolicy" expected.openPolicy entry.openPolicy
+      , checkEq s!"{label} contentVersion" expected.contentVersion
+          entry.contentVersion
+      , checkEq s!"{label} writable" expected.writable entry.writable
+      , checkBool s!"{label} symlinkTarget"
+          (expected.symlinkTarget == entry.symlinkTarget)
+      , checkBool s!"{label} xattrs" (expected.xattrs == entry.xattrs)
+      , checkEq s!"{label} linkGroup" expected.linkGroup entry.linkGroup ]
+    | none =>
+      [ failCase s!"{label} stored entry"
+          s!"expected entry at {repr path}, observed none" ]
+  let synced (path : Path) (nlink : UInt32) (group : Option UInt64) : Entry :=
+    let attr' := { entryAF.attr with nlink := nlink }
+    { entryAF with path := path, attr := attr', linkGroup := group }
+  let groupedAF := synced ["a", "f"] 2 (some 7)
+  let groupedBG := synced ["b", "g"] 2 (some 7)
+  let clearedAF := synced ["a", "f"] 1 none
+  let clearedBG := synced ["b", "g"] 1 none
+  let resolveClearedChecks (label : String) (logical : Path)
+      (expected : Entry) : List CheckCase :=
+    let expectedTarget : ResolvedTarget :=
+      { kind := expected.kind, attr := expected.attr,
+        openPolicy := expected.openPolicy, writable := expected.writable,
+        symlinkTarget := expected.symlinkTarget, xattrs := expected.xattrs,
+        linkGroup := expected.linkGroup }
+    match resolve clearedState scopeA logical with
+    | .found target miss =>
+      [ checkEq s!"{label} target whole" expectedTarget target
+      , checkEq s!"{label} target linkGroup none" (none : Option UInt64)
+          target.linkGroup
+      , checkEq s!"{label} target nlink binds 1" (1 : UInt32) target.attr.nlink
+      , checkEq s!"{label} miss none" CacheMissAction.none miss ]
+    | other =>
+      [ failCase s!"{label} resolution" s!"expected found, observed {repr other}" ]
+  let unchangedChecks (label : String) (path : Path) : List CheckCase :=
+    match findEntry? state0 path, findEntry? clearedState path with
+    | some expected, some observed =>
+      [ checkEq s!"{label} unchanged" expected observed ]
+    | some _, none =>
+      [ failCase s!"{label} entry" "expected entry, observed none" ]
+    | none, _ =>
+      [ failCase s!"{label} base entry"
+          s!"expected base entry at {repr path}, observed none" ]
+  let cases : List CheckCase :=
+    [ checkEq "ALIAS9 setup grouping returns ok" true (isOk groupResult)
+    , checkEq "ALIAS9 setup grouped a/f linkGroup 7" (some (some 7))
+        ((findEntry? groupedState ["a", "f"]).map (fun entry => entry.linkGroup))
+    , checkEq "ALIAS9 setup grouped b/g nlink 2" (some 2)
+        ((findEntry? groupedState ["b", "g"]).map
+          (fun entry => entry.attr.nlink)) ]
+    ++ errorChecks "ALIAS9 ungrouped invalid member" .inval ungroupedInval
+    ++ errorChecks "ALIAS9 ungrouped synthetic member" .rofs ungroupedRofs
+    ++ errorChecks "ALIAS9 ungrouped missing member" .noent ungroupedNoent
+    ++ storedEntryChecks "ALIAS9 ungrouped cached a/f" state0 ["a", "f"] entryAF
+    ++ [ checkEq "ALIAS9 ungrouped cached a/f linkGroup none"
+          (some (none : Option UInt64))
+          ((findEntry? state0 ["a", "f"]).map (fun entry => entry.linkGroup))
+       , checkEq "ALIAS9 ungrouped cached a/f nlink 1" (some 1)
+          ((findEntry? state0 ["a", "f"]).map (fun entry => entry.attr.nlink))
+       , checkEq "ALIAS9 ungrouped cached scopeA a/f cache present" true
+          (hasCache state0 scopeA ["a", "f"])
+       , checkEq "ALIAS9 ungrouped cached scopeB a/f cache present" true
+          (hasCache state0 scopeB ["a", "f"]) ]
+    ++ errorChecks "ALIAS9 grouped invalid member" .inval groupedInval
+    ++ errorChecks "ALIAS9 grouped synthetic member" .rofs groupedRofs
+    ++ errorChecks "ALIAS9 grouped missing member" .noent groupedNoent
+    ++ storedEntryChecks "ALIAS9 grouped cached a/f" groupedCached ["a", "f"]
+        groupedAF
+    ++ storedEntryChecks "ALIAS9 grouped cached b/g" groupedCached ["b", "g"]
+        groupedBG
+    ++ [ checkEq "ALIAS9 grouped cached a/f linkGroup 7" (some (some 7))
+          ((findEntry? groupedCached ["a", "f"]).map
+            (fun entry => entry.linkGroup))
+       , checkEq "ALIAS9 grouped cached a/f nlink 2" (some 2)
+          ((findEntry? groupedCached ["a", "f"]).map
+            (fun entry => entry.attr.nlink))
+       , checkEq "ALIAS9 grouped cached b/g linkGroup 7" (some (some 7))
+          ((findEntry? groupedCached ["b", "g"]).map
+            (fun entry => entry.linkGroup))
+       , checkEq "ALIAS9 grouped cached b/g nlink 2" (some 2)
+          ((findEntry? groupedCached ["b", "g"]).map
+            (fun entry => entry.attr.nlink))
+       , checkEq "ALIAS9 grouped cached scopeA a/f cache present" true
+          (hasCache groupedCached scopeA ["a", "f"])
+       , checkEq "ALIAS9 grouped cached scopeB a/f cache present" true
+          (hasCache groupedCached scopeB ["a", "f"])
+       , checkEq "ALIAS9 grouped cached scopeA b/g cache present" true
+          (hasCache groupedCached scopeA ["b", "g"])
+       , checkEq "ALIAS9 grouped cached scopeB b/g cache present" true
+          (hasCache groupedCached scopeB ["b", "g"])
+       , checkEq "ALIAS9 grouped cached scopeA u/h cache present" true
+          (hasCache groupedCached scopeA ["u", "h"]) ]
+    ++ [ checkEq "ALIAS9 clear returns ok" true (isOk clearResult) ]
+    ++ storedEntryChecks "ALIAS9 cleared a/f" clearedState ["a", "f"] clearedAF
+    ++ storedEntryChecks "ALIAS9 cleared b/g" clearedState ["b", "g"] clearedBG
+    ++ [ checkEq "ALIAS9 cleared a/f linkGroup none" (some (none : Option UInt64))
+          ((findEntry? clearedState ["a", "f"]).map
+            (fun entry => entry.linkGroup))
+       , checkEq "ALIAS9 cleared a/f nlink 1" (some 1)
+          ((findEntry? clearedState ["a", "f"]).map
+            (fun entry => entry.attr.nlink))
+       , checkEq "ALIAS9 cleared b/g linkGroup none" (some (none : Option UInt64))
+          ((findEntry? clearedState ["b", "g"]).map
+            (fun entry => entry.linkGroup))
+       , checkEq "ALIAS9 cleared b/g nlink 1" (some 1)
+          ((findEntry? clearedState ["b", "g"]).map
+            (fun entry => entry.attr.nlink)) ]
+    ++ resolveClearedChecks "ALIAS9 cleared resolve a/f" ["a", "f"] clearedAF
+    ++ resolveClearedChecks "ALIAS9 cleared resolve b/g" ["b", "g"] clearedBG
+    ++ [ checkEq "ALIAS9 cleared drops scopeA a/f cache" false
+          (hasCache clearedState scopeA ["a", "f"])
+       , checkEq "ALIAS9 cleared drops scopeB a/f cache" false
+          (hasCache clearedState scopeB ["a", "f"])
+       , checkEq "ALIAS9 cleared drops scopeA b/g cache" false
+          (hasCache clearedState scopeA ["b", "g"])
+       , checkEq "ALIAS9 cleared drops scopeB b/g cache" false
+          (hasCache clearedState scopeB ["b", "g"])
+       , checkEq "ALIAS9 cleared keeps scopeA u/h cache" true
+          (hasCache clearedState scopeA ["u", "h"]) ]
+    ++ unchangedChecks "ALIAS9 cleared u/h" ["u", "h"]
+    ++ unchangedChecks "ALIAS9 cleared dir a" ["a"]
+    ++ unchangedChecks "ALIAS9 cleared dir d" ["d"]
+    ++ unchangedChecks "ALIAS9 cleared dir u" ["u"]
+  { name := "ALIAS9", cases := cases }
+
 def main : IO Unit := do
   let groups :=
     [ mem1Group, mem2Group, mem3Group, mem4Group, mem5Group, mem6Group,
@@ -15129,7 +16462,9 @@ def main : IO Unit := do
       wm13Group, mem14Group, wm14Group, wm15Group, wm16Group, wm17aGroup,
       wm17bGroup, wm18Group, wm19Group, wm20Group, mem15Group, mem16Group,
       wm21Group, wm22Group, wm23Group, mem17Group, mem18Group, mem19Group,
-      mem20Group, wm24Group, wm25Group, wm26Group, wm27Group, wm28Group ]
+      mem20Group, wm24Group, wm25Group, wm26Group, wm27Group, wm28Group,
+      alias1Group, alias2Group, alias3Group, alias5Group, alias7Group,
+      alias8Group, alias9Group ]
   let ok ← runGroups groups
   if !ok then IO.Process.exit 1
 
