@@ -25,8 +25,20 @@ stored entry's extended attributes, `updateLinkGroup` keeps link-group members s
 the synthetic `.metadata.json` target has no extended attributes. `xattrLookup?`, `xattrSet`,
 `xattrRemove`, and `normalizeXattrs` provide the pure sorted extended-attribute list operations,
 and `isMetadataTarget`/`Snapshot.isMetadataTarget` report whether a logical path names a stored
-directory's synthetic metadata target. `updateLinkGroup` applies a pure entry update to every
-effective stored entry in one link group across the base and shadow lists and drops the cache
+directory's synthetic metadata target. `setAliasGroup` declaratively sets or replaces a hard-link
+group's membership from logical member paths: every member is validated before any mutation
+(non-normal paths are `.inval`, synthetic `.metadata.json` targets `.rofs`, missing effective
+entries `.noent`, and directories `.isdir`), resolved through remaps with shadow precedence,
+deduplicated by storage path, and synchronized to the first member's canonical kind, attributes,
+open policy, content version, writability, symlink target, and extended attributes with
+`linkGroup` assigned and `attr.nlink` equal to the effective member count, while stale prior
+effective members of the group are cleared to no link group and nlink one; affected caches are
+invalidated. Effective grouped non-directory entries derive `attr.nlink` from the count of
+effective (shadow-over-base) non-directory stored members of their group when that count is at
+least two, while a sole member retains its authored nlink; directories are never members, never
+count toward a group, and have their link group suppressed in resolution and snapshots.
+`updateLinkGroup` applies a pure entry update to every effective non-directory stored entry in
+one link group across the base and shadow lists (directories are excluded) and drops the cache
 entries at every affected storage path.
 
 Resolution reports the target node kind, attributes, effective open policy, and writable flag
@@ -342,6 +354,50 @@ private def findStoredEntry (state : State) (storagePath : Path) : Option Entry 
   | some entry => some entry
   | none => state.baseEntries.find? (fun entry => entry.path == storagePath)
 
+/-- The effective stored entries: shadow entries take precedence over base entries at the same
+storage path. -/
+private def effectiveStoredEntries (state : State) : List Entry :=
+  let shadowPaths := state.shadowEntries.map (fun entry => entry.path)
+  state.shadowEntries ++
+    state.baseEntries.filter (fun entry =>
+      !shadowPaths.any (fun path => path == entry.path))
+
+/-- The number of effective non-directory stored entries carrying `linkGroup`. -/
+private def groupMemberCount (entries : List Entry) (linkGroup : UInt64) : Nat :=
+  (entries.filter (fun entry =>
+    entry.linkGroup == some linkGroup && !isDirectoryKind entry.kind)).length
+
+/-- The derived link count of an effective entry: a grouped non-directory entry with at least two
+effective members reports that member count, while a sole member (or any ungrouped or directory
+entry) retains its authored nlink. -/
+private def effectiveNlink (entries : List Entry) (entry : Entry) : UInt32 :=
+  match entry.linkGroup with
+  | none => entry.attr.nlink
+  | some linkGroup =>
+    if isDirectoryKind entry.kind then
+      entry.attr.nlink
+    else
+      let count := groupMemberCount entries linkGroup
+      if count >= 2 then UInt32.ofNat count else entry.attr.nlink
+
+/-- Normalize an effective entry for resolution and snapshots: directory entries suppress any raw
+link group and keep their authored attributes, while grouped non-directory entries derive their
+nlink from the effective member count. -/
+private def normalizeEntry (entries : List Entry) (entry : Entry) : Entry :=
+  if isDirectoryKind entry.kind then
+    { entry with linkGroup := none }
+  else
+    match entry.linkGroup with
+    | none => entry
+    | some _ =>
+      { entry with attr := { entry.attr with nlink := effectiveNlink entries entry } }
+
+/-- The effective stored entries in normalized form (shadow precedence, directory link-group
+suppression, and derived grouped nlink). -/
+private def normalizedEffectiveEntries (state : State) : List Entry :=
+  let effective := effectiveStoredEntries state
+  effective.map (fun entry => normalizeEntry effective entry)
+
 private def findMetadata? (state : State) (scope : UserScope) (dir : Path) :
     Option Metadata :=
   match state.metadata.find? (fun record => record.scope == scope && record.path == dir) with
@@ -386,7 +442,8 @@ private def resolveStored (state : State) (scope : UserScope)
     (storagePath : Path) : Resolution :=
   match findStoredEntry state storagePath with
   | none => .notFound
-  | some entry =>
+  | some rawEntry =>
+    let entry := normalizeEntry (effectiveStoredEntries state) rawEntry
     let effectivePolicy :=
       match findPolicy? state storagePath with
       | some policy => policy
@@ -559,11 +616,13 @@ def updateEntry (state : State) (entry : Entry) : State :=
     baseEntries := baseEntries
     cache := state.cache.filter (fun cached => cached.path != path) }
 
-/-- Apply `f` to every effective stored entry whose `linkGroup` is `some linkGroup`, preserving
-shadow-over-base precedence: an entry is effective when no shadow entry at the same path hides it.
-Cache entries at every affected storage path are dropped across every scope. -/
+/-- Apply `f` to every effective non-directory stored entry whose `linkGroup` is `some linkGroup`,
+preserving shadow-over-base precedence: an entry is effective when no shadow entry at the same
+path hides it, and directories never participate even when a raw entry carries a group. Cache
+entries at every affected storage path are dropped across every scope. -/
 def updateLinkGroup (state : State) (linkGroup : UInt64) (f : Entry → Entry) : State :=
-  let hasGroup (entry : Entry) : Bool := entry.linkGroup == some linkGroup
+  let hasGroup (entry : Entry) : Bool :=
+    entry.linkGroup == some linkGroup && !isDirectoryKind entry.kind
   let shadowPaths := state.shadowEntries.map (fun entry => entry.path)
   let effectiveBase (entry : Entry) : Bool :=
     hasGroup entry && !shadowPaths.any (fun path => path == entry.path)
@@ -579,6 +638,92 @@ def updateLinkGroup (state : State) (linkGroup : UInt64) (f : Entry → Entry) :
     baseEntries := baseEntries
     cache := state.cache.filter (fun cached =>
       !affected.any (fun path => path == cached.path)) }
+
+/-- Validate one logical alias member: non-normal paths are `.inval`, synthetic `.metadata.json`
+targets `.rofs`, missing effective entries `.noent`, and directories `.isdir`; otherwise return
+its remapped storage path and effective stored entry. -/
+private def resolveAliasMember (state : State) (logicalPath : Path) :
+    Except Errno (Path × Entry) :=
+  if !Path.isNormal logicalPath then
+    .error .inval
+  else if isMetadataTarget state logicalPath then
+    .error .rofs
+  else
+    let storagePath := applyRemap state.remaps logicalPath
+    match findStoredEntry state storagePath with
+    | none => .error .noent
+    | some entry =>
+      if isDirectoryKind entry.kind then
+        .error .isdir
+      else
+        .ok (storagePath, entry)
+
+/-- Validate and resolve every member in declaration order, deduplicating storage paths while
+preserving the first occurrence. -/
+private def collectAliasMembers (state : State) (members : List Path) :
+    Except Errno (List (Path × Entry)) :=
+  let rec go (remaining : List Path) (acc : List (Path × Entry)) :
+      Except Errno (List (Path × Entry)) :=
+    match remaining with
+    | [] => .ok acc.reverse
+    | member :: rest =>
+      match resolveAliasMember state member with
+      | .error errno => .error errno
+      | .ok found =>
+        if acc.any (fun item => item.1 == found.1) then
+          go rest acc
+        else
+          go rest (found :: acc)
+  go members []
+
+/-- Declaratively set or replace the members of hard-link group `linkGroup` from logical member
+paths. Every member is validated before any mutation (non-normal `.inval`, synthetic
+`.metadata.json` `.rofs`, missing `.noent`, directory `.isdir`); duplicate logical names mapping
+to the same storage path deduplicate in declaration order, and the first effective member is
+canonical. Each effective member's stored entry keeps its own path and receives the canonical
+kind, attributes (with `attr.nlink` equal to the effective member count), open policy, content
+version, writability, symlink target, and extended attributes together with `linkGroup`, while
+stale prior effective non-directory members of the group not in the new list are cleared to
+`linkGroup := none` and `attr.nlink := 1`. An empty member list clears all effective members of
+the group. Every affected storage path's cache entries are dropped across all scopes. -/
+def setAliasGroup (state : State) (linkGroup : UInt64) (members : List Path) :
+    Except Errno State :=
+  match collectAliasMembers state members with
+  | .error errno => .error errno
+  | .ok selected =>
+    match selected with
+    | [] =>
+      let stale :=
+        (effectiveStoredEntries state).filter (fun entry =>
+          entry.linkGroup == some linkGroup && !isDirectoryKind entry.kind)
+      let cleared := stale.foldl (fun current entry =>
+        updateEntry current
+          { entry with
+            attr := { entry.attr with nlink := 1 }
+            linkGroup := none })
+        state
+      .ok cleared
+    | (_, canonical) :: _ =>
+      let count : UInt32 := UInt32.ofNat selected.length
+      let memberPaths := selected.map (fun item => item.1)
+      let updated := selected.foldl (fun current item =>
+        let synced : Entry :=
+          { canonical with
+            path := item.1
+            attr := { canonical.attr with nlink := count }
+            linkGroup := some linkGroup }
+        updateEntry current synced) state
+      let stale :=
+        (effectiveStoredEntries updated).filter (fun entry =>
+          entry.linkGroup == some linkGroup && !isDirectoryKind entry.kind &&
+            !memberPaths.any (fun path => path == entry.path))
+      let cleared := stale.foldl (fun current entry =>
+        updateEntry current
+          { entry with
+            attr := { entry.attr with nlink := 1 }
+            linkGroup := none })
+        updated
+      .ok cleared
 
 /-- A path is at or below a prefix when the prefix is component-wise a prefix of the path. -/
 private def atOrBelow (pre path : Path) : Bool :=
@@ -879,10 +1024,11 @@ structure Snapshot where
   deriving Repr, BEq, Inhabited
 
 /-- Build the immutable snapshot for `scope` from a provider state, preserving shadow precedence
-over base entries, scope-keyed metadata and cache, remap rules, and policy overrides. -/
+over base entries, scope-keyed metadata and cache, remap rules, and policy overrides. Effective
+grouped non-directory entries carry derived nlink and directories suppress raw link groups. -/
 def Snapshot.ofState (state : State) (scope : UserScope) (generation : UInt64 := 0) :
     Snapshot :=
-  let entries := state.shadowEntries ++ state.baseEntries
+  let entries := normalizedEffectiveEntries state
   let (rootEntry?, root) := buildSnapshotIndex entries
   { scope := scope
     generation := generation
@@ -1138,10 +1284,8 @@ private partial def dedupeSorted :
   | (p, e) :: rest => (p, e) :: dedupeSorted (dropSamePath p rest)
 
 private def stateEffectiveEntries (state : State) : List (Path × Entry) :=
-  let entries :=
-    state.shadowEntries.map (fun entry => (entry.path, entry)) ++
-      state.baseEntries.map (fun entry => (entry.path, entry))
-  dedupeSorted (sortByPath entries)
+  dedupeSorted
+    (sortByPath ((normalizedEffectiveEntries state).map (fun entry => (entry.path, entry))))
 
 private partial def diffEntriesSorted :
     List (Path × Entry) → List (Path × Entry) →

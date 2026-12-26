@@ -3753,10 +3753,360 @@ def dyn17Group : CheckGroup :=
         fContent3 storedFAttr2
   { name := "DYN17", cases := cases }
 
+-- ALIAS4 -----------------------------------------------------------------------------------------
+
+def alias4Group : CheckGroup :=
+  let scopeA : UserScope := { uid := 1000, gid := 2000 }
+  let mkDir (path : Path) (ino mtime : UInt64) (linkGroup : Option UInt64) :
+      Entry :=
+    { path := path, kind := .directory,
+      attr :=
+        { ino := ino, size := 0, mode := 0o755, nlink := 4, uid := 1000, gid := 2000,
+          mtime := mtime, mtimeNsec := 0 },
+      openPolicy := .mode, writable := false, linkGroup := linkGroup }
+  let mkFile (path : Path) (ino version mtime : UInt64) (data : List Nat)
+      (nlink : UInt32) (linkGroup : Option UInt64) : Entry :=
+    { path := path, kind := .virtual { version := version, data := bytesOf data },
+      attr :=
+        { ino := ino, size := UInt64.ofNat data.length, mode := 0o644, nlink := nlink,
+          uid := 1000, gid := 2000, mtime := mtime, mtimeNsec := 0 },
+      openPolicy := .mode, contentVersion := 0, writable := false,
+      symlinkTarget := none, xattrs := [], linkGroup := linkGroup }
+  let dirD1 := mkDir ["d1"] 10 1 none
+  let dirD2 := mkDir ["d2"] 11 2 (some 5)
+  let dirD3 := mkDir ["d3"] 12 3 none
+  let entryA := mkFile ["d1", "a"] 20 1 10 [1] 1 (some 5)
+  let entryB := mkFile ["d2", "b"] 21 2 11 [2] 9 (some 5)
+  let entryC := mkFile ["d3", "c"] 22 3 12 [3] 1 (some 5)
+  let hiddenBase := mkFile ["d1", "hidden"] 90 1 13 [7] 2 (some 5)
+  let shadowHidden := mkFile ["d1", "hidden"] 91 2 14 [8] 1 none
+  let keepEntry := mkFile ["d1", "keep"] 23 1 15 [4] 1 none
+  let stateBase : Fuse.Provider.State :=
+    let s0 : Fuse.Provider.State := {}
+    let s1 := putBaseEntry s0 dirD1
+    let s2 := putBaseEntry s1 dirD2
+    let s3 := putBaseEntry s2 dirD3
+    let s4 := putBaseEntry s3 entryA
+    let s5 := putBaseEntry s4 entryB
+    let s6 := putBaseEntry s5 entryC
+    let s7 := putBaseEntry s6 hiddenBase
+    let s8 := putBaseEntry s7 keepEntry
+    putShadowEntry s8 shadowHidden
+  let stateCached : Fuse.Provider.State :=
+    let s1 := markCached stateBase scopeA ["d1", "a"] 1
+    let s2 := markCached s1 scopeA ["d2", "b"] 9
+    let s3 := markCached s2 scopeA ["d3", "c"] 1
+    markCached s3 scopeA ["d1", "keep"] 1
+  let snap0 := Snapshot.ofState stateCached scopeA 1
+  let expectedA3 := { entryA with attr := { entryA.attr with nlink := 3 } }
+  let expectedB3 := { entryB with attr := { entryB.attr with nlink := 3 } }
+  let expectedC3 := { entryC with attr := { entryC.attr with nlink := 3 } }
+  let expectedA2 := { entryA with attr := { entryA.attr with nlink := 2 } }
+  let expectedC2 := { entryC with attr := { entryC.attr with nlink := 2 } }
+  let targetOf (entry : Entry) : ResolvedTarget :=
+    { kind := entry.kind, attr := entry.attr, openPolicy := entry.openPolicy,
+      writable := entry.writable, symlinkTarget := entry.symlinkTarget,
+      xattrs := entry.xattrs, linkGroup := entry.linkGroup }
+  let lookupChecks (label : String) (snap : Snapshot) (path : Path)
+      (expected : Entry) : List CheckCase :=
+    match (Snapshot.lookup snap path).1 with
+    | some entry =>
+      [ checkEq s!"{label} snapshot lookup whole entry" expected entry
+      , checkEq s!"{label} snapshot lookup nlink" expected.attr.nlink
+          entry.attr.nlink
+      , checkEq s!"{label} snapshot lookup linkGroup" expected.linkGroup
+          entry.linkGroup ]
+    | none =>
+      [ failCase s!"{label} snapshot lookup"
+          s!"expected entry at {repr path}, observed none" ]
+  let lookupNoneChecks (label : String) (snap : Snapshot) (path : Path) :
+      List CheckCase :=
+    match (Snapshot.lookup snap path).1 with
+    | none => [ checkEq s!"{label} snapshot lookup none" true true ]
+    | some entry =>
+      [ failCase s!"{label} snapshot lookup"
+          s!"expected none, observed {repr entry}" ]
+  let resolveChecks (label : String) (snap : Snapshot) (path : Path)
+      (expected : Entry) : List CheckCase :=
+    match (Snapshot.resolve snap path).1 with
+    | .found target miss =>
+      [ checkEq s!"{label} snapshot resolve target" (targetOf expected) target
+      , checkEq s!"{label} snapshot resolve nlink" expected.attr.nlink
+          target.attr.nlink
+      , checkEq s!"{label} snapshot resolve miss" CacheMissAction.none miss ]
+    | other =>
+      [ failCase s!"{label} snapshot resolve"
+          s!"expected found, observed {repr other}" ]
+  let dirNlinkChecks (label : String) (snap : Snapshot) (path : Path)
+      (ino : UInt64) (nlink : UInt32) : List CheckCase :=
+    match (Snapshot.lookup snap path).1 with
+    | some entry =>
+      [ checkEq s!"{label} directory kind" NodeKind.directory entry.kind
+      , checkEq s!"{label} directory attr ino" ino entry.attr.ino
+      , checkEq s!"{label} directory attr nlink authored" nlink entry.attr.nlink ]
+    | none =>
+      [ failCase s!"{label} directory lookup"
+          s!"expected directory entry at {repr path}, observed none" ]
+  let desired1 := removeEntry stateCached ["d2", "b"]
+  let (snap1, report1) := Snapshot.refresh snap0 desired1
+  let desired2 := putBaseEntry desired1 entryB
+  let (snap2, report2) := Snapshot.refresh snap1 desired2
+  let (snap3, report3) := Snapshot.refresh snap2 desired2
+  let cases : List CheckCase :=
+    lookupChecks "ALIAS4 ofState a" snap0 ["d1", "a"] expectedA3
+    ++ lookupChecks "ALIAS4 ofState b" snap0 ["d2", "b"] expectedB3
+    ++ lookupChecks "ALIAS4 ofState c" snap0 ["d3", "c"] expectedC3
+    ++ resolveChecks "ALIAS4 ofState resolve a" snap0 ["d1", "a"] expectedA3
+    ++ resolveChecks "ALIAS4 ofState resolve b" snap0 ["d2", "b"] expectedB3
+    ++ resolveChecks "ALIAS4 ofState resolve c" snap0 ["d3", "c"] expectedC3
+    ++ lookupChecks "ALIAS4 ofState shadowed hidden" snap0 ["d1", "hidden"]
+        shadowHidden
+    ++ dirNlinkChecks "ALIAS4 ofState directory d2" snap0 ["d2"] 11 4
+    ++ [ checkEq "ALIAS4 refresh1 generation 2" (2 : UInt64) report1.generation
+       , checkEq "ALIAS4 refresh1 changed binds survivors"
+          ([["d1", "a"], ["d3", "c"]] : List Path) report1.changed
+       , checkEq "ALIAS4 refresh1 removed binds b"
+          ([["d2", "b"]] : List Path) report1.removed
+       , checkEq "ALIAS4 refresh1 invalidated cache binds all members"
+          ([["d1", "a"], ["d2", "b"], ["d3", "c"]] : List Path)
+          report1.invalidatedCache
+       , checkBool "ALIAS4 refresh1 rebuilt dimensions positive"
+          (report1.rebuiltDirectories > 0 && report1.copiedEntries > 0)
+       , checkEq "ALIAS4 refresh1 snapshot cache a dropped"
+          (none : Option CacheEntry) (Snapshot.cacheEntry? snap1 ["d1", "a"])
+       , checkEq "ALIAS4 refresh1 snapshot cache b dropped"
+          (none : Option CacheEntry) (Snapshot.cacheEntry? snap1 ["d2", "b"])
+       , checkEq "ALIAS4 refresh1 snapshot cache c dropped"
+          (none : Option CacheEntry) (Snapshot.cacheEntry? snap1 ["d3", "c"])
+       , checkEq "ALIAS4 refresh1 snapshot cache keep preserved" true
+          ((Snapshot.cacheEntry? snap1 ["d1", "keep"]).isSome) ]
+    ++ lookupChecks "ALIAS4 refresh1 a" snap1 ["d1", "a"] expectedA2
+    ++ lookupNoneChecks "ALIAS4 refresh1 b removed" snap1 ["d2", "b"]
+    ++ lookupChecks "ALIAS4 refresh1 c" snap1 ["d3", "c"] expectedC2
+    ++ resolveChecks "ALIAS4 refresh1 resolve a" snap1 ["d1", "a"] expectedA2
+    ++ resolveChecks "ALIAS4 refresh1 resolve c" snap1 ["d3", "c"] expectedC2
+    ++ lookupChecks "ALIAS4 old snapshot gen1 stays nlink 3" snap0 ["d1", "a"]
+        expectedA3
+    ++ [ checkEq "ALIAS4 refresh2 generation 3" (3 : UInt64) report2.generation
+       , checkEq "ALIAS4 refresh2 changed binds all members"
+          ([["d1", "a"], ["d2", "b"], ["d3", "c"]] : List Path) report2.changed
+       , checkEq "ALIAS4 refresh2 removed empty" ([] : List Path) report2.removed
+       , checkEq "ALIAS4 refresh2 invalidated cache empty" ([] : List Path)
+          report2.invalidatedCache
+       , checkBool "ALIAS4 refresh2 rebuilt dimensions positive"
+          (report2.rebuiltDirectories > 0 && report2.copiedEntries > 0) ]
+    ++ lookupChecks "ALIAS4 refresh2 a" snap2 ["d1", "a"] expectedA3
+    ++ lookupChecks "ALIAS4 refresh2 b readded" snap2 ["d2", "b"] expectedB3
+    ++ lookupChecks "ALIAS4 refresh2 c" snap2 ["d3", "c"] expectedC3
+    ++ resolveChecks "ALIAS4 refresh2 resolve b" snap2 ["d2", "b"] expectedB3
+    ++ lookupChecks "ALIAS4 old snapshot gen2 retains nlink 2" snap1 ["d1", "a"]
+        expectedA2
+    ++ lookupNoneChecks "ALIAS4 old snapshot gen2 b absent" snap1 ["d2", "b"]
+    ++ [ checkEq "ALIAS4 noop refresh returns equal snapshot" snap2 snap3
+       , checkEq "ALIAS4 noop refresh report exact" ({ generation := 3 } : RefreshReport)
+          report3 ]
+  { name := "ALIAS4", cases := cases }
+
+-- ALIAS6 -----------------------------------------------------------------------------------------
+
+def alias6Group : CheckGroup :=
+  let scopeA : UserScope := { uid := 1000, gid := 2000 }
+  let dirA : NodeAttr :=
+    { ino := 10, size := 0, mode := 0o755, nlink := 2, uid := 1000, gid := 2000,
+      mtime := 1, mtimeNsec := 0 }
+  let dirB : NodeAttr :=
+    { ino := 11, size := 0, mode := 0o755, nlink := 2, uid := 1000, gid := 2000,
+      mtime := 2, mtimeNsec := 0 }
+  let fContent : VirtualContent := { version := 1, data := bytesOf [1, 2, 3] }
+  let fAttr : NodeAttr :=
+    { ino := 20, size := 3, mode := 0o644, nlink := 1, uid := 1000, gid := 2000,
+      mtime := 10, mtimeNsec := 0 }
+  let gContent : VirtualContent := { version := 1, data := bytesOf [4, 5] }
+  let gAttr : NodeAttr :=
+    { ino := 21, size := 2, mode := 0o600, nlink := 1, uid := 1000, gid := 2000,
+      mtime := 11, mtimeNsec := 0 }
+  let mem0 : Fuse.Mem.State :=
+    let s0 := Fuse.Mem.empty
+    let s1 := Fuse.Mem.putBaseEntry s0
+      { path := ["a"], kind := .directory, attr := dirA,
+        openPolicy := .mode, writable := false }
+    let s2 := Fuse.Mem.putBaseEntry s1
+      { path := ["b"], kind := .directory, attr := dirB,
+        openPolicy := .mode, writable := false }
+    let s3 := Fuse.Mem.putBaseEntry s2
+      { path := ["a", "f"], kind := .virtual fContent, attr := fAttr,
+        openPolicy := .mode, writable := false }
+    Fuse.Mem.putBaseEntry s3
+      { path := ["b", "g"], kind := .virtual gContent, attr := gAttr,
+        openPolicy := .mode, writable := false }
+  let groupResult :=
+    Fuse.Provider.setAliasGroup mem0.provider 7 [["a", "f"], ["b", "g"]]
+  let groupedProvider : Fuse.Provider.State :=
+    match groupResult with
+    | .ok provider => provider
+    | .error _ => mem0.provider
+  let stateGrouped : Fuse.Mem.State := { mem0 with provider := groupedProvider }
+  let snap1 := Snapshot.ofState groupedProvider scopeA 1
+  let stateInstalled := Fuse.Mem.installSnapshot stateGrouped snap1
+  let (stateRes1, res1) := Fuse.Mem.resolveNode stateInstalled scopeA ["a", "f"]
+  let (stateRes2, res2) := Fuse.Mem.resolveNode stateRes1 scopeA ["b", "g"]
+  let nodeIdOf (result : Fuse.Mem.ResolveResult) : UInt64 :=
+    match result with
+    | .found node _ => node.id
+    | _ => 0
+  let sharedId := nodeIdOf res1
+  let groupedAttr : NodeAttr := { fAttr with nlink := 2 }
+  let groupedA : Entry :=
+    { path := ["a", "f"], kind := .virtual fContent, attr := groupedAttr,
+      openPolicy := .mode, contentVersion := 0, writable := false,
+      symlinkTarget := none, xattrs := [], linkGroup := some 7 }
+  let groupedB : Entry :=
+    { path := ["b", "g"], kind := .virtual fContent, attr := groupedAttr,
+      openPolicy := .mode, contentVersion := 0, writable := false,
+      symlinkTarget := none, xattrs := [], linkGroup := some 7 }
+  let nodeFoundChecks (label : String) (result : Fuse.Mem.ResolveResult)
+      (expectedId : UInt64) (expectedAttr : NodeAttr) : List CheckCase :=
+    match result with
+    | .found node miss =>
+      [ checkEq s!"{label} node id" expectedId node.id
+      , checkEq s!"{label} node kind binds canonical content"
+          (NodeKind.virtual fContent) node.kind
+      , checkEq s!"{label} node attr binds expected" expectedAttr node.attr
+      , checkEq s!"{label} node nlink binds expected" expectedAttr.nlink
+          node.attr.nlink
+      , checkEq s!"{label} miss none" CacheMissAction.none miss ]
+    | other =>
+      [ failCase s!"{label} resolution" s!"expected found, observed {repr other}" ]
+  let replaceResult :=
+    Fuse.Provider.setAliasGroup stateRes2.provider 7 [["a", "f"]]
+  let providerDropped : Fuse.Provider.State :=
+    match replaceResult with
+    | .ok provider => provider
+    | .error _ => stateRes2.provider
+  let (stateRefreshed, report1) :=
+    Fuse.Mem.refreshSnapshot stateRes2 scopeA providerDropped
+  let snapRefreshed? := Fuse.Mem.snapshotFor? stateRefreshed scopeA
+  let snapRefreshed : Snapshot := snapRefreshed?.getD snap1
+  let afterA : Entry :=
+    { groupedA with attr := { groupedA.attr with nlink := 1 } }
+  let afterB : Entry :=
+    { groupedB with attr := { groupedB.attr with nlink := 1 }, linkGroup := none }
+  let lookupEntryChecks (label : String) (entry? : Option Entry)
+      (expected : Entry) : List CheckCase :=
+    match entry? with
+    | some entry =>
+      [ checkEq s!"{label} snapshot lookup whole entry" expected entry
+      , checkEq s!"{label} snapshot lookup nlink" expected.attr.nlink
+          entry.attr.nlink
+      , checkEq s!"{label} snapshot lookup linkGroup" expected.linkGroup
+          entry.linkGroup ]
+    | none =>
+      [ failCase s!"{label} snapshot lookup" "expected entry, observed none" ]
+  let (stateFresh, resFresh) :=
+    Fuse.Mem.resolveNode stateRefreshed scopeA ["b", "g"]
+  let freshId := nodeIdOf resFresh
+  let desiredRemoved :=
+    Fuse.Provider.removeEntry stateFresh.provider ["a", "f"]
+  let (stateDropped, report2) :=
+    Fuse.Mem.refreshSnapshot stateFresh scopeA desiredRemoved
+  let hEntry : Entry :=
+    { path := ["a", "h"], kind := .virtual { version := 1, data := bytesOf [7] },
+      attr :=
+        { ino := 22, size := 1, mode := 0o644, nlink := 1, uid := 1000, gid := 2000,
+          mtime := 12, mtimeNsec := 0 },
+      openPolicy := .mode, writable := false }
+  let stateWithH := Fuse.Mem.putBaseEntry stateDropped hEntry
+  let (stateHSnap, _) :=
+    Fuse.Mem.refreshSnapshot stateDropped scopeA stateWithH.provider
+  let (stateHResolved, resH) :=
+    Fuse.Mem.resolveNode stateHSnap scopeA ["a", "h"]
+  let hId := nodeIdOf resH
+  let cases : List CheckCase :=
+    [ checkEq "ALIAS6 setup grouping returns ok" true
+        (match groupResult with | .ok _ => true | .error _ => false)
+    , checkEq "ALIAS6 setup snapshot generation 1" (some (1 : UInt64))
+        ((Fuse.Mem.snapshotFor? stateInstalled scopeA).map
+          (fun snapshot => snapshot.generation))
+    , checkEq "ALIAS6 setup shared id nonzero" true (sharedId != 0)
+    , checkEq "ALIAS6 setup second path reuses shared id" sharedId
+        (nodeIdOf res2)
+    , checkEq "ALIAS6 setup nodeId a/f binds shared" (some sharedId)
+        (Fuse.Mem.nodeId? stateRes2 ["a", "f"])
+    , checkEq "ALIAS6 setup nodeId b/g binds shared" (some sharedId)
+        (Fuse.Mem.nodeId? stateRes2 ["b", "g"])
+    , checkEq "ALIAS6 setup nodePath shared binds a/f" (some ["a", "f"])
+        (Fuse.Mem.nodePath? stateRes2 sharedId)
+    , checkEq "ALIAS6 setup shared id not retired" false
+        (Fuse.Mem.isRetiredNodeId stateRes2 sharedId)
+    , checkEq "ALIAS6 setup nextNodeId 3" (3 : NodeId) stateRes2.nextNodeId ]
+    ++ nodeFoundChecks "ALIAS6 setup resolution a/f" res1 sharedId groupedAttr
+    ++ nodeFoundChecks "ALIAS6 setup resolution b/g" res2 sharedId groupedAttr
+    ++ [ checkEq "ALIAS6 membership replacement returns ok" true
+          (match replaceResult with | .ok _ => true | .error _ => false)
+       , checkEq "ALIAS6 refresh1 generation 2" (2 : UInt64) report1.generation
+       , checkEq "ALIAS6 refreshed snapshot installed gen 2" (some (2 : UInt64))
+          (snapRefreshed?.map (fun snapshot => snapshot.generation))
+       , checkEq "ALIAS6 refresh1 keeps surviving a/f node id" (some sharedId)
+          (Fuse.Mem.nodeId? stateRefreshed ["a", "f"])
+       , checkEq "ALIAS6 refresh1 drops b/g binding" (none : Option NodeId)
+          (Fuse.Mem.nodeId? stateRefreshed ["b", "g"])
+       , checkEq "ALIAS6 refresh1 nodePath shared binds a/f" (some ["a", "f"])
+          (Fuse.Mem.nodePath? stateRefreshed sharedId)
+       , checkEq "ALIAS6 refresh1 shared id live not retired" false
+          (Fuse.Mem.isRetiredNodeId stateRefreshed sharedId)
+       , checkEq "ALIAS6 refresh1 retired ids omit shared" false
+          (stateRefreshed.retiredNodeIds.any (fun id => id == sharedId)) ]
+    ++ lookupEntryChecks "ALIAS6 refreshed snapshot a/f"
+        (Snapshot.lookup snapRefreshed ["a", "f"]).1 afterA
+    ++ lookupEntryChecks "ALIAS6 refreshed snapshot b/g"
+        (Snapshot.lookup snapRefreshed ["b", "g"]).1 afterB
+    ++ [ checkEq "ALIAS6 fresh b/g lookup allocates distinct id" true
+          (freshId != 0 && freshId != sharedId)
+       , checkEq "ALIAS6 fresh b/g lookup binds fresh id" (some freshId)
+          (Fuse.Mem.nodeId? stateFresh ["b", "g"])
+       , checkEq "ALIAS6 fresh b/g id not retired" false
+          (Fuse.Mem.isRetiredNodeId stateFresh freshId)
+       , checkEq "ALIAS6 fresh b/g lookup keeps a/f shared binding"
+          (some sharedId) (Fuse.Mem.nodeId? stateFresh ["a", "f"])
+       , checkEq "ALIAS6 fresh b/g lookup keeps shared id live" false
+          (Fuse.Mem.isRetiredNodeId stateFresh sharedId) ]
+    ++ nodeFoundChecks "ALIAS6 fresh resolution b/g" resFresh freshId afterB.attr
+    ++ [ checkEq "ALIAS6 last alias removal retires shared id" true
+          (Fuse.Mem.isRetiredNodeId stateDropped sharedId)
+       , checkEq "ALIAS6 retired list contains shared id" true
+          (stateDropped.retiredNodeIds.any (fun id => id == sharedId))
+       , checkEq "ALIAS6 last alias removal drops a/f binding"
+          (none : Option NodeId) (Fuse.Mem.nodeId? stateDropped ["a", "f"])
+       , checkEq "ALIAS6 last alias removal drops shared nodePath"
+          (none : Option Fuse.Provider.Path)
+          (Fuse.Mem.nodePath? stateDropped sharedId)
+       , checkEq "ALIAS6 last alias removal keeps b/g fresh binding"
+          (some freshId) (Fuse.Mem.nodeId? stateDropped ["b", "g"])
+       , checkEq "ALIAS6 last alias removal keeps b/g fresh id live" false
+          (Fuse.Mem.isRetiredNodeId stateDropped freshId)
+       , checkEq "ALIAS6 snapshot after removal drops a/f"
+          (none : Option Entry) (Snapshot.lookup
+            ((Fuse.Mem.snapshotFor? stateDropped scopeA).getD snapRefreshed)
+            ["a", "f"]).1
+       , checkEq "ALIAS6 later add resolves fresh non-retired id" true
+          (hId != 0 && hId != sharedId && hId != freshId &&
+            !Fuse.Mem.isRetiredNodeId stateHResolved hId)
+       , checkEq "ALIAS6 later add binds a/h fresh id" (some hId)
+          (Fuse.Mem.nodeId? stateHResolved ["a", "h"])
+       , checkEq "ALIAS6 later add nodePath binds a/h" (some ["a", "h"])
+          (Fuse.Mem.nodePath? stateHResolved hId)
+       , checkEq "ALIAS6 later add keeps retired shared id retired" true
+          (Fuse.Mem.isRetiredNodeId stateHResolved sharedId)
+       , checkEq "ALIAS6 later add retired list keeps shared omits fresh" true
+          (stateHResolved.retiredNodeIds.any (fun id => id == sharedId) &&
+            !stateHResolved.retiredNodeIds.any (fun id => id == hId)) ]
+  { name := "ALIAS6", cases := cases }
+
 def main : IO Unit := do
   let groups := [dyn3Group, dyn4Group, dyn1Group, dyn5Group, dyn8Group, dyn9Group,
     dyn10Group, dyn2Group, dyn6Group, dyn7Group, dyn11Group, dyn12Group,
-    dyn13Group, dyn14Group, dyn15Group, dyn16Group, dyn17Group]
+    dyn13Group, dyn14Group, dyn15Group, dyn16Group, dyn17Group,
+    alias4Group, alias6Group]
   let ok ← runGroups groups
   if !ok then IO.Process.exit 1
 

@@ -11,17 +11,25 @@ the provider model (`Fuse.Provider.State`) and any installed per-scope immutable
 binding from logical paths to kernel node identifiers. Node identifiers start at `rootId` for the
 root path and at 2 for every other logical path, are allocated on the first successful resolution
 of a logical path, and are never reused; remapping changes the storage target without changing the
-logical path's node identifier. Hard-linked logical paths share one node identifier: a resolved
-target carrying a provider link group reuses an existing live binding whose resolved target has
-that same link group, and otherwise allocates a fresh identifier that the group's other paths
-then share.
+logical path's node identifier. Hard-linked non-directory logical paths share one node
+identifier: a resolved non-directory target carrying a provider link group reuses an existing
+live binding whose resolved target has that same link group, and otherwise allocates a fresh
+identifier that the group's other paths then share. Directory targets never bind as shared nodes
+even when a raw stored entry carries a link group, and the resolution and snapshot layer
+suppresses directory link groups and derives a grouped file leaf's nlink from its effective
+member count (keeping a sole member's authored nlink).
 
 Installing or refreshing a scope snapshot reconciles the logical-path bindings with the new
 snapshot: unchanged surviving paths keep their node identifiers, while a changed or removed path
 drops its binding; an old identifier is retired permanently only when no kept binding still uses
 it, so an identifier shared by surviving hard links stays live while any linked path using it is
 kept, and a dropped path allocates a fresh identifier on its next found resolution without ever
-reusing a retired one. When a snapshot is installed for a request's scope, one request-handler
+reusing a retired one. A grouped target's fingerprint normalizes `attr.nlink` out of the compared
+attributes, so an alias add or remove that recounts nlink keeps a surviving alias's shared node
+identifier live while its last alias's departure retires it; content, other attributes, extended
+attributes, policy, version, and link-group changes still change the fingerprint. Read-only
+projected entries keep their existing authorization paths and refusals for LINK, UNLINK, RENAME,
+RENAME2, and write operations, including when the entry is a grouped read-only file leaf. When a snapshot is installed for a request's scope, one request-handler
 call captures that snapshot once at entry and uses it for request-level resolutions (lookup,
 getattr, read-intent open, opendir, access, readlink, getxattr, listxattr, and statx), while
 write-intent opens resolve the live provider for promotion; directory reads (readdir and
@@ -332,11 +340,17 @@ private def metadataParent? (storagePath : Provider.Path) : Option Provider.Path
     else
       none
 
+/-- Whether a node kind is a directory. -/
+private def isDirectoryNodeKind : NodeKind → Bool
+  | .directory => true
+  | _ => false
+
 /-- A comparable fingerprint of what a snapshot resolves for one logical path: either the
 resolved target of a synthetic `.metadata.json` path (whose kind carries the versioned content) or
 the stored entry's kind, attributes, policy, writability, symbolic-link target, extended
-attributes, link group, and effective content version. A path with no resolvable target has
-fingerprint `none`. -/
+attributes, link group, and effective content version. A grouped target's derived nlink is
+normalized out of the compared attributes so alias membership recounts keep a surviving shared
+binding; a path with no resolvable target has fingerprint `none`. -/
 private def pathFingerprint (snap : Provider.Snapshot) (logicalPath : Provider.Path) :
     Option (NodeKind × NodeAttr × OpenPolicy × Bool × Option ByteArray ×
       List (ByteArray × ByteArray) × Option UInt64 × Option UInt64) :=
@@ -353,7 +367,11 @@ private def pathFingerprint (snap : Provider.Snapshot) (logicalPath : Provider.P
           match (Provider.Snapshot.lookup snap logicalPath).1 with
           | some entry => some entry.effectiveVersion
           | none => none
-      some (target.kind, target.attr, target.openPolicy, target.writable,
+      let attr :=
+        match target.linkGroup with
+        | some _ => { target.attr with nlink := 0 }
+        | none => target.attr
+      some (target.kind, attr, target.openPolicy, target.writable,
         target.symlinkTarget, target.xattrs, target.linkGroup, version?)
     | _ => none
 
@@ -376,7 +394,10 @@ private def findLinkGroupBinding? (state : State) (snapshot? : Option Provider.S
       else
         match resolutionAt state snapshot? scope path with
         | .found target _ =>
-          if target.linkGroup == some linkGroup then some nodeId else go rest
+          if !isDirectoryNodeKind target.kind && target.linkGroup == some linkGroup then
+            some nodeId
+          else
+            go rest
         | _ => go rest
   go state.nodes
 
@@ -389,7 +410,15 @@ private def ensureSharedNodeId (state : State) (snapshot? : Option Provider.Snap
   match nodeId? state path with
   | some nodeId => (state, nodeId)
   | none =>
-    match linkGroup? with
+    let allowedLinkGroup? :=
+      match linkGroup? with
+      | none => none
+      | some linkGroup =>
+        match resolutionAt state snapshot? scope path with
+        | .found target _ =>
+          if isDirectoryNodeKind target.kind then none else some linkGroup
+        | _ => none
+    match allowedLinkGroup? with
     | some linkGroup =>
       match findLinkGroupBinding? state snapshot? scope linkGroup with
       | some nodeId => (bindNodeId state path nodeId, nodeId)
@@ -440,19 +469,21 @@ def installSnapshot (state : State) (snapshot : Provider.Snapshot) : State :=
     snapshots :=
       snapshot :: state.snapshots.filter (fun existing => existing.scope != scope) }
 
-/-- Atomically refresh the installed snapshot for `scope` against `desired` and install it. When
-no snapshot is installed for `scope`, the desired state is installed as a generation-zero
-snapshot. Reconciliation with the existing logical-path bindings follows `installSnapshot`.
-Returns the next state and the provider refresh report. -/
+/-- Atomically refresh the installed snapshot for `scope` against `desired`, install it, and make
+`desired` the live provider state. When no snapshot is installed for `scope`, the desired state is
+installed as a generation-zero snapshot. Reconciliation with the existing logical-path bindings
+follows `installSnapshot`. Returns the next state and the provider refresh report. -/
 def refreshSnapshot (state : State) (scope : Provider.UserScope)
     (desired : Provider.State) : State × Provider.RefreshReport :=
   match snapshotFor? state scope with
   | some current =>
     let (next, report) := Provider.Snapshot.refresh current desired
-    (installSnapshot state next, report)
+    let refreshed := installSnapshot state next
+    ({ refreshed with provider := desired }, report)
   | none =>
     let snapshot := Provider.Snapshot.ofState desired scope 0
-    (installSnapshot state snapshot, { generation := snapshot.generation })
+    let installed := installSnapshot state snapshot
+    ({ installed with provider := desired }, { generation := snapshot.generation })
 
 private def resolveSnapshotResult (state : State) (snapshot? : Option Provider.Snapshot)
     (scope : Provider.UserScope) (path : Provider.Path)
@@ -657,10 +688,6 @@ private def authorizeDirectoryMutation (writable : Bool) (policy : OpenPolicy)
         .ok ()
       else
         .error .acces
-
-private def isDirectoryNodeKind : NodeKind → Bool
-  | .directory => true
-  | _ => false
 
 /-- Validate a namespace mutation name: valid UTF-8, non-empty, neither `.` nor `..`, no slash,
 and at most 255 bytes. Malformed syntax is `EINVAL`; an over-long name is `ENAMETOOLONG`. -/
@@ -1125,9 +1152,10 @@ private def handleMkdir (state : State) (scope : Provider.UserScope)
 /-- Whether any effective stored entry in `provider` belongs to `linkGroup`. -/
 private def hasGroupMember (provider : Provider.State) (linkGroup : UInt64) : Bool :=
   let shadowPaths := provider.shadowEntries.map (fun entry => entry.path)
-  provider.shadowEntries.any (fun entry => entry.linkGroup == some linkGroup) ||
+  provider.shadowEntries.any (fun entry =>
+    entry.linkGroup == some linkGroup && !isDirectoryNodeKind entry.kind) ||
     provider.baseEntries.any (fun entry =>
-      entry.linkGroup == some linkGroup &&
+      entry.linkGroup == some linkGroup && !isDirectoryNodeKind entry.kind &&
         !shadowPaths.any (fun path => path == entry.path))
 
 private def handleUnlink (state : State) (scope : Provider.UserScope)
@@ -1286,7 +1314,8 @@ private def handleRename (state : State) (scope : Provider.UserScope)
                               Provider.removeSubtree state.provider newStorage
                             else
                               Provider.removeEntry state.provider newStorage
-                          match targetEntry.linkGroup with
+                          match (if isDirectoryNodeKind targetEntry.kind then none
+                              else targetEntry.linkGroup) with
                           | some targetGroup =>
                             if hasGroupMember providerBase targetGroup then
                               let newClock := state.clock + 1
