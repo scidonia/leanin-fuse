@@ -1060,8 +1060,9 @@ verification, and documentation. Operations left out of this DAG are `TMPFILE`, 
 (`GETLK`/`SETLK`/`SETLKW`), `IOCTL`, `POLL`, `SYNCFS`, and setup/removemapping. The chain
 X1 -> X2 -> X3 and the join X5 -> X6 are genuine consumption edges — each layer consumes the
 preceding layer's API and the mounted suite consumes adapter and example behavior — so the
-frontier is width 1 there by design; X3 (adapter/device dispatch) and X4 (reference composition)
-run in parallel once X2 lands. The single JSON block below is the plan of record for this DAG:
+frontier is width 1 there by design; X3 (adapter/device dispatch), X4 (reference composition),
+and X7 (declarative alias-group helper for tv-fuse hard-linked paths) run in parallel once X2
+lands. The single JSON block below is the plan of record for this DAG:
 
 ```json
 {
@@ -1235,15 +1236,46 @@ run in parallel once X2 lands. The single JSON block below is the plan of record
       "commit": "Verify extended FUSE operations mounted end to end"
     },
     {
+      "id": "X7",
+      "title": "Declarative alias-group helper for hard-linked file paths",
+      "outcome": "The pure provider exposes a declarative alias-group helper on top of Entry.linkGroup for read-only projected file leaves: membership can be set or replaced so aliases resolve to one canonical file node with st_nlink derived from the effective member count on each snapshot refresh, including adding and removing aliases; content, attribute, extended-attribute, and metadata changes propagate to all effective members; the helper rejects directory members and directories are never bound as shared nodes even when a raw entry carries a linkGroup; read-only entries continue to refuse LINK, UNLINK, RENAME, and write operations; existing snapshot reconciliation keeps a shared node id live while any alias survives and retires it only when the last alias drops; and single-path behavior without a link group is unchanged. Deterministic checks cover nlink recount on add/remove, last-alias retirement, content and xattr propagation, cross-directory and remapped aliases, directory-linkGroup rejection, and read-only refusals.",
+      "dependsOn": [
+        "X2"
+      ],
+      "consumes": [
+        "PMODEL"
+      ],
+      "ownedPaths": [
+        "Fuse/Provider.lean",
+        "Fuse/Mem.lean",
+        "tests/FuseProjectionCheck.lean",
+        "tests/FuseMemCheck.lean",
+        "tests/FuseDynamicCheck.lean",
+        "tests/projection.contract.md",
+        "tests/mem.contract.md",
+        "tests/dynamic.contract.md"
+      ],
+      "profile": "Assurance",
+      "workflow": "build-first",
+      "delivery": "branch",
+      "evidence": [
+        "deterministic fake-kernel contracts for alias-group membership set/replace, nlink derived from effective member count at refresh, add/remove alias recount, and last-alias node retirement",
+        "content, attribute, xattr, and metadata propagation across aliases and rejection of directory members and directory-linkGroup sharing",
+        "read-only refusals for LINK, UNLINK, RENAME, and write operations remain; single-path behavior is unchanged; the pure library imports no LeanIn, Std.Async, or IO"
+      ],
+      "commit": "Add declarative alias groups and nlink recount to the pure provider"
+    },
+    {
       "id": "X6",
       "title": "Document extended operation support and remaining boundaries",
-      "outcome": "Reader-facing root, package, example, and mounted documentation accurately describe the extended operation support (LINK, SYMLINK, READLINK, MKNOD, FALLOCATE, COPY_FILE_RANGE, SETXATTR, GETXATTR, LISTXATTR, REMOVEXATTR, FSYNCDIR, READDIRPLUS, LSEEK, STATX), the operations still out of scope (TMPFILE, file locks, IOCTL/POLL, SYNCFS, setup/removemapping), the documented check commands and counts matching the final tree, and the unchanged passthrough privilege requirements; the stale audit expectations and allowlists for the combined tree are refreshed with their detectors intact.",
+      "outcome": "Reader-facing root, package, example, and mounted documentation accurately describe the extended operation support (LINK, SYMLINK, READLINK, MKNOD, FALLOCATE, COPY_FILE_RANGE, SETXATTR, GETXATTR, LISTXATTR, REMOVEXATTR, FSYNCDIR, READDIRPLUS, LSEEK, STATX), the declarative alias-group helper and hard-link semantics for projected paths, the operations still out of scope (TMPFILE, file locks, IOCTL/POLL, SYNCFS, setup/removemapping), the documented check commands and counts matching the final tree, and the unchanged passthrough privilege requirements; the stale audit expectations and allowlists for the combined tree are refreshed with their detectors intact.",
       "dependsOn": [
         "X1",
         "X2",
         "X3",
         "X4",
-        "X5"
+        "X5",
+        "X7"
       ],
       "ownedPaths": [
         "README.md",
