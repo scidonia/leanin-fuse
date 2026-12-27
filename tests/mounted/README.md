@@ -35,6 +35,7 @@ the cached-projection service.
 | `vm/flake.nix`, `vm/flake.lock` | nested NixOS QEMU VM flake pinned to root nixpkgs rev `151fa4e8ddfdd8dd25d945ad94ed54a13de9f6e4` |
 | `vm/guest_test.sh` | guest-side runner executed as root inside the VM |
 | `scope_audit.sh` | read-only scope, unchanged-surface, flake-pin, absence-detector, and runtime-evidence audit |
+| `stale_api_census.sh` | read-only whole-tree stale-entry and stale-claim census across the mounted and dynamic server paths |
 | `mounted.contract.md`, `contracts/p7s1_*.sh` … `contracts/p7s7_*.sh` | behavior contract and scenario scripts, including the P7S7 single-runtime composition and blocking-placement composition check |
 
 ## Running
@@ -375,6 +376,22 @@ mount and pump with `Pump.Hooks.onStart` registering the fixture, that control-f
 backing adapter open/ioctl/release run through the handler's `BlockingRunner`, and that no
 bridge, control-module executor, removed mount/source/descriptor/pump/adapter entry point, or
 direct mount/unmount appears.
+
+`stale_api_census.sh` is the read-only whole-tree stale-entry and stale-claim census. Run
+`bash tests/mounted/stale_api_census.sh` from the worktree root; set
+`LEANIN_FUSE_CENSUS_ROOT` to scan another tree such as an extracted base archive and
+`LEANIN_FUSE_CENSUS_BASE` to select the base revision for the affirmative base observation
+(default `09ad16e`). It scans the tree excluding `.git`, `.lake`, and build artifacts, requires
+zero matches for removed mount/source/descriptor/pump/adapter entry points and stale
+documentation count/range claims in `tests/mounted/`, `tests/writable-mounted/`,
+`tests/extended-mounted/`, and `tests/dynamic/`, reports outside matches against a narrow
+approved-context allowlist, runs affirmative and clean controls for every detector, and checks
+explicit-runtime anchors in all six server files (exactly one `LeanIn.Sched.Executor.new`,
+`withCarrierLoop`, `LeanIn.Runtime.runOn`, `LeanIn.Runtime.Io.stop`,
+`Device.runMountedAsync`, `Device.MountOptions`, `stop.installSignalHandlers`, no post-run
+`stop.close`, no control-module executor, and no extra carrier set). Its temporary fixtures live
+outside the repository and its git status is unchanged; it is standalone and leaves the
+`scope_audit.sh` check counts unchanged.
 
 Mounted extended-operation verification lives in `tests/extended-mounted/` and shares these
 privilege semantics: the unprivileged host reports the exact `CAP_SYS_ADMIN`/`EPERM`

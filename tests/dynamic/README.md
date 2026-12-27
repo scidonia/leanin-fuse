@@ -99,7 +99,8 @@ patterns section below gives the downstream-facing guidance.
   queued frames dropped. `SourceFailure` carries `ioErrno (errno : Int32) (message : String)` for
   the libuv errno parsed from a LeanIn `IoSource` OS-failure report. The device pump contract
   verifies this in PUMP23/PUMP24 (14 + 39 cases), with PUMP25/PUMP26 covering zero-validity
-  READDIRPLUS/STATX replies and extended request dispatch, and the adapter in PASS23/PASS24
+  READDIRPLUS/STATX replies and extended request dispatch, PUMP27 covering the shared-runtime
+  `Device` async entries and current contract, and the adapter in PASS23/PASS24
   (18 + 32 cases), with PASS25 covering extended-operation statistics and mixed-tree behavior.
 - The pump encodes `EntryOut` and `AttrOut` replies with `Fuse.Session.zeroValidityPolicy`,
   setting `entryValid`, `entryValidNsec`, `attrValid`, and `attrValidNsec` to `0` while
@@ -299,7 +300,7 @@ thread; pump frames come from `ScriptedSource`.
 | `Slice3ContractCheck.lean` | `leanin-fuse-dynamic-slice3-contract-check`: `DYNAD8`, `DYNAD9`, `DYNPUMP5`, `DYNPUMP6`, 89 cases |
 | `DeltaDirectoryCheck.lean` | `leanin-fuse-dynamic-delta-contract-check`: `DYNAD10`, 18 cases |
 | `BlockerCheck.sh` | deterministic probe of the five blocker branches for unshare, mount helper, and `/dev/fuse` |
-| `DynamicMounted/` | mounted fixture (`Fixture.lean`), control channel (`Control.lean`), and server (`Server.lean`) |
+| `DynamicMounted/` | mounted fixture (`Fixture.lean`), control lookup prefix and command grammar (`Control.lean`), and server (`Server.lean`) using one explicit entry executor and caller-owned carrier loop with `Device.runMountedAsync`/`MountOptions`, whose async control lookup awaits `Refresher.refresh` on the pump runtime with no separate executor |
 | `client_driver.py` | live mounted client driver asserting add/remove/rebind, pinned handles, metadata, cache, concurrency, notifications, and clean unmount |
 | `adapter.contract.md` | `DYNAD1`–`DYNAD10` behavior contracts for the state cell, refresher, adapter, and directory streams |
 | `pump.contract.md` | `DYNPUMP1`–`DYNPUMP6` behavior contracts for pump emission, hooks, staleness, and shutdown |

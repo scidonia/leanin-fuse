@@ -734,3 +734,52 @@ actions, the relation that must hold, and the requirement intent.
   blocking-pool placement, and startup-hook composition anchors are pinned deterministically on
   an unprivileged host, while the absence tokens are proven absent from the mounted server and
   example sources with affirmative and clean controls.
+
+### P7S8
+
+- **Actor:** a deterministic host caller running `bash tests/mounted/stale_api_census.sh` from
+  the worktree root (no mount, KVM, or privilege required).
+- **Boundary:** the whole scanned tree excluding `.git`, `.lake`, and build artifacts; the
+  `tests/mounted/`, `tests/writable-mounted/`, `tests/extended-mounted/`, and `tests/dynamic/`
+  paths; the six server sources `tests/mounted/MountedProjection/Server.lean`,
+  `tests/writable-mounted/WritableMounted/{ProjectionServer,PassthroughServer}.lean`,
+  `tests/extended-mounted/ExtendedMounted/{ProjectionServer,PassthroughServer}.lean`, and
+  `tests/dynamic/DynamicMounted/Server.lean`; the nominated base revision `09ad16e` when the
+  scanned root is a git worktree; temporary detector-control fixtures outside the scanned tree;
+  stdout/stderr and exit status.
+- **Given:** the worktree with the explicit-runtime migration, or an isolated archive of base
+  `09ad16e` named by `LEANIN_FUSE_CENSUS_ROOT`; optional `LEANIN_FUSE_CENSUS_BASE`; temporary
+  fixtures only under a temporary directory outside the scanned tree.
+- **When:** the caller runs `bash tests/mounted/stale_api_census.sh` on the worktree and also
+  points `LEANIN_FUSE_CENSUS_ROOT` at an extracted base archive for the stale-entry observation.
+- **Then:**
+  1. on the worktree the script exits `0` with no `FAIL CENSUS` line and one
+     `ok CENSUS/<label>` line per check; `git status --porcelain=v1 -uall` is byte-identical
+     before and after, and the exit trap removes all temporary fixtures;
+  2. each removed mount/source/descriptor/pump/adapter entry-point detector and the stale
+     documentation count and pump-range detectors match an affirmative fixture and do not match a
+     clean fixture containing the current async entry points and current count/range values,
+     printing `control-positive-<label>` and `control-negative-<label>` once per detector;
+  3. on a git worktree `base-removed-entries-present` observes the nominated base revision and
+     finds removed entry-point calls in the scanned server paths; on an archive without `.git`
+     the same label checks the base-style affirmative fixture;
+  4. the whole-tree scan prints zero matches for every detector in the four scanned path
+     prefixes (`server-paths-zero-<label>` for each detector); any outside hit is printed as
+     `CENSUS/outside-hit:` and must lie in the narrow approved-context allowlist of historical
+     record, removal documentation, or detector/contract prose outside the scanned paths, which
+     prints `outside-allowlist`; an unexpected outside hit fails the script;
+  5. each of the six server files contains exactly one `LeanIn.Sched.Executor.new`,
+     `withCarrierLoop`, `LeanIn.Runtime.runOn`, `LeanIn.Runtime.Io.stop`,
+     `Device.runMountedAsync`, `Device.MountOptions`, and `stop.installSignalHandlers`, with no
+     post-run `stop.close`, printing `anchors-<name>` once per file;
+  6. none of the six server files contains a control-module executor, `startCarriers`, or another
+     carrier set (`no-extra-runtime`);
+  7. a git worktree path prints `readonly-git-status-unchanged`; an archive path prints
+     `readonly-archive-root`;
+  8. on the isolated base archive the script exits nonzero and reports
+     `FAIL CENSUS/server-paths-zero-old-entry-*` for the removed entry calls still present in the
+     archived server files, with the synthetic controls and base observation still reported.
+- **Why:** the explicit-runtime migration is pinned by a whole-tree census with affirmative and
+  clean detector controls, a base-revision observation, a narrow outside-context allowlist, and
+  per-server runtime anchors, while keeping stale entry-point names and claims out of the scanned
+  server paths and proving the census is read-only.

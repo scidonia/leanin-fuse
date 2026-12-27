@@ -51,11 +51,11 @@ mounted dynamic package under `tests/dynamic/`; no reconstruction cut is staged.
   on a host where a required privilege or mount capability is unavailable or refused.
 - **Boundary:** `bash tests/dynamic/run.sh` (`unshare -Urm` self-wrap and its `BLOCKED`/
   `FAIL` lines and exit status), the built `leanin-fuse-dynamic-mount` server's `BLOCKED`/`DONE`
-  report lines and exit status, the `Shim.mount` helper invocation through `fusermount3`, and the
-  runner's cleanup trap.
+  report lines and exit status, the mount helper invocation through `fusermount3` inside
+  `Device.runMountedAsync`, and the runner's cleanup trap.
 - **Given:** deterministic blocker probes with a missing or failing `unshare`, a server run where
-  `/dev/fuse` is unavailable, and a server run where `fusermount3` is stubbed to fail so
-  `Shim.mount` is refused; temporary run directories outside the repository.
+  `/dev/fuse` is unavailable, and a server run where `fusermount3` is stubbed to fail so the
+  `Device.runMountedAsync` mount is refused; temporary run directories outside the repository.
 - **When:** invoke the runner with `unshare` unavailable or failing; invoke the server when
   `/dev/fuse` cannot be opened; invoke the server with a failing `fusermount3` helper.
 - **Then:**
@@ -64,9 +64,9 @@ mounted dynamic package under `tests/dynamic/`; no reconstruction cut is staged.
      line and exits nonzero without printing `READY` or `ok tests/dynamic/run.sh`;
   2. when `/dev/fuse` is unavailable, the server prints
      `BLOCKED phase=open-fuse errno=2 detail=/dev/fuse is unavailable ...` and exits nonzero;
-  3. when `Shim.mount` is refused, the server prints
-     `BLOCKED phase=mount errno=<shim errno> detail=<exact shim error> mountTool=fusermount3 ...`
-     and exits nonzero;
+  3. when the mount helper is refused, the server prints
+     `BLOCKED phase=mount errno=<derived shim errno> detail=<exact device mount detail>
+     mountTool=fusermount3 ...` and exits nonzero;
   4. no mount failure is skipped or reported as success (`ok`/`READY`/`DONE status=ok` absent on
      the blocked path), and `DONE` on a server blocker has `status=error` with `cleanUnmount=ok`;
   5. the run cleans up any partial mount and removes its temporary trees on every blocked path.
@@ -77,9 +77,10 @@ mounted dynamic package under `tests/dynamic/`; no reconstruction cut is staged.
 
 - **Actor:** an unprivileged host user running the mounted dynamic client driver against the live
   `leanin-fuse-dynamic-mount` server over `/dev/fuse` and `fusermount3`.
-- **Boundary:** the mounted filesystem at the temporary mountpoint, the synchronous control file
-  lookup channel (`.control-apply-<seq>` returning `ENOENT`), the server `REFRESH`/`CACHE`/
-  `STATE` report lines, `/proc/self/mountinfo`, and the driver's `ok`/`FAIL` lines and exit status.
+- **Boundary:** the mounted filesystem at the temporary mountpoint, the control file lookup
+  channel (`.control-apply-<seq>` awaited asynchronously on the pump runtime and returning
+  `ENOENT`), the server `REFRESH`/`CACHE`/`STATE` report lines, `/proc/self/mountinfo`, and the
+  driver's `ok`/`FAIL` lines and exit status.
 - **Given:** a freshly mounted server serving the deterministic base fixture: root listing
   `[.metadata.json, dir]` and `dir` listing `[.metadata.json, change.txt, keep.txt, remove.txt]`
   with exact bytes `keep-v1\n`, `change-v1\n`, `remove-v1\n`, root metadata v1, and dir metadata
@@ -149,9 +150,9 @@ mounted dynamic package under `tests/dynamic/`; no reconstruction cut is staged.
 
 - **Actor:** an unprivileged host user issuing generation-checked cache fill and observe control
   commands to the live mounted dynamic server.
-- **Boundary:** the synchronous control lookup channel and server `CACHE` and `STATE` and `STATS`
-  report lines, the state cell snapshot generation and per-path cache entries, and the driver's
-  assertions and exit status.
+- **Boundary:** the control lookup channel (awaited asynchronously on the pump runtime) and server
+  `CACHE` and `STATE` and `STATS` report lines, the state cell snapshot generation and per-path
+  cache entries, and the driver's assertions and exit status.
 - **Given:** the freshly mounted fixture at generation 0, and the changed fixture installed by one
   `refresh-basic`.
 - **When:** before refresh apply `cache-fill 0 dir/keep.txt 1` and
