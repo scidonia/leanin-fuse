@@ -1368,7 +1368,7 @@ moves every runtime owner to the caller: the libraries expose only runtime-agnos
 the package checks create their own explicit runtime at their entry point. The single JSON block
 below records the manifest for `dag/shared-runtime`:
 
-```json
+```text
 {
   "version": 2,
   "amendments": [
@@ -1518,3 +1518,48 @@ caller-owned runtimes. Known dependency limit: pinned LeanIn `v0.34.1` stalls re
 (`scidonia/leanin` issue #331), so real mounted FUSE servers drive the pump on the
 single-loop shape until that upstream wake gap is fixed; the `runMountedAsync` API does not
 change when it is.
+
+## 11. LeanIn v0.34.2 pin and multi-carrier mounted verification DAG manifest
+
+This DAG bumps the repository LeanIn pins from v0.34.0 to v0.34.2 (the cross-carrier IoSource own-wake
+patch tracked as `scidonia/leanin` issue #331) and moves the device mounted smoke onto a caller-owned
+multi-carrier runtime so real `/dev/fuse` reads exercise the fixed cross-carrier wake path. The single
+JSON block below records the manifest for `dag/leanin-pin-0342`:
+
+```json
+{
+  "version": 2,
+  "collector": "dag/leanin-pin-0342",
+  "base": "main",
+  "merge": "merge",
+  "delivery": "branch",
+  "ci": "advisory",
+  "gate": "nix develop \"path:$PWD\" -c bash -c 'set -e; lake build; lake build fuse-check fuse-session-check; lake exe fuse-check; lake exe fuse-session-check; for f in tests/FuseProjectionCheck.lean tests/FuseMemCheck.lean tests/FuseDynamicCheck.lean tests/FuseNotificationCheck.lean; do if [ -f \"$f\" ]; then lake env lean --run \"$f\"; fi; done; (cd packages/leanin-fuse && lake build && lake exe leanin-fuse-check); (cd packages/leanin-fuse-device && lake build && lake build leanin-fuse-device-check leanin-fuse-shim-contract-check leanin-fuse-pump-contract-check leanin-fuse-integration-check leanin-fuse-mounted-smoke leanin-fuse-dynamic-contract-check leanin-fuse-passthrough-contract-check leanin-fuse-mounted-passthrough); bash tests/device/run.sh; bash tests/passthrough/run.sh --deterministic-only; bash tests/passthrough/PassthroughScopeCheck.sh; bash tests/example/run.sh; bash tests/writable-example/run.sh; bash tests/dynamic-example/run.sh; for d in tests/mounted tests/writable-mounted tests/extended-mounted tests/dynamic examples/cached-projection examples/writable-projection examples/dynamic-projection; do if [ -f \"$d/lakefile.lean\" ]; then (cd \"$d\" && lake build); fi; done; bash tests/mounted/scope_audit.sh; bash tests/mounted/stale_api_census.sh; bash tests/writable-mounted/scope_audit.sh; bash tests/extended-mounted/scope_audit.sh; bash tests/integration/run.sh; bash tests/device/docs_audit.sh'",
+  "interfaces": [],
+  "settlements": [],
+  "items": [
+    {
+      "id": "P1",
+      "title": "Pin LeanIn v0.34.2 and verify multi-carrier mounted smoke",
+      "outcome": "Every LeanIn-dependent package, example, and mounted/dynamic test package pins and resolves LeanIn v0.34.2 (tag v0.34.2, commit 10af664b9d93b25d63bb23b7f5d16472c01a5964) in its lakefile, lake-manifest.json, audit/check assertions, contracts, and documentation; the device mounted smoke drives Device.runMountedAsync on a multi-carrier Runtime.runCarriersWait executor and passes the read-only and writable mounted smokes cleanly, confirming the v0.34.2 IoSource cross-carrier owner-wake fix on real /dev/fuse; ROADMAP, package/root/test docs, scope audits, docs audit, and integration pin checks agree with v0.34.2 and no v0.34.0 pin assertion or stale single-loop requirement remains.",
+      "dependsOn": [],
+      "ownedPaths": [
+        "packages/",
+        "examples/",
+        "tests/",
+        "README.md",
+        "AGENTS.md",
+        "ROADMAP.md"
+      ],
+      "profile": "Standard",
+      "workflow": "build-first",
+      "evidence": [
+        "all nine LeanIn-dependent packages resolve LeanIn v0.34.2 in lakefile and lake-manifest and pass their build/check suites, with no v0.34.0 pin claim remaining",
+        "device mounted smoke read-only and writable runs drive runMountedAsync on a caller-owned multi-carrier Runtime.runCarriersWait executor and finish cleanUnmount=ok under pinned LeanIn v0.34.2; documented base observation is the v0.34.0 cross-carrier IoSource hang",
+        "root checks, package/device/passthrough/example/dynamic/mounted checks, scope audits, stale-API census, integration runner, and docs audit green on the final tree"
+      ],
+      "commit": "Pin LeanIn v0.34.2 and verify multi-carrier mounted pump"
+    }
+  ]
+}
+```
