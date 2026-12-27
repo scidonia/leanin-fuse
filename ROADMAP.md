@@ -1487,3 +1487,34 @@ below records the manifest for `dag/shared-runtime`:
   ]
 }
 ```
+
+## 10. Shared-runtime task entries delivery
+
+The shared-runtime work DAG (`dag/shared-runtime`, items R1 and R2) landed on the combined tree
+for the v0.6.0 release. The `LeanInFuse` adapter and `LeanInFuseDevice` libraries now expose
+only runtime-agnostic `LeanIn.Task.Async` entries on the caller's runtime: `Adapter.runAsync`,
+`Pump.runAsync`, and the device entries `Device.runSourcesAsync`,
+`Device.runDescriptorsAsync`, and `Device.runMountedAsync` with `Device.MountOptions`
+(`mountpoint`, `fsname`, `writable`) and `Pump.Error.mountFailed`. The libraries no longer create
+an executor, carriers, or a carrier loop and never call `LeanIn.Runtime.Io.stop` (the PUMP15
+static audit guards both package libraries against reintroducing those tokens). The old
+`Adapter.run`, `Pump.run`, `Device.runSources`, `Device.runDescriptors`, and
+`Device.runMounted` entries are removed; `runMountedAsync` validates configuration before
+contact, mounts inside the task, adopts/registers sources on the calling carrier, delivers the
+live pump to `Pump.Hooks.onPump`, and closes the stop descriptor and unmounts once on every
+exit path (mount failure closes the borrowed stop descriptor once, returns `mountFailed`, and
+runs no unmount or hooks).
+
+Every mounted server under `tests/mounted/`, `tests/writable-mounted/`,
+`tests/extended-mounted/`, and `tests/dynamic/`, together with the device and passthrough
+mounted smokes, now creates its own explicit `LeanIn.Sched.Executor` at its entry point and
+drives `Device.runMountedAsync` on a single caller-owned carrier loop
+(`LeanIn.Runtime.withCarrierLoop`/`runOn`, with teardown in the server entry), passing mount
+options instead of pre-mounting. Mounted READMEs, contracts, scope audits, and the
+`tests/mounted/stale_api_census.sh` census match the final tree; the device pump contract is
+811 cases across `PUMP1–PUMP27`, with PUMP27 covering the shared-runtime entries on
+caller-owned runtimes. Known dependency limit: pinned LeanIn `v0.34.1` stalls real `/dev/fuse`
+`IoSource` operations submitted from a carrier other than the registered loop owner
+(`scidonia/leanin` issue #331), so real mounted FUSE servers drive the pump on the
+single-loop shape until that upstream wake gap is fixed; the `runMountedAsync` API does not
+change when it is.
