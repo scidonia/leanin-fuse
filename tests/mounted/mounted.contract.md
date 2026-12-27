@@ -599,7 +599,7 @@ actions, the relation that must hold, and the requirement intent.
      `runtime-handle-submit-detector-positive-control`,
      `no-runtime-handle-submit-in-mounted-server-or-example`,
      `sched-executor-detector-positive-control`,
-     `no-sched-executor-in-mounted-server-or-example`,
+     `no-sched-executor-in-mounted-example`,
      `start-carriers-detector-positive-control`,
      `no-start-carriers-in-mounted-server-or-example`,
      `packages-examples-no-p7-fallback`, `eperm-not-masked-blocked-emit`,
@@ -625,8 +625,8 @@ actions, the relation that must hold, and the requirement intent.
   4. `git status --porcelain=v1 -uall` before and after is byte-identical (the audit is
      read-only and leaves no tracked/untracked/ignored temp artifacts under the repository);
   5. no `FAIL SCOPE` line and no `fatal`/`error`/git error line appears in stdout/stderr.
-- **Why:** the standalone audit must pin the single-runtime/async/no-Bridge composition anchors
-  and permitted-path confinement with affirmative controls, and remain read-only.
+- **Why:** the standalone audit must pin the explicit entry-runtime/async/no-Bridge composition
+  anchors and permitted-path confinement with affirmative controls, and remain read-only.
 
 ### P7S6B
 
@@ -667,7 +667,7 @@ actions, the relation that must hold, and the requirement intent.
      `no-cached-projection-bridge-in-mounted-server-or-example`,
      `no-control-executor-in-mounted-server-or-example`,
      `no-runtime-handle-submit-in-mounted-server-or-example`,
-     `no-sched-executor-in-mounted-server-or-example`,
+     `no-sched-executor-in-mounted-example`,
      `no-start-carriers-in-mounted-server-or-example`;
   4. raw report/guest evidence remains present in gate output: exactly one raw
      `READY`/`STATS`/`DONE`, `GUEST-PASS mounted-vm`, `GUEST-KERNEL-CONFIG
@@ -699,9 +699,11 @@ actions, the relation that must hold, and the requirement intent.
 - **Then:**
   1. the script exits 0 with no `FAIL` line and each check prints `ok p7s7/...` exactly once;
   2. **absent mechanisms (each separately checked with affirmative and clean controls):**
-     `CachedProjection.Bridge`, `Control.Executor`, `Runtime.Handle.submit`, `Sched.Executor`,
-     and `startCarriers` each report zero matches in the composition source set; each
-     affirmative-control fixture matches its token and each clean fixture matches nothing;
+     `CachedProjection.Bridge`, `Control.Executor`, `Runtime.Handle.submit`, and `startCarriers`
+     each report zero matches in the composition source set; `Sched.Executor` reports zero
+     matches in the mounted cached-projection example sources only (the server requires the
+     explicit entry executor); each affirmative-control fixture matches its token and each clean
+     fixture matches nothing;
   3. **mounted Handler direct async Service:** the `.read` branch extracted from
      `tests/mounted/MountedProjection/Handler.lean` (from `.read` through the line before
      `.release`) contains `CachedProjection.Service.handleRequestAsync` and contains none of
@@ -714,16 +716,70 @@ actions, the relation that must hold, and the requirement intent.
      defines `applyCommand` and `applyLine` returning `LeanIn.Task.Async`, and contains none of
      `structure Executor`, `namespace Executor`, `LeanIn.Sched.Executor`,
      `Runtime.Handle.submit`, `startCarriers`;
-  5. **mounted Server single runtime and startup hook:** `tests/mounted/MountedProjection/Server.lean`
-     contains `onStart :=`, `Fixture.setup`, `Pump.BlockingRunner.new`,
-     `Pump.BlockingRunner.shutdown`, `Device.runMounted`, `Pump.Config`/`Pump.Handler`/
-     `Pump.Hooks`, `onFuseSource`, `Backing.passthroughSessionConfig`,
-     `Backing.passthroughEnabled`, and contains none of `Bridge.new`, `bridge.close`,
-     `Control.Executor`, `controlExec.close`;
+  5. **mounted Server explicit runtime composition and startup hook:**
+     `tests/mounted/MountedProjection/Server.lean` contains exactly one
+     `LeanIn.Sched.Executor.new`, `withCarrierLoop`, `runOn`, `Io.stop`,
+     `Device.runMountedAsync`, `MountOptions`, `stop.installSignalHandlers`, `onStart :=`,
+     `Fixture.setup`, `Pump.BlockingRunner.new`, `Pump.BlockingRunner.shutdown`,
+     `Pump.Config`/`Pump.Handler`/`Pump.Hooks`, `onFuseSource`, `onBeforeClose`,
+     `Backing.passthroughSessionConfig`, and `Backing.passthroughEnabled`; it contains none of
+     `Bridge.new`, `bridge.close`, `Control.Executor`, `controlExec.close`, the removed
+     mount/source/descriptor/pump/adapter run entry points, or a direct shim mount/unmount or
+     post-run stop close (the removed-entry and direct-mount detector patterns are assembled at
+     runtime, with affirmative and clean controls);
   6. **read-only:** the script performs no repository writes and leaves
      `git status --porcelain=v1 -uall` byte-identical before/after; temporary fixtures live
      under a temporary directory outside the repository and are removed by an exit trap.
-- **Why:** the single-runtime, direct-`Service.handleRequestAsync`, async-control,
+- **Why:** the explicit entry-runtime, direct-`Service.handleRequestAsync`, async-control,
   blocking-pool placement, and startup-hook composition anchors are pinned deterministically on
-  an unprivileged host, while the same absence tokens are proven absent from the mounted server
-  and example sources with affirmative and clean controls.
+  an unprivileged host, while the absence tokens are proven absent from the mounted server and
+  example sources with affirmative and clean controls.
+
+### P7S8
+
+- **Actor:** a deterministic host caller running `bash tests/mounted/stale_api_census.sh` from
+  the worktree root (no mount, KVM, or privilege required).
+- **Boundary:** the whole scanned tree excluding `.git`, `.lake`, and build artifacts; the
+  `tests/mounted/`, `tests/writable-mounted/`, `tests/extended-mounted/`, and `tests/dynamic/`
+  paths; the six server sources `tests/mounted/MountedProjection/Server.lean`,
+  `tests/writable-mounted/WritableMounted/{ProjectionServer,PassthroughServer}.lean`,
+  `tests/extended-mounted/ExtendedMounted/{ProjectionServer,PassthroughServer}.lean`, and
+  `tests/dynamic/DynamicMounted/Server.lean`; the nominated base revision `09ad16e` when the
+  scanned root is a git worktree; temporary detector-control fixtures outside the scanned tree;
+  stdout/stderr and exit status.
+- **Given:** the worktree with the explicit-runtime migration, or an isolated archive of base
+  `09ad16e` named by `LEANIN_FUSE_CENSUS_ROOT`; optional `LEANIN_FUSE_CENSUS_BASE`; temporary
+  fixtures only under a temporary directory outside the scanned tree.
+- **When:** the caller runs `bash tests/mounted/stale_api_census.sh` on the worktree and also
+  points `LEANIN_FUSE_CENSUS_ROOT` at an extracted base archive for the stale-entry observation.
+- **Then:**
+  1. on the worktree the script exits `0` with no `FAIL CENSUS` line and one
+     `ok CENSUS/<label>` line per check; `git status --porcelain=v1 -uall` is byte-identical
+     before and after, and the exit trap removes all temporary fixtures;
+  2. each removed mount/source/descriptor/pump/adapter entry-point detector and the stale
+     documentation count and pump-range detectors match an affirmative fixture and do not match a
+     clean fixture containing the current async entry points and current count/range values,
+     printing `control-positive-<label>` and `control-negative-<label>` once per detector;
+  3. on a git worktree `base-removed-entries-present` observes the nominated base revision and
+     finds removed entry-point calls in the scanned server paths; on an archive without `.git`
+     the same label checks the base-style affirmative fixture;
+  4. the whole-tree scan prints zero matches for every detector in the four scanned path
+     prefixes (`server-paths-zero-<label>` for each detector); any outside hit is printed as
+     `CENSUS/outside-hit:` and must lie in the narrow approved-context allowlist of historical
+     record, removal documentation, or detector/contract prose outside the scanned paths, which
+     prints `outside-allowlist`; an unexpected outside hit fails the script;
+  5. each of the six server files contains exactly one `LeanIn.Sched.Executor.new`,
+     `withCarrierLoop`, `LeanIn.Runtime.runOn`, `LeanIn.Runtime.Io.stop`,
+     `Device.runMountedAsync`, `Device.MountOptions`, and `stop.installSignalHandlers`, with no
+     post-run `stop.close`, printing `anchors-<name>` once per file;
+  6. none of the six server files contains a control-module executor, `startCarriers`, or another
+     carrier set (`no-extra-runtime`);
+  7. a git worktree path prints `readonly-git-status-unchanged`; an archive path prints
+     `readonly-archive-root`;
+  8. on the isolated base archive the script exits nonzero and reports
+     `FAIL CENSUS/server-paths-zero-old-entry-*` for the removed entry calls still present in the
+     archived server files, with the synthetic controls and base observation still reported.
+- **Why:** the explicit-runtime migration is pinned by a whole-tree census with affirmative and
+  clean detector controls, a base-revision observation, a narrow outside-context allowlist, and
+  per-server runtime anchors, while keeping stale entry-point names and claims out of the scanned
+  server paths and proving the census is read-only.

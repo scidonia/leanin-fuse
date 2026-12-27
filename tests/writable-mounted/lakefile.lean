@@ -34,8 +34,9 @@ lean_lib WritableMounted where
   globs := #[.one `WritableMounted, .submodules `WritableMounted]
 
 /-- The mounted writable-projection server executable. It composes
-`WritableProjection.Service` directly with `LeanInFuseDevice.Device.runMounted` / `Pump` /
-`Backing` / `Shim` and links the device shim archive through the package dependency plus LeanIn's
+`WritableProjection.Service` directly with `LeanInFuseDevice.Device.runMountedAsync` /
+`MountOptions` / `Pump` / `Backing` / `Shim` on one explicit caller-owned entry executor and
+carrier loop, and links the device shim archive through the package dependency plus LeanIn's
 native libraries. Its root module is `ServerMain`; it is a default target so `lake build` in this
 package produces both the harness library and the server. -/
 @[default_target]

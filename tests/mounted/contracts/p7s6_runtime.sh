@@ -221,7 +221,7 @@ static_required_labels=(
   "no-cached-projection-bridge-in-mounted-server-or-example"
   "no-control-executor-in-mounted-server-or-example"
   "no-runtime-handle-submit-in-mounted-server-or-example"
-  "no-sched-executor-in-mounted-server-or-example"
+  "no-sched-executor-in-mounted-example"
   "no-start-carriers-in-mounted-server-or-example"
 )
 check_num_eq "required runtime label count" "${#runtime_labels[@]}" 18

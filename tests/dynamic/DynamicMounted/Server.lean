@@ -12,8 +12,8 @@ import DynamicMounted.Control
 # `DynamicMounted.Server`
 
 The mounted dynamic projection server executable. It composes the in-memory `Fuse.Mem` provider
-with `LeanInFuse.Dynamic.StateCell`/`Refresher`, `LeanInFuseDevice.Pump`/`Device.runMounted`, and
-the native mount shim `Shim.mount`.
+with `LeanInFuse.Dynamic.StateCell`/`Refresher` and `LeanInFuseDevice.Device.runMountedAsync`
+with `MountOptions` on one explicit caller-owned entry `LeanIn.Sched.Executor` and carrier loop.
 
 Usage:
 
@@ -24,20 +24,38 @@ leanin-fuse-dynamic-mount <mountpoint> <control-path> <report-path>
 `control-path` is the host file read by the control lookup channel (`.control-apply-<seq>` at the
 mount root; see `DynamicMounted.Control`). `report-path` receives every machine-readable line.
 
-The server mounts read-only, serves the fixture through `Pump.newMemHandler` over the shared
-`Fuse.Mem.State` mutex wrapped by `StateCell.ofMutex`, and on `Pump.Hooks.onPump` creates a
-`Refresher` over that cell whose sink is `Pump.toSink pump`. Control lookups apply deterministic
-refreshes, generation-checked cache fills/observations, and state observations; the refresh runs
-through the `Refresher` blocking pool off the carrier loop and its derived invalidations are
-emitted as validated unique-0 notification frames through the pump writer.
+Startup and request flow:
 
-`Pump.Hooks.onNegotiated` emits one `READY` line with the mount tool, dotted mount tool version,
-negotiated protocol `major.minor`, flags, flags2, maxStackDepth, notification negotiation status
-(`negotiated` when the negotiated minor is at least `Fuse.Session.notificationMinMinor`, else
-`unsupported`), `pump=leanin-iosource`, and mountpoint. Mount failures report an exact `BLOCKED
-phase=mount|open-fuse ...` line and exit nonzero. After the pump drains and unmounts, the server
-reports `STATS` and `DONE` with clean-unmount status and exits zero only when the run succeeded
-and the mountpoint is no longer listed in `/proc/self/mountinfo`.
+1. create the single caller-owned entry `LeanIn.Sched.Executor` and the stop descriptor, and
+   install SIGINT/SIGTERM handlers on the stop descriptor; if `/dev/fuse` is unavailable, close
+   the stop descriptor once, uninstall the signal handlers, and report the exact `BLOCKED
+   phase=open-fuse errno=2 ...` and `DONE` lines without mounting;
+2. create the memory handler, state cell, references, stats, and thin async `Pump.Handler` before
+   mounting;
+3. drive `Device.runMountedAsync` with `MountOptions` (`fsname := "leanin-fuse-dynamic"`,
+   `writable := false`) inside `LeanIn.Runtime.withCarrierLoop` / `LeanIn.Runtime.runOn` on that
+   executor, so the device mounts read-only through `fusermount3` and every pump source binds to
+   the calling carrier; the server mounts read-only, serves the fixture through
+   `Pump.newMemHandler` over the shared `Fuse.Mem.State` mutex wrapped by
+   `StateCell.ofMutex`, and on `Pump.Hooks.onPump` creates a `Refresher` over that cell whose
+   sink is `Pump.toSink pump`;
+4. control lookups run asynchronously on the pump runtime and await `Refresher.refresh` directly
+   with no separate executor, applying deterministic refreshes, generation-checked cache
+   fills/observations, and state observations; the refresh runs through the `Refresher` blocking
+   pool off the carrier loop and its derived invalidations are emitted as validated unique-0
+   notification frames through the pump writer;
+5. `Pump.Hooks.onNegotiated` emits one `READY` line with the mount tool, dotted mount tool
+   version, negotiated protocol `major.minor`, flags, flags2, maxStackDepth, notification
+   negotiation status (`negotiated` when the negotiated minor is at least
+   `Fuse.Session.notificationMinMinor`, else `unsupported`), `pump=leanin-iosource`, and
+   mountpoint;
+6. stop the carrier runtime with `LeanIn.Runtime.Io.stop` and uninstall the signal handlers
+   immediately after the carrier block; the device owns closing the stop descriptor and unmounting
+   once. On a mount failure, close any server-owned refresher, report the exact `BLOCKED
+   phase=mount ...` and `DONE status=error cleanUnmount=ok ...` lines, and exit nonzero without
+   unmounting. On every other outcome, close the refresher, check `/proc/self/mountinfo`, report
+   `STATS` and `DONE`, emit `ERROR-DETAIL` diagnostics, and exit zero only when the run succeeded
+   and the mountpoint is no longer listed.
 -/
 
 namespace DynamicMounted
@@ -111,7 +129,6 @@ end StatsCell
 structure Context where
   cell : StateCell
   refresher : IO.Ref (Option Refresher)
-  controlExec : Control.Executor
   controlFile : String
   report : Reporter
   stop : Shim.StopDescriptor
@@ -122,18 +139,27 @@ structure Context where
   attrs : Std.Mutex (List (NodeId × Attr))
   errorsRef : IO.Ref (List String)
 
-private def describeShimError : Shim.Error → String
-  | .invalidArgument message => s!"invalid argument: {message}"
-  | .system errno message => s!"system error (errno {errno}): {message}"
-  | .helperUnavailable errno message => s!"helper unavailable (errno {errno}): {message}"
-  | .helperFailed exitCode signal message =>
-    s!"helper failed (exit {repr exitCode}, signal {repr signal}): {message}"
-  | .protocol message => s!"protocol error: {message}"
-
-private def shimErrno : Shim.Error → String
-  | .system errno _ => toString errno
-  | .helperUnavailable errno _ => toString errno
-  | _ => "none"
+/-- Derive the displayed mount errno from the device's verbatim mount-failure detail. Only the
+`helper unavailable (errno N)` and `system error (errno N)` prefixes carry an errno; every other
+detail displays `none`. -/
+private def mountDetailErrno (detail : String) : String :=
+  let prefixErrno : String → Option String := fun pfx =>
+    if detail.startsWith pfx then
+      let chars := detail.toList.drop pfx.length
+      let digits := chars.takeWhile (fun c => c >= '0' && c <= '9')
+      let after := chars.drop digits.length
+      match digits, after with
+      | [], _ => none
+      | _, ')' :: _ => some (String.ofList digits)
+      | _, _ => none
+    else
+      none
+  match prefixErrno "helper unavailable (errno " with
+  | some errno => errno
+  | none =>
+    match prefixErrno "system error (errno " with
+    | some errno => errno
+    | none => "none"
 
 private def mountpointListed (path : String) : IO (Except String Bool) := do
   try
@@ -192,8 +218,8 @@ private def nodeToken (state : Fuse.Mem.State) (path : Provider.Path) : String :
   | none => "none"
 
 private def handleControl (ctx : Context) (seq : Nat) :
-    IO (Except Fuse.Errno Fuse.Reply) := do
-  let fileResult : Except String String ←
+    LeanIn.Task.Async (Except Fuse.Errno Fuse.Reply) := do
+  let fileResult : Except String String ← LeanIn.Task.Async.ofIO <| do
     try
       let content ← IO.FS.readFile ctx.controlFile
       let lines :=
@@ -207,78 +233,83 @@ private def handleControl (ctx : Context) (seq : Nat) :
       pure (.error "control-file-unreadable")
   match fileResult with
   | .error detail =>
-    emitControl ctx seq "error" detail
+    LeanIn.Task.Async.ofIO (emitControl ctx seq "error" detail)
     pure (.error .noent)
   | .ok line =>
     match Control.parseCommand line with
     | .error detail =>
-      emitControl ctx seq "error" detail
+      LeanIn.Task.Async.ofIO (emitControl ctx seq "error" detail)
       pure (.error .noent)
     | .ok command =>
       match command with
       | .refreshBasic =>
-        match ← ctx.refresher.get with
+        let refresher? ← LeanIn.Task.Async.ofIO ctx.refresher.get
+        match refresher? with
         | none =>
-          emitControl ctx seq "error" "refresher-not-ready"
+          LeanIn.Task.Async.ofIO (emitControl ctx seq "error" "refresher-not-ready")
           pure (.error .noent)
         | some refresher =>
-          let action : LeanIn.Task.Async
-              (Except Fuse.Errno (Except RefreshError RefreshOutcome)) := do
-            let outcome ← Refresher.refresh refresher primaryScope changedProvider
-            pure (.ok outcome)
-          match ← Control.Executor.submit ctx.controlExec action with
+          match ← Refresher.refresh refresher primaryScope changedProvider with
           | .error _ =>
-            emitControl ctx seq "error" "refresh-submit-error"
+            LeanIn.Task.Async.ofIO (emitControl ctx seq "error" "refresh-failed")
             pure (.error .noent)
-          | .ok (.error _) =>
-            emitControl ctx seq "error" "refresh-failed"
-            pure (.error .noent)
-          | .ok (.ok outcome) =>
-            StatsCell.modify ctx.stats fun current =>
-              { current with
-                controls := current.controls + 1
-                refreshes := current.refreshes + 1
-                notificationsEmitted :=
-                  current.notificationsEmitted + outcome.emission.emitted
-                notificationsSuppressed :=
-                  current.notificationsSuppressed + outcome.emission.suppressed.length }
-            let notifStatus ← ctx.notificationStatusRef.get
-            reportSafe ctx
-              s!"REFRESH seq={seq} generation={outcome.report.generation} changed={outcome.report.changed.length} removed={outcome.report.removed.length} invalidations={outcome.invalidations.length} emitted={outcome.emission.emitted} suppressed={outcome.emission.suppressed.length} notifications={notifStatus}"
-            emitControl ctx seq "ok" "refresh-basic"
+          | .ok outcome =>
+            LeanIn.Task.Async.ofIO <|
+              StatsCell.modify ctx.stats fun current =>
+                { current with
+                  controls := current.controls + 1
+                  refreshes := current.refreshes + 1
+                  notificationsEmitted :=
+                    current.notificationsEmitted + outcome.emission.emitted
+                  notificationsSuppressed :=
+                    current.notificationsSuppressed + outcome.emission.suppressed.length }
+            let notifStatus ← LeanIn.Task.Async.ofIO ctx.notificationStatusRef.get
+            LeanIn.Task.Async.ofIO <|
+              reportSafe ctx
+                s!"REFRESH seq={seq} generation={outcome.report.generation} changed={outcome.report.changed.length} removed={outcome.report.removed.length} invalidations={outcome.invalidations.length} emitted={outcome.emission.emitted} suppressed={outcome.emission.suppressed.length} notifications={notifStatus}"
+            LeanIn.Task.Async.ofIO (emitControl ctx seq "ok" "refresh-basic")
             pure (.error .noent)
       | .cacheFill observed path version =>
-        let result ← StateCell.fillCache ctx.cell primaryScope observed path version
-        StatsCell.modify ctx.stats fun current =>
-          { current with
-            controls := current.controls + 1
-            cacheFills := current.cacheFills + 1
-            cacheAccepts := current.cacheAccepts + (if result.accepted then 1 else 0)
-            cacheRejects := current.cacheRejects + (if result.accepted then 0 else 1) }
-        let snapshot? ← StateCell.snapshotFor? ctx.cell primaryScope
-        reportSafe ctx
-          s!"CACHE seq={seq} action=fill path={Control.pathToken path} observedGeneration={observed} version={version} accepted={if result.accepted then "true" else "false"} generation={result.generation} entry={entryToken snapshot? path}"
-        emitControl ctx seq "ok" "cache-fill"
+        let result ← LeanIn.Task.Async.ofIO <|
+          StateCell.fillCache ctx.cell primaryScope observed path version
+        LeanIn.Task.Async.ofIO <|
+          StatsCell.modify ctx.stats fun current =>
+            { current with
+              controls := current.controls + 1
+              cacheFills := current.cacheFills + 1
+              cacheAccepts := current.cacheAccepts + (if result.accepted then 1 else 0)
+              cacheRejects := current.cacheRejects + (if result.accepted then 0 else 1) }
+        let snapshot? ← LeanIn.Task.Async.ofIO <|
+          StateCell.snapshotFor? ctx.cell primaryScope
+        LeanIn.Task.Async.ofIO <|
+          reportSafe ctx
+            s!"CACHE seq={seq} action=fill path={Control.pathToken path} observedGeneration={observed} version={version} accepted={if result.accepted then "true" else "false"} generation={result.generation} entry={entryToken snapshot? path}"
+        LeanIn.Task.Async.ofIO (emitControl ctx seq "ok" "cache-fill")
         pure (.error .noent)
       | .cacheObserve path =>
-        let snapshot? ← StateCell.snapshotFor? ctx.cell primaryScope
+        let snapshot? ← LeanIn.Task.Async.ofIO <|
+          StateCell.snapshotFor? ctx.cell primaryScope
         let generation := snapshot?.map (fun snapshot => snapshot.generation) |>.getD 0
-        StatsCell.modify ctx.stats fun current =>
-          { current with controls := current.controls + 1 }
-        reportSafe ctx
-          s!"CACHE seq={seq} action=observe path={Control.pathToken path} generation={generation} entry={entryToken snapshot? path}"
-        emitControl ctx seq "ok" "cache-observe"
+        LeanIn.Task.Async.ofIO <|
+          StatsCell.modify ctx.stats fun current =>
+            { current with controls := current.controls + 1 }
+        LeanIn.Task.Async.ofIO <|
+          reportSafe ctx
+            s!"CACHE seq={seq} action=observe path={Control.pathToken path} generation={generation} entry={entryToken snapshot? path}"
+        LeanIn.Task.Async.ofIO (emitControl ctx seq "ok" "cache-observe")
         pure (.error .noent)
       | .observe =>
-        let state ← StateCell.state ctx.cell
+        let state ← LeanIn.Task.Async.ofIO (StateCell.state ctx.cell)
         let primary? := Fuse.Mem.snapshotFor? state primaryScope
         let secondary? := Fuse.Mem.snapshotFor? state secondaryScope
         let generation := primary?.map (fun snapshot => snapshot.generation) |>.getD 0
-        StatsCell.modify ctx.stats fun current =>
-          { current with controls := current.controls + 1 }
-        reportSafe ctx
-          s!"STATE seq={seq} generation={generation} keepNode={nodeToken state ["dir", "keep.txt"]} changeNode={nodeToken state ["dir", "change.txt"]} removedNode={nodeToken state ["dir", "remove.txt"]} addedNode={nodeToken state ["added.txt"]} retiredCount={state.retiredNodeIds.length} metadataPrimary={metadataVersionToken primary? ["dir"]} metadataSecondary={metadataVersionToken secondary? ["dir"]}"
-        emitControl ctx seq "ok" "observe"
+        LeanIn.Task.Async.ofIO <|
+          StatsCell.modify ctx.stats fun current =>
+            { current with controls := current.controls + 1 }
+        LeanIn.Task.Async.ofIO <|
+          reportSafe ctx
+            s!"STATE seq={seq} generation={generation} keepNode={nodeToken state ["dir", "keep.txt"]} changeNode={nodeToken state ["dir", "change.txt"]} removedNode={nodeToken state ["dir", "remove.txt"]} addedNode={nodeToken state ["added.txt"]} retiredCount={state.retiredNodeIds.length} metadataPrimary={metadataVersionToken primary? ["dir"]} metadataSecondary={metadataVersionToken secondary? ["dir"]}"
+        LeanIn.Task.Async.ofIO (emitControl ctx seq "ok" "observe")
         pure (.error .noent)
 
 private def rememberAttr (ctx : Context) (nodeId : NodeId) (attr : Attr) : IO Unit := do
@@ -332,6 +363,13 @@ private def countRequest (stats : StatsCell) (request : Fuse.Request) : IO Unit 
     StatsCell.modify stats fun current => { current with releases := current.releases + 1 }
   | _ => pure ()
 
+private def handleBase (ctx : Context) (base : Pump.Handler) (request : Fuse.Request)
+    (context : Pump.InterruptContext) :
+    LeanIn.Task.Async (Except Fuse.Errno Fuse.Reply) := do
+  LeanIn.Task.Async.ofIO (countRequest ctx.stats request)
+  let result ← base.handle request context
+  LeanIn.Task.Async.ofIO (normalizeResponse ctx request result)
+
 private def newHandler (ctx : Context) (base : Pump.Handler) : Pump.Handler :=
   { handle := fun request context => do
       match request.body with
@@ -345,24 +383,12 @@ private def newHandler (ctx : Context) (base : Pump.Handler) : Pump.Handler :=
               match parseNatDigits suffix with
               | some seq => handleControl ctx seq
               | none =>
-                emitControl ctx 0 "error" "invalid-control-name"
+                LeanIn.Task.Async.ofIO (emitControl ctx 0 "error" "invalid-control-name")
                 pure (.error .noent)
-            else do
-              countRequest ctx.stats request
-              let result ← base.handle request context
-              normalizeResponse ctx request result
-          | none => do
-            countRequest ctx.stats request
-            let result ← base.handle request context
-            normalizeResponse ctx request result
-        else do
-          countRequest ctx.stats request
-          let result ← base.handle request context
-          normalizeResponse ctx request result
-      | _ => do
-        countRequest ctx.stats request
-        let result ← base.handle request context
-        normalizeResponse ctx request result
+            else handleBase ctx base request context
+          | none => handleBase ctx base request context
+        else handleBase ctx base request context
+      | _ => handleBase ctx base request context
     forget := fun nodeid nlookup => base.forget nodeid nlookup }
 
 private def closeRefresher (ref : IO.Ref (Option Refresher)) : IO (List String) := do
@@ -383,6 +409,7 @@ private def devFusePresent : IO Bool := do
     pure false
 
 private def run (mountpoint controlPath reportPath : String) : IO UInt32 := do
+  let e ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 3
   let report ← Reporter.new reportPath
   let pid ← IO.Process.getPID
   let toolVersion ←
@@ -410,109 +437,120 @@ private def run (mountpoint controlPath reportPath : String) : IO UInt32 := do
     report.emit
       s!"DONE pid={pid} status=error cleanUnmount=ok mountTool={Shim.mountTool} mountToolVersion={toolVersion} protocol=unknown mountpoint={mountpoint}"
     return 1
-  match ← Shim.mount mountpoint "leanin-fuse-dynamic" with
-  | .error err =>
-    let _ ← stop.close
-    let _ ← Shim.uninstallStopSignalHandlers
+  let (baseHandler, memMutex) ← Pump.newMemHandler initialState
+  let cell := StateCell.ofMutex memMutex
+  let refresherRef ← IO.mkRef (none : Option Refresher)
+  let stats ← StatsCell.new
+  let protocolRef ← IO.mkRef "unknown"
+  let notificationStatusRef ← IO.mkRef "unknown"
+  let readyEmitted ← IO.mkRef false
+  let errorsRef ← IO.mkRef ([] : List String)
+  let attrs ← Std.Mutex.new ([] : List (NodeId × Attr))
+  let ctx : Context :=
+    { cell := cell
+      refresher := refresherRef
+      controlFile := controlPath
+      report := report
+      stop := stop
+      mountpoint := mountpoint
+      protocolRef := protocolRef
+      notificationStatusRef := notificationStatusRef
+      stats := stats
+      attrs := attrs
+      errorsRef := errorsRef }
+  let handler := newHandler ctx baseHandler
+  let hooks : Pump.Hooks :=
+    { onPump := fun pump => do
+        try
+          let refresher ← Refresher.new cell (Pump.toSink pump) 1
+          refresherRef.set (some refresher)
+        catch err =>
+          errorsRef.modify fun errors => errors ++ [s!"refresher-create: {err}"]
+          let _ ← stop.signal
+      onNegotiated := fun protocol => do
+        let text := s!"{protocol.major}.{protocol.minor}"
+        protocolRef.set text
+        let notifStatus :=
+          if protocol.minor >= Fuse.Session.notificationMinMinor then "negotiated"
+          else "unsupported"
+        notificationStatusRef.set notifStatus
+        let first ← readyEmitted.modifyGet fun emitted => (emitted, true)
+        if !first then
+          try
+            report.emit
+              s!"READY pid={pid} mountTool={Shim.mountTool} mountToolVersion={toolVersion} protocol={text} flags={protocol.flags} flags2={protocol.flags2} maxStackDepth={protocol.maxStackDepth} notifications={notifStatus} pump=leanin-iosource mountpoint={mountpoint}"
+          catch err =>
+            errorsRef.modify fun errors => errors ++ [s!"report: {err}"]
+            let _ ← stop.signal
+        else pure () }
+  let config : Pump.Config :=
+    { maxInFlight := 16, maxQueuedReplies := 16 }
+  let options : Device.MountOptions :=
+    { mountpoint := mountpoint
+      fsname := "leanin-fuse-dynamic"
+      writable := false }
+  -- Sources bind to the calling carrier's loop, so drive the task on one caller-owned carrier
+  -- loop: every pump step then submits on, and is polled by, that loop's owner.
+  let pumpResult : Except Pump.Error Unit ←
+    try
+      let result ← LeanIn.Runtime.withCarrierLoop fun lp =>
+        LeanIn.Runtime.runOn lp e
+          (Device.runMountedAsync options stop config handler hooks)
+      pure result
+    catch err =>
+      pure (.error (.cleanupFailed s!"exception: {err}"))
+  LeanIn.Runtime.Io.stop
+  let uninstallErrors : List String ←
+    match ← Shim.uninstallStopSignalHandlers with
+    | .ok () => pure []
+    | .error errno => pure [s!"uninstall signals: errno {errno}"]
+  match pumpResult with
+  | .error (.mountFailed detail) =>
+    let mut mountDetails := ← errorsRef.get
+    mountDetails := mountDetails ++ uninstallErrors
+    mountDetails := mountDetails ++ (← closeRefresher refresherRef)
     report.emit
-      s!"BLOCKED phase=mount errno={shimErrno err} detail={describeShimError err} mountTool={Shim.mountTool} mountToolVersion={toolVersion} protocol=unknown mountpoint={mountpoint}"
+      s!"BLOCKED phase=mount errno={mountDetailErrno detail} detail={detail} mountTool={Shim.mountTool} mountToolVersion={toolVersion} protocol=unknown mountpoint={mountpoint}"
     report.emit
       s!"DONE pid={pid} status=error cleanUnmount=ok mountTool={Shim.mountTool} mountToolVersion={toolVersion} protocol=unknown mountpoint={mountpoint}"
+    for entry in mountDetails do
+      report.emit s!"ERROR-DETAIL {entry}"
     return 1
-  | .ok mounted =>
-    let (baseHandler, memMutex) ← Pump.newMemHandler initialState
-    let cell := StateCell.ofMutex memMutex
-    let controlExec ← Control.Executor.new 2
-    let refresherRef ← IO.mkRef (none : Option Refresher)
-    let stats ← StatsCell.new
-    let protocolRef ← IO.mkRef "unknown"
-    let notificationStatusRef ← IO.mkRef "unknown"
-    let readyEmitted ← IO.mkRef false
-    let errorsRef ← IO.mkRef ([] : List String)
-    let attrs ← Std.Mutex.new ([] : List (NodeId × Attr))
-    let ctx : Context :=
-      { cell := cell
-        refresher := refresherRef
-        controlExec := controlExec
-        controlFile := controlPath
-        report := report
-        stop := stop
-        mountpoint := mountpoint
-        protocolRef := protocolRef
-        notificationStatusRef := notificationStatusRef
-        stats := stats
-        attrs := attrs
-        errorsRef := errorsRef }
-    let handler := newHandler ctx baseHandler
-    let hooks : Pump.Hooks :=
-      { onPump := fun pump => do
-          try
-            let refresher ← Refresher.new cell (Pump.toSink pump) 1
-            refresherRef.set (some refresher)
-          catch err =>
-            errorsRef.modify fun errors => errors ++ [s!"refresher-create: {err}"]
-            let _ ← stop.signal
-        onNegotiated := fun protocol => do
-          let text := s!"{protocol.major}.{protocol.minor}"
-          protocolRef.set text
-          let notifStatus :=
-            if protocol.minor >= Fuse.Session.notificationMinMinor then "negotiated"
-            else "unsupported"
-          notificationStatusRef.set notifStatus
-          let first ← readyEmitted.modifyGet fun emitted => (emitted, true)
-          if !first then
-            try
-              report.emit
-                s!"READY pid={pid} mountTool={Shim.mountTool} mountToolVersion={toolVersion} protocol={text} flags={protocol.flags} flags2={protocol.flags2} maxStackDepth={protocol.maxStackDepth} notifications={notifStatus} pump=leanin-iosource mountpoint={mountpoint}"
-            catch err =>
-              errorsRef.modify fun errors => errors ++ [s!"report: {err}"]
-              let _ ← stop.signal
-          else pure () }
-    let config : Pump.Config :=
-      { maxInFlight := 16, maxQueuedReplies := 16 }
-    let pumpResult ←
-      try
-        Device.runMounted mounted stop config handler hooks
-      catch err =>
-        pure (.error (.cleanupFailed s!"exception: {err}"))
-    let _ ← Shim.uninstallStopSignalHandlers
-    let mut details := ← errorsRef.get
-    details := details ++ (← closeRefresher refresherRef)
-    try
-      controlExec.close
-    catch err =>
-      details := details ++ [s!"closing control executor: {err}"]
-    let listedResult ← mountpointListed mountpoint
-    let mut pumpOk := true
-    match pumpResult with
-    | .ok () => pure ()
-    | .error err =>
-      pumpOk := false
-      details := details ++ [s!"pump: {Pump.Error.describe err}"]
-    let mut mountpointGone := true
-    match listedResult with
-    | .ok listed =>
-      if listed then
-        mountpointGone := false
-        details := details ++ ["mountpoint still listed in /proc/self/mountinfo"]
-    | .error detail =>
+  | _ => pure ()
+  let mut details := ← errorsRef.get
+  details := details ++ uninstallErrors
+  details := details ++ (← closeRefresher refresherRef)
+  let listedResult ← mountpointListed mountpoint
+  let mut pumpOk := true
+  match pumpResult with
+  | .ok () => pure ()
+  | .error err =>
+    pumpOk := false
+    details := details ++ [s!"pump: {Pump.Error.describe err}"]
+  let mut mountpointGone := true
+  match listedResult with
+  | .ok listed =>
+    if listed then
       mountpointGone := false
-      details := details ++ [detail]
-    let unmountClean := pumpOk && mountpointGone
-    let status := if unmountClean && details.isEmpty then "ok" else "error"
-    let cleanText := if unmountClean then "ok" else "failed"
-    let protocol ← protocolRef.get
-    let notifStatus ← notificationStatusRef.get
-    let snapshot? ← StateCell.snapshotFor? cell primaryScope
-    let generation := snapshot?.map (fun snapshot => snapshot.generation) |>.getD 0
-    let statsSnap ← StatsCell.snapshot stats
-    report.emit
-      s!"STATS pid={pid} generation={generation} opens={statsSnap.opens} reads={statsSnap.reads} releases={statsSnap.releases} controls={statsSnap.controls} refreshes={statsSnap.refreshes} cacheFills={statsSnap.cacheFills} cacheAccepts={statsSnap.cacheAccepts} cacheRejects={statsSnap.cacheRejects} notificationsEmitted={statsSnap.notificationsEmitted} notificationsSuppressed={statsSnap.notificationsSuppressed} notifications={notifStatus} protocol={protocol} mountTool={Shim.mountTool} mountpoint={mountpoint}"
-    report.emit
-      s!"DONE pid={pid} status={status} cleanUnmount={cleanText} mountTool={Shim.mountTool} mountToolVersion={toolVersion} protocol={protocol} mountpoint={mountpoint}"
-    for detail in details do
-      report.emit s!"ERROR-DETAIL {detail}"
-    pure (if status == "ok" then 0 else 1)
+      details := details ++ ["mountpoint still listed in /proc/self/mountinfo"]
+  | .error detail =>
+    mountpointGone := false
+    details := details ++ [detail]
+  let unmountClean := pumpOk && mountpointGone
+  let status := if unmountClean && details.isEmpty then "ok" else "error"
+  let cleanText := if unmountClean then "ok" else "failed"
+  let protocol ← protocolRef.get
+  let notifStatus ← notificationStatusRef.get
+  let snapshot? ← StateCell.snapshotFor? cell primaryScope
+  let generation := snapshot?.map (fun snapshot => snapshot.generation) |>.getD 0
+  let statsSnap ← StatsCell.snapshot stats
+  report.emit
+    s!"STATS pid={pid} generation={generation} opens={statsSnap.opens} reads={statsSnap.reads} releases={statsSnap.releases} controls={statsSnap.controls} refreshes={statsSnap.refreshes} cacheFills={statsSnap.cacheFills} cacheAccepts={statsSnap.cacheAccepts} cacheRejects={statsSnap.cacheRejects} notificationsEmitted={statsSnap.notificationsEmitted} notificationsSuppressed={statsSnap.notificationsSuppressed} notifications={notifStatus} protocol={protocol} mountTool={Shim.mountTool} mountpoint={mountpoint}"
+  report.emit
+    s!"DONE pid={pid} status={status} cleanUnmount={cleanText} mountTool={Shim.mountTool} mountToolVersion={toolVersion} protocol={protocol} mountpoint={mountpoint}"
+  for detail in details do
+    report.emit s!"ERROR-DETAIL {detail}"
+  pure (if status == "ok" then 0 else 1)
 
 def main (args : List String) : IO UInt32 := do
   match args with

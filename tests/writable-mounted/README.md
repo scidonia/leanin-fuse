@@ -4,8 +4,9 @@ Nested Lake package and mounted verification suite for the writable cached proje
 (`examples/writable-projection`) running over the LeanIn `IoSource` pump and the native FUSE
 device shim (`packages/leanin-fuse-device`). It has two mounted server modes:
 
-- `projection`: mounts `WritableProjection.Service` through `Shim.mountWritable` and a single
-  `Device.runMounted` pump, serving userspace writes, namespace mutations, virtual
+- `projection`: mounts `WritableProjection.Service` through `Device.runMountedAsync` with
+  `MountOptions` (`fsname := "leanin-fuse-writable-mounted"`, `writable := true`) and a single
+  LeanIn `IoSource` pump, serving userspace writes, namespace mutations, virtual
   `.metadata.json`, per-open permissions, cache-miss + write-through, concurrency, and injected
   faults; read-only opens of backing entries request kernel read passthrough from the per-user
   cached file, and an unprivileged host records the exact `CAP_SYS_ADMIN`/`EPERM` registration
@@ -17,10 +18,15 @@ device shim (`packages/leanin-fuse-device`). It has two mounted server modes:
   host-visible backing file bytes exactly, while the unprivileged host reports the exact
   `BLOCKED phase=backing-open errno=1` line and continues serving virtual writes.
 
-Both modes run on the single LeanIn carrier loop/`IoSource` pump started by `Device.runMounted`;
-no dedicated reader/writer threads, extra executors, or process spawns exist in the server code
-(see `packages/leanin-fuse-device/README.md`). Blocking cache/remote/metadata/control/adapter work
-runs only on the pump `BlockingRunner`/documented blocking pool.
+Each server creates one explicit entry `LeanIn.Sched.Executor`, installs signal handlers on the
+stop descriptor, builds its handler and resources before mounting, and drives
+`Device.runMountedAsync` with `MountOptions` inside one caller-owned
+`LeanIn.Runtime.withCarrierLoop` / `LeanIn.Runtime.runOn` block (with `LeanIn.Runtime.Io.stop`
+immediately after); the device owns closing the stop descriptor and unmounting once. Both modes
+run on that single LeanIn carrier loop/`IoSource` pump; no dedicated reader/writer threads,
+extra executors, carrier sets, or process spawns exist in the server code (see
+`packages/leanin-fuse-device/README.md`). Blocking cache/remote/metadata/control/adapter work runs
+only on the pump `BlockingRunner`/documented blocking pool.
 
 ## Layout
 
@@ -51,8 +57,13 @@ runs only on the pump `BlockingRunner`/documented blocking pool.
   normalization, virtual direct-I/O open rewrite, kernel backing registration/rollback with
   nonterminal exact `EPERM` `BLOCKED` reporting, backing `.read` refusal (`ENOSYS`, counted as
   `readsBacking`, no userspace fallback), release routing, and handler counters.
-- `WritableMounted/ProjectionServer.lean` — projection mode mount/serve/report lifecycle.
-- `WritableMounted/PassthroughServer.lean` — passthrough mode mount/serve/report lifecycle.
+- `WritableMounted/ProjectionServer.lean` — projection mode lifecycle: explicit entry executor
+  and caller-owned carrier loop, pre-mount resource/handler creation, mount through
+  `Device.runMountedAsync`/`MountOptions`, passthrough session configuration, and device-owned
+  stop close/unmount once with `STATS`/`DONE` reporting.
+- `WritableMounted/PassthroughServer.lean` — passthrough mode lifecycle over the writable
+  mixed `Fuse.Mem` tree, same explicit entry runtime and mount options, handler/binding
+  composition, and cleanup.
 - `client_driver.py` — mounted client driver for both modes and phases
   (`main`, `faults`, `backing`, `passthrough`, `credentials`, `all`); drives operations through
   the real mountpoint, verifies exact remote/cache/backing bytes and counters, emits `METRIC`
@@ -196,20 +207,27 @@ live outside the repository and are removed on every exit path. It checks:
 
 - all changed/untracked paths are confined to `tests/writable-mounted/` or the combined dynamic
   and write-support surfaces (`README.md`, `AGENTS.md`, `ROADMAP.md`, the package and example
-  READMEs, the core `Fuse/` modules, `packages/`, `examples/`, mounted extended-operation
-  verification in `tests/extended-mounted/`, the shared `tests/dynamic.contract.md` and
-  `tests/projection.contract.md` contracts, and the write-support, integration, and documentation
-  test surfaces), and the remaining shared files (`LICENSE`, `NOTICE`,
-  root flake/lock/toolchain files, and unchanged paths) are byte-unchanged relative to the base;
+  READMEs, the core `Fuse/` modules, `packages/`, `examples/`, all of `tests/dynamic/`, mounted
+  extended-operation verification in `tests/extended-mounted/`, the shared
+  `tests/dynamic.contract.md` and `tests/projection.contract.md` contracts, and the
+  write-support, integration, and documentation test surfaces), and the remaining shared files
+  (`LICENSE`, `NOTICE`, root flake/lock/toolchain files, and unchanged paths) are byte-unchanged
+  relative to the base;
 - package requires and pins (root `fuse`, `leanin-fuse`, `writable-projection` example,
   `leanin-fuse-device`, LeanIn `v0.34.0`, Lean `v4.35.0`) and the VM flake/lock nixpkgs pin;
-- absence of forbidden server thread/executor/carrier/process tokens (`pthread_create`,
-  `std::thread`, `Std.Thread`, `Thread.create`, `IO.Process.spawn`,
-  `LeanIn.Sched.Executor.new`, `withCarrierLoop`) in owned Lean/C sources, with an affirmative
-  synthetic-hit control per token and a clean-snippet negative control;
-- presence of required composition calls (`Device.runMounted`,
+- absence of forbidden server thread/process and hidden-runtime tokens (`pthread_create`,
+  `std::thread`, `Std.Thread`, `Thread.create`, `IO.Process.spawn`, `Control.Executor`,
+  `Runtime.Handle.submit`, `startCarriers`) in owned Lean/C sources, with an affirmative
+  synthetic-hit control per token, a clean-snippet negative control, and runtime-assembled
+  positive/clean detectors for removed old entry points and direct shim mount/unmount names;
+- per-server entry-runtime anchors for both server files: exactly one
+  `LeanIn.Sched.Executor.new`, `withCarrierLoop`, `LeanIn.Runtime.runOn`,
+  `LeanIn.Runtime.Io.stop`, `Device.runMountedAsync`, `Device.MountOptions`, and
+  `stop.installSignalHandlers`, with no post-run stop close and no extra executor/carrier set;
+- presence of required composition calls (`Device.runMountedAsync`, `MountOptions`,
+  `LeanIn.Sched.Executor.new`, `withCarrierLoop`, `runOn`, `Io.stop`,
   `WritableProjection.Service.handleRequestAsync`, `Passthrough.handlerWithStats`,
-  `Shim.mountWritable`, `Shim.openWritable`) with positive/negative detector controls;
+  `Shim.openWritable`) with positive/negative detector controls;
 - no userspace backing read/write fallback (the handler backing `.read` branch counts
   `readsBacking` and returns `ENOSYS`; `Shim.openReadOnly` is used only in `Platform.lean` for
   kernel backing registration; passthrough uses `Shim.openWritable`), with a synthetic fallback

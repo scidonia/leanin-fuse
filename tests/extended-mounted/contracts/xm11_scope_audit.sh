@@ -22,26 +22,31 @@ allowed_excludes=(
   ':(exclude)tests/extended-mounted'
   ':(exclude)Fuse/Mem.lean'
   ':(exclude)Fuse/Provider.lean'
+  ':(exclude)packages/leanin-fuse/LeanInFuse/Adapter.lean'
+  ':(exclude)packages/leanin-fuse/README.md'
+  ':(exclude)packages/leanin-fuse/tests'
+  ':(exclude)packages/leanin-fuse-device/LeanInFuseDevice.lean'
+  ':(exclude)packages/leanin-fuse-device/LeanInFuseDevice'
+  ':(exclude)packages/leanin-fuse-device/README.md'
+  ':(exclude)packages/leanin-fuse-device/tests'
+  ':(exclude)examples/cached-projection/README.md'
+  ':(exclude)examples/writable-projection/README.md'
+  ':(exclude)tests/device'
+  ':(exclude)tests/integration'
+  ':(exclude)tests/integration.contract.md'
+  ':(exclude)tests/passthrough'
+  ':(exclude)tests/dynamic-example'
+  ':(exclude)tests/mounted'
+  ':(exclude)tests/writable-mounted'
+  ':(exclude)tests/dynamic'
+  ':(exclude)README.md'
+  ':(exclude)AGENTS.md'
+  ':(exclude)ROADMAP.md'
   ':(exclude)tests/FuseMemCheck.lean'
   ':(exclude)tests/FuseDynamicCheck.lean'
   ':(exclude)tests/mem.contract.md'
   ':(exclude)tests/dynamic.contract.md'
-  ':(exclude)README.md'
-  ':(exclude)AGENTS.md'
-  ':(exclude)ROADMAP.md'
-  ':(exclude)packages/leanin-fuse-device/README.md'
-  ':(exclude)examples/writable-projection/README.md'
-  ':(exclude)examples/cached-projection/README.md'
-  ':(exclude)tests/mounted/README.md'
-  ':(exclude)tests/mounted/scope_audit.sh'
-  ':(exclude)tests/writable-mounted/README.md'
-  ':(exclude)tests/writable-mounted/scope_audit.sh'
-  ':(exclude)tests/dynamic/README.md'
-  ':(exclude)tests/device/docs_audit.sh'
-  ':(exclude)tests/device/docs.contract.md'
   ':(exclude)tests/example/CachedProjectionCheck.lean'
-  ':(exclude)tests/integration/run.sh'
-  ':(exclude)tests/integration.contract.md'
 )
 
 tmp=""
@@ -129,6 +134,8 @@ check_static_audit_lines() {
     "vm-flake-lock-byte-identical"
     "vm-nixpkgs-pin"
     "single-pump-no-extra-executor-or-carrier"
+    "server-entry-runtime-anchors"
+    "no-server-post-run-stop-close"
     "forbidden-detector-negative-control"
     "composition-detector-positive-control"
     "composition-detector-negative-control"
@@ -161,14 +168,27 @@ check_static_audit_lines() {
     "std-thread-lean"
     "thread-create"
     "io-process-spawn"
-    "executor-new"
-    "carrier-loop"
+    "control-executor"
+    "handle-submit"
+    "start-carriers"
+    "old-device-mount"
+    "old-device-sources"
+    "old-device-descriptors"
+    "old-pump-run"
+    "old-adapter-run"
+    "direct-shim-mount"
+    "direct-shim-mount-writable"
+    "direct-shim-unmount"
   )
   local -a composition_labels=(
-    "device-run-mounted"
+    "device-run-mounted-async"
+    "mount-options"
+    "entry-executor"
+    "carrier-loop"
+    "run-on"
+    "io-stop"
     "service-handle-request-async"
     "passthrough-handler-with-stats"
-    "shim-mount-writable"
     "shim-open-read-only"
     "shim-open-writable"
   )

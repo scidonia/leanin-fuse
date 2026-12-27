@@ -242,7 +242,9 @@ actions, the relation that must hold, and the requirement intent.
   evidence directory outside the repository; an unprivileged host (no initial-namespace
   `CAP_SYS_ADMIN`); the deterministic seeded remote record `data/backing.bin` of 262144 bytes in
   the projection state root; the fixture's backing entry logical id 1; the projection server
-  mounted through `Shim.mountWritable` and a single `Device.runMounted` pump.
+  mounted through `Device.runMountedAsync` with `MountOptions` (`fsname :=
+  "leanin-fuse-extended-mounted"`, `writable := true`) inside one explicit caller-owned entry
+  executor/carrier loop and pump.
 - **When:** from the worktree root the scenario runs
   `LEANIN_FUSE_EXTENDED_MOUNTED_EVIDENCE_DIR="$tmp/evidence" timeout 180 bash tests/extended-mounted/host_suite.sh`,
   capturing stdout, stderr, and exit status; then inspects `$tmp/evidence/report.projection` and
@@ -387,7 +389,8 @@ actions, the relation that must hold, and the requirement intent.
      temporary host tree remains; no leftover server process remains; both the projection and
      passthrough mountpoints are gone.
 - **Why:** the unprivileged host passthrough mount serves the full extended-operation surface
-  through `Fuse.Mem`/`Passthrough`/`Backing`/`Device.runMounted`, reports the exact EPERM
+  through `Fuse.Mem`/`Passthrough`/`Backing`/`Device.runMountedAsync` with `MountOptions`,
+  reports the exact EPERM
   backing-registration refusal bound to READY without masking, continues serving virtual extended
   operations and leaves the host backing file unchanged, and unmounts cleanly.
 
@@ -661,9 +664,16 @@ actions, the relation that must hold, and the requirement intent.
 - **Given:** built worktree containing the combined extended-operation and
   documentation/audit surfaces changed since base (the `tests/extended-mounted/` suite; the
   extended core files `Fuse/Mem.lean`, `Fuse/Provider.lean`, `tests/FuseMemCheck.lean`,
-  `tests/FuseDynamicCheck.lean`, `tests/mem.contract.md`, and
-  `tests/dynamic.contract.md`; the root, package, example, mounted, and dynamic documentation;
-  and the shared audit, contract, and integration scripts); cached VM image and `/dev/kvm`;
+     `tests/FuseDynamicCheck.lean`, `tests/mem.contract.md`, and
+     `tests/dynamic.contract.md`; the package adapter and device surfaces
+     (`packages/leanin-fuse/LeanInFuse/Adapter.lean`, `packages/leanin-fuse/README.md`,
+     the package-adapter test surface `packages/leanin-fuse/tests/*`,
+     `packages/leanin-fuse-device/LeanInFuseDevice.lean`,
+     `packages/leanin-fuse-device/LeanInFuseDevice/*`,
+     `packages/leanin-fuse-device/README.md`, and the package-device test surface
+     `packages/leanin-fuse-device/tests/*`); the root, package, example, mounted, writable,
+     extended, dynamic, device, passthrough, dynamic-example, and integration test surfaces;
+     and the shared audit, contract, and integration scripts); cached VM image and `/dev/kvm`;
   external serialization of heavy builds supplied by the caller outside the committed scripts;
   base commit reachable.
 - **When:** from the worktree root run `timeout 420 bash tests/extended-mounted/run.sh` and
@@ -699,13 +709,16 @@ actions, the relation that must hold, and the requirement intent.
      `tests/extended-mounted`, `Fuse/Mem.lean`, `Fuse/Provider.lean`,
      `tests/FuseMemCheck.lean`, `tests/FuseDynamicCheck.lean`, `tests/mem.contract.md`,
      `tests/dynamic.contract.md`, `README.md`, `AGENTS.md`,
-     `ROADMAP.md`, `packages/leanin-fuse-device/README.md`,
+     `ROADMAP.md`, `packages/leanin-fuse/LeanInFuse/Adapter.lean`,
+     `packages/leanin-fuse/README.md`, `packages/leanin-fuse/tests/*`,
+     `packages/leanin-fuse-device/LeanInFuseDevice.lean`,
+     `packages/leanin-fuse-device/LeanInFuseDevice/*`,
+     `packages/leanin-fuse-device/README.md`, `packages/leanin-fuse-device/tests/*`,
      `examples/writable-projection/README.md`, `examples/cached-projection/README.md`,
-     `tests/mounted/README.md`, `tests/mounted/scope_audit.sh`,
-     `tests/writable-mounted/README.md`, `tests/writable-mounted/scope_audit.sh`,
-     `tests/dynamic/README.md`, `tests/device/docs_audit.sh`, `tests/device/docs.contract.md`,
-     `tests/example/CachedProjectionCheck.lean`, `tests/integration/run.sh`, and
-     `tests/integration.contract.md`); no untracked path
+     `tests/device/*`, `tests/integration/*`, `tests/integration.contract.md`,
+     `tests/passthrough/*`, `tests/dynamic-example/*`, `tests/mounted/*`,
+     `tests/writable-mounted/*`, `tests/dynamic/*`,
+     `tests/example/CachedProjectionCheck.lean`); no untracked path
      outside those same surfaces; `cmp -s
      tests/extended-mounted/vm/flake.nix tests/writable-mounted/vm/flake.nix` and `cmp -s
      tests/extended-mounted/vm/flake.lock tests/writable-mounted/vm/flake.lock` both exit `0`;

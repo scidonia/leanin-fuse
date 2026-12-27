@@ -28,7 +28,7 @@ the `UserScope` for scope-dependent commands.
 * `policy-deny <path> <errno>` — `Service.putPolicy <path> (.deny <errno>)`, where `<errno>` is
   one of `perm`, `noent`, `io`, `badf`, `again`, `nomem`, `acces`, `exist`, `notdir`, `isdir`,
   `inval`, `rofs`, `nametoolong`, `nosys`, `notempty`, `notsupp`, `overflow`, `proto`, `busy`,
-  `xdev`, `fbig`, `nospc`, `dquot`.
+  `xdev`, `fbig`, `nospc`, `dquot`, `nodata`, `range`, `loop`.
 * `policy-mode <path>` — `Service.putPolicy <path> .mode`.
 * `entry-perm <path> <mode> <uid> <gid>` — replace the fixture base entry at `<path>` through
   `Service.putBaseEntry`, preserving its kind and content with the decimal `<mode>`, owner uid,
@@ -145,6 +145,9 @@ private def parseErrno? : String → Option Fuse.Errno
   | "fbig" => some .fbig
   | "nospc" => some .nospc
   | "dquot" => some .dquot
+  | "nodata" => some .nodata
+  | "range" => some .range
+  | "loop" => some .loop
   | _ => none
 
 /-- The single-token errno name used in `service-error-<name>` and `fixture-error-<name>`
@@ -173,6 +176,9 @@ def errnoToken : Fuse.Errno → String
   | .fbig => "fbig"
   | .nospc => "nospc"
   | .dquot => "dquot"
+  | .nodata => "nodata"
+  | .range => "range"
+  | .loop => "loop"
 
 private def parseFaultOp? : String → Option Fixture.FaultOp
   | "fetch" => some .fetchOp

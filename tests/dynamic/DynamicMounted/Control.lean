@@ -1,12 +1,11 @@
-import LeanIn
 import Fuse.Provider
 
 /-!
 # `DynamicMounted.Control`
 
-The mounted dynamic server control channel: a dedicated LeanIn executor for submitting the
-asynchronous `Refresher.refresh` action from the synchronous control lookup handler, and the
-command grammar read from the control file.
+The mounted dynamic server control channel: the control lookup prefix and the command grammar
+read from the control file. The control lookup handler runs asynchronously on the pump runtime
+and awaits `Refresher.refresh` directly, with no separate executor or carrier set.
 
 Commands (one line):
 
@@ -31,62 +30,6 @@ open Fuse.Provider
 namespace Control
 
 def lookupPrefix : String := ".control-apply-"
-
-/-- Dedicated LeanIn task executor for synchronous control commands. -/
-structure Executor where
-  taskHandle : LeanIn.Runtime.Handle LeanIn.Task.Item 256
-  carriers : LeanIn.Runtime.Carriers 256
-  closed : Std.Mutex Bool
-
-namespace Executor
-
-private def capacity : Nat := 256
-
-def new (workers : Nat := 2) : IO Executor := do
-  if workers == 0 then
-    throw (IO.userError "DynamicMounted.Control.Executor.new: workers must be positive")
-  let executor ← LeanIn.Sched.Executor.new LeanIn.Task.Item capacity workers
-  let carriers ← LeanIn.Runtime.startCarriers executor workers
-  let taskHandle : LeanIn.Runtime.Handle LeanIn.Task.Item capacity :=
-    LeanIn.Runtime.handle executor
-  let closed ← Std.Mutex.new false
-  pure { taskHandle, carriers, closed }
-
-def submit {α : Type} (exec : Executor) (task : LeanIn.Task.Async (Except Fuse.Errno α)) :
-    IO (Except Fuse.Errno α) := do
-  let isClosed ← exec.closed.atomically do
-    pure (← get)
-  if isClosed then
-    pure (.error .io)
-  else
-    let stop : LeanIn.Task.Task Unit :=
-      LeanIn.Task.Task.mk (← LeanIn.Task.Join.new) (← LeanIn.Task.Cancel.new)
-    let submission : LeanIn.Task.EAsync IO.Error (Except Fuse.Errno α) :=
-      LeanIn.Task.EAsync.ofAsync task
-    let result ←
-      try
-        LeanIn.Runtime.Handle.submit exec.taskHandle stop submission
-      catch error =>
-        pure (.error error)
-    pure <|
-      match result with
-      | .ok (.ok value) => .ok value
-      | .ok (.error errno) => .error errno
-      | .error _ => .error .io
-
-def close (exec : Executor) : IO Unit := do
-  let shouldClose ← exec.closed.atomically do
-    let closed ← get
-    if closed then
-      pure false
-    else
-      set true
-      pure true
-  if shouldClose then
-    LeanIn.Runtime.Carriers.stop exec.carriers
-    LeanIn.Runtime.Carriers.join exec.carriers
-
-end Executor
 
 /-- A parsed control command. -/
 inductive Command where

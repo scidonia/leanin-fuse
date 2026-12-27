@@ -10,6 +10,7 @@ import WritableMounted.PassthroughServer
 # `WritableMounted`
 
 The mounted writable-projection verification harness built under `tests/writable-mounted/` over the
-public `WritableProjection` example, `LeanInFuseDevice` (`Device.runMounted`, `Pump`, `Backing`,
-`Shim`), and pure `Fuse` primitives.
+public `WritableProjection` example, `LeanInFuseDevice` (`Device.runMountedAsync`,
+`MountOptions`, `Pump`, `Backing`, `Shim`), an explicit caller-owned `LeanIn.Sched.Executor`
+carrier loop, and pure `Fuse` primitives.
 -/

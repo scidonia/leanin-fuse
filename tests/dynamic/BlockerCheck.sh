@@ -10,8 +10,9 @@
 #      nonzero, and prints neither READY nor `ok tests/dynamic/run.sh`;
 #   2. `unshare` unavailable on PATH: run.sh prints BLOCKED phase=unshare errno=127, exits nonzero,
 #      and prints neither READY nor `ok tests/dynamic/run.sh`;
-#   3. `fusermount3` refusing the mount (`Shim.mount` refused): the server prints BLOCKED
-#      phase=mount with the exact helper detail, DONE status=error cleanUnmount=ok, exits nonzero;
+#   3. `fusermount3` refusing the mount (the `Device.runMountedAsync` mount helper refused): the
+#      server prints BLOCKED phase=mount with the exact helper detail, DONE status=error
+#      cleanUnmount=ok, exits nonzero;
 #   4. `fusermount3` unavailable on PATH: the server prints BLOCKED phase=mount errno=2, DONE
 #      status=error cleanUnmount=ok, exits nonzero;
 #   5. `/dev/fuse` unavailable in an isolated user/mount namespace: the server prints
@@ -110,7 +111,7 @@ assert_absent "$tmp/unshare-unavail.log" '^READY ' "unavailable unshare READY"
 assert_absent "$tmp/unshare-unavail.log" '^ok tests/dynamic/run\.sh$' "unavailable unshare ok"
 echo "ok blocker unshare-unavailable errno=127"
 
-# --- 3. fusermount3 refusing the mount (Shim.mount refused) ---------------------------------
+# --- 3. fusermount3 refusing the mount (Device.runMountedAsync mount helper refused) --------
 cat > "$tmp/failbin/fusermount3" <<'EOF'
 #!/usr/bin/env bash
 if [ "${1:-}" = "--version" ]; then

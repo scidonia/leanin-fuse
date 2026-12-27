@@ -4,8 +4,9 @@
 user-scoped cached read-only projection served on a real FUSE mount. The writable counterpart is
 `tests/writable-mounted/`; this suite keeps the read-only mount and behavior checks. It composes the public
 `CachedProjection.Service` from `examples/cached-projection` directly with
-`LeanInFuseDevice.Device.runMounted` / `Pump` / `Source` / `Backing.Adapter` / `Shim` from
-`packages/leanin-fuse-device` over a deterministic fixture tree, awaiting
+`LeanInFuseDevice.Device.runMountedAsync` and its `MountOptions`, `Pump`, `Source`,
+`Backing.Adapter`, and `Shim` from `packages/leanin-fuse-device` on one explicit caller-owned
+entry `LeanIn.Sched.Executor` carrier loop (`withCarrierLoop`/`runOn`), awaiting
 `Service.handleRequestAsync` on the single pump runtime, and proves the mounted path twice:
 honest unprivileged-host blocker evidence for `FUSE_DEV_IOC_BACKING_OPEN` (`EPERM`) and a
 privileged NixOS QEMU VM end-to-end pass with kernel FUSE passthrough.
@@ -26,7 +27,7 @@ the cached-projection service.
 | `MountedProjection/Platform.lean` | per-user-scope `Backing.Adapter` registry, backing file open, ioctl transport, negotiation propagation, close-all, and aggregated counters |
 | `MountedProjection/Handler.lean` | thin async `Pump.Handler` over `CachedProjection.Service.handleRequestAsync`: control lookup read on the handler `BlockingRunner`, backing-open reply rewrite and rollback, virtual direct-I/O rewrite, release routing, and handler counters |
 | `MountedProjection/Control.lean` | asynchronous control-channel command grammar and application through public `Service` setup operations awaited on the pump runtime |
-| `MountedProjection/Server.lean`, `ServerMain.lean` | mounted server: mount, signal handling, `Device.runMounted` single pump runtime, fixture setup in `Pump.Hooks.onStart`, report protocol, teardown, and exit status |
+| `MountedProjection/Server.lean`, `ServerMain.lean` | mounted server: explicit entry executor and caller-owned carrier loop, stop-descriptor signal handlers, `Device.runMountedAsync` with `MountOptions` single pump runtime, fixture setup in `Pump.Hooks.onStart`, device-owned stop close and unmount once, report protocol, and exit status |
 | `c/mounted_abi.c` | header-derived `FOPEN_DIRECT_IO` accessor compiled against the active `<linux/fuse.h>` as `extern_lib mounted_abi` |
 | `client_driver.py` | client verification suite driving the built server over the mount |
 | `host_blocker.sh` | unprivileged-host blocker probe for backing registration |
@@ -34,6 +35,7 @@ the cached-projection service.
 | `vm/flake.nix`, `vm/flake.lock` | nested NixOS QEMU VM flake pinned to root nixpkgs rev `151fa4e8ddfdd8dd25d945ad94ed54a13de9f6e4` |
 | `vm/guest_test.sh` | guest-side runner executed as root inside the VM |
 | `scope_audit.sh` | read-only scope, unchanged-surface, flake-pin, absence-detector, and runtime-evidence audit |
+| `stale_api_census.sh` | read-only whole-tree stale-entry and stale-claim census across the mounted and dynamic server paths |
 | `mounted.contract.md`, `contracts/p7s1_*.sh` … `contracts/p7s7_*.sh` | behavior contract and scenario scripts, including the P7S7 single-runtime composition and blocking-placement composition check |
 
 ## Running
@@ -136,10 +138,11 @@ The server executable is invoked as:
 leanin-fuse-mounted-projection <mountpoint> <cache-root> <control-path> <report-path>
 ```
 
-Any other argument list prints the usage line and exits `2`. The server mounts through
-`Shim.mount` / `fusermount3` with the package's fixed read-only options
-`ro,nosuid,nodev,fsname=<fsname>`. Every report line is printed to stdout and appended to the
-report file. It emits:
+Any other argument list prints the usage line and exits `2`. The server mounts inside
+`Device.runMountedAsync` through `MountOptions` (`mountpoint`, `fsname :=
+"leanin-fuse-mounted-projection"`, `writable := false`) and `fusermount3` with the package's
+fixed read-only options `ro,nosuid,nodev,fsname=<fsname>`. Every report line is printed to
+stdout and appended to the report file. It emits:
 
 - `READY pid=<pid> mountTool=fusermount3 mountToolVersion=<ver> protocol=7.<minor> flags=<n> flags2=<n> maxStackDepth=1 passthrough=negotiated mountpoint=<mnt> pump=leanin-iosource` after `INIT` negotiation when `Backing.passthroughEnabled` holds; if passthrough is not negotiated, it emits `BLOCKED phase=negotiate errno=95 detail=passthrough-not-negotiated ...` and signals stop;
 - `BLOCKED phase=mount ...` on mount failure, or `BLOCKED phase=backing-open errno=1 detail=<...> mountTool=fusermount3 protocol=<7.x> mountpoint=<mnt>` on the first `EPERM` backing registration failure (then signals stop);
@@ -155,12 +158,18 @@ creates the `CachedProjection.Service` (2 blocking workers for cache work), the 
 store, the per-scope backing registry, a handler-owned `Pump.BlockingRunner` (2 workers), and the
 thin async handler; it registers the fixture through public `Service` setup operations awaited
 on the pump runtime in `Pump.Hooks.onStart` (a failure there is `Pump.Error.startupFailed`), and
-drives the pump with `Device.runMounted` over the passthrough session configuration
-(`FUSE_INIT_EXT`, `FUSE_PASSTHROUGH` in `flags2`, `maxStackDepth = 1`, no writeback cache). No
-`Bridge`, control executor, or second executor/carrier set exists. Control-file reads and
-backing adapter open/ioctl/release callbacks run on the handler's `BlockingRunner`; pure
-bookkeeping and service state steps stay inline. Teardown shuts down the handler blocking runner,
-closes the service idempotently, uninstalls signal handlers, and unmounts.
+drives the pump with `Device.runMountedAsync` on one explicit entry `LeanIn.Sched.Executor`
+inside a caller-owned `LeanIn.Runtime.withCarrierLoop` / `runOn` block over the passthrough
+session configuration (`FUSE_INIT_EXT`, `FUSE_PASSTHROUGH` in `flags2`, `maxStackDepth = 1`, no
+writeback cache). `LeanIn.Runtime.Io.stop` stops the carrier runtime immediately after the
+block, and the device owns closing the stop descriptor and unmounting once. No `Bridge`, control
+executor, or second executor/carrier set exists. Control-file reads and backing adapter
+open/ioctl/release callbacks run on the handler's `BlockingRunner`; pure bookkeeping and service
+state steps stay inline. Pre-mount setup failure closes the stop descriptor once, uninstalls the
+signal handlers, and reports `ERROR phase=startup|handler-create` without unmounting; a mount
+failure reports `BLOCKED phase=mount` once and exits nonzero after shutting down the server-owned
+blocking runner and service. Other teardown shuts down the handler blocking runner and closes the
+service idempotently; the device has already closed the stop descriptor and unmounted.
 
 ## Fixture and control channel
 
@@ -292,7 +301,9 @@ only to issue concurrent client opens; the server and device shim create no thre
   on every adapter while the fuse source is live, and releases route through a handler-held
   fh-to-scope mapping. A failed registration rolls back the service handle through a synthetic
   release request, counts `registerFailures`, and returns the mapped errno.
-- **Mount options.** The server mounts read-only through `Shim.mount` with
+- **Mount options.** The server passes `MountOptions` (`fsname :=
+  "leanin-fuse-mounted-projection"`, `writable := false`) to `Device.runMountedAsync`, which
+  mounts read-only through `fusermount3` with
   `ro,nosuid,nodev,fsname=leanin-fuse-mounted-projection`; the read-only option is behaviorally
   checked by client-visible `EROFS` refusals.
 
@@ -336,13 +347,17 @@ files, Lake files, LICENSE/NOTICE, and toolchain) are byte-unchanged, the nested
 VM flake ref and lock equal the root nixpkgs rev, and symmetric detectors with affirmative
 controls confirm no server/package thread mechanisms, no `memHandler`/`Passthrough.handlerWithStats`
 fallback in the server, an async `Service.handleRequestAsync` handler read branch with no cache
-reads, no `CachedProjection.Bridge`/control-module executor/`Runtime.Handle.submit`/`Sched.Executor`/
-`startCarriers` in the mounted server or example, no P7 names in packages or examples, no masked
-`EPERM`, no external lock token in runner scripts, no skip commands, no critical `|| true`
-masking, no `eprintln` in runner scripts, no server sleep or `/dev/fuse` access, the guest
-`/dev/fuse` check, and the server composition anchors (`Device.runMounted`/`Pump`/`Source` and
-the async `Service.handleRequestAsync` handler). It also confirms `git status` is byte-identical
-before and after the audit.
+reads, no bridge, control-module executor, `Runtime.Handle.submit`, or `startCarriers` in the
+mounted server or example, no `Sched.Executor` in the mounted example, no P7 names in packages or
+examples, no masked `EPERM`, no external lock token in runner scripts, no skip commands, no
+critical `|| true` masking, no `eprintln` in runner scripts, no server sleep or `/dev/fuse`
+access, the guest `/dev/fuse` check, and the server composition anchors (exactly one
+`LeanIn.Sched.Executor.new`, `withCarrierLoop`, `runOn`, `Io.stop`, `Device.runMountedAsync`,
+`MountOptions`, `stop.installSignalHandlers`, `Pump.Hooks` `onStart`/`onBeforeClose`,
+`onFuseSource`, `Backing.passthroughSessionConfig`/`Enabled`, `Pump`/`Source`, the async
+`Service.handleRequestAsync` handler, and no removed mount/source/descriptor/pump/adapter entry
+points or direct mount/unmount or post-run stop close). It also confirms `git status` is
+byte-identical before and after the audit.
 
 `--runtime <host-log> <guest-log> <report>` adds 18 runtime-evidence checks (62 total) against
 the current run's files: host blocker or privileged-host outcome, guest kernel config, guest
@@ -354,10 +369,29 @@ only when every check passes and leaves the repository unchanged.
 
 `contracts/p7s7_composition.sh` is the read-only P7S7 composition check. It verifies through
 file scans and affirmative/clean detector controls that the mounted handler, control module, and
-server compose `Service.handleRequestAsync` on the pump runtime with no second executor or carrier
-set, that `Pump.Hooks.onStart` registers the fixture, that control-file reads and backing adapter
-open/ioctl/release run through the handler's `BlockingRunner`, and that the removed
-`CachedProjection.Bridge` and the control-module executor do not appear.
+server compose `Service.handleRequestAsync` on the pump runtime with exactly one explicit entry
+`LeanIn.Sched.Executor` and caller-owned carrier loop (`withCarrierLoop`/`runOn`/`Io.stop`) and
+no second executor or carrier set, that `Device.runMountedAsync` and `MountOptions` drive the
+mount and pump with `Pump.Hooks.onStart` registering the fixture, that control-file reads and
+backing adapter open/ioctl/release run through the handler's `BlockingRunner`, and that no
+bridge, control-module executor, removed mount/source/descriptor/pump/adapter entry point, or
+direct mount/unmount appears.
+
+`stale_api_census.sh` is the read-only whole-tree stale-entry and stale-claim census. Run
+`bash tests/mounted/stale_api_census.sh` from the worktree root; set
+`LEANIN_FUSE_CENSUS_ROOT` to scan another tree such as an extracted base archive and
+`LEANIN_FUSE_CENSUS_BASE` to select the base revision for the affirmative base observation
+(default `09ad16e`). It scans the tree excluding `.git`, `.lake`, and build artifacts, requires
+zero matches for removed mount/source/descriptor/pump/adapter entry points and stale
+documentation count/range claims in `tests/mounted/`, `tests/writable-mounted/`,
+`tests/extended-mounted/`, and `tests/dynamic/`, reports outside matches against a narrow
+approved-context allowlist, runs affirmative and clean controls for every detector, and checks
+explicit-runtime anchors in all six server files (exactly one `LeanIn.Sched.Executor.new`,
+`withCarrierLoop`, `LeanIn.Runtime.runOn`, `LeanIn.Runtime.Io.stop`,
+`Device.runMountedAsync`, `Device.MountOptions`, `stop.installSignalHandlers`, no post-run
+`stop.close`, no control-module executor, and no extra carrier set). Its temporary fixtures live
+outside the repository and its git status is unchanged; it is standalone and leaves the
+`scope_audit.sh` check counts unchanged.
 
 Mounted extended-operation verification lives in `tests/extended-mounted/` and shares these
 privilege semantics: the unprivileged host reports the exact `CAP_SYS_ADMIN`/`EPERM`
