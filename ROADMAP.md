@@ -1098,9 +1098,9 @@ X1 -> X2 -> X3 and the join X5 -> X6 are genuine consumption edges — each laye
 preceding layer's API and the mounted suite consumes adapter and example behavior — so the
 frontier is width 1 there by design; X3 (adapter/device dispatch), X4 (reference composition),
 and X7 (declarative alias-group helper for tv-fuse hard-linked paths) run in parallel once X2
-lands. The single JSON block below records the manifest and item outcomes as history:
+lands. The JSON manifest below records the manifest and item outcomes as history:
 
-```json
+```text
 {
   "version": 2,
   "collector": "dag/extended-ops",
@@ -1358,3 +1358,90 @@ scope/documentation audits, including the remaining unsupported boundary (`TMPFI
 `CAP_SYS_ADMIN` privilege requirements, with extended operations continuing in userspace when
 backing registration is blocked. Full POSIX ACLs and cache writeback remain out of scope
 separately from the named unsupported operations.
+
+## 9. Shared-runtime task entries work-DAG manifest
+
+This DAG removes hidden runtime creation from the LeanIn adapter and FUSE device libraries and
+moves every runtime owner to the caller: the libraries expose only runtime-agnostic
+`LeanIn.Task.Async` entries (`Adapter.runAsync`, `Pump.runAsync`, and the README-described
+`Device.runSourcesAsync`/`runDescriptorsAsync`/`runMountedAsync`), while mounted test servers and
+the package checks create their own explicit runtime at their entry point. The single JSON block
+below records the manifest for `dag/shared-runtime`:
+
+```json
+{
+  "version": 2,
+  "collector": "dag/shared-runtime",
+  "base": "main",
+  "merge": "merge",
+  "delivery": "branch",
+  "ci": "advisory",
+  "gate": "nix develop \"path:$PWD\" -c bash -c 'set -e; lake build; lake build fuse-check fuse-session-check; lake exe fuse-check; lake exe fuse-session-check; for f in tests/FuseProjectionCheck.lean tests/FuseMemCheck.lean tests/FuseDynamicCheck.lean tests/FuseNotificationCheck.lean; do if [ -f \"$f\" ]; then lake env lean --run \"$f\"; fi; done; if [ -d packages/leanin-fuse ]; then (cd packages/leanin-fuse && lake build && lake exe leanin-fuse-check); fi; if [ -d packages/leanin-fuse-device ]; then (cd packages/leanin-fuse-device && lake build && lake build leanin-fuse-device-check leanin-fuse-shim-contract-check leanin-fuse-pump-contract-check leanin-fuse-integration-check leanin-fuse-mounted-smoke leanin-fuse-dynamic-contract-check leanin-fuse-passthrough-contract-check leanin-fuse-mounted-passthrough); fi; if [ -f tests/device/run.sh ]; then bash tests/device/run.sh --deterministic-only; fi; if [ -f tests/passthrough/run.sh ]; then bash tests/passthrough/run.sh --deterministic-only; fi; for d in tests/mounted tests/writable-mounted tests/extended-mounted tests/dynamic; do if [ -f \"$d/lakefile.lean\" ]; then (cd \"$d\" && lake build); fi; done; if [ -f tests/device/docs_audit.sh ]; then bash tests/device/docs_audit.sh; fi'",
+  "interfaces": [
+    {
+      "id": "SRT",
+      "name": "shared-runtime task entries for pump, mount, and adapter",
+      "owner": "R1",
+      "surface": [
+        "packages/leanin-fuse-device/LeanInFuseDevice/Device.lean",
+        "packages/leanin-fuse-device/LeanInFuseDevice/Pump.lean",
+        "packages/leanin-fuse/LeanInFuse/Adapter.lean"
+      ]
+    }
+  ],
+  "settlements": [],
+  "items": [
+    {
+      "id": "R1",
+      "title": "Shared-runtime library entries and explicit-runtime checks",
+      "outcome": "LeanInFuse.Adapter and LeanInFuseDevice expose only LeanIn.Task.Async entries on the caller's runtime (Adapter.runAsync, Pump.runAsync, Device.runSourcesAsync, Device.runDescriptorsAsync, Device.runMountedAsync) with no Executor or carrier creation and no LeanIn.Runtime.Io.stop; runMountedAsync validates config before contact, mounts inside the task from explicit MountOptions (read-only or writable, fsname), adopts/registers fuse and stop sources on the calling carrier, delivers the live pump to onPump, and closes the stop descriptor and unmounts once on every exit path; hidden-runtime Adapter.run, Pump.run, Device.runSources, Device.runDescriptors and Device.runMounted are removed; package/system checks, device checks, integration check, passthrough check and mounted-passthrough smoke, plus package/root documentation and device docs audit describe and exercise the shared-runtime entries.",
+      "dependsOn": [],
+      "ownedPaths": [
+        "packages/leanin-fuse/LeanInFuse/Adapter.lean",
+        "packages/leanin-fuse/tests/",
+        "packages/leanin-fuse-device/LeanInFuseDevice/",
+        "packages/leanin-fuse-device/tests/",
+        "tests/device/",
+        "tests/integration/",
+        "tests/passthrough/",
+        "README.md",
+        "AGENTS.md",
+        "packages/leanin-fuse-device/README.md"
+      ],
+      "profile": "Standard",
+      "workflow": "build-first",
+      "evidence": [
+        "Adapter.runAsync, Pump.runAsync and Device.runSourcesAsync/runDescriptorsAsync/runMountedAsync run on a caller-owned multi-carrier runtime with concurrent peer tasks; behavior contracts for invalid config, onPump delivery, source adoption on the calling carrier, and single cleanup/unmount",
+        "static audit that the libraries contain no Executor.new, Runtime.run/runCarriers/runOn/withCarrierLoop or Runtime.Io.stop calls",
+        "package device-check, shim-contract-check, pump-contract-check, passthrough-contract-check, integration-check and mounted-smoke pass on the item tree"
+      ],
+      "commit": "Expose shared-runtime pump and mount entries without implicit runtimes"
+    },
+    {
+      "id": "R2",
+      "title": "Mount servers on caller-owned runtimes",
+      "outcome": "The mounted server executables and suites create their own explicit runtime at their entry point and drive the shared-runtime Device entries on it, with no hidden-runtime library calls; mounted read-only, writable, extended, dynamic, and passthrough verification builds and runs with updated READMEs, contract anchors, and scope audits matching the final tree.",
+      "dependsOn": [
+        "R1"
+      ],
+      "consumes": [
+        "SRT"
+      ],
+      "ownedPaths": [
+        "tests/mounted/",
+        "tests/writable-mounted/",
+        "tests/extended-mounted/",
+        "tests/dynamic/"
+      ],
+      "profile": "Standard",
+      "workflow": "build-first",
+      "evidence": [
+        "mounted server executables start one explicit Executor/runtime and call Device.runMountedAsync (or runDescriptorsAsync for pre-adopted descriptors), with signal handlers only signaling the registered stop source and cleanup once",
+        "tests/mounted, tests/writable-mounted, tests/extended-mounted, tests/dynamic build and their host/static verification passes, including mounted read-only smoke on the host where available",
+        "scope audits and READMEs match the final tree (allowlists and anchors updated for the shared-runtime API)"
+      ],
+      "commit": "Run mounted FUSE servers on explicit caller-owned runtimes"
+    }
+  ]
+}
+```
