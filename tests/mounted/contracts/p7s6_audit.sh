@@ -162,7 +162,7 @@ static_labels=(
   "runtime-handle-submit-detector-positive-control"
   "no-runtime-handle-submit-in-mounted-server-or-example"
   "sched-executor-detector-positive-control"
-  "no-sched-executor-in-mounted-server-or-example"
+  "no-sched-executor-in-mounted-example"
   "start-carriers-detector-positive-control"
   "no-start-carriers-in-mounted-server-or-example"
   "packages-examples-no-p7-fallback"

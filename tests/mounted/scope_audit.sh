@@ -102,7 +102,7 @@ is_owned_path() {
     tests/writable-example/*) return 0 ;;
     tests/writable-mounted/*) return 0 ;;
     tests/dynamic-example/*) return 0 ;;
-    tests/dynamic/DeterministicCheck.lean|tests/dynamic/README.md) return 0 ;;
+    tests/dynamic/*) return 0 ;;
     tests/dynamic.contract.md|tests/projection.contract.md|tests/extended-mounted/*) return 0 ;;
     tests/integration/*|tests/integration.contract.md) return 0 ;;
     *) return 1 ;;
@@ -186,8 +186,7 @@ owned_excludes=(
   ':(exclude)tests/writable-example'
   ':(exclude)tests/writable-mounted'
   ':(exclude)tests/dynamic-example'
-  ':(exclude)tests/dynamic/DeterministicCheck.lean'
-  ':(exclude)tests/dynamic/README.md'
+  ':(exclude)tests/dynamic'
   ':(exclude)tests/dynamic.contract.md'
   ':(exclude)tests/projection.contract.md'
   ':(exclude)tests/extended-mounted'
@@ -402,21 +401,18 @@ absent_tokens=(
   'CachedProjection.Bridge'
   'Control.Executor'
   'Runtime.Handle.submit'
-  'Sched.Executor'
   'startCarriers'
 )
 absent_patterns=(
   'CachedProjection\.Bridge'
   'Control\.Executor'
   'Runtime\.Handle\.submit'
-  'Sched\.Executor'
   'startCarriers'
 )
 absent_labels=(
   cached-projection-bridge
   control-executor
   runtime-handle-submit
-  sched-executor
   start-carriers
 )
 for i in "${!absent_tokens[@]}"; do
@@ -436,6 +432,26 @@ for i in "${!absent_tokens[@]}"; do
     bad "no-${label}-in-mounted-server-or-example" "$(first_hits "$composition_hits")"
   fi
 done
+
+example_files=()
+for f in \
+  "$root/examples/cached-projection/CachedProjection.lean" \
+  "$root"/examples/cached-projection/CachedProjection/*.lean; do
+  [ -f "$f" ] && example_files+=("$f")
+done
+sched_executor_token='Sched.Executor'
+printf '%s\n' "$sched_executor_token" > "$tmp/absent-sched-control.lean"
+if [ -n "$(scan_hits 'Sched\.Executor' "$tmp/absent-sched-control.lean")" ]; then
+  ok "sched-executor-detector-positive-control"
+else
+  bad "sched-executor-detector-positive-control" "detector missed Sched.Executor in control file"
+fi
+sched_executor_hits="$(scan_hits 'Sched\.Executor' "${example_files[@]}")"
+if [ -z "$sched_executor_hits" ]; then
+  ok "no-sched-executor-in-mounted-example"
+else
+  bad "no-sched-executor-in-mounted-example" "$(first_hits "$sched_executor_hits")"
+fi
 
 pkg_fallback_hits="$(scan_hits 'MountedProjection|leanin-fuse-mounted-projection' "${pkg_code[@]}")"
 if [ -z "$pkg_fallback_hits" ]; then
@@ -549,17 +565,126 @@ else
   bad "guest-runner-dev-fuse-allowlisted" "guest_test.sh lacks documented /dev/fuse presence check"
 fi
 
-# Server composition anchors: runMounted / Pump / Source; passthrough config; EPERM block.
+# Server composition anchors: one explicit entry executor/caller-owned carrier loop, mounted
+# async entry, hooks, passthrough config, and no direct mount/unmount or removed entry points.
+# Removed entry-point names and the direct-shim names are assembled at runtime.
 server_lean_file="$root/tests/mounted/MountedProjection/Server.lean"
-if grep -q 'Device\.runMounted' "$server_lean_file" \
-   && grep -Eq 'Pump\.(Config|Handler|Hooks)' "$server_lean_file" \
-   && grep -q 'onFuseSource' "$server_lean_file" \
-   && grep -q 'Backing\.passthroughSessionConfig' "$server_lean_file" \
-   && grep -q 'Backing\.passthroughEnabled' "$server_lean_file" \
-   && grep -Eq '\bSource\b' "$platform"; then
+old_run_mounted="Device.run""Mounted"
+old_run_sources="Device.run""Sources"
+old_run_descriptors="Device.run""Descriptors"
+old_pump_run="Pump.""run"
+old_adapter_run="Adapter.""run"
+old_shim_mount="Shim.""mount"
+old_shim_mount_writable="Shim.""mount""Writable"
+old_shim_unmount="Shim.""unmount"
+old_stop_close="stop.""close"
+old_run_mounted_re='Device\.runMounted([^A-Za-z_]|$)'
+old_run_sources_re='Device\.runSources([^A-Za-z_]|$)'
+old_run_descriptors_re='Device\.runDescriptors([^A-Za-z_]|$)'
+old_pump_run_re='Pump\.run([^A-Za-z_]|$)'
+old_adapter_run_re='Adapter\.run([^A-Za-z_]|$)'
+old_shim_mount_re='Shim\.mount([^A-Za-z_]|$)'
+old_shim_mount_writable_re='Shim\.mountWritable'
+old_shim_unmount_re='Shim\.unmount'
+old_stop_close_re='stop\.close'
+{
+  printf '%s\n' "$old_run_mounted mnt"
+  printf '%s\n' "$old_run_sources config"
+  printf '%s\n' "$old_run_descriptors 3 4"
+  printf '%s\n' "$old_pump_run pump"
+  printf '%s\n' "$old_adapter_run adapter"
+  printf '%s\n' "$old_shim_mount mnt fsname"
+  printf '%s\n' "$old_shim_mount_writable mnt fsname"
+  printf '%s\n' "$old_shim_unmount mnt"
+  printf '%s\n' "$old_stop_close"
+} > "$tmp/removed-entry-affirm.txt"
+printf '%s\n' 'Device.runMountedAsync options stop config handler hooks' \
+  'Shim.mountTool Shim.mountToolVersion Shim.uninstallStopSignalHandlers' \
+  'Pump.runBlocking pool hooks action' 'Pump.runAsync' \
+  > "$tmp/removed-entry-clean.txt"
+removed_entry_detector_ok=1
+for pair in \
+  "$old_run_mounted_re" \
+  "$old_run_sources_re" \
+  "$old_run_descriptors_re" \
+  "$old_pump_run_re" \
+  "$old_adapter_run_re" \
+  "$old_shim_mount_re" \
+  "$old_shim_mount_writable_re" \
+  "$old_shim_unmount_re" \
+  "$old_stop_close_re"; do
+  if ! grep -Eq -- "$pair" "$tmp/removed-entry-affirm.txt"; then
+    removed_entry_detector_ok=0
+  fi
+  if grep -Eq -- "$pair" "$tmp/removed-entry-clean.txt"; then
+    removed_entry_detector_ok=0
+  fi
+done
+server_anchor_ok=1
+server_anchor_detail=""
+require_server_anchor() {
+  if ! grep -Eq -- "$1" "$server_lean_file"; then
+    server_anchor_ok=0
+    server_anchor_detail="${server_anchor_detail}${server_anchor_detail:+; }missing $1"
+  fi
+}
+entry_executor_count="$(grep -Ec 'LeanIn\.Sched\.Executor\.new' "$server_lean_file" 2>/dev/null || true)"
+if [ "${entry_executor_count:-0}" != "1" ]; then
+  server_anchor_ok=0
+  server_anchor_detail="${server_anchor_detail}${server_anchor_detail:+; }entry executor count=${entry_executor_count:-0}"
+fi
+for anchor in \
+  'withCarrierLoop' \
+  'runOn' \
+  'Io\.stop' \
+  'Device\.runMountedAsync' \
+  'MountOptions' \
+  'stop\.installSignalHandlers' \
+  'Pump\.Hooks' \
+  'onStart' \
+  'onBeforeClose' \
+  'onFuseSource' \
+  'Backing\.passthroughSessionConfig' \
+  'Backing\.passthroughEnabled' \
+  'Pump\.(Config|Handler|Hooks)'; do
+  require_server_anchor "$anchor"
+done
+if ! grep -Eq '\bSource\b' "$platform"; then
+  server_anchor_ok=0
+  server_anchor_detail="${server_anchor_detail}${server_anchor_detail:+; }missing Source in Platform"
+fi
+for pattern in \
+  "$old_run_mounted_re" \
+  "$old_run_sources_re" \
+  "$old_run_descriptors_re" \
+  "$old_pump_run_re" \
+  "$old_adapter_run_re" \
+  "$old_shim_mount_re" \
+  "$old_shim_mount_writable_re" \
+  "$old_shim_unmount_re"; do
+  if grep -Eq -- "$pattern" "$server_lean_file"; then
+    server_anchor_ok=0
+    server_anchor_detail="${server_anchor_detail}${server_anchor_detail:+; }forbidden server token matched"
+  fi
+done
+run_async_line="$(grep -nE 'Device\.runMountedAsync' "$server_lean_file" 2>/dev/null | tail -n1 | cut -d: -f1)"
+if [[ "${run_async_line:-}" =~ ^[0-9]+$ ]]; then
+  post_run_teardown="$(tail -n +"$((run_async_line + 1))" "$server_lean_file" 2>/dev/null | grep -En -- "$old_stop_close_re" || true)"
+else
+  post_run_teardown="missing Device.runMountedAsync"
+fi
+if [ -n "$post_run_teardown" ]; then
+  server_anchor_ok=0
+  server_anchor_detail="${server_anchor_detail}${server_anchor_detail:+; }post-run stop descriptor close present"
+fi
+if [ "$removed_entry_detector_ok" -ne 1 ]; then
+  server_anchor_ok=0
+  server_anchor_detail="${server_anchor_detail}${server_anchor_detail:+; }removed-entry detector controls failed"
+fi
+if [ "$server_anchor_ok" -eq 1 ]; then
   ok "server-composition-anchors"
 else
-  bad "server-composition-anchors" "server source lacks Device.runMounted/Pump/Source anchor"
+  bad "server-composition-anchors" "server composition check failed: $server_anchor_detail"
 fi
 
 # --- 5. runtime evidence checks (only when --runtime is supplied) ----------------------

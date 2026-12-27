@@ -139,6 +139,9 @@ private def parseErrno? : String → Option Fuse.Errno
   | "fbig" => some .fbig
   | "nospc" => some .nospc
   | "dquot" => some .dquot
+  | "nodata" => some .nodata
+  | "range" => some .range
+  | "loop" => some .loop
   | _ => none
 
 /-- The single-token errno name used in `service-error-<name>` control details. -/
@@ -166,6 +169,9 @@ def errnoToken : Fuse.Errno → String
   | .fbig => "fbig"
   | .nospc => "nospc"
   | .dquot => "dquot"
+  | .nodata => "nodata"
+  | .range => "range"
+  | .loop => "loop"
 
 private def parseScope (uidToken gidToken : String) : Option UserScope :=
   match parseU32? uidToken, parseU32? gidToken with

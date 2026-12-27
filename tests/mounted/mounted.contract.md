@@ -599,7 +599,7 @@ actions, the relation that must hold, and the requirement intent.
      `runtime-handle-submit-detector-positive-control`,
      `no-runtime-handle-submit-in-mounted-server-or-example`,
      `sched-executor-detector-positive-control`,
-     `no-sched-executor-in-mounted-server-or-example`,
+     `no-sched-executor-in-mounted-example`,
      `start-carriers-detector-positive-control`,
      `no-start-carriers-in-mounted-server-or-example`,
      `packages-examples-no-p7-fallback`, `eperm-not-masked-blocked-emit`,
@@ -625,8 +625,8 @@ actions, the relation that must hold, and the requirement intent.
   4. `git status --porcelain=v1 -uall` before and after is byte-identical (the audit is
      read-only and leaves no tracked/untracked/ignored temp artifacts under the repository);
   5. no `FAIL SCOPE` line and no `fatal`/`error`/git error line appears in stdout/stderr.
-- **Why:** the standalone audit must pin the single-runtime/async/no-Bridge composition anchors
-  and permitted-path confinement with affirmative controls, and remain read-only.
+- **Why:** the standalone audit must pin the explicit entry-runtime/async/no-Bridge composition
+  anchors and permitted-path confinement with affirmative controls, and remain read-only.
 
 ### P7S6B
 
@@ -667,7 +667,7 @@ actions, the relation that must hold, and the requirement intent.
      `no-cached-projection-bridge-in-mounted-server-or-example`,
      `no-control-executor-in-mounted-server-or-example`,
      `no-runtime-handle-submit-in-mounted-server-or-example`,
-     `no-sched-executor-in-mounted-server-or-example`,
+     `no-sched-executor-in-mounted-example`,
      `no-start-carriers-in-mounted-server-or-example`;
   4. raw report/guest evidence remains present in gate output: exactly one raw
      `READY`/`STATS`/`DONE`, `GUEST-PASS mounted-vm`, `GUEST-KERNEL-CONFIG
@@ -699,9 +699,11 @@ actions, the relation that must hold, and the requirement intent.
 - **Then:**
   1. the script exits 0 with no `FAIL` line and each check prints `ok p7s7/...` exactly once;
   2. **absent mechanisms (each separately checked with affirmative and clean controls):**
-     `CachedProjection.Bridge`, `Control.Executor`, `Runtime.Handle.submit`, `Sched.Executor`,
-     and `startCarriers` each report zero matches in the composition source set; each
-     affirmative-control fixture matches its token and each clean fixture matches nothing;
+     `CachedProjection.Bridge`, `Control.Executor`, `Runtime.Handle.submit`, and `startCarriers`
+     each report zero matches in the composition source set; `Sched.Executor` reports zero
+     matches in the mounted cached-projection example sources only (the server requires the
+     explicit entry executor); each affirmative-control fixture matches its token and each clean
+     fixture matches nothing;
   3. **mounted Handler direct async Service:** the `.read` branch extracted from
      `tests/mounted/MountedProjection/Handler.lean` (from `.read` through the line before
      `.release`) contains `CachedProjection.Service.handleRequestAsync` and contains none of
@@ -714,16 +716,21 @@ actions, the relation that must hold, and the requirement intent.
      defines `applyCommand` and `applyLine` returning `LeanIn.Task.Async`, and contains none of
      `structure Executor`, `namespace Executor`, `LeanIn.Sched.Executor`,
      `Runtime.Handle.submit`, `startCarriers`;
-  5. **mounted Server single runtime and startup hook:** `tests/mounted/MountedProjection/Server.lean`
-     contains `onStart :=`, `Fixture.setup`, `Pump.BlockingRunner.new`,
-     `Pump.BlockingRunner.shutdown`, `Device.runMounted`, `Pump.Config`/`Pump.Handler`/
-     `Pump.Hooks`, `onFuseSource`, `Backing.passthroughSessionConfig`,
-     `Backing.passthroughEnabled`, and contains none of `Bridge.new`, `bridge.close`,
-     `Control.Executor`, `controlExec.close`;
+  5. **mounted Server explicit runtime composition and startup hook:**
+     `tests/mounted/MountedProjection/Server.lean` contains exactly one
+     `LeanIn.Sched.Executor.new`, `withCarrierLoop`, `runOn`, `Io.stop`,
+     `Device.runMountedAsync`, `MountOptions`, `stop.installSignalHandlers`, `onStart :=`,
+     `Fixture.setup`, `Pump.BlockingRunner.new`, `Pump.BlockingRunner.shutdown`,
+     `Pump.Config`/`Pump.Handler`/`Pump.Hooks`, `onFuseSource`, `onBeforeClose`,
+     `Backing.passthroughSessionConfig`, and `Backing.passthroughEnabled`; it contains none of
+     `Bridge.new`, `bridge.close`, `Control.Executor`, `controlExec.close`, the removed
+     mount/source/descriptor/pump/adapter run entry points, or a direct shim mount/unmount or
+     post-run stop close (the removed-entry and direct-mount detector patterns are assembled at
+     runtime, with affirmative and clean controls);
   6. **read-only:** the script performs no repository writes and leaves
      `git status --porcelain=v1 -uall` byte-identical before/after; temporary fixtures live
      under a temporary directory outside the repository and are removed by an exit trap.
-- **Why:** the single-runtime, direct-`Service.handleRequestAsync`, async-control,
+- **Why:** the explicit entry-runtime, direct-`Service.handleRequestAsync`, async-control,
   blocking-pool placement, and startup-hook composition anchors are pinned deterministically on
-  an unprivileged host, while the same absence tokens are proven absent from the mounted server
-  and example sources with affirmative and clean controls.
+  an unprivileged host, while the absence tokens are proven absent from the mounted server and
+  example sources with affirmative and clean controls.

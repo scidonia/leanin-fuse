@@ -69,21 +69,18 @@ absent_tokens=(
   'CachedProjection.Bridge'
   'Control.Executor'
   'Runtime.Handle.submit'
-  'Sched.Executor'
   'startCarriers'
 )
 absent_patterns=(
   'CachedProjection\.Bridge'
   'Control\.Executor'
   'Runtime\.Handle\.submit'
-  'Sched\.Executor'
   'startCarriers'
 )
 absent_labels=(
   cached-projection-bridge
   control-executor
   runtime-handle-submit
-  sched-executor
   start-carriers
 )
 absent_clean="$tmp/absent-clean.lean"
@@ -112,6 +109,33 @@ for i in "${!absent_tokens[@]}"; do
     bad "absent-${label}-in-composition" "found in composition sources: $(printf '%s\n' "$hits" | head -n 3 | tr '\n' ';')"
   fi
 done
+
+# The cached-projection example has no executor; the mounted server requires the one explicit
+# entry executor checked in section 4 below.
+example_files=()
+for f in \
+  "$root/examples/cached-projection/CachedProjection.lean" \
+  "$root"/examples/cached-projection/CachedProjection/*.lean; do
+  [ -f "$f" ] && example_files+=("$f")
+done
+sched_label="sched-executor"
+printf '%s\n' 'Sched.Executor.new' > "$tmp/absent-${sched_label}.lean"
+if grep -qE -- 'Sched\.Executor' "$tmp/absent-${sched_label}.lean"; then
+  ok "absent-${sched_label}-detector-positive-control"
+else
+  bad "absent-${sched_label}-detector-positive-control" "detector missed Sched.Executor in affirmative fixture"
+fi
+if grep -qE -- 'Sched\.Executor' "$absent_clean"; then
+  bad "absent-${sched_label}-clean-control" "detector matched clean fixture"
+else
+  ok "absent-${sched_label}-clean-control"
+fi
+example_hits="$(grep -nE -- 'Sched\.Executor' "${example_files[@]}" 2>/dev/null)"
+if [ -z "$example_hits" ]; then
+  ok "absent-${sched_label}-in-example"
+else
+  bad "absent-${sched_label}-in-example" "found in example sources: $(printf '%s\n' "$example_hits" | head -n 3 | tr '\n' ';')"
+fi
 
 # --- 2. mounted Handler: direct async Service, blocking placement, Context fields ---------
 read_branch="$(awk '
@@ -203,18 +227,24 @@ else
   bad "control-no-executor-or-carriers" "Control.lean absent"
 fi
 
-# --- 4. mounted Server: single runtime, startup hook, no Bridge/executor ------------------
+# --- 4. mounted Server: explicit entry runtime, startup hook, no Bridge/extra runtime -----
 if [ -f "$server" ]; then
   for anchor in \
     'onStart :=' \
     'Fixture\.setup' \
     'Pump\.BlockingRunner\.new' \
     'Pump\.BlockingRunner\.shutdown' \
-    'Device\.runMounted' \
+    'withCarrierLoop' \
+    'runOn' \
+    'Io\.stop' \
+    'Device\.runMountedAsync' \
+    'MountOptions' \
+    'stop\.installSignalHandlers' \
     'Pump\.Config' \
     'Pump\.Handler' \
     'Pump\.Hooks' \
     'onFuseSource' \
+    'onBeforeClose' \
     'Backing\.passthroughSessionConfig' \
     'Backing\.passthroughEnabled'; do
     slug="$(printf '%s' "$anchor" | tr -c 'A-Za-z0-9' '-' | sed 's/-*$//')"
@@ -224,11 +254,113 @@ if [ -f "$server" ]; then
       bad "server-anchor-${slug}" "Server.lean lacks anchor $anchor"
     fi
   done
+  executor_count="$(grep -Ec 'LeanIn\.Sched\.Executor\.new' "$server" 2>/dev/null || true)"
+  if [ "${executor_count:-0}" = "1" ]; then
+    ok "server-anchor-exactly-one-entry-executor"
+  else
+    bad "server-anchor-exactly-one-entry-executor" "expected one LeanIn.Sched.Executor.new, observed ${executor_count:-0}"
+  fi
   server_forbidden="$(grep -nE 'Bridge\.new|bridge\.close|Control\.Executor|controlExec\.close' "$server" 2>/dev/null)"
   if [ -z "$server_forbidden" ]; then
     ok "server-no-bridge-or-control-exec"
   else
     bad "server-no-bridge-or-control-exec" "Server.lean still contains Bridge/control exec tokens: $(printf '%s\n' "$server_forbidden" | head -n 3 | tr '\n' ';')"
+  fi
+
+  # Removed entry-point and direct-mount names are assembled at runtime.
+  old_run_mounted="Device.run""Mounted"
+  old_run_sources="Device.run""Sources"
+  old_run_descriptors="Device.run""Descriptors"
+  old_pump_run="Pump.""run"
+  old_adapter_run="Adapter.""run"
+  old_shim_mount="Shim.""mount"
+  old_shim_mount_writable="Shim.""mount""Writable"
+  old_shim_unmount="Shim.""unmount"
+  old_stop_close="stop.""close"
+  old_run_mounted_re='Device\.runMounted([^A-Za-z_]|$)'
+  old_run_sources_re='Device\.runSources([^A-Za-z_]|$)'
+  old_run_descriptors_re='Device\.runDescriptors([^A-Za-z_]|$)'
+  old_pump_run_re='Pump\.run([^A-Za-z_]|$)'
+  old_adapter_run_re='Adapter\.run([^A-Za-z_]|$)'
+  old_shim_mount_re='Shim\.mount([^A-Za-z_]|$)'
+  old_shim_mount_writable_re='Shim\.mountWritable'
+  old_shim_unmount_re='Shim\.unmount'
+  old_stop_close_re='stop\.close'
+  removed_tokens=(
+    "$old_run_mounted"
+    "$old_run_sources"
+    "$old_run_descriptors"
+    "$old_pump_run"
+    "$old_adapter_run"
+    "$old_shim_mount"
+    "$old_shim_mount_writable"
+    "$old_shim_unmount"
+  )
+  removed_patterns=(
+    "$old_run_mounted_re"
+    "$old_run_sources_re"
+    "$old_run_descriptors_re"
+    "$old_pump_run_re"
+    "$old_adapter_run_re"
+    "$old_shim_mount_re"
+    "$old_shim_mount_writable_re"
+    "$old_shim_unmount_re"
+  )
+  removed_labels=(
+    old-mount-entry
+    old-sources-entry
+    old-descriptors-entry
+    old-pump-run-entry
+    old-adapter-run-entry
+    direct-shim-mount
+    direct-shim-mount-writable
+    direct-shim-unmount
+  )
+  for i in "${!removed_tokens[@]}"; do
+    token="${removed_tokens[$i]}"
+    pattern="${removed_patterns[$i]}"
+    label="${removed_labels[$i]}"
+    affirm="$tmp/server-removed-${label}.lean"
+    printf '%s\n' "$token mnt" > "$affirm"
+    if grep -qE -- "$pattern" "$affirm"; then
+      ok "server-removed-${label}-detector-positive-control"
+    else
+      bad "server-removed-${label}-detector-positive-control" "detector missed token in affirmative fixture"
+    fi
+    if grep -qE -- "$pattern" "$absent_clean"; then
+      bad "server-removed-${label}-clean-control" "detector matched clean fixture"
+    else
+      ok "server-removed-${label}-clean-control"
+    fi
+    hits="$(grep -nE -- "$pattern" "$server" 2>/dev/null)"
+    if [ -z "$hits" ]; then
+      ok "server-no-${label}"
+    else
+      bad "server-no-${label}" "Server.lean contains removed/direct token: $(printf '%s\n' "$hits" | head -n 3 | tr '\n' ';')"
+    fi
+  done
+  printf '%s\n' "$old_stop_close" > "$tmp/server-stop-close-affirm.lean"
+  printf '%s\n' 'Shim.uninstallStopSignalHandlers' > "$tmp/server-stop-close-clean.lean"
+  if grep -qE -- "$old_stop_close_re" "$tmp/server-stop-close-affirm.lean"; then
+    ok "server-stop-close-detector-positive-control"
+  else
+    bad "server-stop-close-detector-positive-control" "detector missed stop close in affirmative fixture"
+  fi
+  if grep -qE -- "$old_stop_close_re" "$tmp/server-stop-close-clean.lean"; then
+    bad "server-stop-close-clean-control" "detector matched clean fixture"
+  else
+    ok "server-stop-close-clean-control"
+  fi
+  run_async_line="$(grep -nE 'Device\.runMountedAsync' "$server" 2>/dev/null | tail -n1 | cut -d: -f1)"
+  if [[ "${run_async_line:-}" =~ ^[0-9]+$ ]]; then
+    post_run_teardown="$(tail -n +"$((run_async_line + 1))" "$server" 2>/dev/null | grep -En -- "$old_stop_close_re" || true)"
+    if [ -z "$post_run_teardown" ]; then
+      ok "server-no-post-run-stop-close"
+    else
+      bad "server-no-post-run-stop-close" "Server.lean closes stop after the carrier block"
+    fi
+  else
+    bad "server-no-post-run-stop-close" "Server.lean lacks Device.runMountedAsync"
   fi
 else
   bad "server-anchor-missing" "Server.lean absent"
