@@ -25,18 +25,21 @@ base_spec="${base}^{commit}"
 is_allowed_path() {
   case "$1" in
     tests/extended-mounted/*) return 0 ;;
-    Fuse/Mem.lean|Fuse/Provider.lean|\
+    Fuse/Mem.lean|Fuse/Provider.lean) return 0 ;;
+    packages/leanin-fuse/LeanInFuse/Adapter.lean|\
+    packages/leanin-fuse/README.md|packages/leanin-fuse/tests/*) return 0 ;;
+    packages/leanin-fuse-device/LeanInFuseDevice.lean|\
+    packages/leanin-fuse-device/LeanInFuseDevice/*|\
+    packages/leanin-fuse-device/README.md|packages/leanin-fuse-device/tests/*) return 0 ;;
+    examples/cached-projection/README.md|\
+    examples/writable-projection/README.md) return 0 ;;
+    tests/device/*|tests/integration/*|tests/integration.contract.md|\
+    tests/passthrough/*|tests/dynamic-example/*|tests/mounted/*|\
+    tests/writable-mounted/*|tests/dynamic/*) return 0 ;;
+    README.md|AGENTS.md|ROADMAP.md) return 0 ;;
     tests/FuseMemCheck.lean|tests/FuseDynamicCheck.lean|\
     tests/mem.contract.md|tests/dynamic.contract.md|\
-    README.md|AGENTS.md|ROADMAP.md|\
-    packages/leanin-fuse-device/README.md|\
-    examples/writable-projection/README.md|examples/cached-projection/README.md|\
-    tests/mounted/README.md|tests/mounted/scope_audit.sh|\
-    tests/writable-mounted/README.md|tests/writable-mounted/scope_audit.sh|\
-    tests/dynamic/README.md|\
-    tests/device/docs_audit.sh|tests/device/docs.contract.md|\
-    tests/example/CachedProjectionCheck.lean|\
-    tests/integration/run.sh|tests/integration.contract.md) return 0 ;;
+    tests/example/CachedProjectionCheck.lean) return 0 ;;
     *) return 1 ;;
   esac
 }
@@ -44,26 +47,31 @@ allowed_excludes=(
   ':(exclude)tests/extended-mounted'
   ':(exclude)Fuse/Mem.lean'
   ':(exclude)Fuse/Provider.lean'
+  ':(exclude)packages/leanin-fuse/LeanInFuse/Adapter.lean'
+  ':(exclude)packages/leanin-fuse/README.md'
+  ':(exclude)packages/leanin-fuse/tests'
+  ':(exclude)packages/leanin-fuse-device/LeanInFuseDevice.lean'
+  ':(exclude)packages/leanin-fuse-device/LeanInFuseDevice'
+  ':(exclude)packages/leanin-fuse-device/README.md'
+  ':(exclude)packages/leanin-fuse-device/tests'
+  ':(exclude)examples/cached-projection/README.md'
+  ':(exclude)examples/writable-projection/README.md'
+  ':(exclude)tests/device'
+  ':(exclude)tests/integration'
+  ':(exclude)tests/integration.contract.md'
+  ':(exclude)tests/passthrough'
+  ':(exclude)tests/dynamic-example'
+  ':(exclude)tests/mounted'
+  ':(exclude)tests/writable-mounted'
+  ':(exclude)tests/dynamic'
+  ':(exclude)README.md'
+  ':(exclude)AGENTS.md'
+  ':(exclude)ROADMAP.md'
   ':(exclude)tests/FuseMemCheck.lean'
   ':(exclude)tests/FuseDynamicCheck.lean'
   ':(exclude)tests/mem.contract.md'
   ':(exclude)tests/dynamic.contract.md'
-  ':(exclude)README.md'
-  ':(exclude)AGENTS.md'
-  ':(exclude)ROADMAP.md'
-  ':(exclude)packages/leanin-fuse-device/README.md'
-  ':(exclude)examples/writable-projection/README.md'
-  ':(exclude)examples/cached-projection/README.md'
-  ':(exclude)tests/mounted/README.md'
-  ':(exclude)tests/mounted/scope_audit.sh'
-  ':(exclude)tests/writable-mounted/README.md'
-  ':(exclude)tests/writable-mounted/scope_audit.sh'
-  ':(exclude)tests/dynamic/README.md'
-  ':(exclude)tests/device/docs_audit.sh'
-  ':(exclude)tests/device/docs.contract.md'
   ':(exclude)tests/example/CachedProjectionCheck.lean'
-  ':(exclude)tests/integration/run.sh'
-  ':(exclude)tests/integration.contract.md'
 )
 
 mode="static"
@@ -345,6 +353,33 @@ else
   bad "server-sources-present" "no owned Lean/C server sources found under $pkg"
 fi
 
+projection_server="$pkg/ExtendedMounted/ProjectionServer.lean"
+passthrough_server="$pkg/ExtendedMounted/PassthroughServer.lean"
+
+# Removed entry-point and direct-shim names are assembled at runtime so the audit text
+# carries no literal stale API names.
+old_run_mounted="Device.run""Mounted"
+old_run_sources="Device.run""Sources"
+old_run_descriptors="Device.run""Descriptors"
+old_pump_run="Pump.""run"
+old_adapter_run="Adapter.""run"
+old_shim_mount="Shim.""mount"
+old_shim_mount_writable="Shim.""mount""Writable"
+old_shim_unmount="Shim.""unmount"
+old_stop_close="stop.""close"
+regex_escape_dots() {
+  printf '%s' "$1" | sed 's/\./\\./g'
+}
+old_run_mounted_re="$(regex_escape_dots "$old_run_mounted")([^A-Za-z_]|\$)"
+old_run_sources_re="$(regex_escape_dots "$old_run_sources")([^A-Za-z_]|\$)"
+old_run_descriptors_re="$(regex_escape_dots "$old_run_descriptors")([^A-Za-z_]|\$)"
+old_pump_run_re="$(regex_escape_dots "$old_pump_run")([^A-Za-z_]|\$)"
+old_adapter_run_re="$(regex_escape_dots "$old_adapter_run")([^A-Za-z_]|\$)"
+old_shim_mount_re="$(regex_escape_dots "$old_shim_mount")([^A-Za-z_]|\$)"
+old_shim_mount_writable_re="$(regex_escape_dots "$old_shim_mount_writable")"
+old_shim_unmount_re="$(regex_escape_dots "$old_shim_unmount")"
+old_stop_close_re="$(regex_escape_dots "$old_stop_close")"
+
 forbidden_tokens=(
   'pthread_create'
   'std::thread'
@@ -352,8 +387,17 @@ forbidden_tokens=(
   'Std.Thread'
   'Thread.create'
   'IO.Process.spawn'
-  'Executor.new'
-  'withCarrierLoop'
+  'Control.Executor'
+  'Runtime.Handle.submit'
+  'startCarriers'
+  "$old_run_mounted"
+  "$old_run_sources"
+  "$old_run_descriptors"
+  "$old_pump_run"
+  "$old_adapter_run"
+  "$old_shim_mount"
+  "$old_shim_mount_writable"
+  "$old_shim_unmount"
 )
 forbidden_patterns=(
   'pthread_create'
@@ -362,8 +406,17 @@ forbidden_patterns=(
   'Std\.Thread'
   'Thread\.create'
   'IO\.Process\.spawn'
-  'Executor\.new'
-  'withCarrierLoop'
+  'Control\.Executor'
+  'Runtime\.Handle\.submit'
+  'startCarriers'
+  "$old_run_mounted_re"
+  "$old_run_sources_re"
+  "$old_run_descriptors_re"
+  "$old_pump_run_re"
+  "$old_adapter_run_re"
+  "$old_shim_mount_re"
+  "$old_shim_mount_writable_re"
+  "$old_shim_unmount_re"
 )
 forbidden_labels=(
   'pthread-create'
@@ -372,8 +425,17 @@ forbidden_labels=(
   'std-thread-lean'
   'thread-create'
   'io-process-spawn'
-  'executor-new'
-  'carrier-loop'
+  'control-executor'
+  'handle-submit'
+  'start-carriers'
+  'old-device-mount'
+  'old-device-sources'
+  'old-device-descriptors'
+  'old-pump-run'
+  'old-adapter-run'
+  'direct-shim-mount'
+  'direct-shim-mount-writable'
+  'direct-shim-unmount'
 )
 for i in "${!forbidden_tokens[@]}"; do
   token="${forbidden_tokens[$i]}"
@@ -392,34 +454,88 @@ for i in "${!forbidden_tokens[@]}"; do
     bad "no-server-${label}" "$(first_hits "$hits")"
   fi
 done
-forbidden_re='pthread_create|std::thread|std::jthread|Std\.Thread|Thread\.create|IO\.Process\.spawn|Executor\.new|withCarrierLoop'
-printf 'def clean : IO Unit := Device.runMounted mounted stop config handler hooks\n' > "$tmp/forbidden-clean-control.lean"
+forbidden_re="pthread_create|std::thread|std::jthread|Std\\.Thread|Thread\\.create|IO\\.Process\\.spawn|Control\\.Executor|Runtime\\.Handle\\.submit|startCarriers|${old_run_mounted_re}|${old_run_sources_re}|${old_run_descriptors_re}|${old_pump_run_re}|${old_adapter_run_re}|${old_shim_mount_re}|${old_shim_mount_writable_re}|${old_shim_unmount_re}"
+cat > "$tmp/forbidden-clean-control.lean" <<'LEAN'
+def clean : IO Unit := do
+  let e ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 3
+  LeanIn.Runtime.withCarrierLoop fun lp =>
+    LeanIn.Runtime.runOn lp e (Device.runMountedAsync options stop config handler hooks)
+  LeanIn.Runtime.Io.stop
+  let _ := Shim.uninstallStopSignalHandlers
+  let _ := Pump.runBlocking pool hooks action
+  let _ := Pump.runAsync
+  let _ := Shim.mountTool
+LEAN
 if [ -z "$(scan_hits "$forbidden_re" "$tmp/forbidden-clean-control.lean")" ]; then
   ok "forbidden-detector-negative-control"
 else
   bad "forbidden-detector-negative-control" "detector flagged clean control snippet"
 fi
-if [ -z "$(scan_hits "$forbidden_re" "${server_sources[@]}")" ]; then
+entry_executor_ok=1
+for server_file in "$projection_server" "$passthrough_server"; do
+  count="$(grep -Ec 'LeanIn\.Sched\.Executor\.new' "$server_file" 2>/dev/null || true)"
+  [ "${count:-0}" = "1" ] || entry_executor_ok=0
+done
+if [ -z "$(scan_hits "$forbidden_re" "${server_sources[@]}")" ] && [ "$entry_executor_ok" -eq 1 ]; then
   ok "single-pump-no-extra-executor-or-carrier"
 else
-  bad "single-pump-no-extra-executor-or-carrier" "$(first_hits "$(scan_hits "$forbidden_re" "${server_sources[@]}")")"
+  bad "single-pump-no-extra-executor-or-carrier" "$(first_hits "$(scan_hits "$forbidden_re" "${server_sources[@]}")") entry-executor-count=$entry_executor_ok"
+fi
+
+post_run_stop_close_hits() {
+  local file="$1" line
+  line="$(grep -nE 'Device\.runMountedAsync' "$file" 2>/dev/null | tail -n1 | cut -d: -f1)"
+  if [[ "${line:-}" =~ ^[0-9]+$ ]]; then
+    tail -n +"$((line + 1))" "$file" 2>/dev/null | grep -En -- "$old_stop_close_re" || true
+  fi
+}
+printf '%s\n' 'Device.runMountedAsync options stop config handler hooks' "$old_stop_close" \
+  > "$tmp/post-run-stop-close-affirm.lean"
+printf '%s\n' "$old_stop_close" 'Device.runMountedAsync options stop config handler hooks' \
+  'Shim.uninstallStopSignalHandlers' > "$tmp/post-run-stop-close-clean.lean"
+if [ -n "$(post_run_stop_close_hits "$tmp/post-run-stop-close-affirm.lean")" ]; then
+  ok "post-run-stop-close-detector-positive-control"
+else
+  bad "post-run-stop-close-detector-positive-control" "detector missed stop close after the mounted entry"
+fi
+if [ -z "$(post_run_stop_close_hits "$tmp/post-run-stop-close-clean.lean")" ]; then
+  ok "post-run-stop-close-detector-negative-control"
+else
+  bad "post-run-stop-close-detector-negative-control" "detector flagged pre-run stop close or clean snippet"
+fi
+post_run_hits=""
+for server_file in "$projection_server" "$passthrough_server"; do
+  hits="$(post_run_stop_close_hits "$server_file")"
+  [ -n "$hits" ] && post_run_hits="${post_run_hits}${post_run_hits:+; }${hits}"
+done
+if [ -z "$post_run_hits" ]; then
+  ok "no-server-post-run-stop-close"
+else
+  bad "no-server-post-run-stop-close" "$(first_hits "$post_run_hits")"
 fi
 
 # --- 6. required composition calls ----------------------------------------------------
 composition_specs=(
-  'device-run-mounted|Device\.runMounted'
+  'device-run-mounted-async|Device\.runMountedAsync'
+  'mount-options|MountOptions'
+  'entry-executor|LeanIn\.Sched\.Executor\.new'
+  'carrier-loop|withCarrierLoop'
+  'run-on|LeanIn\.Runtime\.runOn'
+  'io-stop|LeanIn\.Runtime\.Io\.stop'
   'service-handle-request-async|WritableProjection\.Service\.handleRequestAsync'
   'passthrough-handler-with-stats|Passthrough\.handlerWithStats'
-  'shim-mount-writable|Shim\.mountWritable'
   'shim-open-read-only|Shim\.openReadOnly'
   'shim-open-writable|Shim\.openWritable'
 )
 composition_control="$tmp/composition-control.lean"
 cat > "$composition_control" <<'LEAN'
-def control := Device.runMounted mounted stop config handler hooks
+def options : MountOptions := { mountpoint := mnt, fsname := "label", writable := true }
+def control := Device.runMountedAsync options stop config handler hooks
+def entry := LeanIn.Sched.Executor.new LeanIn.Task.Item 256 3
+def loop := LeanIn.Runtime.withCarrierLoop fun lp => LeanIn.Runtime.runOn lp entry control
+def stopRuntime := LeanIn.Runtime.Io.stop
 def service := WritableProjection.Service.handleRequestAsync service request
 def passthrough := Passthrough.handlerWithStats state adapter abi
-def mount := Shim.mountWritable mountpoint "label"
 def openRead := Shim.openReadOnly path
 def openWrite := Shim.openWritable backingPath
 LEAN
@@ -534,23 +650,44 @@ else
   bad "openreadonly-platform-only" "$(first_hits "$open_readonly_elsewhere")"
 fi
 
+server_entry_runtime_ok() {
+  local file="$1" count anchor
+  [ -f "$file" ] || return 1
+  count="$(grep -Ec 'LeanIn\.Sched\.Executor\.new' "$file" 2>/dev/null || true)"
+  [ "${count:-0}" = "1" ] || return 1
+  for anchor in \
+    'withCarrierLoop' \
+    'LeanIn\.Runtime\.runOn' \
+    'LeanIn\.Runtime\.Io\.stop' \
+    'Device\.runMountedAsync' \
+    'Device\.MountOptions' \
+    'stop\.installSignalHandlers'; do
+    grep -qE -- "$anchor" "$file" || return 1
+  done
+  return 0
+}
+if server_entry_runtime_ok "$projection_server" && server_entry_runtime_ok "$passthrough_server"; then
+  ok "server-entry-runtime-anchors"
+else
+  bad "server-entry-runtime-anchors" "server files lack one explicit entry executor or caller-owned carrier-loop anchors"
+fi
 if [ -f "$passthrough_server" ] \
    && grep -qF 'Shim.openWritable backingPath' "$passthrough_server" \
    && grep -qF 'Passthrough.handlerWithStats' "$passthrough_server" \
    && grep -qF 'Backing.passthroughSessionConfig' "$passthrough_server" \
-   && grep -qF 'Shim.mountWritable' "$passthrough_server"; then
+   && server_entry_runtime_ok "$passthrough_server"; then
   ok "passthrough-openwritable-and-handler-anchor"
 else
-  bad "passthrough-openwritable-and-handler-anchor" "PassthroughServer lacks writable backing open or handlerWithStats composition"
+  bad "passthrough-openwritable-and-handler-anchor" "PassthroughServer lacks writable backing open, handlerWithStats composition, or entry-runtime anchors"
 fi
 if [ -f "$projection_server" ] \
    && ! grep -qF 'Passthrough.handlerWithStats' "$projection_server" \
-   && grep -qF 'Device.runMounted' "$projection_server" \
+   && grep -qF 'Device.runMountedAsync' "$projection_server" \
    && grep -qF 'Backing.passthroughSessionConfig' "$projection_server" \
-   && grep -qF 'Shim.mountWritable' "$projection_server"; then
+   && server_entry_runtime_ok "$projection_server"; then
   ok "projection-server-single-handler-anchor"
 else
-  bad "projection-server-single-handler-anchor" "ProjectionServer lacks single-pump composition or references the passthrough handler"
+  bad "projection-server-single-handler-anchor" "ProjectionServer lacks single-pump runtime composition or references the passthrough handler"
 fi
 
 # --- 8. metrics, runner, VM, report, and contract wiring ------------------------------
@@ -867,8 +1004,12 @@ if [ -f "$pkg/README.md" ] && [ -s "$pkg/README.md" ] \
    && grep -qF 'byte-identical' "$pkg/README.md" \
    && grep -qF -- '--runtime' "$pkg/README.md" \
    && grep -qF '3d59fabf5316d789837286c8fbbd9b61e8086fec' "$pkg/README.md" \
-   && grep -qF 'Device.runMounted' "$pkg/README.md" \
-   && grep -qF 'Shim.mountWritable' "$pkg/README.md" \
+   && grep -qF 'Device.runMountedAsync' "$pkg/README.md" \
+   && grep -qF 'MountOptions' "$pkg/README.md" \
+   && grep -qF 'withCarrierLoop' "$pkg/README.md" \
+   && grep -qF 'runOn' "$pkg/README.md" \
+   && grep -qF 'Io.stop' "$pkg/README.md" \
+   && grep -qF 'LeanIn.Sched.Executor' "$pkg/README.md" \
    && grep -qF 'Passthrough.handlerWithStats' "$pkg/README.md" \
    && grep -qF 'WritableProjection.Service.handleRequestAsync' "$pkg/README.md" \
    && grep -qF 'Shim.openReadOnly' "$pkg/README.md" \
@@ -899,7 +1040,7 @@ if [ -n "$(scan_hits_i "$vocab_re" "$tmp/process-vocab-control.txt")" ]; then
 else
   bad "process-vocabulary-detector-positive-control" "process vocabulary detector missed control words"
 fi
-printf 'def clean : IO Unit := Device.runMounted mounted stop config handler hooks\n' > "$tmp/process-vocab-clean.txt"
+printf 'def clean : IO Unit := Device.runMountedAsync options stop config handler hooks\n' > "$tmp/process-vocab-clean.txt"
 if [ -z "$(scan_hits_i "$vocab_re" "$tmp/process-vocab-clean.txt")" ]; then
   ok "process-vocabulary-detector-negative-control"
 else

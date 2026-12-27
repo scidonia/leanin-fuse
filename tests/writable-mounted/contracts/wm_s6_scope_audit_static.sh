@@ -183,15 +183,24 @@ check_exact_line "single-pump-no-extra-executor-or-carrier" "ok SCOPE/single-pum
 check_exact_line "composition-detector-positive-control" "ok SCOPE/composition-detector-positive-control"
 check_exact_line "composition-detector-negative-control" "ok SCOPE/composition-detector-negative-control"
 for label in pthread-create std-thread std-thread-lean thread-create io-process-spawn \
-             executor-new carrier-loop; do
+             control-executor handle-submit start-carriers old-device-mount \
+             old-device-sources old-device-descriptors old-pump-run old-adapter-run \
+             direct-shim-mount direct-shim-mount-writable direct-shim-unmount; do
   check_exact_line "forbidden-${label}-detector-positive-control" \
     "ok SCOPE/forbidden-${label}-detector-positive-control"
   check_exact_line "no-server-${label}" "ok SCOPE/no-server-${label}"
 done
-for label in device-run-mounted service-handle-request-async passthrough-handler-with-stats \
-             shim-mount-writable shim-open-writable; do
+for label in device-run-mounted-async mount-options entry-executor carrier-loop run-on \
+             io-stop service-handle-request-async passthrough-handler-with-stats \
+             shim-open-writable; do
   check_exact_line "composition-${label}" "ok SCOPE/composition-${label}"
 done
+check_exact_line "server-entry-runtime-anchors" "ok SCOPE/server-entry-runtime-anchors"
+check_exact_line "post-run-stop-close-detector-positive-control" \
+  "ok SCOPE/post-run-stop-close-detector-positive-control"
+check_exact_line "post-run-stop-close-detector-negative-control" \
+  "ok SCOPE/post-run-stop-close-detector-negative-control"
+check_exact_line "no-server-post-run-stop-close" "ok SCOPE/no-server-post-run-stop-close"
 check_exact_line "handler-backing-read-refusal-no-userspace-fallback" \
   "ok SCOPE/handler-backing-read-refusal-no-userspace-fallback"
 check_exact_line "handler-fallback-detector-positive-control" \

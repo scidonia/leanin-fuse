@@ -930,12 +930,21 @@ actions, the relation that must hold, and the requirement intent.
      `ok SCOPE/composition-detector-negative-control`, each per-token positive control
      `ok SCOPE/forbidden-<label>-detector-positive-control` and matching
      `ok SCOPE/no-server-<label>` line for the labels `pthread-create`, `std-thread`,
-     `std-thread-lean`, `thread-create`, `io-process-spawn`, `executor-new`, and `carrier-loop`,
-     the composition lines `ok SCOPE/composition-device-run-mounted`,
+     `std-thread-lean`, `thread-create`, `io-process-spawn`, `control-executor`,
+     `handle-submit`, `start-carriers`, `old-device-mount`, `old-device-sources`,
+     `old-device-descriptors`, `old-pump-run`, `old-adapter-run`, `direct-shim-mount`,
+     `direct-shim-mount-writable`, and `direct-shim-unmount`,
+     the composition lines `ok SCOPE/composition-device-run-mounted-async`,
+     `ok SCOPE/composition-mount-options`, `ok SCOPE/composition-entry-executor`,
+     `ok SCOPE/composition-carrier-loop`, `ok SCOPE/composition-run-on`,
+     `ok SCOPE/composition-io-stop`,
      `ok SCOPE/composition-service-handle-request-async`,
-     `ok SCOPE/composition-passthrough-handler-with-stats`,
-     `ok SCOPE/composition-shim-mount-writable`, and
+     `ok SCOPE/composition-passthrough-handler-with-stats`, and
      `ok SCOPE/composition-shim-open-writable`, plus
+     `ok SCOPE/server-entry-runtime-anchors`,
+     `ok SCOPE/post-run-stop-close-detector-positive-control`,
+     `ok SCOPE/post-run-stop-close-detector-negative-control`,
+     `ok SCOPE/no-server-post-run-stop-close`,
      `ok SCOPE/handler-backing-read-refusal-no-userspace-fallback`,
      `ok SCOPE/handler-fallback-detector-positive-control`,
      `ok SCOPE/handler-fallback-detector-negative-control`,
