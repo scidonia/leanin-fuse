@@ -186,14 +186,134 @@ structure DirStream where
   plusEntries : List DirentPlus := []
   deriving Repr, BEq, Inhabited
 
+/-- A persistent balanced tree keyed by `cmp`, used to index node bindings without scanning the
+binding list on every lookup. -/
+inductive BindingTree (α β : Type) where
+  | leaf
+  | node (key : α) (value : β) (height : Nat) (left right : BindingTree α β)
+  deriving Repr, BEq, Inhabited
+
+private def treeHeight {α β : Type} : BindingTree α β → Nat
+  | .leaf => 0
+  | .node _ _ height _ _ => height
+
+private def treeNode {α β : Type} (key : α) (value : β)
+    (left right : BindingTree α β) : BindingTree α β :=
+  .node key value (1 + max (treeHeight left) (treeHeight right)) left right
+
+private def treeBalance {α β : Type} (key : α) (value : β)
+    (left right : BindingTree α β) : BindingTree α β :=
+  let hl := treeHeight left
+  let hr := treeHeight right
+  if hl > hr + 1 then
+    match left with
+    | .leaf => treeNode key value left right
+    | .node lk lv _ ll lr =>
+      if treeHeight ll >= treeHeight lr then
+        treeNode lk lv ll (treeNode key value lr right)
+      else
+        match lr with
+        | .leaf => treeNode key value left right
+        | .node lrk lrv _ lrl lrr =>
+          treeNode lrk lrv (treeNode lk lv ll lrl) (treeNode key value lrr right)
+  else if hr > hl + 1 then
+    match right with
+    | .leaf => treeNode key value left right
+    | .node rk rv _ rl rr =>
+      if treeHeight rr >= treeHeight rl then
+        treeNode rk rv (treeNode key value left rl) rr
+      else
+        match rl with
+        | .leaf => treeNode key value left right
+        | .node rlk rlv _ rll rlr =>
+          treeNode rlk rlv (treeNode key value left rll) (treeNode rk rv rlr rr)
+  else
+    treeNode key value left right
+
+private def treeLookup {α β : Type} (cmp : α → α → Ordering) (tree : BindingTree α β)
+    (key : α) : Option β :=
+  match tree with
+  | .leaf => none
+  | .node k v _ left right =>
+    match cmp key k with
+    | .eq => some v
+    | .lt => treeLookup cmp left key
+    | .gt => treeLookup cmp right key
+
+private def treeInsert {α β : Type} (cmp : α → α → Ordering) (tree : BindingTree α β)
+    (key : α) (value : β) : BindingTree α β :=
+  match tree with
+  | .leaf => treeNode key value .leaf .leaf
+  | .node k v _ left right =>
+    match cmp key k with
+    | .eq => treeNode key value left right
+    | .lt => treeBalance k v (treeInsert cmp left key value) right
+    | .gt => treeBalance k v left (treeInsert cmp right key value)
+
+private def treeInsertIfAbsent {α β : Type} (cmp : α → α → Ordering)
+    (tree : BindingTree α β) (key : α) (value : β) : BindingTree α β :=
+  match treeLookup cmp tree key with
+  | some _ => tree
+  | none => treeInsert cmp tree key value
+
+private def comparePathList : Provider.Path → Provider.Path → Ordering
+  | [], [] => .eq
+  | [], _ => .lt
+  | _, [] => .gt
+  | a :: as, b :: bs =>
+    match String.compare a b with
+    | .eq => comparePathList as bs
+    | other => other
+
+private def compareNodeId (a b : NodeId) : Ordering :=
+  if a < b then .lt else if a == b then .eq else .gt
+
+private def compareGroup (a b : UInt64) : Ordering :=
+  if a < b then .lt else if a == b then .eq else .gt
+
+/-- A persistent index over node bindings, kept beside the binding list so repeated lookups do not
+scan every binding. The binding list remains the authority for enumeration and reconciliation;
+every binding change updates this index in logarithmic time, and a node lookup validates an
+indexed entry against the path index or binding list and falls back to the list if the entry is
+stale. `groupMap` maps a link-group identifier to a node identifier that shared it; a cached entry
+is validated against the binding and the captured resolution before reuse. -/
+structure NodeIndex where
+  pathMap : BindingTree Provider.Path NodeId := .leaf
+  nodeMap : BindingTree NodeId Provider.Path := .leaf
+  groupMap : BindingTree UInt64 NodeId := .leaf
+  groupIndexComplete : Bool := true
+  deriving Repr, BEq, Inhabited
+
+private def nodeIndexInsertPath (idx : NodeIndex) (path : Provider.Path) (nodeId : NodeId) :
+    NodeIndex :=
+  { idx with pathMap := treeInsert comparePathList idx.pathMap path nodeId }
+
+private def nodeIndexSetIdPath (idx : NodeIndex) (nodeId : NodeId)
+    (path : Provider.Path) : NodeIndex :=
+  { idx with nodeMap := treeInsert compareNodeId idx.nodeMap nodeId path }
+
+private def nodeIndexFromNodes (prev : NodeIndex)
+    (nodes : List (Provider.Path × NodeId)) : NodeIndex :=
+  let pathMap :=
+    nodes.foldl (fun tree (path, nodeId) =>
+      treeInsertIfAbsent comparePathList tree path nodeId) .leaf
+  let nodeMap :=
+    nodes.foldl (fun tree (path, nodeId) =>
+      treeInsert compareNodeId tree nodeId path) .leaf
+  { prev with pathMap := pathMap, nodeMap := nodeMap }
+
+private def nodeIndexInsertGroup (idx : NodeIndex) (linkGroup : UInt64)
+    (nodeId : NodeId) : NodeIndex :=
+  { idx with groupMap := treeInsert compareGroup idx.groupMap linkGroup nodeId }
+
 /-- In-memory provider state: the provider model, open handles, directory handles and pinned
-directory streams, the stable logical-path to node-identifier bindings, and the installed
-per-scope dynamic snapshots. The root path is bound to `rootId` (1); other node identifiers start
-at 2 and never decrease or get reused. When no snapshot is installed for a request's scope the
-static provider path is used, and a snapshot installed for a scope is reconciled with the existing
-logical-path bindings so unchanged survivors keep their identifiers while changed or removed
-paths retire the old identifier forever; a shared identifier stays live while any linked path
-using it is kept, and only an identifier no kept binding uses is retired.
+directory streams, the stable logical-path to node-identifier bindings with their lookup index,
+and the installed per-scope dynamic snapshots. The root path is bound to `rootId` (1); other node
+identifiers start at 2 and never decrease or get reused. When no snapshot is installed for a
+request's scope the static provider path is used, and a snapshot installed for a scope is
+reconciled with the existing logical-path bindings so unchanged survivors keep their identifiers
+while changed or removed paths retire the old identifier forever; a shared identifier stays live
+while any linked path using it is kept, and only an identifier no kept binding uses is retired.
 -/
 structure State where
   provider : Provider.State := {}
@@ -202,6 +322,7 @@ structure State where
   dirStreams : List DirStream := []
   nextDirFh : UInt64 := 1
   nodes : List (Provider.Path × NodeId) := []
+  nodeIndex : NodeIndex := {}
   nextNodeId : NodeId := 2
   snapshots : List Provider.Snapshot := []
   retiredNodeIds : List NodeId := []
@@ -231,17 +352,22 @@ def empty : State :=
     dirHandles := []
     nextDirFh := 1
     nodes := [([], rootId)]
+    nodeIndex := nodeIndexFromNodes {} [([], rootId)]
     nextNodeId := 2 }
 
 /-- Replace any base entry at `entry.path` in the provider state, preserving handles, node
 bindings, and directory handles. -/
 def putBaseEntry (state : State) (entry : Provider.Entry) : State :=
-  { state with provider := Provider.putBaseEntry state.provider entry }
+  { state with
+    provider := Provider.putBaseEntry state.provider entry
+    nodeIndex := { state.nodeIndex with groupIndexComplete := false } }
 
 /-- Replace any shadow entry at `entry.path` in the provider state, preserving handles, node
 bindings, and directory handles. -/
 def putShadowEntry (state : State) (entry : Provider.Entry) : State :=
-  { state with provider := Provider.putShadowEntry state.provider entry }
+  { state with
+    provider := Provider.putShadowEntry state.provider entry
+    nodeIndex := { state.nodeIndex with groupIndexComplete := false } }
 
 /-- Append a remap rule to the provider state, clearing its cache entries while preserving
 handles, node bindings, and directory handles. -/
@@ -272,13 +398,31 @@ def invalidate (state : State) (scope : Provider.UserScope) (path : Provider.Pat
 def invalidateScope (state : State) (scope : Provider.UserScope) : State :=
   { state with provider := Provider.invalidateScope state.provider scope }
 
-/-- The logical path bound to `nodeId`, if any. -/
-def nodePath? (state : State) (nodeId : NodeId) : Option Provider.Path :=
-  (state.nodes.find? (fun binding => binding.2 == nodeId)).map (fun binding => binding.1)
+/-- The binding-list scan for the first-bound logical path bound to `nodeId`; the binding list
+holds the newest binding first, so the oldest matching binding is the last one. -/
+private def nodePathScan? (state : State) (nodeId : NodeId) : Option Provider.Path :=
+  (state.nodes.reverse.find? (fun binding => binding.2 == nodeId)).map (fun binding => binding.1)
 
-/-- The node identifier bound to `path`, if any, without allocating one. -/
+/-- The node identifier bound to `path`, from the binding index. Every binding insertion and
+bulk binding change maintains the index from the binding list; a state carrying a binding list
+without an index falls back to scanning that list. -/
 def nodeId? (state : State) (path : Provider.Path) : Option NodeId :=
-  (state.nodes.find? (fun binding => binding.1 == path)).map (fun binding => binding.2)
+  match treeLookup comparePathList state.nodeIndex.pathMap path with
+  | some nodeId => some nodeId
+  | none =>
+    match state.nodeIndex.pathMap with
+    | .leaf =>
+      (state.nodes.find? (fun binding => binding.1 == path)).map
+        (fun binding => binding.2)
+    | _ => none
+
+/-- The logical path bound to `nodeId`, if any. An indexed entry is used only when the path still
+resolves to `nodeId`; otherwise the binding list is scanned. -/
+def nodePath? (state : State) (nodeId : NodeId) : Option Provider.Path :=
+  match treeLookup compareNodeId state.nodeIndex.nodeMap nodeId with
+  | some path =>
+    if nodeId? state path == some nodeId then some path else nodePathScan? state nodeId
+  | none => nodePathScan? state nodeId
 
 /-- Observe whether `nodeId` has been retired: retired identifiers are never bound again and are
 never allocated to another logical path. -/
@@ -306,19 +450,35 @@ def ensureNodeId (state : State) (path : Provider.Path) : State × NodeId :=
   | none =>
     let nodeId := nextFreeNodeId state.retiredNodeIds state.nextNodeId
     ({ state with
-       nodes := state.nodes ++ [(path, nodeId)]
+       nodes := (path, nodeId) :: state.nodes
+       nodeIndex :=
+         (nodeIndexSetIdPath (nodeIndexInsertPath state.nodeIndex path nodeId) nodeId path)
        nextNodeId := nodeId + 1 }, nodeId)
 
 /-- Bind `path` to an existing node identifier, dropping any prior binding for that path first so
 each logical path keeps at most one binding. -/
 private def bindNodeId (state : State) (path : Provider.Path) (nodeId : NodeId) : State :=
-  { state with
-    nodes := state.nodes.filter (fun binding => binding.1 != path) ++ [(path, nodeId)] }
+  match nodeId? state path with
+  | none =>
+    { state with
+      nodes := (path, nodeId) :: state.nodes
+      nodeIndex :=
+        { (nodeIndexInsertPath state.nodeIndex path nodeId) with
+          nodeMap :=
+            treeInsertIfAbsent compareNodeId state.nodeIndex.nodeMap nodeId path } }
+  | some _ =>
+    let nodes := (path, nodeId) :: state.nodes.filter (fun binding => binding.1 != path)
+    let base := nodeIndexFromNodes state.nodeIndex nodes
+    { state with
+      nodes := nodes
+      nodeIndex :=
+        { (nodeIndexInsertPath base path nodeId) with
+          nodeMap :=
+            treeInsertIfAbsent compareNodeId base.nodeMap nodeId path } }
 
 /-- Retire `nodeId` permanently when no live binding still uses it and it is not already retired. -/
 private def retireNodeIdIfUnused (state : State) (nodeId : NodeId) : State :=
-  if state.nodes.any (fun binding => binding.2 == nodeId) ||
-      state.retiredNodeIds.any (fun retired => retired == nodeId) then
+  if (nodePath? state nodeId).isSome || isRetiredNodeId state nodeId then
     state
   else
     { state with retiredNodeIds := state.retiredNodeIds ++ [nodeId] }
@@ -401,9 +561,34 @@ private def findLinkGroupBinding? (state : State) (snapshot? : Option Provider.S
         | _ => go rest
   go state.nodes
 
+/-- Whether `nodeId` is still a live shared binding for `linkGroup`: it has a live logical path
+binding whose captured resolution is a non-directory target in that link group. -/
+private def groupBindingValid (state : State) (snapshot? : Option Provider.Snapshot)
+    (scope : Provider.UserScope) (linkGroup : UInt64) (nodeId : NodeId) : Bool :=
+  match nodePath? state nodeId with
+  | none => false
+  | some path =>
+    match resolutionAt state snapshot? scope path with
+    | .found target _ =>
+      !isDirectoryNodeKind target.kind && target.linkGroup == some linkGroup
+    | _ => false
+
+/-- Find a live binding for `linkGroup`, consulting the cached group index first and falling back
+to the binding-list scan when the cached entry is absent or stale. -/
+private def findLinkGroupBindingCached (state : State) (snapshot? : Option Provider.Snapshot)
+    (scope : Provider.UserScope) (linkGroup : UInt64) : Option NodeId :=
+  match treeLookup compareGroup state.nodeIndex.groupMap linkGroup with
+  | some nodeId =>
+    if groupBindingValid state snapshot? scope linkGroup nodeId then some nodeId
+    else findLinkGroupBinding? state snapshot? scope linkGroup
+  | none =>
+    if state.nodeIndex.groupIndexComplete then none
+    else findLinkGroupBinding? state snapshot? scope linkGroup
+
 /-- Bind a logical path to the shared node identifier for `linkGroup?`: an existing path binding
 is kept, otherwise an existing live binding whose resolved target carries the same link group is
-reused, and otherwise a fresh identifier is allocated. -/
+reused, and otherwise a fresh identifier is allocated. The group-to-node index records the result
+so later bindings of the same group do not rescan the binding list. -/
 private def ensureSharedNodeId (state : State) (snapshot? : Option Provider.Snapshot)
     (scope : Provider.UserScope) (path : Provider.Path)
     (linkGroup? : Option UInt64) : State × NodeId :=
@@ -420,9 +605,15 @@ private def ensureSharedNodeId (state : State) (snapshot? : Option Provider.Snap
         | _ => none
     match allowedLinkGroup? with
     | some linkGroup =>
-      match findLinkGroupBinding? state snapshot? scope linkGroup with
-      | some nodeId => (bindNodeId state path nodeId, nodeId)
-      | none => ensureNodeId state path
+      match findLinkGroupBindingCached state snapshot? scope linkGroup with
+      | some nodeId =>
+        let bound := bindNodeId state path nodeId
+        ({ bound with
+           nodeIndex := nodeIndexInsertGroup bound.nodeIndex linkGroup nodeId }, nodeId)
+      | none =>
+        let (fresh, nodeId) := ensureNodeId state path
+        ({ fresh with
+           nodeIndex := nodeIndexInsertGroup fresh.nodeIndex linkGroup nodeId }, nodeId)
     | none => ensureNodeId state path
 
 private def baselineSnapshot (state : State) (scope : Provider.UserScope)
@@ -465,6 +656,7 @@ def installSnapshot (state : State) (snapshot : Provider.Snapshot) : State :=
   let (nodes, retired) := reconcileBindings oldSnap snapshot state.nodes
   { state with
     nodes := nodes
+    nodeIndex := nodeIndexFromNodes state.nodeIndex nodes
     retiredNodeIds := addUniqueBindings state.retiredNodeIds retired
     snapshots :=
       snapshot :: state.snapshots.filter (fun existing => existing.scope != scope) }
@@ -704,13 +896,14 @@ private def decodeMutationName (name : ByteArray) : Except Errno String :=
       .ok decoded
 
 /-- Resolve a request header nodeid to its logical path and effective target, requiring the
-target to be a directory. -/
+target to be a directory. Uses the installed snapshot for the request's scope when one is
+present, else the live provider state. -/
 private def resolveDirectoryParent (state : State) (scope : Provider.UserScope)
     (nodeid : UInt64) : Except Errno (Provider.Path × Provider.ResolvedTarget) :=
   match nodePath? state nodeid with
   | none => .error .noent
   | some path =>
-    match Provider.resolve state.provider scope path with
+    match resolutionAt state (snapshotFor? state scope) scope path with
     | .found target _ =>
       if isDirectoryNodeKind target.kind then
         .ok (path, target)
@@ -722,8 +915,9 @@ private def resolveDirectoryParent (state : State) (scope : Provider.UserScope)
 /-- Bind a logical path to a fresh node identifier, clearing any stale binding at that path so an
 identifier is never reused for a new entry. -/
 private def allocateFreshNodeId (state : State) (path : Provider.Path) : State × NodeId :=
+  let nodes := state.nodes.filter (fun binding => binding.1 != path)
   let cleared :=
-    { state with nodes := state.nodes.filter (fun binding => binding.1 != path) }
+    { state with nodes := nodes, nodeIndex := nodeIndexFromNodes state.nodeIndex nodes }
   ensureNodeId cleared path
 
 /-- Whether the provider stores any entry strictly below `pre` in the base or shadow lists.
@@ -744,7 +938,8 @@ private def rebindMovedSubtree (state : State) (oldPrefix newPrefix : Provider.P
       none
     else
       some binding
-  { state with nodes := state.nodes.filterMap rewrite }
+  let nodes := state.nodes.filterMap rewrite
+  { state with nodes := nodes, nodeIndex := nodeIndexFromNodes state.nodeIndex nodes }
 
 private def nodeFromEntry (nodeId : NodeId) (entry : Provider.Entry) : Node :=
   { id := nodeId
@@ -1001,7 +1196,16 @@ private def writeIntentOpen (state : State) (scope : Provider.UserScope)
       match outcome with
       | .denied errno => (state, .error errno)
       | .writable content' _ =>
-        let (state1, _) := ensureNodeId state path
+        let (state0, boundId) := ensureNodeId state path
+        let state1 :=
+          match target.linkGroup with
+          | some linkGroup =>
+            if isDirectoryNodeKind target.kind then state0
+            else
+              { state0 with
+                nodeIndex :=
+                  nodeIndexInsertGroup state0.nodeIndex linkGroup boundId }
+          | none => state0
         let state2 := { state1 with handles := handles' }
         let state3 :=
           if truncate then
@@ -1189,10 +1393,14 @@ private def handleUnlink (state : State) (scope : Provider.UserScope)
               | some linkGroup =>
                 let removedNodeId? := nodeId? state childPath
                 let provider1 := Provider.removeEntry state.provider storagePath
+                let remainingNodes :=
+                  state.nodes.filter (fun binding => binding.1 != childPath)
                 let state1 :=
                   { state with
                     provider := provider1
-                    nodes := state.nodes.filter (fun binding => binding.1 != childPath) }
+                    nodes := remainingNodes
+                    nodeIndex :=
+                      nodeIndexFromNodes state.nodeIndex remainingNodes }
                 if hasGroupMember provider1 linkGroup then
                   let newClock := state1.clock + 1
                   let provider2 :=
@@ -1801,6 +2009,11 @@ private def handleLink (state : State) (scope : Provider.UserScope)
                           clock := newClock }
                       let state2 :=
                         bindNodeId state1 childPath linkIn.oldnodeid
+                      let state2 :=
+                        { state2 with
+                          nodeIndex :=
+                            nodeIndexInsertGroup state2.nodeIndex groupId
+                              linkIn.oldnodeid }
                       let node := nodeFromEntry linkIn.oldnodeid updatedEntry
                       (state2, .ok (.entry (entryOutOf node)))
 
