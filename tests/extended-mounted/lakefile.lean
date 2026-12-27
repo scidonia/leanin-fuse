@@ -4,11 +4,11 @@ open Lake DSL
 /-!
 The nested `extended-mounted` package: the mounted extended-operation verification package for
 the `writable-projection` example composed from the public repository `fuse` library, the
-`writable-projection` example, the `leanin-fuse-device` package, and LeanIn v0.34.0.
+`writable-projection` example, the `leanin-fuse-device` package, and LeanIn v0.34.2.
 
 The package requires the repository root `fuse` library, the `leanin-fuse` and
 `leanin-fuse-device` packages, and the `writable-projection` example by relative path, and pins
-LeanIn to tag `v0.34.0`. `precompileImports := true` is needed because Lean 4.35
+LeanIn to tag `v0.34.2`. `precompileImports := true` is needed because Lean 4.35
 elaborates non-module files whose imported LeanIn modules carry `@[extern]`-backed initializers.
 -/
 
@@ -21,7 +21,7 @@ package «extended-mounted» where
   fixedToolchain := true
   precompileImports := true
 
-require leanin from git "https://github.com/scidonia/leanin" @ "v0.34.0"
+require leanin from git "https://github.com/scidonia/leanin" @ "v0.34.2"
 require fuse from "../.."
 require «leanin-fuse» from "../../packages/leanin-fuse"
 require «writable-projection» from "../../examples/writable-projection"

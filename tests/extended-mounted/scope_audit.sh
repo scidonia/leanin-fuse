@@ -27,19 +27,35 @@ is_allowed_path() {
     tests/extended-mounted/*) return 0 ;;
     Fuse/Mem.lean|Fuse/Provider.lean) return 0 ;;
     packages/leanin-fuse/LeanInFuse/Adapter.lean|\
-    packages/leanin-fuse/README.md|packages/leanin-fuse/tests/*) return 0 ;;
+    packages/leanin-fuse/README.md|packages/leanin-fuse/tests/*|\
+    packages/leanin-fuse/lakefile.lean|\
+    packages/leanin-fuse/lake-manifest.json) return 0 ;;
     packages/leanin-fuse-device/LeanInFuseDevice.lean|\
     packages/leanin-fuse-device/LeanInFuseDevice/*|\
-    packages/leanin-fuse-device/README.md|packages/leanin-fuse-device/tests/*) return 0 ;;
+    packages/leanin-fuse-device/README.md|packages/leanin-fuse-device/tests/*|\
+    packages/leanin-fuse-device/lakefile.lean|\
+    packages/leanin-fuse-device/lake-manifest.json) return 0 ;;
     examples/cached-projection/README.md|\
-    examples/writable-projection/README.md) return 0 ;;
+    examples/cached-projection/lakefile.lean|\
+    examples/cached-projection/lake-manifest.json|\
+    examples/dynamic-projection/README.md|\
+    examples/dynamic-projection/lakefile.lean|\
+    examples/dynamic-projection/lake-manifest.json|\
+    examples/writable-projection/README.md|\
+    examples/writable-projection/lakefile.lean|\
+    examples/writable-projection/lake-manifest.json) return 0 ;;
     tests/device/*|tests/integration/*|tests/integration.contract.md|\
     tests/passthrough/*|tests/dynamic-example/*|tests/mounted/*|\
     tests/writable-mounted/*|tests/dynamic/*) return 0 ;;
     README.md|AGENTS.md|ROADMAP.md) return 0 ;;
     tests/FuseMemCheck.lean|tests/FuseDynamicCheck.lean|\
     tests/mem.contract.md|tests/dynamic.contract.md|\
-    tests/example/CachedProjectionCheck.lean) return 0 ;;
+    tests/example/CachedProjectionCheck.lean|\
+    tests/example/audit.sh|\
+    tests/example/cached-projection.contract.md|\
+    tests/writable-example/WritableProjectionCheck.lean|\
+    tests/writable-example/audit.sh|\
+    tests/writable-example/writable-projection.contract.md) return 0 ;;
     *) return 1 ;;
   esac
 }
@@ -50,12 +66,23 @@ allowed_excludes=(
   ':(exclude)packages/leanin-fuse/LeanInFuse/Adapter.lean'
   ':(exclude)packages/leanin-fuse/README.md'
   ':(exclude)packages/leanin-fuse/tests'
+  ':(exclude)packages/leanin-fuse/lakefile.lean'
+  ':(exclude)packages/leanin-fuse/lake-manifest.json'
   ':(exclude)packages/leanin-fuse-device/LeanInFuseDevice.lean'
   ':(exclude)packages/leanin-fuse-device/LeanInFuseDevice'
   ':(exclude)packages/leanin-fuse-device/README.md'
   ':(exclude)packages/leanin-fuse-device/tests'
+  ':(exclude)packages/leanin-fuse-device/lakefile.lean'
+  ':(exclude)packages/leanin-fuse-device/lake-manifest.json'
   ':(exclude)examples/cached-projection/README.md'
+  ':(exclude)examples/cached-projection/lakefile.lean'
+  ':(exclude)examples/cached-projection/lake-manifest.json'
+  ':(exclude)examples/dynamic-projection/README.md'
+  ':(exclude)examples/dynamic-projection/lakefile.lean'
+  ':(exclude)examples/dynamic-projection/lake-manifest.json'
   ':(exclude)examples/writable-projection/README.md'
+  ':(exclude)examples/writable-projection/lakefile.lean'
+  ':(exclude)examples/writable-projection/lake-manifest.json'
   ':(exclude)tests/device'
   ':(exclude)tests/integration'
   ':(exclude)tests/integration.contract.md'
@@ -72,6 +99,11 @@ allowed_excludes=(
   ':(exclude)tests/mem.contract.md'
   ':(exclude)tests/dynamic.contract.md'
   ':(exclude)tests/example/CachedProjectionCheck.lean'
+  ':(exclude)tests/example/audit.sh'
+  ':(exclude)tests/example/cached-projection.contract.md'
+  ':(exclude)tests/writable-example/WritableProjectionCheck.lean'
+  ':(exclude)tests/writable-example/audit.sh'
+  ':(exclude)tests/writable-example/writable-projection.contract.md'
 )
 
 mode="static"
@@ -256,7 +288,7 @@ else
   ok "package-files-present"
   detail=""
   for line in \
-    'require leanin from git "https://github.com/scidonia/leanin" @ "v0.34.0"' \
+    'require leanin from git "https://github.com/scidonia/leanin" @ "v0.34.2"' \
     'require fuse from "../.."' \
     'require «leanin-fuse» from "../../packages/leanin-fuse"' \
     'require «writable-projection» from "../../examples/writable-projection"' \
@@ -268,7 +300,7 @@ else
   while IFS= read -r line; do
     [ -z "$line" ] && continue
     case "$line" in
-      'require leanin from git "https://github.com/scidonia/leanin" @ "v0.34.0"'|\
+      'require leanin from git "https://github.com/scidonia/leanin" @ "v0.34.2"'|\
       'require fuse from "../.."'|\
       'require «leanin-fuse» from "../../packages/leanin-fuse"'|\
       'require «writable-projection» from "../../examples/writable-projection"'|\
@@ -292,8 +324,8 @@ else
     '"dir": "../../examples/writable-projection"' \
     '"dir": "../../packages/leanin-fuse-device"' \
     '"url": "https://github.com/scidonia/leanin"' \
-    '"inputRev": "v0.34.0"' \
-    '"rev": "49e73fd50da0d53ab2f9dbf07b659b24ef84397d"'; do
+    '"inputRev": "v0.34.2"' \
+    '"rev": "10af664b9d93b25d63bb23b7f5d16472c01a5964"'; do
     grep -qF -- "$check" "$manifest" || detail="${detail}${detail:+; }manifest missing $check"
   done
   if [ -z "$detail" ]; then

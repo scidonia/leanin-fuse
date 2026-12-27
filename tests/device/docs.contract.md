@@ -51,13 +51,13 @@ the observable outcome, and why it matters.
      `examples/cached-projection`, `examples/writable-projection`,
      `examples/dynamic-projection`, `tests/dynamic`, `tests/mounted`, `tests/writable-mounted`,
      and `tests/extended-mounted`, the `lakefile.lean` contains exactly
-     `require leanin from git "https://github.com/scidonia/leanin" @ "v0.34.0"` and
-     `lake-manifest.json` contains `"rev": "49e73fd50da0d53ab2f9dbf07b659b24ef84397d"` and
-     `"inputRev": "v0.34.0"`; the device and cached-projection READMEs contain `v0.34.0` and the
-     rev `49e73fd50da0d53ab2f9dbf07b659b24ef84397d`, and the writable-projection, mounted,
-     writable-mounted, dynamic-projection, and extended-mounted READMEs contain `v0.34.0`; the
+     `require leanin from git "https://github.com/scidonia/leanin" @ "v0.34.2"` and
+     `lake-manifest.json` contains `"rev": "10af664b9d93b25d63bb23b7f5d16472c01a5964"` and
+     `"inputRev": "v0.34.2"`; the device and cached-projection READMEs contain `v0.34.2` and the
+     rev `10af664b9d93b25d63bb23b7f5d16472c01a5964`, and the writable-projection, mounted,
+     writable-mounted, dynamic-projection, and extended-mounted READMEs contain `v0.34.2`; the
      device, cached-projection, writable-projection, mounted, writable-mounted, and
-     extended-mounted READMEs scanned for stale pins contain no stale pre-`v0.34.0` LeanIn tag
+     extended-mounted READMEs scanned for stale pins contain no stale pre-`v0.34.2` LeanIn tag
      or revision;
   3. **device-docs:** `packages/leanin-fuse-device/README.md` contains
      `LeanIn.Task.Async`, `Pump.Handler.ofIO`, `Pump.Handler.ofBlockingIO`,
@@ -67,13 +67,16 @@ the observable outcome, and why it matters.
      current counts `79 cases`, `101 cases`, `811 cases`, `PUMP1–PUMP27`, and `1706 cases`, the
      extended-documentation tokens `PUMP25`, `PUMP26`, `PUMP27`, `PASS25`,
      `tests/extended-mounted`, `Fuse.setxattrExt`, `READDIRPLUS`, `STATX`, `writeRequests`,
-     and `metadataRequests`, and the writable entries `mountWritable` and `openWritable`;
-  4. **example-docs:** `examples/cached-projection/README.md` contains `v0.34.0`,
+     `metadataRequests`, and `runCarriersWait`, and the writable entries `mountWritable` and
+     `openWritable`; the `runCarriersWait` token is the explicit caller-owned multi-carrier
+     mounted-smoke runtime description (`LeanIn.Runtime.runCarriersWait` with 3 carriers and no
+     `LeanIn.Runtime.Io.stop`);
+  4. **example-docs:** `examples/cached-projection/README.md` contains `v0.34.2`,
      `Service.handleRequestAsync`, `BlockingPool`, the clause
      `no bridge, second executor, or carrier set`, `866 cases total`, `READLINK`, and
      `READDIRPLUS`; it contains none of `CachedProjection/Bridge.lean`, `Bridge.new`,
      `Bridge.handle`, `Bridge.close`, or `Sched.Executor`;
-  5. **mounted-docs:** `tests/mounted/README.md` contains `v0.34.0`,
+  5. **mounted-docs:** `tests/mounted/README.md` contains `v0.34.2`,
      `Service.handleRequestAsync`, `single pump runtime`, `Pump.Hooks.onStart`,
      `Pump.BlockingRunner`, the clause
      `No `Bridge`, control executor, or second executor/carrier set exists`,
@@ -82,8 +85,11 @@ the observable outcome, and why it matters.
      `34 checks`, or `52 checks`;
   6. **contract-counts:** `tests/device/mounted-smoke.contract.md` contains
      `all checks passed (79 cases)`, `all contract checks passed (101 cases)`, and
-     `all contract checks passed (811 cases)`, and contains none of the stale count lines
-     rejected by the audit, including `all checks passed (560 cases)` and
+     `all contract checks passed (811 cases)`, records the explicit caller-owned multi-carrier
+     mounted runtime wording (`LeanIn.Runtime.runCarriersWait` with 3 carriers on the caller
+     thread and no `LeanIn.Runtime.Io.stop`, and zero `withCarrierLoop`/`runOn`/`Io.stop` use in
+     `tests/device/MountedSmoke.lean`) in its mounted-smoke scenarios, and contains none of the
+     stale count lines rejected by the audit, including `all checks passed (560 cases)` and
      `all contract checks passed (560 cases)`; `tests/passthrough/passthrough.contract.md`
      contains `all contract checks passed (1706 cases)` and none of the stale count lines
      rejected by the audit, including `all contract checks passed (1108 cases)`;
@@ -91,17 +97,21 @@ the observable outcome, and why it matters.
      READMEs (`packages/leanin-fuse-device/README.md`, `examples/cached-projection/README.md`,
      `examples/writable-projection/README.md`, `tests/mounted/README.md`,
      `tests/writable-mounted/README.md`), `tests/extended-mounted/README.md`,
-     `tests/device/mounted-smoke.contract.md`,
+     `tests/device/mounted-smoke.contract.md` (including its explicit multi-carrier
+     `runCarriersWait` runtime wording),
      `tests/passthrough/passthrough.contract.md`, and
      `packages/leanin-fuse-device/LeanInFuseDevice.lean` contain zero matches for the configured
-     stale-claim detector in `tests/device/docs_audit.sh` (covering stale pre-`v0.34.0` pins,
-     removed bridge and executor tokens, old case counts such as `560 cases`, `1108 cases`,
+     stale-claim detector in `tests/device/docs_audit.sh` (covering the superseded earlier pin
+     tags and revisions, including the old pin tag and old revision tokens, removed bridge and
+     executor tokens, old case counts such as `560 cases`, `1108 cases`,
      `652 cases`, `589 cases`, `674 cases`, `8103 cases`, `518 cases`, `407 cases`,
      `384 cases`, and `PUMP1–PUMP24`, stale out-of-scope operation wording variants, and
-     pre-combined audit base revisions); the affirmative fixture containing every configured
-     stale token is matched by the same detector and the clean fixture containing current
-     documentation wording with `v0.34.0` and the `79/101/811/1706` counts matches nothing
-     (`stale-claims-control` passes);
+     pre-combined audit base revisions); the stale-claim scan exempts only the fenced JSON
+     manifest block in `ROADMAP.md` section 11 and scans every other file and region; the
+     affirmative fixture containing every configured stale token (including the superseded old
+     pin tag and old revision) is matched by the same detector and the clean fixture containing
+     current documentation wording with `v0.34.2` and the `79/101/811/1706` counts matches
+     nothing (`stale-claims-control` passes);
   8. **neutral-vocabulary:** the three READMEs (`packages/leanin-fuse-device/README.md`,
      `examples/cached-projection/README.md`, `tests/mounted/README.md`) and the three audit scripts
      (`tests/example/audit.sh`, `tests/mounted/scope_audit.sh`,
@@ -125,8 +135,8 @@ the observable outcome, and why it matters.
       the adapter and device source docstrings (`Pump.runAsync`, `Device.lean`'s `MountOptions`,
       `runSourcesAsync`, `runDescriptorsAsync`, `runMountedAsync`, and `Pump.Error.mountFailed`)
       describe their explicit-runtime behavior on the caller's LeanIn runtime;
-  11. **root-docs:** `README.md`, `AGENTS.md`, and `ROADMAP.md` each contain `v0.34.0` and the
-      LeanIn rev `49e73fd50da0d53ab2f9dbf07b659b24ef84397d`; `README.md` and `AGENTS.md` carry
+  11. **root-docs:** `README.md`, `AGENTS.md`, and `ROADMAP.md` each contain `v0.34.2` and the
+      LeanIn rev `10af664b9d93b25d63bb23b7f5d16472c01a5964`; `README.md` and `AGENTS.md` carry
       `tests/integration/run.sh`, the write-support token `tests/writable-mounted`, `ENOSYS`,
       the current counts `1220`, `964`, `752`, `14936`, `1667`, `136`, `562`, `79`, `101`,
       `811`, `1706`, `866`, `1489`, and `577`, and the extended-operation/API/group tokens
@@ -142,7 +152,8 @@ the observable outcome, and why it matters.
       `79 cases`, `101 cases`, `811 cases`, `1706 cases`, the group range `PUMP1–PUMP27`, the
       extended tokens `PUMP25`, `PUMP26`, `PUMP27`, and `PASS25`, and writable mount/open
       entries; none of the root documents contains a stale pin, count, or scope token rejected
-      by the audit;
+      by the audit, and the `ROADMAP.md` stale-token scan exempts only the fenced JSON manifest
+      block in section 11 while scanning the rest of the document;
   12. **read-only:** `git status --porcelain=v1 -uall` before and after the run is byte-identical;
       the temporary fixture directory is removed by an EXIT trap; the script uses no network,
       clock, sleep, timeout, mount, or `/dev/fuse`.

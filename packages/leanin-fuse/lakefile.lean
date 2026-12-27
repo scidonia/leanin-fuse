@@ -7,7 +7,7 @@ library. Its root module is `LeanInFuse`; the library holds the message-level de
 deterministic fake device, and the LeanIn task adapter built on `Fuse.Session`.
 
 The package requires the repository root `fuse` library by relative path and LeanIn at tag
-`v0.34.0` (commit `49e73fd50da0d53ab2f9dbf07b659b24ef84397d`, containing the `IoSource` primitive).
+`v0.34.2` (commit `10af664b9d93b25d63bb23b7f5d16472c01a5964`, containing the `IoSource` primitive).
 `precompileImports := true` is needed because Lean 4.35 elaborates non-module files whose imported
 modules carry `@[extern]`-backed initializers (LeanIn's `AtomicUInt64`).
 -/
@@ -21,7 +21,7 @@ package «leanin-fuse» where
   fixedToolchain := true
   precompileImports := true
 
-require leanin from git "https://github.com/scidonia/leanin" @ "v0.34.0"
+require leanin from git "https://github.com/scidonia/leanin" @ "v0.34.2"
 require fuse from "../.."
 
 /-- The adapter library. Its root module is `LeanInFuse`; the submodule glob covers every module

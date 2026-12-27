@@ -32,7 +32,7 @@ public `LeanInFuseDevice` API:
 - PUMP12: `BlockingRunner`/`Handler.ofBlockingIO` off-carrier blocking handlers;
 - PUMP13: `Pump.runBlocking` per-operation offload inside an async handler;
 - PUMP14: cooperative `InterruptContext.awaitSignal` interrupt and stop wakeups;
-- PUMP15: LeanIn `v0.34.0` pin, zero `#311` markers, zero raw `LeanIn.Task.Cancel` usage, and a
+- PUMP15: LeanIn `v0.34.2` pin, zero `#311` markers, zero raw `LeanIn.Task.Cancel` usage, and a
   comment-stripped library audit with no runtime construction tokens;
 - PUMP16: `Pump.Hooks.onStart` async startup ordering, success, typed failure, cleanup, and error
   precedence;
@@ -2834,10 +2834,10 @@ private def pump15Group : IO CheckGroup := do
                 | Except.ok v => Lean.Json.getStr? v
                 | Except.error e => Except.error e
               cases := cases ++
-                [ checkEq "manifest leanin inputRev equals v0.34.0"
-                    (Except.ok "v0.34.0" : Except String String) (field "inputRev")
+                [ checkEq "manifest leanin inputRev equals v0.34.2"
+                    (Except.ok "v0.34.2" : Except String String) (field "inputRev")
                 , checkEq "manifest leanin rev equals pinned commit"
-                    (Except.ok "49e73fd50da0d53ab2f9dbf07b659b24ef84397d" :
+                    (Except.ok "10af664b9d93b25d63bb23b7f5d16472c01a5964" :
                       Except String String) (field "rev")
                 , checkEq "manifest leanin url equals scidonia/leanin"
                     (Except.ok "https://github.com/scidonia/leanin" :
@@ -2848,9 +2848,9 @@ private def pump15Group : IO CheckGroup := do
   | some lakefile =>
       let requireLines :=
         (lakefile.splitOn "\n").filter (fun line => line.contains "require leanin")
-      let expected := "require leanin from git \"https://github.com/scidonia/leanin\" @ \"v0.34.0\""
+      let expected := "require leanin from git \"https://github.com/scidonia/leanin\" @ \"v0.34.2\""
       cases := cases ++
-        [ checkCond "lakefile requires leanin from git at tag v0.34.0"
+        [ checkCond "lakefile requires leanin from git at tag v0.34.2"
             (requireLines.any fun line => line == expected)
             s!"require lines {repr requireLines}" ]
 

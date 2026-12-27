@@ -1,7 +1,7 @@
 # cached-projection
 
 A consumer example package under `examples/cached-projection/` that composes the public pure
-`Fuse.Provider`, `Fuse.Mem`, and `Fuse.Projection` primitives with LeanIn `v0.34.0` runtime, task,
+`Fuse.Provider`, `Fuse.Mem`, and `Fuse.Projection` primitives with LeanIn `v0.34.2` runtime, task,
 sync, and blocking-pool primitives into a user-scoped, read-only projection with a persistent
 per-user local cache.
 
@@ -34,9 +34,9 @@ static per-user composition; the dynamically refreshed reference composition, wi
 
 | path | role |
 | --- | --- |
-| `lakefile.lean` | package `«cached-projection»`, requires `fuse` from `../..` and LeanIn `v0.34.0`; default `CachedProjection` library and non-default `cached-projection-check` executable |
+| `lakefile.lean` | package `«cached-projection»`, requires `fuse` from `../..` and LeanIn `v0.34.2`; default `CachedProjection` library and non-default `cached-projection-check` executable |
 | `lean-toolchain` | `leanprover/lean4:v4.35.0` |
-| `lake-manifest.json` | path pin for `fuse` (`../..`) and git pin for LeanIn `v0.34.0` (rev `49e73fd50da0d53ab2f9dbf07b659b24ef84397d`, with inherited `leanin-core`) |
+| `lake-manifest.json` | path pin for `fuse` (`../..`) and git pin for LeanIn `v0.34.2` (rev `10af664b9d93b25d63bb23b7f5d16472c01a5964`, with inherited `leanin-core`) |
 | `CachedProjection.lean` | root module importing the submodules below |
 | `CachedProjection/Types.lean` | `Config`, cache path layout and component encoding, `Fetcher`, `MetadataSource`, `Stats`, `ServiceError` |
 | `CachedProjection/Locks.lean` | `KeyedLocks` over `Task.Sync.Mutex` and `CacheAdmin` generation lock |
@@ -48,7 +48,7 @@ static per-user composition; the dynamically refreshed reference composition, wi
 | `../../tests/example/cached-projection.contract.md` | behavior contract for groups CP1–CP16 |
 
 The package uses `fixedToolchain := true` and `precompileImports := true`. It requires only the
-public `fuse` library and LeanIn `v0.34.0`; it does not import or require `packages/leanin-fuse` or
+public `fuse` library and LeanIn `v0.34.2`; it does not import or require `packages/leanin-fuse` or
 `packages/leanin-fuse-device`. The `cached-projection-check` executable takes its source from
 `../../tests/example` (root `CachedProjectionCheck`) and links with LeanIn's `-L` build
 directories plus `-lnetuv -luv`.
@@ -349,7 +349,7 @@ nix develop "path:$PWD" -c bash tests/example/audit.sh
 
 `audit.sh` prints one `ok CP16/<label>` or `FAIL CP16/<label>: <detail>` line for each of seven
 checks — permitted-path confinement and unchanged non-owned surfaces relative to base
-`6f29202a51a36c50854e838c79f494f60e66fe84`, package requirements and `v0.34.0` manifest pins,
+`6f29202a51a36c50854e838c79f494f60e66fe84`, package requirements and `v0.34.2` manifest pins,
 imports and the module set without a bridge, forbidden source mechanisms, absence of
 `CachedProjection.Bridge`/second executor tokens with affirmative detector controls plus direct
 `Service.handleRequestAsync` composition and the read-only invariant, runner integration and

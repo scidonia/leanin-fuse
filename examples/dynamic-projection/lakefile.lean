@@ -3,10 +3,10 @@ open Lake DSL
 
 /-!
 The `dynamic-projection` example package: a per-scope cached projection composition built on the
-public repository `fuse` library, `LeanInFuse.Dynamic`, `LeanInFuseDevice`, and LeanIn v0.34.0.
+public repository `fuse` library, `LeanInFuse.Dynamic`, `LeanInFuseDevice`, and LeanIn v0.34.2.
 
 The package requires the repository root `fuse` library, `packages/leanin-fuse`,
-`packages/leanin-fuse-device` by relative path, and pins LeanIn to tag `v0.34.0`.
+`packages/leanin-fuse-device` by relative path, and pins LeanIn to tag `v0.34.2`.
 `precompileImports := true` is needed because Lean 4.35 elaborates non-module files whose imported
 LeanIn modules carry `@[extern]`-backed initializers.
 -/
@@ -20,7 +20,7 @@ package «dynamic-projection» where
   fixedToolchain := true
   precompileImports := true
 
-require leanin from git "https://github.com/scidonia/leanin" @ "v0.34.0"
+require leanin from git "https://github.com/scidonia/leanin" @ "v0.34.2"
 require fuse from "../.."
 require «leanin-fuse» from "../../packages/leanin-fuse"
 require «leanin-fuse-device» from "../../packages/leanin-fuse-device"

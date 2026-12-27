@@ -160,7 +160,7 @@ if [ "$require_count" != "4" ]; then
   detail_add "lakefile require count $require_count expected 4"
 fi
 for expected in \
-  'require leanin from git "https://github.com/scidonia/leanin" @ "v0.34.0"' \
+  'require leanin from git "https://github.com/scidonia/leanin" @ "v0.34.2"' \
   'require fuse from "../.."' \
   'require «leanin-fuse» from "../../packages/leanin-fuse"' \
   'require «leanin-fuse-device» from "../../packages/leanin-fuse-device"'; do
@@ -169,7 +169,7 @@ done
 while IFS= read -r line; do
   [ -z "$line" ] && continue
   case "$line" in
-    'require leanin from git "https://github.com/scidonia/leanin" @ "v0.34.0"'|\
+    'require leanin from git "https://github.com/scidonia/leanin" @ "v0.34.2"'|\
     'require fuse from "../.."'|\
     'require «leanin-fuse» from "../../packages/leanin-fuse"'|\
     'require «leanin-fuse-device» from "../../packages/leanin-fuse-device"') ;;
@@ -205,9 +205,9 @@ for dir in '../..' '../../packages/leanin-fuse' '../../packages/leanin-fuse-devi
 done
 grep -qF '"url": "https://github.com/scidonia/leanin"' "$MANIFEST" \
   || detail_add "manifest missing leanin url"
-grep -qF '"rev": "49e73fd50da0d53ab2f9dbf07b659b24ef84397d"' "$MANIFEST" \
+grep -qF '"rev": "10af664b9d93b25d63bb23b7f5d16472c01a5964"' "$MANIFEST" \
   || detail_add "manifest missing leanin rev"
-grep -qF '"inputRev": "v0.34.0"' "$MANIFEST" \
+grep -qF '"inputRev": "v0.34.2"' "$MANIFEST" \
   || detail_add "manifest missing leanin inputRev"
 grep -qF '"fixedToolchain": true' "$MANIFEST" \
   || detail_add "manifest missing fixedToolchain true"

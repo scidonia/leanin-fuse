@@ -13,8 +13,8 @@ nix develop "path:$PWD" -c lake build
 
 `path:$PWD` names the flake source explicitly, so an uncommitted tree is exercised. Where the
 flake cannot be built, run the same commands with the toolchain `lean-toolchain` names and say
-which of the two ran. Every LeanIn-dependent package and test pins released LeanIn tag `v0.34.0`
-(commit `49e73fd50da0d53ab2f9dbf07b659b24ef84397d`, which provides the `IoSource` and
+which of the two ran. Every LeanIn-dependent package and test pins released LeanIn tag `v0.34.2`
+(commit `10af664b9d93b25d63bb23b7f5d16472c01a5964`, which provides the `IoSource` and
 blocking-pool primitives).
 
 ## Build
@@ -87,8 +87,9 @@ blocking-pool primitives).
   PUMP27 covers the shared-runtime `Device` async entries (`runSourcesAsync`,
   `runDescriptorsAsync`, `runMountedAsync`), `MountOptions`, and `mountFailed` on caller-owned
   runtimes with `Pump.runAsync` as the only pump run entry)
-  and the mounted read-only/writable smokes `SMOKE1–SMOKE13` (`SMOKE12` read-only extended
-  operations, `SMOKE13` writable extended operations); passthrough checks are
+  and the mounted read-only/writable smokes `SMOKE1–SMOKE14` (`SMOKE12` read-only extended
+  operations, `SMOKE13` writable extended operations, `SMOKE14` explicit caller-owned
+  multi-carrier mounted runtime); passthrough checks are
   `tests/passthrough/run.sh --deterministic-only` (1706 contract cases across `PASS1–PASS4`,
   `PASS8–PASS16`, `PASS23–PASS25`: PASS23 18 and PASS24 32 cover adapter notification-`ENOENT`
   suppression and fatal regressions, and PASS25 covers extended statistics and mixed-tree

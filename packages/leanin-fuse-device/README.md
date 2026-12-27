@@ -31,7 +31,7 @@ handlers or individual blocking calls run on a `LeanIn.Runtime.BlockingPool` thr
 in-flight handler observe interruption or stop cooperatively.
 
 The package requires the repository root `fuse` library by relative path and pins LeanIn to tag
-`v0.34.0` (commit `49e73fd50da0d53ab2f9dbf07b659b24ef84397d`, which contains the `IoSource` and
+`v0.34.2` (commit `10af664b9d93b25d63bb23b7f5d16472c01a5964`, which contains the `IoSource` and
 blocking-pool primitives). The C shim is built by Lake as the `extern_lib fuse_device_shim` from
 `c/fuse_device_shim.c` against the active `<linux/fuse.h>`, so its ioctl numbers, passthrough
 flags, and ABI sizes — including `struct fuse_backing_map` and the `uint32_t` backing-close
@@ -316,13 +316,20 @@ unmounted checks and provides the kernel passthrough backing path:
   privileged NixOS QEMU guest root a write-intent open registers a writable kernel backing
   descriptor and kernel-mapped writes change the host-visible backing file bytes exactly, while
   the unprivileged host reports the exact `BLOCKED phase=backing-open errno=1` line and continues
-  serving virtual writes. `tests/device/MountedSmoke.lean` and
-  `tests/passthrough/MountedPassthrough.lean` create their own `LeanIn.Sched.Executor`, drive
-  `Device.runMountedAsync` with `Device.MountOptions` (read-only or writable, `fsname`) on one
-  caller-owned carrier loop, and stop the runtime only at teardown. The mounted smokes in
+  serving virtual writes. `tests/device/MountedSmoke.lean` creates its own
+  `LeanIn.Sched.Executor` and drives `Device.runMountedAsync` with `Device.MountOptions`
+  (read-only or writable, `fsname`) on the caller thread through
+  `LeanIn.Runtime.runCarriersWait` with 3 carriers (no `LeanIn.Runtime.Io.stop`), so the explicit
+  multi-carrier runtime exercises the cross-carrier `IoSource` owner wake on real `/dev/fuse`.
+  `tests/passthrough/MountedPassthrough.lean` and the other mounted servers create their own
+  `LeanIn.Sched.Executor`, drive `Device.runMountedAsync` with `Device.MountOptions` on one
+  caller-owned carrier loop (`LeanIn.Runtime.withCarrierLoop`/`runOn`), and stop the runtime only
+  at teardown (`LeanIn.Runtime.Io.stop`). The mounted smokes in
   `tests/device/mounted-smoke.sh --writable` cover writable `Fuse.Mem` create, overwrite, append,
   truncate, fsync, mkdir, rename, unlink, rmdir, concurrent writers, and clean unmount; SMOKE12
-  and SMOKE13 cover the mounted extended operations in read-only and writable modes.
+  and SMOKE13 cover the mounted extended operations in read-only and writable modes, and SMOKE14
+  covers the explicit caller-owned multi-carrier runtime (`LeanIn.Runtime.runCarriersWait`) on
+  both mounted smoke runs.
   `tests/extended-mounted/` is the mounted extended-operation suite over the
   writable-projection and mixed passthrough trees, with host blocker and privileged NixOS QEMU
   guest-root runs (XM1–XM11 behavior contracts), keeping the host backing bytes unchanged and
@@ -510,8 +517,8 @@ The behavior contracts live with their checks:
   status), `ls` and exact-byte `cat` over the `Fuse.Mem` trees, twelve concurrent readers,
   read-only write refusal, writable create/overwrite/append/truncate/fsync and namespace
   mutations (`mkdir`, `rename`, `unlink`, `rmdir`), eight concurrent writers, SIGTERM stop and
-  clean unmount, the runner integration, and the mounted extended-operation smokes SMOKE12 and
-  SMOKE13.
+  clean unmount, the runner integration, the mounted extended-operation smokes SMOKE12 and
+  SMOKE13, and the explicit caller-owned multi-carrier mounted runtime (SMOKE14).
 - `../../tests/extended-mounted/extended-mounted.contract.md` — scenarios XM1–XM11 over the
   mounted extended-operation suite's host blocker, privileged VM, report, contract, and scope
   boundaries.
