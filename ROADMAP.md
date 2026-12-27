@@ -394,10 +394,10 @@ FUSE notification frame as a benign suppression (frame dropped, capacity release
 later queued frames continue in FIFO order), while non-notification replies (including `ENOENT`),
 non-`ENOENT` notification failures, short or over-accepted writes, malformed/non-notification
 framing, and protocol errors remain fatal; `SourceFailure` gained additive `ioErrno` and
-`enoent?`. On the combined tree the device pump contract is 757 cases across PUMP1–PUMP26, where
+`enoent?`. On the combined tree the device pump contract is 811 cases across PUMP1–PUMP27, where
 PUMP23 has the 14 notification-`ENOENT` suppression cases, PUMP24 has the 39 fatal-regression
 cases, PUMP25 covers zero-validity `READDIRPLUS`/`STATX` replies, and PUMP26 covers extended
-request dispatch; the passthrough adapter contract is 1706 cases across PASS1–PASS4,
+request dispatch, and PUMP27 covers the shared-runtime Device entries on caller-owned runtimes; the passthrough adapter contract is 1706 cases across PASS1–PASS4,
 PASS8–PASS16, and PASS23–PASS25, where PASS23 has 18 suppression cases, PASS24 has 32
 fatal-regression cases, and PASS25 covers extended statistics and mixed-tree behavior. F2
 documented the suppression, the shared
@@ -1077,7 +1077,7 @@ the extended-operations tree are the observed runs: root `fuse-check` 1220 (incl
 (including `ALIAS1–ALIAS3`, `ALIAS5`, and `ALIAS7–ALIAS9`), `FuseDynamicCheck` 1667
 (including `ALIAS4` and `ALIAS6`), `FuseNotificationCheck` 136;
 `leanin-fuse-check` 562 (including `ADP19`/`ADP20`); device checks 79, shim contract 101, pump
-contract 757 across `PUMP1–PUMP26` (`PUMP25`/`PUMP26`); passthrough contract 1706 across
+contract 811 across `PUMP1–PUMP27` (`PUMP25`/`PUMP26`/`PUMP27`); passthrough contract 1706 across
 `PASS1–PASS4`, `PASS8–PASS16`, `PASS23–PASS25` (`PASS25`); cached-projection example 866;
 writable-projection example 1489 across `WP1–WP19` plus audit; dynamic-projection example 577
 plus 7 audit checks; combined integration runner 38 cases (IN1 10, IN2 10, IN3 9, IN4 9) plus
@@ -1371,6 +1371,46 @@ below records the manifest for `dag/shared-runtime`:
 ```json
 {
   "version": 2,
+  "amendments": [
+    {
+      "revision": 2,
+      "source": "#proposal",
+      "reason": "R1 also updated the dynamic-example check for the removed Pump.run and the package root module docstring; record the authorized scope",
+      "changes": [
+        {
+          "item": "R1",
+          "field": "ownedPaths",
+          "kind": "scope",
+          "from": [
+            "packages/leanin-fuse/LeanInFuse/Adapter.lean",
+            "packages/leanin-fuse/tests",
+            "packages/leanin-fuse-device/LeanInFuseDevice",
+            "packages/leanin-fuse-device/tests",
+            "tests/device",
+            "tests/integration",
+            "tests/passthrough",
+            "README.md",
+            "AGENTS.md",
+            "packages/leanin-fuse-device/README.md"
+          ],
+          "to": [
+            "packages/leanin-fuse/LeanInFuse/Adapter.lean",
+            "packages/leanin-fuse/tests",
+            "packages/leanin-fuse-device/LeanInFuseDevice.lean",
+            "packages/leanin-fuse-device/LeanInFuseDevice",
+            "packages/leanin-fuse-device/tests",
+            "tests/device",
+            "tests/integration",
+            "tests/passthrough",
+            "tests/dynamic-example",
+            "README.md",
+            "AGENTS.md",
+            "packages/leanin-fuse-device/README.md"
+          ]
+        }
+      ]
+    }
+  ],
   "collector": "dag/shared-runtime",
   "base": "main",
   "merge": "merge",
@@ -1398,12 +1438,14 @@ below records the manifest for `dag/shared-runtime`:
       "dependsOn": [],
       "ownedPaths": [
         "packages/leanin-fuse/LeanInFuse/Adapter.lean",
-        "packages/leanin-fuse/tests/",
-        "packages/leanin-fuse-device/LeanInFuseDevice/",
-        "packages/leanin-fuse-device/tests/",
-        "tests/device/",
-        "tests/integration/",
-        "tests/passthrough/",
+        "packages/leanin-fuse/tests",
+        "packages/leanin-fuse-device/LeanInFuseDevice.lean",
+        "packages/leanin-fuse-device/LeanInFuseDevice",
+        "packages/leanin-fuse-device/tests",
+        "tests/device",
+        "tests/integration",
+        "tests/passthrough",
+        "tests/dynamic-example",
         "README.md",
         "AGENTS.md",
         "packages/leanin-fuse-device/README.md"
