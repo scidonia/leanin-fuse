@@ -1528,7 +1528,7 @@ patch tracked as `scidonia/leanin` issue #331) and moves the device mounted smok
 multi-carrier runtime so real `/dev/fuse` reads exercise the fixed cross-carrier wake path. The single
 JSON block below records the manifest for `dag/leanin-pin-0342`:
 
-```json
+```text
 {
   "version": 2,
   "collector": "dag/leanin-pin-0342",
@@ -1561,6 +1561,51 @@ JSON block below records the manifest for `dag/leanin-pin-0342`:
         "root checks, package/device/passthrough/example/dynamic/mounted checks, scope audits, stale-API census, integration runner, and docs audit green on the final tree"
       ],
       "commit": "Pin LeanIn v0.34.2 and verify multi-carrier mounted pump"
+    }
+  ]
+}
+```
+
+## 12. LeanIn v0.35.0 pin work-DAG manifest
+
+This DAG bumps the repository LeanIn pins from v0.34.2 to v0.35.0 (additive Task.Local/TraceContext,
+metered lifecycle counters, bounded owner-wait slice, carrying the #332 cross-carrier IoSource
+fix) and re-verifies the multi-carrier mounted smoke. The single JSON block below records the
+manifest for `dag/leanin-pin-0350`:
+
+```json
+{
+  "version": 2,
+  "collector": "dag/leanin-pin-0350",
+  "base": "main",
+  "merge": "merge",
+  "delivery": "branch",
+  "ci": "advisory",
+  "gate": "nix develop \"path:$PWD\" -c bash -c 'set -e; lake build; lake build fuse-check fuse-session-check; lake exe fuse-check; lake exe fuse-session-check; for f in tests/FuseProjectionCheck.lean tests/FuseMemCheck.lean tests/FuseDynamicCheck.lean tests/FuseNotificationCheck.lean; do if [ -f \"$f\" ]; then lake env lean --run \"$f\"; fi; done; (cd packages/leanin-fuse && lake build && lake exe leanin-fuse-check); (cd packages/leanin-fuse-device && lake build && lake build leanin-fuse-device-check leanin-fuse-shim-contract-check leanin-fuse-pump-contract-check leanin-fuse-integration-check leanin-fuse-mounted-smoke leanin-fuse-dynamic-contract-check leanin-fuse-passthrough-contract-check leanin-fuse-mounted-passthrough); bash tests/device/run.sh; bash tests/passthrough/run.sh --deterministic-only; bash tests/passthrough/PassthroughScopeCheck.sh; bash tests/example/run.sh; bash tests/writable-example/run.sh; bash tests/dynamic-example/run.sh; for d in tests/mounted tests/writable-mounted tests/extended-mounted tests/dynamic examples/cached-projection examples/writable-projection examples/dynamic-projection; do if [ -f \"$d/lakefile.lean\" ]; then (cd \"$d\" && lake build); fi; done; bash tests/mounted/scope_audit.sh; bash tests/mounted/stale_api_census.sh; bash tests/writable-mounted/scope_audit.sh; bash tests/extended-mounted/scope_audit.sh; bash tests/integration/run.sh; bash tests/device/docs_audit.sh'",
+  "interfaces": [],
+  "settlements": [],
+  "items": [
+    {
+      "id": "P2",
+      "title": "Pin LeanIn v0.35.0",
+      "outcome": "Every LeanIn-dependent package, example, and mounted/dynamic test package pins and resolves LeanIn v0.35.0 (tag v0.35.0, commit 919801f4aae2acb81992d727fce05d5dc84fe33e) in its lakefile, lake-manifest.json, audit/check assertions, contracts, and documentation; all root, package, device, passthrough, example, dynamic, mounted/dynamic, integration, scope-audit, stale-API-census, and docs-audit checks pass on the final tree under v0.35.0 with the multi-carrier mounted smoke still clean.",
+      "dependsOn": [],
+      "ownedPaths": [
+        "packages/",
+        "examples/",
+        "tests/",
+        "README.md",
+        "AGENTS.md",
+        "ROADMAP.md"
+      ],
+      "profile": "Standard",
+      "workflow": "build-first",
+      "evidence": [
+        "all nine LeanIn-dependent packages resolve LeanIn v0.35.0 in lakefile and lake-manifest and pass their build/check suites, with no v0.34.2 pin assertion remaining",
+        "device mounted smoke read-only and writable runs drive runMountedAsync on the caller-owned multi-carrier Runtime.runCarriersWait executor and finish protocol=7.45 cleanUnmount=ok under pinned LeanIn v0.35.0",
+        "root checks, package/device/passthrough/example/dynamic/mounted checks, scope audits, stale-API census, integration runner, and docs audit green on the final tree"
+      ],
+      "commit": "Pin LeanIn v0.35.0"
     }
   ]
 }
