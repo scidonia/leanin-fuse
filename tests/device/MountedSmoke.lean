@@ -307,7 +307,7 @@ private def run (mountpoint reportPath : String) (writable : Bool) : IO UInt32 :
       writable := writable }
   -- Drive the pump on a caller-owned multi-carrier runtime: the task starts on one of the
   -- executor's carriers while the IoSource readiness waits registered from it wake its owner
-  -- carrier across carriers (LeanIn v0.34.2 cross-carrier IoSource owner wake).
+  -- carrier across carriers (LeanIn v0.35.0 cross-carrier IoSource owner wake).
   let pumpResult : Except Pump.Error Unit ←
     try
       let (_, result) ←

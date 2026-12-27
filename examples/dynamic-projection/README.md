@@ -3,7 +3,7 @@
 A consumer example package under `examples/dynamic-projection/` that composes the public
 `Fuse.Provider.Snapshot`, `Fuse.Mem`, `Fuse.Projection`, and `Fuse` request primitives with
 `LeanInFuse.Dynamic` (`StateCell`, `Refresher`, `Sink`, `RefreshOutcome`) and
-`LeanInFuseDevice` (`Pump`, `ScriptedSource`, `Pump.Hooks`) on LeanIn `v0.34.2`. It demonstrates
+`LeanInFuseDevice` (`Pump`, `ScriptedSource`, `Pump.Hooks`) on LeanIn `v0.35.0`. It demonstrates
 a per-scope, dynamically refreshed cached projection over one shared
 `Std.Mutex Fuse.Mem.State`.
 
@@ -31,9 +31,9 @@ verification live in `../../packages/leanin-fuse-device/` and `../../tests/dynam
 
 | path | role |
 | --- | --- |
-| `lakefile.lean` | package `«dynamic-projection»`, requires `leanin` at tag `v0.34.2`, `fuse` from `../..`, `«leanin-fuse»` from `../../packages/leanin-fuse`, and `«leanin-fuse-device»` from `../../packages/leanin-fuse-device`; default `DynamicProjection` library and non-default `dynamic-projection-check` executable |
+| `lakefile.lean` | package `«dynamic-projection»`, requires `leanin` at tag `v0.35.0`, `fuse` from `../..`, `«leanin-fuse»` from `../../packages/leanin-fuse`, and `«leanin-fuse-device»` from `../../packages/leanin-fuse-device`; default `DynamicProjection` library and non-default `dynamic-projection-check` executable |
 | `lean-toolchain` | `leanprover/lean4:v4.35.0` |
-| `lake-manifest.json` | path pins for `fuse` (`../..`), `«leanin-fuse»` (`../../packages/leanin-fuse`), and `«leanin-fuse-device»` (`../../packages/leanin-fuse-device`), plus git pin for LeanIn `v0.34.2` (rev `10af664b9d93b25d63bb23b7f5d16472c01a5964`, with inherited `leanin-core`) |
+| `lake-manifest.json` | path pins for `fuse` (`../..`), `«leanin-fuse»` (`../../packages/leanin-fuse`), and `«leanin-fuse-device»` (`../../packages/leanin-fuse-device`), plus git pin for LeanIn `v0.35.0` (rev `919801f4aae2acb81992d727fce05d5dc84fe33e`, with inherited `leanin-core`) |
 | `DynamicProjection.lean` | root module importing the five submodules below |
 | `DynamicProjection/Types.lean` | `Config`, cache path layout and component encoding, `DirSpec`, `BackingSpec`, `MetadataSpec`, `Layout`, `Fetcher`, `MetadataSource`, `BackingResources`, `ProjectorError`, `Stats`, `OpenRecord`, `RefreshEffects`, `FillResult` |
 | `DynamicProjection/ProviderPlan.lean` | pure conversion of a `Layout` into a per-scope `Fuse.Provider.State` via `ProviderPlan.ofLayout` and `ProviderPlan.rootEntry` |

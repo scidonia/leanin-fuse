@@ -33,7 +33,7 @@ only on the pump `BlockingRunner`/documented blocking pool.
 - `lakefile.lean`, `lean-toolchain`, `lake-manifest.json` — nested package `«writable-mounted»`;
   requires root `fuse` (`../..`), `leanin-fuse` (`../../packages/leanin-fuse`),
   `writable-projection` (`../../examples/writable-projection`), and `leanin-fuse-device`
-  (`../../packages/leanin-fuse-device`), and pins LeanIn git tag `v0.34.2`;
+  (`../../packages/leanin-fuse-device`), and pins LeanIn git tag `v0.35.0`;
   Lean toolchain `leanprover/lean4:v4.35.0`; builds the `WritableMounted` library and the
   `leanin-fuse-writable-mounted` executable (`ServerMain.lean`).
 - `ServerMain.lean` — CLI entry point:
@@ -214,7 +214,7 @@ live outside the repository and are removed on every exit path. It checks:
   (`LICENSE`, `NOTICE`, root flake/lock/toolchain files, and unchanged paths) are byte-unchanged
   relative to the base;
 - package requires and pins (root `fuse`, `leanin-fuse`, `writable-projection` example,
-  `leanin-fuse-device`, LeanIn `v0.34.2`, Lean `v4.35.0`) and the VM flake/lock nixpkgs pin;
+  `leanin-fuse-device`, LeanIn `v0.35.0`, Lean `v4.35.0`) and the VM flake/lock nixpkgs pin;
 - absence of forbidden server thread/process and hidden-runtime tokens (`pthread_create`,
   `std::thread`, `Std.Thread`, `Thread.create`, `IO.Process.spawn`, `Control.Executor`,
   `Runtime.Handle.submit`, `startCarriers`) in owned Lean/C sources, with an affirmative

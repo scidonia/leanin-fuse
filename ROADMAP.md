@@ -5,7 +5,7 @@ The dynamic-example delivery (E1–E2) added the dynamic cached-projection refer
 its reader-facing integration guidance and shipped as `v0.3.0`. The notification-`ENOENT`
 delivery (F1–F2) added benign libuv `ENOENT` suppression for valid FUSE notification writes in
 the ordered writers and documented the refresh-concurrency and per-`UserScope` cache-root
-guidance for `v0.3.1`. The write-support items U1 (LeanIn `v0.34.2` pin), G1 (easy library and
+guidance for `v0.3.1`. The write-support items U1 (LeanIn `v0.35.0` pin), G1 (easy library and
 adapter gaps), A1 (async pump handler and single-runtime execution), W1–W5 (core write
 protocol/session, writable pure provider and in-memory handler, adapter/device write path,
 writable cached-projection example, and mounted writable verification), and D1 (documentation)
@@ -13,7 +13,7 @@ are landed. The extended-operations items X1 (protocol and session core), X2 (pu
 in-memory handler), X3 (adapter/device dispatch), X4 (writable-projection composition), X5
 (mounted extended verification), and X7 (declarative alias-group helper) are landed with the X6
 documentation refresh, and the combined tree pins every LeanIn-dependent package and test at
-released tag `v0.34.2` (commit `10af664b9d93b25d63bb23b7f5d16472c01a5964`).
+released tag `v0.35.0` (commit `919801f4aae2acb81992d727fce05d5dc84fe33e`).
 
 The pure `Fuse` library provides wire/session codecs with read, core write, and extended
 operations, the projection and provider model with symbolic links, hard links (`linkGroup`),
@@ -69,7 +69,7 @@ composition, and mounted verification.
 References measured against:
 
 - LeanIn releases measured during exploration through `v0.29.2`; the delivered packages pin
-  `v0.34.2` (commit `10af664b9d93b25d63bb23b7f5d16472c01a5964`).
+  `v0.35.0` (commit `919801f4aae2acb81992d727fce05d5dc84fe33e`).
 - Linux kernel header `linux/fuse.h` from version 6.18: `FUSE_KERNEL_VERSION 7`,
   `FUSE_KERNEL_MINOR_VERSION 45`, opcodes 1–53, and `FUSE_MIN_READ_BUFFER 8192`.
 - A Linux 6.18.68 development host with `/dev/fuse` present and openable, `fusermount3` 3.18.2,
@@ -87,7 +87,7 @@ naturally become concurrent tasks that await backing-store work.
 
 The hard parts are not the task model:
 
-1. **Device integration.** LeanIn `v0.34.2` provides generic `IoSource` support:
+1. **Device integration.** LeanIn `v0.35.0` provides generic `IoSource` support:
    carrier-loop readiness, one-shot read/write over `ByteArray`, exact-ticket
    withdrawal, close safety, and a `rawFd?` accessor. A FUSE adapter can therefore own one
    `IoSource` for `/dev/fuse` and one for the stop descriptor without dedicated reader/writer
@@ -250,7 +250,7 @@ provides the kernel passthrough backing adapter.
 
 ### Device boundary
 
-LeanIn `v0.34.2` provides the generic IoSource support: owned/borrowed
+LeanIn `v0.35.0` provides the generic IoSource support: owned/borrowed
 adopt/register, carrier-loop readiness, one-shot read/write over `ByteArray`, exact-ticket
 withdrawal, close safety, and a `rawFd?` accessor; it contains no writev and no FUSE protocol
 knowledge. Its contract determines the FUSE pump:
@@ -336,8 +336,8 @@ dependency-ordered items below are the delivery record.
    item contains no `/dev/fuse`, mount, or dedicated reader/writer thread code.
 1. **P4 — Native mount/device shim and LeanIn IoSource pump.** Add the `/dev/fuse` mount shim
    (`/dev/fuse` open, `fusermount3`/`SCM_RIGHTS`, unmount, stop descriptor, raw-fd ioctl hook) and
-   the carrier-loop pump over LeanIn's generic IoSource API (pinned at LeanIn v0.34.2 commit
-   `10af664b9d93b25d63bb23b7f5d16472c01a5964`): one request per read, one complete reply per write with short-write abort, separate
+   the carrier-loop pump over LeanIn's generic IoSource API (pinned at LeanIn v0.35.0 commit
+   `919801f4aae2acb81992d727fce05d5dc84fe33e`): one request per read, one complete reply per write with short-write abort, separate
    fuse and stop readiness waits, bounded in-flight requests, per-request tasks, reply
    correlation, and shutdown drain. Run a mounted read-only smoke over the in-memory provider
    (`ls`, `cat`, concurrent readers, clean unmount); no dedicated reader/writer threads.
@@ -420,7 +420,7 @@ per-`UserScope` provider-state versus coarser consumer cache-root guidance, targ
   must report the mount tool and negotiated protocol version.
 - **Linux-only scope.** LeanIn targets Linux; macOS/Windows FUSE is out of scope.
 - **LeanIn version pin.** All LeanIn-dependent packages and tests pin released LeanIn tag
-  `v0.34.2` (commit `10af664b9d93b25d63bb23b7f5d16472c01a5964`) rather than depending on `main`.
+  `v0.35.0` (commit `919801f4aae2acb81992d727fce05d5dc84fe33e`) rather than depending on `main`.
 - **Write scope boundaries.** The pure model supports writable virtual entries and directories;
   backing entries stay read-only in `Fuse.Mem` and are writable only through the device package's
   kernel passthrough path. The named extended operations are served in userspace, while
@@ -435,7 +435,7 @@ This manifest covers the whole path from the pure model through the mounted user
 projection and dynamic-filesystem verification; all items P1–P7 and N1–N4 have landed, the
 dynamic-example E1–E2 delivery shipped as v0.3.0, and the JSON block below is the follow-up
 `dag/notify-enoent` manifest (F1–F2, target v0.3.1) whose F1 has landed. The real
-device pump uses LeanIn's generic `IoSource` support pinned at `v0.34.2` rather than a
+device pump uses LeanIn's generic `IoSource` support pinned at `v0.35.0` rather than a
 dedicated reader/writer-thread workaround. This block is a historical manifest and is kept as
 plain text; the active manifest is in section 8:
 
@@ -502,7 +502,7 @@ plain text; the active manifest is in section 8:
 ```
 
 The projection foundation items P1–P7 and the follow-on write-support items have landed on
-`dag/write-support` and the collector: U1 (LeanIn v0.34.2 pin across packages), G1 (easy
+`dag/write-support` and the collector: U1 (LeanIn v0.35.0 pin across packages), G1 (easy
 library/adapter gaps), A1 (async pump handler and single-runtime bridge removal), W1–W5 (core
 write protocol/session, writable pure provider and in-memory handler, adapter/device write path,
 reference writable cached-projection composition, and mounted writable verification), and D1
@@ -706,7 +706,7 @@ manifest and is kept as plain text; the active manifest is in section 8:
     {
       "id": "P4",
       "title": "Native mount and device shim with LeanIn IoSource pump",
-      "outcome": "A separate packages/leanin-fuse-device package mounts and unmounts a read-only FUSE filesystem through /dev/fuse (using fusermount3 and its SCM_RIGHTS handshake when unprivileged), provides the stop descriptor and raw-fd/ioctl hooks, and pumps requests and replies on LeanIn's carrier loop through the generic IoSource API at LeanIn v0.34.2 (commit 10af664b9d93b25d63bb23b7f5d16472c01a5964); the pump preserves one request per read, one complete reply per write with short-write abort, bounded in-flight requests, per-request tasks, reply correlation, and shutdown drain without dedicated reader/writer threads; a mounted smoke check over the in-memory provider exercises ls, cat, concurrent readers, and clean unmount.",
+      "outcome": "A separate packages/leanin-fuse-device package mounts and unmounts a read-only FUSE filesystem through /dev/fuse (using fusermount3 and its SCM_RIGHTS handshake when unprivileged), provides the stop descriptor and raw-fd/ioctl hooks, and pumps requests and replies on LeanIn's carrier loop through the generic IoSource API at LeanIn v0.35.0 (commit 919801f4aae2acb81992d727fce05d5dc84fe33e); the pump preserves one request per read, one complete reply per write with short-write abort, bounded in-flight requests, per-request tasks, reply correlation, and shutdown drain without dedicated reader/writer threads; a mounted smoke check over the in-memory provider exercises ls, cat, concurrent readers, and clean unmount.",
       "dependsOn": [
         "P2",
         "P3"
@@ -721,7 +721,7 @@ manifest and is kept as plain text; the active manifest is in section 8:
       "evidence": [
         "mounted smoke check over the in-memory provider (ls, cat, concurrent readers, clean unmount) reporting the mount tool and negotiated FUSE protocol version",
         "device-pump contract tests for one-request reads, complete-reply writes with short-write abort, separate fuse and stop readiness, bounded in-flight work, interrupt handling, and shutdown drain",
-        "no dedicated reader/writer thread or foreign-thread workaround remains; the real pump uses LeanIn IoSource at the pinned LeanIn v0.34.2 commit 10af664b9d93b25d63bb23b7f5d16472c01a5964"
+        "no dedicated reader/writer thread or foreign-thread workaround remains; the real pump uses LeanIn IoSource at the pinned LeanIn v0.35.0 commit 919801f4aae2acb81992d727fce05d5dc84fe33e"
       ],
       "commit": "Add native FUSE mount shim and LeanIn device pump"
     },
@@ -793,8 +793,8 @@ manifest and is kept as plain text; the active manifest is in section 8:
     },
     {
       "id": "U1",
-      "title": "Upgrade LeanIn pins to v0.34.2",
-      "outcome": "Every LeanIn-dependent package in the repository (packages/leanin-fuse, packages/leanin-fuse-device, examples/cached-projection, and tests/mounted) pins and resolves LeanIn v0.34.2, the version-pinned example audit and contract agree with that pin, and the full root, nested-package, example, and mounted build/check suite passes without changing the IoSource API.",
+      "title": "Upgrade LeanIn pins to v0.35.0",
+      "outcome": "Every LeanIn-dependent package in the repository (packages/leanin-fuse, packages/leanin-fuse-device, examples/cached-projection, and tests/mounted) pins and resolves LeanIn v0.35.0, the version-pinned example audit and contract agree with that pin, and the full root, nested-package, example, and mounted build/check suite passes without changing the IoSource API.",
       "dependsOn": [
         "P3",
         "P4",
@@ -818,11 +818,11 @@ manifest and is kept as plain text; the active manifest is in section 8:
       "workflow": "build-first",
       "delivery": "branch",
       "evidence": [
-        "all LeanIn-dependent packages and their manifests resolve LeanIn tag v0.34.2 (commit 10af664b9d93b25d63bb23b7f5d16472c01a5964), including the writable-projection and writable-mounted packages added later, and no earlier LeanIn pin remains",
+        "all LeanIn-dependent packages and their manifests resolve LeanIn tag v0.35.0 (commit 919801f4aae2acb81992d727fce05d5dc84fe33e), including the writable-projection and writable-mounted packages added later, and no earlier LeanIn pin remains",
         "the version-pinned example audit and its contract agree with the new pin",
         "root and nested builds plus the existing checks pass against the upgraded pin without public API or FUSE behavior changes"
       ],
-      "commit": "Pin LeanIn v0.34.2 across packages"
+      "commit": "Pin LeanIn v0.35.0 across packages"
     },
     {
       "id": "G1",
@@ -1058,7 +1058,7 @@ manifest and is kept as plain text; the active manifest is in section 8:
         "every documented LeanIn pin, check command, count, and write-support status sentence matches the final tree",
         "no documentation advertises an out-of-scope operation or passthrough capability that the tests do not verify"
       ],
-      "commit": "Document write-capable FUSE support and LeanIn v0.34.2"
+      "commit": "Document write-capable FUSE support and LeanIn v0.35.0"
     }
   ]
 }
@@ -1070,8 +1070,8 @@ and test suites. Shared Provider, Mem, Projection, Wire/Op/Session, Pump, and Pa
 reconcile snapshot-pinned reads with live writable mutations, write protocol requests and replies
 with notification framing, the async pump handler with dynamic emission and benign notification
 `ENOENT` suppression, and read passthrough with write-intent backing opens and userspace writes.
-Every LeanIn-dependent package and test pins `v0.34.2` (commit
-`10af664b9d93b25d63bb23b7f5d16472c01a5964`). The combined documented check commands and counts on
+Every LeanIn-dependent package and test pins `v0.35.0` (commit
+`919801f4aae2acb81992d727fce05d5dc84fe33e`). The combined documented check commands and counts on
 the extended-operations tree are the observed runs: root `fuse-check` 1220 (including `XW1–XW9`),
 `fuse-session-check` 964 (including `XS1–XS5`), `FuseProjectionCheck` 752, `FuseMemCheck` 14936
 (including `ALIAS1–ALIAS3`, `ALIAS5`, and `ALIAS7–ALIAS9`), `FuseDynamicCheck` 1667
@@ -1516,14 +1516,14 @@ their single caller-owned carrier loop (`LeanIn.Runtime.withCarrierLoop`/`runOn`
 teardown in the server entry). Mounted READMEs, contracts, scope audits, and the
 `tests/mounted/stale_api_census.sh` census match the final tree; the device pump contract is
 811 cases across `PUMP1–PUMP27`, with PUMP27 covering the shared-runtime entries on
-caller-owned runtimes. LeanIn `v0.34.2` fixes `scidonia/leanin` issue #331 (cross-carrier
-`IoSource` owner wake); the device mounted smoke exercises multi-carrier
+caller-owned runtimes. Pinned LeanIn `v0.35.0` carries the cross-carrier `IoSource` fixes
+(`scidonia/leanin` issues #331 retained and #332 included); the device mounted smoke exercises multi-carrier
 `LeanIn.Runtime.runCarriersWait` on real `/dev/fuse`, the other mounted servers remain on
 their single caller-owned carrier loop, and the `runMountedAsync` API is unchanged.
 
-## 11. LeanIn v0.34.2 pin and multi-carrier mounted verification DAG manifest
+## 11. LeanIn v0.35.0 pin and multi-carrier mounted verification DAG manifest
 
-This DAG bumps the repository LeanIn pins to v0.34.2 (the cross-carrier IoSource own-wake
+This DAG bumps the repository LeanIn pins to v0.35.0 (the cross-carrier IoSource own-wake
 patch tracked as `scidonia/leanin` issue #331) and moves the device mounted smoke onto a caller-owned
 multi-carrier runtime so real `/dev/fuse` reads exercise the fixed cross-carrier wake path. The single
 JSON block below records the manifest for `dag/leanin-pin-0342`:
@@ -1542,8 +1542,8 @@ JSON block below records the manifest for `dag/leanin-pin-0342`:
   "items": [
     {
       "id": "P1",
-      "title": "Pin LeanIn v0.34.2 and verify multi-carrier mounted smoke",
-      "outcome": "Every LeanIn-dependent package, example, and mounted/dynamic test package pins and resolves LeanIn v0.34.2 (tag v0.34.2, commit 10af664b9d93b25d63bb23b7f5d16472c01a5964) in its lakefile, lake-manifest.json, audit/check assertions, contracts, and documentation; the device mounted smoke drives Device.runMountedAsync on a multi-carrier Runtime.runCarriersWait executor and passes the read-only and writable mounted smokes cleanly, confirming the v0.34.2 IoSource cross-carrier owner-wake fix on real /dev/fuse; ROADMAP, package/root/test docs, scope audits, docs audit, and integration pin checks agree with v0.34.2 and no v0.34.0 pin assertion or stale single-loop requirement remains.",
+      "title": "Pin LeanIn v0.35.0 and verify multi-carrier mounted smoke",
+      "outcome": "Every LeanIn-dependent package, example, and mounted/dynamic test package pins and resolves LeanIn v0.35.0 (tag v0.35.0, commit 919801f4aae2acb81992d727fce05d5dc84fe33e) in its lakefile, lake-manifest.json, audit/check assertions, contracts, and documentation; the device mounted smoke drives Device.runMountedAsync on a multi-carrier Runtime.runCarriersWait executor and passes the read-only and writable mounted smokes cleanly, confirming the v0.35.0 IoSource cross-carrier owner-wake fix on real /dev/fuse; ROADMAP, package/root/test docs, scope audits, docs audit, and integration pin checks agree with v0.35.0 and no earlier LeanIn pin assertion or stale single-loop requirement remains.",
       "dependsOn": [],
       "ownedPaths": [
         "packages/",
@@ -1556,11 +1556,11 @@ JSON block below records the manifest for `dag/leanin-pin-0342`:
       "profile": "Standard",
       "workflow": "build-first",
       "evidence": [
-        "all nine LeanIn-dependent packages resolve LeanIn v0.34.2 in lakefile and lake-manifest and pass their build/check suites, with no v0.34.0 pin claim remaining",
-        "device mounted smoke read-only and writable runs drive runMountedAsync on a caller-owned multi-carrier Runtime.runCarriersWait executor and finish cleanUnmount=ok under pinned LeanIn v0.34.2; documented base observation is the v0.34.0 cross-carrier IoSource hang",
+        "all nine LeanIn-dependent packages resolve LeanIn v0.35.0 in lakefile and lake-manifest and pass their build/check suites, with no earlier LeanIn pin claim remaining",
+        "device mounted smoke read-only and writable runs drive runMountedAsync on a caller-owned multi-carrier Runtime.runCarriersWait executor and finish cleanUnmount=ok under pinned LeanIn v0.35.0; documented base observation is the earlier cross-carrier IoSource hang",
         "root checks, package/device/passthrough/example/dynamic/mounted checks, scope audits, stale-API census, integration runner, and docs audit green on the final tree"
       ],
-      "commit": "Pin LeanIn v0.34.2 and verify multi-carrier mounted pump"
+      "commit": "Pin LeanIn v0.35.0 and verify multi-carrier mounted pump"
     }
   ]
 }
@@ -1568,7 +1568,7 @@ JSON block below records the manifest for `dag/leanin-pin-0342`:
 
 ## 12. LeanIn v0.35.0 pin work-DAG manifest
 
-This DAG bumps the repository LeanIn pins from v0.34.2 to v0.35.0 (additive Task.Local/TraceContext,
+This DAG bumps the repository LeanIn pins to v0.35.0 (additive Task.Local/TraceContext,
 metered lifecycle counters, bounded owner-wait slice, carrying the #332 cross-carrier IoSource
 fix) and re-verifies the multi-carrier mounted smoke. The single JSON block below records the
 manifest for `dag/leanin-pin-0350`:

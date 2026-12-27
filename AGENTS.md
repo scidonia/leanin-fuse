@@ -13,8 +13,8 @@ nix develop "path:$PWD" -c lake build
 
 `path:$PWD` names the flake source explicitly, so an uncommitted tree is exercised. Where the
 flake cannot be built, run the same commands with the toolchain `lean-toolchain` names and say
-which of the two ran. Every LeanIn-dependent package and test pins released LeanIn tag `v0.34.2`
-(commit `10af664b9d93b25d63bb23b7f5d16472c01a5964`, which provides the `IoSource` and
+which of the two ran. Every LeanIn-dependent package and test pins released LeanIn tag `v0.35.0`
+(commit `919801f4aae2acb81992d727fce05d5dc84fe33e`, which provides the `IoSource` and
 blocking-pool primitives).
 
 ## Build

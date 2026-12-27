@@ -53,10 +53,10 @@ require_clause() {
 
 roadmap_scan() {
   awk '
-    /^## 11\./ { in11 = 1; print; next }
-    in11 && /^```json[[:space:]]*$/ { inblock = 1; next }
-    inblock && /^```[[:space:]]*$/ { inblock = 0; next }
-    in11 && !inblock && /^## / { in11 = 0 }
+    /^## 12\./ { in12 = 1; print; next }
+    in12 && !inblock && /^```/ { inblock = 1; next }
+    in12 && inblock && /^```[[:space:]]*$/ { inblock = 0; next }
+    in12 && !inblock && /^## / { in12 = 0 }
     !inblock { print }
   ' "$root/ROADMAP.md"
 }
@@ -82,34 +82,37 @@ STALE_TAG_B='v0.32.''1'
 STALE_REV_B='69a9c''3a6415751ff5d0b8751c2cfabe79671caa0'
 STALE_TAG_C='v0.34.''0'
 STALE_REV_C='49e73f''d50da0d53ab2f9dbf07b659b24ef84397d'
+STALE_TAG_D='v0.34.''2'
+STALE_REV_D='10af664''b9d93b25d63bb23b7f5d16472c01a5964'
 STALE_TAG_A_RE="${STALE_TAG_A//./\\.}"
 STALE_TAG_B_RE="${STALE_TAG_B//./\\.}"
 STALE_TAG_C_RE="${STALE_TAG_C//./\\.}"
+STALE_TAG_D_RE="${STALE_TAG_D//./\\.}"
 
 # 1. pins — lakefile/manifest pins and README pin/rev claims
 for dir in packages/leanin-fuse packages/leanin-fuse-device examples/cached-projection \
     examples/writable-projection examples/dynamic-projection tests/dynamic \
     tests/mounted tests/writable-mounted tests/extended-mounted; do
-  if ! grep -qxF 'require leanin from git "https://github.com/scidonia/leanin" @ "v0.34.2"' \
+  if ! grep -qxF 'require leanin from git "https://github.com/scidonia/leanin" @ "v0.35.0"' \
       "$root/$dir/lakefile.lean" 2>/dev/null; then
-    add_detail "$dir lakefile missing exact v0.34.2 pin"
+    add_detail "$dir lakefile missing exact v0.35.0 pin"
   fi
-  if ! grep -qF '"rev": "10af664b9d93b25d63bb23b7f5d16472c01a5964"' \
+  if ! grep -qF '"rev": "919801f4aae2acb81992d727fce05d5dc84fe33e"' \
       "$root/$dir/lake-manifest.json" 2>/dev/null; then
-    add_detail "$dir manifest missing rev 10af664b9d93b25d63bb23b7f5d16472c01a5964"
+    add_detail "$dir manifest missing rev 919801f4aae2acb81992d727fce05d5dc84fe33e"
   fi
-  if ! grep -qF '"inputRev": "v0.34.2"' "$root/$dir/lake-manifest.json" 2>/dev/null; then
-    add_detail "$dir manifest missing inputRev v0.34.2"
+  if ! grep -qF '"inputRev": "v0.35.0"' "$root/$dir/lake-manifest.json" 2>/dev/null; then
+    add_detail "$dir manifest missing inputRev v0.35.0"
   fi
 done
 for file in packages/leanin-fuse-device/README.md examples/cached-projection/README.md; do
-  require_literal "$file" 'v0.34.2' "$file"
-  require_literal "$file" '10af664b9d93b25d63bb23b7f5d16472c01a5964' "$file"
+  require_literal "$file" 'v0.35.0' "$file"
+  require_literal "$file" '919801f4aae2acb81992d727fce05d5dc84fe33e' "$file"
 done
 for file in examples/writable-projection/README.md tests/mounted/README.md \
     tests/writable-mounted/README.md examples/dynamic-projection/README.md \
     tests/extended-mounted/README.md; do
-  require_literal "$file" 'v0.34.2' "$file"
+  require_literal "$file" 'v0.35.0' "$file"
 done
 for file in packages/leanin-fuse-device/README.md examples/cached-projection/README.md \
     examples/writable-projection/README.md tests/mounted/README.md \
@@ -138,7 +141,7 @@ report device-docs
 
 # 3. example-docs — owned example README states direct composition and current counts
 example_readme=examples/cached-projection/README.md
-for token in 'v0.34.2' 'Service.handleRequestAsync' 'BlockingPool' '866 cases total' \
+for token in 'v0.35.0' 'Service.handleRequestAsync' 'BlockingPool' '866 cases total' \
     'READLINK' 'READDIRPLUS'; do
   require_literal "$example_readme" "$token" "$example_readme"
 done
@@ -150,7 +153,7 @@ report example-docs
 
 # 4. mounted-docs — owned mounted README states single-runtime composition and counts
 mounted_readme=tests/mounted/README.md
-for token in 'v0.34.2' 'Service.handleRequestAsync' 'single pump runtime' 'Pump.Hooks.onStart' \
+for token in 'v0.35.0' 'Service.handleRequestAsync' 'single pump runtime' 'Pump.Hooks.onStart' \
     'Pump.BlockingRunner' 'Static mode (44 checks)' '62 total' 'tests/extended-mounted'; do
   require_literal "$mounted_readme" "$token" "$mounted_readme"
 done
@@ -188,7 +191,7 @@ for token in 'all contract checks passed (666 cases)' 'all contract checks passe
 done
 report contract-counts
 
-STALE_PATTERN="${STALE_TAG_A_RE}|${STALE_REV_A}|${STALE_TAG_B_RE}|${STALE_REV_B}|${STALE_TAG_C_RE}|${STALE_REV_C}"'|eb4b065|950 cases|266 cases|261 cases|649 cases|a4d164|0a254df|d6e45d|368af2cb|84990a8|599 passthrough|631 wire|565 fake|### `Bridge`|Bridge\.new|Bridge\.handle|Bridge\.close|CachedProjection/Bridge\.lean|dedicated control executor|starts the `Bridge`|Control\.Executor\.new|all checks passed \(50 cases\)|all contract checks passed \(56 cases\)|all contract checks passed \(208 cases\)|all contract checks passed \(57 cases\)|all contract checks passed \(345 cases\)|all contract checks passed \(666 cases\)|all contract checks passed \(507 cases\)|all contract checks passed \(1058 cases\)|34 checks|52 checks|560 cases|1108 cases|652 cases|589 cases|674 cases|8103 cases|518 cases|407 cases|384 cases|PUMP1–PUMP24|remain out of scope: they decode as unknown|out of scope and are answered|Extended POSIX operations remain|all checks passed \(560 cases\)|all contract checks passed \(560 cases\)|all contract checks passed \(1108 cases\)'
+STALE_PATTERN="${STALE_TAG_A_RE}|${STALE_REV_A}|${STALE_TAG_B_RE}|${STALE_REV_B}|${STALE_TAG_C_RE}|${STALE_REV_C}|${STALE_TAG_D_RE}|${STALE_REV_D}"'|eb4b065|950 cases|266 cases|261 cases|649 cases|a4d164|0a254df|d6e45d|368af2cb|84990a8|599 passthrough|631 wire|565 fake|### `Bridge`|Bridge\.new|Bridge\.handle|Bridge\.close|CachedProjection/Bridge\.lean|dedicated control executor|starts the `Bridge`|Control\.Executor\.new|all checks passed \(50 cases\)|all contract checks passed \(56 cases\)|all contract checks passed \(208 cases\)|all contract checks passed \(57 cases\)|all contract checks passed \(345 cases\)|all contract checks passed \(666 cases\)|all contract checks passed \(507 cases\)|all contract checks passed \(1058 cases\)|34 checks|52 checks|560 cases|1108 cases|652 cases|589 cases|674 cases|8103 cases|518 cases|407 cases|384 cases|PUMP1–PUMP24|remain out of scope: they decode as unknown|out of scope and are answered|Extended POSIX operations remain|all checks passed \(560 cases\)|all contract checks passed \(560 cases\)|all contract checks passed \(1108 cases\)'
 STALE_FILES=(
   README.md
   AGENTS.md
@@ -244,6 +247,8 @@ report stale-claims
   printf '%s\n' "$STALE_REV_B"
   printf '%s\n' "$STALE_TAG_C"
   printf '%s\n' "$STALE_REV_C"
+  printf '%s\n' "$STALE_TAG_D"
+  printf '%s\n' "$STALE_REV_D"
   printf '%s\n' '266 cases'
   printf '%s\n' '631 wire'
   printf '%s\n' '565 fake'
@@ -266,7 +271,7 @@ report stale-claims
   printf '%s\n' 'all contract checks passed (560 cases)'
   printf '%s\n' 'all contract checks passed (1108 cases)'
 } > "$TMP_DIR/stale.affirm"
-printf '%s\n' 'current documentation with v0.34.2 and 79/101/811/1706 case counts' > "$TMP_DIR/stale.clean"
+printf '%s\n' 'current documentation with v0.35.0 and 79/101/811/1706 case counts' > "$TMP_DIR/stale.clean"
 if ! grep -qE -- "$STALE_PATTERN" "$TMP_DIR/stale.affirm"; then
   add_detail "stale-claims detector failed to match affirmative fixture"
 fi
@@ -374,8 +379,8 @@ report source-docstrings
 
 # 13. root-docs — root documentation matches final pins, commands, counts, and write scope
 for file in README.md AGENTS.md ROADMAP.md; do
-  require_literal "$file" 'v0.34.2' "$file"
-  require_literal "$file" '10af664b9d93b25d63bb23b7f5d16472c01a5964' "$file"
+  require_literal "$file" 'v0.35.0' "$file"
+  require_literal "$file" '919801f4aae2acb81992d727fce05d5dc84fe33e' "$file"
 done
 for file in README.md AGENTS.md; do
   for token in 'tests/integration/run.sh' 'tests/writable-mounted' 'ENOSYS' \
@@ -402,7 +407,7 @@ for token in 'mountWritable' 'openWritable' '79 cases' '101 cases' '811 cases' '
 done
 for file in README.md AGENTS.md ROADMAP.md; do
   forbid_pattern "$file" \
-    "${STALE_TAG_A_RE}|${STALE_TAG_B_RE}|${STALE_REV_B}|${STALE_TAG_C_RE}|${STALE_REV_C}|eb4b065|950 cases|266 cases|211 cases|75 wire|631 wire|565 fake|560 cases|1108 cases|652 cases|589 cases|674 cases|8103 cases|518 cases|407 cases|384 cases|PUMP1–PUMP24|remain out of scope: they decode as unknown|out of scope and are answered|Extended POSIX operations remain" "$file"
+    "${STALE_TAG_A_RE}|${STALE_TAG_B_RE}|${STALE_REV_B}|${STALE_TAG_C_RE}|${STALE_REV_C}|${STALE_TAG_D_RE}|${STALE_REV_D}|eb4b065|950 cases|266 cases|211 cases|75 wire|631 wire|565 fake|560 cases|1108 cases|652 cases|589 cases|674 cases|8103 cases|518 cases|407 cases|384 cases|PUMP1–PUMP24|remain out of scope: they decode as unknown|out of scope and are answered|Extended POSIX operations remain" "$file"
 done
 report root-docs
 

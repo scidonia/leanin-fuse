@@ -9,7 +9,7 @@ user-scoped cached read-only, dynamic, and writable projections.
 
 Roadmap items P1–P7 and dynamic-filesystem items N1–N4 are landed and tagged `v0.2.0`; the
 dynamic-example delivery (E1–E2) shipped as `v0.3.0`; and the notification-`ENOENT` delivery
-(F1–F2) landed for `v0.3.1`. The write-support items U1 (LeanIn `v0.34.2` pin), G1 (easy library
+(F1–F2) landed for `v0.3.1`. The write-support items U1 (LeanIn `v0.35.0` pin), G1 (easy library
 and adapter gaps), A1 (async pump handler and single-runtime execution), W1–W5 (core write
 protocol/session, writable pure provider and in-memory handler, adapter/device write path,
 writable cached-projection example, and mounted writable verification), and D1 (documentation)
@@ -20,7 +20,7 @@ landed: the pure protocol and model add `LINK`, `SYMLINK`, `READLINK`, `MKNOD`, 
 (`setAliasGroup`), and per-node extended attributes; adapter and device dispatch, the writable
 example, and the mounted `tests/extended-mounted/` verification suite cover the same surface; and
 X6 refreshes the reader-facing documentation and audits. All LeanIn-dependent packages and tests
-pin released LeanIn tag `v0.34.2` (commit `10af664b9d93b25d63bb23b7f5d16472c01a5964`, which
+pin released LeanIn tag `v0.35.0` (commit `919801f4aae2acb81992d727fce05d5dc84fe33e`, which
 provides the `IoSource` and blocking-pool primitives).
 
 The repository contains:

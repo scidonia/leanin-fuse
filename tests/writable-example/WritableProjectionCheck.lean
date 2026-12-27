@@ -2233,9 +2233,9 @@ private def wp8Cases (_root : System.FilePath) : IO (List CheckCase) := do
   let runText ← (readFileText? runSh).map (fun o => o.getD "")
   let auditText ← (readFileText? auditSh).map (fun o => o.getD "")
   cases := cases ++
-    [ checkBool "lakefile requires exact LeanIn v0.34.2"
+    [ checkBool "lakefile requires exact LeanIn v0.35.0"
         (containsSubstr lakeText
-          "require leanin from git \"https://github.com/scidonia/leanin\" @ \"v0.34.2\"")
+          "require leanin from git \"https://github.com/scidonia/leanin\" @ \"v0.35.0\"")
         "leanin require line absent"
     , checkBool "lakefile requires fuse from ../.."
         (containsSubstr lakeText "require fuse from \"../..\"") "fuse require line absent"
@@ -2245,8 +2245,8 @@ private def wp8Cases (_root : System.FilePath) : IO (List CheckCase) := do
         "check executable wiring absent"
     , checkBool "manifest pins LeanIn rev and inputRev"
         (containsSubstr manifestText
-            "\"rev\": \"10af664b9d93b25d63bb23b7f5d16472c01a5964\"" &&
-          containsSubstr manifestText "\"inputRev\": \"v0.34.2\"" &&
+            "\"rev\": \"919801f4aae2acb81992d727fce05d5dc84fe33e\"" &&
+          containsSubstr manifestText "\"inputRev\": \"v0.35.0\"" &&
           containsSubstr manifestText "\"dir\": \"../..\"" &&
           containsSubstr manifestText "\"name\": \"«writable-projection»\"")
         "manifest pins differ"
