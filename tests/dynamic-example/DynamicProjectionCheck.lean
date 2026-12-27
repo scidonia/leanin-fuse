@@ -347,7 +347,7 @@ private def runPumpWithReads (pump : LeanInFuseDevice.Pump) (fuseS : LeanInFuseD
   for r in reads do
     let _ ← LeanIn.Task.Async.ofIO (fuseS.provideRead r)
   let _ ← LeanIn.Task.Async.ofIO fuseS.signalReadable
-  LeanIn.Task.Async.ofIO pump.run
+  pump.runAsync
 
 private def captureInterruptContext :
     LeanIn.Task.Async (Option LeanInFuseDevice.Pump.InterruptContext) := do

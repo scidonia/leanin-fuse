@@ -230,14 +230,6 @@ private def statsLine (counts : RequestCounts) : String :=
     s!"setxattr={counts.setxattr} removexattr={counts.removexattr} " ++
     s!"fallocate={counts.fallocate} copy_file_range={counts.copyFileRange}"
 
-private def describeShimError : Shim.Error → String
-  | .invalidArgument message => s!"invalid argument: {message}"
-  | .system errno message => s!"system error (errno {errno}): {message}"
-  | .helperUnavailable errno message => s!"helper unavailable (errno {errno}): {message}"
-  | .helperFailed exitCode signal message =>
-    s!"helper failed (exit {repr exitCode}, signal {repr signal}): {message}"
-  | .protocol message => s!"protocol error: {message}"
-
 private def report (reportPath : String) (line : String) : IO Unit := do
   IO.println line
   if reportPath != "" then
@@ -258,6 +250,7 @@ private def mountpointListed (path : String) : IO (Except String Bool) := do
     pure (.error s!"reading /proc/self/mountinfo: {err}")
 
 private def run (mountpoint reportPath : String) (writable : Bool) : IO UInt32 := do
+  let e ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 3
   let stop ← match ← Shim.StopDescriptor.create with
     | .ok stop => pure stop
     | .error errno =>
@@ -274,88 +267,90 @@ private def run (mountpoint reportPath : String) (writable : Bool) : IO UInt32 :
   let toolVersion ←
     try Shim.mountToolVersion
     catch err => pure s!"unavailable({err})"
-  let mountedResult ←
+  let (handler, counts) ←
     if writable then
-      Shim.mountWritable mountpoint "leanin-fuse-mounted-smoke"
+      do
+        let state ← Std.Mutex.new writableSmokeState
+        countedHandler (writableMemHandler state)
     else
-      Shim.mount mountpoint "leanin-fuse-mounted-smoke"
-  match mountedResult with
-  | .error err =>
-    let _ ← stop.close
-    let _ ← Shim.uninstallStopSignalHandlers
-    report reportPath
-      s!"BLOCKED phase=mount mountTool={Shim.mountTool} mountpoint={mountpoint} detail={describeShimError err}"
-    return 1
-  | .ok mounted =>
-    let (handler, counts) ←
-      if writable then
-        do
-          let state ← Std.Mutex.new writableSmokeState
-          countedHandler (writableMemHandler state)
-      else
-        do
-          let (handler, _state) ← Pump.newMemHandler smokeState
-          countedHandler handler
-    let pid ← IO.Process.getPID
-    let readyEmitted ← IO.mkRef false
-    let protocolText ← IO.mkRef "unknown"
-    let hookError ← IO.mkRef (none : Option String)
-    let hooks : Pump.Hooks :=
-      { onNegotiated := fun protocol => do
-          let text := s!"{protocol.major}.{protocol.minor}"
-          protocolText.set text
-          if !(← readyEmitted.get) then
-            readyEmitted.set true
-            try
-              let modeField := if writable then " mode=writable" else ""
-              report reportPath
-                s!"READY pid={pid} mountTool={Shim.mountTool} mountToolVersion={toolVersion} protocol={text} mountpoint={mountpoint}{modeField}"
-            catch err =>
-              hookError.set (some (toString err)) }
-    let config : Pump.Config :=
-      { maxInFlight := 16, maxQueuedReplies := 16
-        sessionConfig :=
-          if writable then
-            ({ supportedFlags :=
-                fuseAtomicOTrunc ||| fuseDoReaddirplus ||| Fuse.setxattrExt } :
-                Fuse.Session.Config)
-          else
-            ({ supportedFlags := fuseDoReaddirplus } : Fuse.Session.Config) }
-    let pumpResult ←
-      try
-        Device.runMounted mounted stop config handler hooks
-      catch err =>
-        pure (.error (.cleanupFailed s!"exception: {err}"))
-    let _ ← Shim.uninstallStopSignalHandlers
-    let listedResult ← mountpointListed mountpoint
-    let mut details : List String := []
-    match ← hookError.get with
-    | some detail => details := details ++ [s!"report: {detail}"]
-    | none => pure ()
-    match pumpResult with
-    | .ok () => pure ()
-    | .error err => details := details ++ [s!"pump: {Pump.Error.describe err}"]
-    let countsSnapshot ← counts.atomically do pure (← get)
+      do
+        let (handler, _state) ← Pump.newMemHandler smokeState
+        countedHandler handler
+  let pid ← IO.Process.getPID
+  let readyEmitted ← IO.mkRef false
+  let protocolText ← IO.mkRef "unknown"
+  let hookError ← IO.mkRef (none : Option String)
+  let hooks : Pump.Hooks :=
+    { onNegotiated := fun protocol => do
+        let text := s!"{protocol.major}.{protocol.minor}"
+        protocolText.set text
+        if !(← readyEmitted.get) then
+          readyEmitted.set true
+          try
+            let modeField := if writable then " mode=writable" else ""
+            report reportPath
+              s!"READY pid={pid} mountTool={Shim.mountTool} mountToolVersion={toolVersion} protocol={text} mountpoint={mountpoint}{modeField}"
+          catch err =>
+            hookError.set (some (toString err)) }
+  let config : Pump.Config :=
+    { maxInFlight := 16, maxQueuedReplies := 16
+      sessionConfig :=
+        if writable then
+          ({ supportedFlags :=
+              fuseAtomicOTrunc ||| fuseDoReaddirplus ||| Fuse.setxattrExt } :
+              Fuse.Session.Config)
+        else
+          ({ supportedFlags := fuseDoReaddirplus } : Fuse.Session.Config) }
+  let options : Device.MountOptions :=
+    { mountpoint := mountpoint
+      fsname := "leanin-fuse-mounted-smoke"
+      writable := writable }
+  -- Sources bind to the calling carrier's loop, so drive the task on one caller-owned carrier loop:
+  -- every pump step then submits on, and is polled by, that loop's owner.
+  let pumpResult : Except Pump.Error Unit ←
     try
-      report reportPath (statsLine countsSnapshot)
+      let result ← LeanIn.Runtime.withCarrierLoop fun lp =>
+        LeanIn.Runtime.runOn lp e (Device.runMountedAsync options stop config handler hooks)
+      pure result
     catch err =>
-      details := details ++ [s!"stats report: {err}"]
-    let listed ← match listedResult with
-      | .ok listed => pure listed
-      | .error detail =>
-        details := details ++ [detail]
-        pure true
-    if listed then
-      details := details ++ ["mountpoint still listed in /proc/self/mountinfo"]
-    let clean := details.isEmpty && !listed
-    let protocol ← protocolText.get
-    let status := if clean then "ok" else "error"
-    let cleanText := if clean then "ok" else "failed"
+      pure (.error (.cleanupFailed s!"exception: {err}"))
+  LeanIn.Runtime.Io.stop
+  let _ ← Shim.uninstallStopSignalHandlers
+  match pumpResult with
+  | .error (.mountFailed detail) =>
     report reportPath
-      s!"DONE pid={pid} status={status} cleanUnmount={cleanText} mountTool={Shim.mountTool} mountToolVersion={toolVersion} protocol={protocol} mountpoint={mountpoint}"
-    for detail in details do
-      report reportPath s!"ERROR-DETAIL {detail}"
-    pure (if clean then 0 else 1)
+      s!"BLOCKED phase=mount mountTool={Shim.mountTool} mountToolVersion={toolVersion} mountpoint={mountpoint} detail={detail}"
+    return 1
+  | _ => pure ()
+  let listedResult ← mountpointListed mountpoint
+  let mut details : List String := []
+  match ← hookError.get with
+  | some detail => details := details ++ [s!"report: {detail}"]
+  | none => pure ()
+  match pumpResult with
+  | .ok () => pure ()
+  | .error err => details := details ++ [s!"pump: {Pump.Error.describe err}"]
+  let countsSnapshot ← counts.atomically do pure (← get)
+  try
+    report reportPath (statsLine countsSnapshot)
+  catch err =>
+    details := details ++ [s!"stats report: {err}"]
+  let listed ← match listedResult with
+    | .ok listed => pure listed
+    | .error detail =>
+      details := details ++ [detail]
+      pure true
+  if listed then
+    details := details ++ ["mountpoint still listed in /proc/self/mountinfo"]
+  let clean := details.isEmpty && !listed
+  let protocol ← protocolText.get
+  let status := if clean then "ok" else "error"
+  let cleanText := if clean then "ok" else "failed"
+  report reportPath
+    s!"DONE pid={pid} status={status} cleanUnmount={cleanText} mountTool={Shim.mountTool} mountToolVersion={toolVersion} protocol={protocol} mountpoint={mountpoint}"
+  for detail in details do
+    report reportPath s!"ERROR-DETAIL {detail}"
+  pure (if clean then 0 else 1)
 
 def main (args : List String) : IO UInt32 := do
   match args with

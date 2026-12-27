@@ -48,7 +48,7 @@ argument — come from the header rather than hardcoded constants.
 | `LeanInFuseDevice/FakeSource.lean` | `ScriptedSource`, the deterministic in-memory `Source` for unmounted checks |
 | `LeanInFuseDevice/Pump.lean` | the FUSE session pump over separate fuse and stop sources, async `Handler`/adapters, blocking runner, cooperative interrupt context, extended request dispatch and negotiated SETXATTR decoding via `Config.sessionConfig`, zero-validity entry/attribute/`DirentPlus.entry`/`StatxOut` replies, and write-request routing |
 | `LeanInFuseDevice/Passthrough.lean` | async mixed backing/virtual request handler over `Fuse.Mem` and the backing adapter, with optional blocking runner, read and writable `FOPEN_PASSTHROUGH` open replies, writable-backing interception, refusal taxonomy, extended-operation userspace dispatch, and statistics classifying extended mutations in `writeRequests` and extended read-side operations in `metadataRequests` |
-| `LeanInFuseDevice/Device.lean` | mounted and raw-descriptor session entry points for read-only and writable mounts |
+| `LeanInFuseDevice/Device.lean` | shared-runtime session entry points (`MountOptions`, `runSourcesAsync`, `runDescriptorsAsync`, `runMountedAsync`) for read-only and writable mounts |
 | `c/fuse_device_shim.c` | native read-only and writable mount/unmount, stop eventfd, descriptor and ioctl shim, header-derived passthrough ABI, `fuse_backing_map`/`uint32_t` argument buffers, and read-only and writable path open |
 | `tests/ShimCheck.lean`, `tests/shim_abi.c` | focused package check (`leanin-fuse-device-check`) and its header fixture |
 | `../../tests/device/` | shim, pump, and mounted read-only/writable smoke behavior contracts, check executables, and `run.sh` |
@@ -170,7 +170,9 @@ All modules live under `LeanInFuseDevice`:
 - **`Pump`** — `Config` (`maxInFlight` and `maxQueuedReplies`, both default `16` and required
   positive, plus `sessionConfig : Fuse.Session.Config := {}` handed to `Fuse.Session.init`, where a
   caller advertises negotiation flags such as `Fuse.setxattrExt`), `new`,
-  `runAsync`, `run`, `snapshot`, `Error`, `Snapshot`, `Handler` (`handle` and `forget`),
+  `runAsync` (the only run entry; it runs on the caller's LeanIn runtime and creates no
+  executor, carrier, or runtime stop), `snapshot`, `Error`, `Snapshot`, `Handler` (`handle` and
+  `forget`),
   `InterruptContext` (`interrupted`, `signal`), `Hooks` (`onShutdown` once after drain and source
   close; `onNegotiated` on the negotiated `ProtocolVersion`; `onFuseSource` once after
   configuration validation and before the pump loop starts, receiving the live fuse `Source`;
@@ -211,8 +213,8 @@ All modules live under `LeanInFuseDevice`:
   the session. Stop, EOF, `DESTROY`, read/protocol error, or write failure drains pending work, flushes
   the complete reply queue, runs `onBeforeClose`, closes both sources once, and runs the shutdown
   hook once; a hook failure is recorded as `Error.cleanupFailed` when no earlier failure exists.
-  `runAsync`, `run`, `snapshot`, `Error` (including `startupFailed` for a failing `onStart`),
-  `Snapshot`, `Handler` (`handle : Fuse.Request → InterruptContext →
+  `runAsync`, `snapshot`, `Error` (including `startupFailed` for a failing `onStart`, and
+  `mountFailed` for a mount failure returned by `Device.runMountedAsync`), `Snapshot`, `Handler` (`handle : Fuse.Request → InterruptContext →
   LeanIn.Task.Async (Except Fuse.Errno Fuse.Reply)` and `forget : UInt64 → UInt64 →
   LeanIn.Task.Async Unit`), the adapters `Handler.ofIO` (fast synchronous IO with thrown errors
   mapped to `Fuse.Errno.io`) and `Handler.ofBlockingIO` (genuinely blocking handlers on a
@@ -229,7 +231,8 @@ All modules live under `LeanInFuseDevice`:
   `Snapshot.negotiatedProtocol`), `readBufferSizeFor`, and `memHandler`/`newMemHandler` over
   `Fuse.Mem` as async handlers adapted through `Handler.ofIO`. An invalid configuration is refused
   with `Error.invalidConfig` before any source operation. `runAsync` awaits the handler directly on
-  the driving LeanIn runtime; `run` creates a three-carrier executor for it. Each cycle races
+  the driving LeanIn runtime; the caller creates and drives the executor, and the pump constructs
+  no executor or carrier and never stops the runtime. Each cycle races
   separate fuse and stop readiness waits, withdraws the losing wait, and issues one read for
   exactly one complete FUSE request frame; the read buffer is at least
   `max(8192, minReadBuffer)` and, after `INIT`, at least `maxWrite + Fuse.inHeaderSize + 4096`,
@@ -245,14 +248,24 @@ All modules live under `LeanInFuseDevice`:
   failure is not overwritten). The pump routes write requests through the same async handler and
   ordered reply writer; each request, including write and namespace operations, runs as its own
   LeanIn task with bounded in-flight admission and cooperative interrupt/stop propagation.
-- **`Device`** — `LiveDevice` (`fuse`, `stop`, `rawFd?`, `ioctl`), `runSources`,
-  `runDescriptors`, and `runMounted`. Each validates the configuration before touching a
-  descriptor and drives the pump on a carrier loop that owns its sources. `runMounted` registers
-  the mount's fuse descriptor and the separate stop descriptor on the driving carrier loop; after
-  the pump drains, flushes replies, and runs `Hooks.onBeforeClose` while the fuse source is still
-  live, it closes both sources, then closes the stop descriptor and unmounts through
-  `Shim.unmount` once in the shutdown step, then runs any additional `Hooks.onShutdown`. Read-only
-  and writable mounts use the same `runMounted` drain/unmount path.
+- **`Device`** — `LiveDevice` (`fuse`, `stop`, `rawFd?`, `ioctl`), `MountOptions`
+  (`mountpoint`, `fsname := "leanin-fuse"`, `writable := false`), `runSourcesAsync`,
+  `runDescriptorsAsync`, and `runMountedAsync`. Every entry returns
+  `LeanIn.Task.Async (Except Pump.Error Unit)` on the caller's LeanIn runtime, validates the
+  configuration before touching any descriptor, mount, source, or hook, and creates no executor,
+  carrier, carrier loop, or runtime `Io.stop`; descriptors are adopted or registered on the
+  calling carrier. `runMountedAsync` selects `Shim.mount` or `Shim.mountWritable` from
+  `MountOptions.writable` (passing `MountOptions.fsname`); a mount failure returns typed
+  `Pump.Error.mountFailed` with the shim detail after closing the borrowed stop descriptor once,
+  with no unmount and no hooks. If the mounted or stop descriptor is already closed or source
+  registration fails after the mount, it runs the stop-close and `Shim.unmount` cleanup once and
+  returns typed `Pump.Error.invalidDescriptor` with no pump and no hooks. After a successful mount
+  it registers the mount's fuse descriptor and the separate stop descriptor on the calling
+  carrier; after the pump drains, flushes replies,
+  and runs `Hooks.onBeforeClose` while the fuse source is still live, the pump closes both sources
+  once, then the shutdown step closes the stop descriptor and unmounts through `Shim.unmount`
+  once, then runs any additional `Hooks.onShutdown`. Read-only and writable mounts use the same
+  `runMountedAsync` drain/unmount path.
 
 ## Scope
 
@@ -303,14 +316,18 @@ unmounted checks and provides the kernel passthrough backing path:
   privileged NixOS QEMU guest root a write-intent open registers a writable kernel backing
   descriptor and kernel-mapped writes change the host-visible backing file bytes exactly, while
   the unprivileged host reports the exact `BLOCKED phase=backing-open errno=1` line and continues
-  serving virtual writes. The mounted smokes in `tests/device/mounted-smoke.sh --writable` cover
-  writable `Fuse.Mem` create, overwrite, append, truncate, fsync, mkdir, rename, unlink, rmdir,
-  concurrent writers, and clean unmount; SMOKE12 and SMOKE13 cover the mounted extended operations
-  in read-only and writable modes. `tests/extended-mounted/` mounts the writable-projection and
-  mixed passthrough trees through the same `Device.runMounted` pump and verifies the extended
-  operations end to end through host blocker and privileged NixOS QEMU guest-root runs (XM1–XM11
-  behavior contracts), with the host backing bytes unchanged and userspace extended operations
-  continuing on the unprivileged blocked path. The server passes a handler-owned `Pump.BlockingRunner`
+  serving virtual writes. `tests/device/MountedSmoke.lean` and
+  `tests/passthrough/MountedPassthrough.lean` create their own `LeanIn.Sched.Executor`, drive
+  `Device.runMountedAsync` with `Device.MountOptions` (read-only or writable, `fsname`) on one
+  caller-owned carrier loop, and stop the runtime only at teardown. The mounted smokes in
+  `tests/device/mounted-smoke.sh --writable` cover writable `Fuse.Mem` create, overwrite, append,
+  truncate, fsync, mkdir, rename, unlink, rmdir, concurrent writers, and clean unmount; SMOKE12
+  and SMOKE13 cover the mounted extended operations in read-only and writable modes.
+  `tests/extended-mounted/` is the mounted extended-operation suite over the
+  writable-projection and mixed passthrough trees, with host blocker and privileged NixOS QEMU
+  guest-root runs (XM1–XM11 behavior contracts), keeping the host backing bytes unchanged and
+  continuing userspace extended operations on the unprivileged blocked path. The mounted
+  passthrough server passes a handler-owned `Pump.BlockingRunner`
   to `Passthrough.handlerWithStats` so adapter open, ioctl, and release run on the blocking pool
   and shuts it down at teardown. `tests/passthrough/` also holds the deterministic contract check,
   its independent header fixture, and the scope audit script.
@@ -378,10 +395,12 @@ nix develop "path:$PWD" -c tests/device/run.sh --deterministic-only
 
 `run.sh` runs, in order: package build, `leanin-fuse-device-check` (79 cases), the shim contract
 check (`leanin-fuse-shim-contract-check`, 101 cases), the pump contract check
-(`leanin-fuse-pump-contract-check`, 757 cases across groups PUMP1–PUMP26: PUMP23 has 14 cases
+(`leanin-fuse-pump-contract-check`, 811 cases across groups PUMP1–PUMP27: PUMP23 has 14 cases
 for benign notification-`ENOENT` suppression, PUMP24 has 39 for fatal write regressions, PUMP25
-covers zero-validity READDIRPLUS/STATX replies, and PUMP26 covers extended request dispatch with
-bounded admission, interrupt, and drain), the
+covers zero-validity READDIRPLUS/STATX replies, PUMP26 covers extended request dispatch with
+bounded admission, interrupt, and drain, and PUMP27 covers the shared-runtime `Device` async
+entries `runSourcesAsync`, `runDescriptorsAsync`, and `runMountedAsync`, `MountOptions`, and
+`mountFailed` on caller-owned runtimes with `Pump.runAsync` as the only pump run entry), the
 read-only mounted smoke (`leanin-fuse-mounted-smoke` driven by `tests/device/mounted-smoke.sh`),
 and the writable mounted smoke (`mounted-smoke.sh --writable`, which covers create, overwrite,
 append, truncate, fsync, mkdir, rename, unlink, rmdir, concurrent writers, and clean unmount).
@@ -439,7 +458,10 @@ differs from base, that `passthrough_abi.c` remains byte-identical to base and
 `passthrough.contract.md` keeps its scenario headings, that README changes stay inside allowed
 README paths (with positive and negative controls), and that the scanned files contain no
 forbidden thread primitives, Bridge/control-executor/second-executor tokens, proof holes,
-container dependencies, or process vocabulary.
+container dependencies, or process vocabulary; it also checks
+`tests/passthrough/MountedPassthrough.lean` for the explicit server runtime
+(`LeanIn.Sched.Executor.new`), `Device.runMountedAsync`, and `MountOptions`, and for the absence of
+the removed `Device.runMounted` call.
 
 The dynamic runner builds `leanin-fuse`, `leanin-fuse-device`, and the nested `tests/dynamic`
 mounted package, runs the deterministic dynamic contract check, and runs the live mounted dynamic
@@ -478,7 +500,8 @@ The behavior contracts live with their checks:
   pipe/socketpair/eventfd descriptors without a mount, async handlers and blocking-runner
   adapters, `Pump.Hooks.onStart` startup lifecycle, write-request routing, zero-validity
   READDIRPLUS/STATX replies (PUMP25), extended request dispatch through `Pump.Handler` and
-  `Pump.newMemHandler` (PUMP26), notification-`ENOENT`
+  `Pump.newMemHandler` (PUMP26), shared-runtime `Device` entries and
+  `MountOptions`/`mountFailed` (PUMP27), notification-`ENOENT`
   suppression continuing later frames (PUMP23, 14 cases), and fatal write regressions dropping
   later queued frames (PUMP24, 39 cases).
 - `../../tests/device/mounted-smoke.contract.md` — the live read-only and writable mounts through

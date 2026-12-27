@@ -81,9 +81,12 @@ blocking-pool primitives).
   memory and dynamic checks. Adapter checks are `packages/leanin-fuse`
   (`leanin-fuse-check`, 562 cases including `ADP19` and `ADP20`); device checks are
   `tests/device/run.sh --deterministic-only` (device check 79 cases, shim contract 101 cases,
-  pump contract 757 cases across `PUMP1–PUMP26`: PUMP23 has 14 cases for benign notification
+  pump contract 811 cases across `PUMP1–PUMP27`: PUMP23 has 14 cases for benign notification
   `ENOENT` suppression, PUMP24 has 39 cases for fatal write regressions, PUMP25 covers
-  zero-validity `READDIRPLUS` and `STATX` replies, and PUMP26 covers extended request dispatch)
+  zero-validity `READDIRPLUS` and `STATX` replies, PUMP26 covers extended request dispatch, and
+  PUMP27 covers the shared-runtime `Device` async entries (`runSourcesAsync`,
+  `runDescriptorsAsync`, `runMountedAsync`), `MountOptions`, and `mountFailed` on caller-owned
+  runtimes with `Pump.runAsync` as the only pump run entry)
   and the mounted read-only/writable smokes `SMOKE1–SMOKE13` (`SMOKE12` read-only extended
   operations, `SMOKE13` writable extended operations); passthrough checks are
   `tests/passthrough/run.sh --deterministic-only` (1706 contract cases across `PASS1–PASS4`,

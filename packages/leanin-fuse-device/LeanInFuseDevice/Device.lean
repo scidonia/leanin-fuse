@@ -6,19 +6,23 @@ import LeanInFuseDevice.Pump
 /-!
 # `LeanInFuseDevice.Device`
 
-The mount/session entry points over the native shim and the pump: construct the fuse and stop
-sources on the carrier loop that drives the pump, run the pump to its shutdown drain, close both
-sources once, and unmount/close once through the one-shot shutdown hook.
+The mount/session entry points over the native shim and the pump, all returning
+`LeanIn.Task.Async (Except Pump.Error Unit)` on the caller's LeanIn runtime. No entry creates an
+executor, carrier, or carrier loop, installs a signal handler, or stops the runtime; the caller
+creates the executor and drives the task, and descriptors are adopted or registered on the calling
+carrier.
 
-`runMounted` takes a live `Shim.Mounted` mount and its separate `Shim.StopDescriptor`, registers
-both descriptors as borrowed `IoSource`s on the driving carrier loop, runs the pump with the given
-config and handler, then closes the stop descriptor and unmounts through `fusermount3` exactly once
-after the pump has closed its sources. `runDescriptors` takes raw fuse and stop descriptors and
-adopts both as owned runtime descriptors; the caller supplies any shutdown hook.
-
-Both entry points validate the configuration before touching any descriptor and run their sources
-on the carrier loop that owns them (`Runtime.withCarrierLoop`/`runOn`), so no descriptor is bound
-to a different loop than the one driving the pump.
+`runMountedAsync` mounts inside the task with plain IO, selecting `Shim.mount` or
+`Shim.mountWritable` from `MountOptions.writable` and passing `MountOptions.fsname`. It then
+registers the mount's fuse descriptor as a borrowed `Source` — readiness/reads use the borrowed
+primary registration and ordered writes use an owned close-on-exec duplicate registration — and
+the separate stop descriptor as a borrowed `Source`, runs the pump with the given config and
+handler, and on shutdown closes the stop descriptor and unmounts through `fusermount3` exactly once
+after the pump has closed its sources. A mount failure returns `Error.mountFailed` with the shim
+detail, closes the borrowed stop descriptor once, and performs no unmount or pump hooks.
+`runDescriptorsAsync` adopts raw fuse and stop descriptors as owned runtime descriptors, and
+`runSourcesAsync` runs the pump directly over a caller-supplied source pair. Every entry validates
+the configuration before touching any descriptor, mount, source, or hook.
 -/
 
 namespace LeanInFuseDevice
@@ -40,6 +44,16 @@ def ioctl (device : LiveDevice) (request : UInt64) (arg : UInt64 := 0) :
     IO (Except Int32 Int32) := device.fuse.ioctl request arg
 
 end LiveDevice
+
+/-- Options for one `runMountedAsync` mount and pump run. -/
+structure MountOptions where
+  /-- Directory the mount is attached to. -/
+  mountpoint : String
+  /-- Filesystem name passed to the mount helper. -/
+  fsname : String := "leanin-fuse"
+  /-- Whether the mount is read-write instead of read-only. -/
+  writable : Bool := false
+  deriving Repr, BEq, Inhabited
 
 private def describeShimError : Shim.Error → String
   | .invalidArgument message => s!"invalid argument: {message}"
@@ -97,94 +111,87 @@ private def cleanupMounted (mounted : Shim.Mounted) (stopDesc : Shim.StopDescrip
   else
     pure (.error (String.intercalate "; " errors))
 
-/-- Run the pump with the given config and handler over the supplied fused and stop sources on a
-dedicated carrier loop. Configuration validation happens before any source operation. -/
-def runSources (config : Pump.Config) (fuse stop : Source) (handler : Pump.Handler)
-    (hooks : Pump.Hooks := {}) : IO (Except Pump.Error Unit) := do
+/-- Run the pump with the given config and handler over the supplied fuse and stop sources on the
+caller's LeanIn runtime. Configuration validation happens before any source or hook contact. -/
+def runSourcesAsync (config : Pump.Config) (fuse stop : Source) (handler : Pump.Handler)
+    (hooks : Pump.Hooks := {}) : LeanIn.Task.Async (Except Pump.Error Unit) := do
   match invalidConfig? config with
   | some err => pure (.error err)
   | none =>
-      let e ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 3
-      let compute : LeanIn.Task.Async (Except Pump.Error Unit) := do
-        let pump ← LeanIn.Task.Async.ofIO (Pump.new config fuse stop handler hooks)
-        pump.runAsync
-      let result ←
-        try
-          LeanIn.Runtime.run e compute
-        catch err =>
-          pure (.error (.cleanupFailed s!"carrier runtime failed: {err}"))
-      LeanIn.Runtime.Io.stop
-      pure result
+      let pump ← LeanIn.Task.Async.ofIO (Pump.new config fuse stop handler hooks)
+      pump.runAsync
 
-/-- Run the pump over raw fuse and stop descriptors adopted as owned runtime descriptors on a
-dedicated carrier loop. The pump closes both descriptors once on drain; `hooks` runs once after
-the drain (for example to unmount). An invalid configuration is refused before any descriptor is
+/-- Run the pump over raw fuse and stop descriptors adopted as owned runtime descriptors on the
+calling carrier. The pump closes both descriptors once on drain; `hooks` runs once after the
+drain (for example to unmount). An invalid configuration is refused before any descriptor is
 touched. -/
-def runDescriptors (fuseFd stopFd : Nat) (config : Pump.Config) (handler : Pump.Handler)
-    (hooks : Pump.Hooks := {}) : IO (Except Pump.Error Unit) := do
+def runDescriptorsAsync (fuseFd stopFd : Nat) (config : Pump.Config) (handler : Pump.Handler)
+    (hooks : Pump.Hooks := {}) : LeanIn.Task.Async (Except Pump.Error Unit) := do
   match invalidConfig? config with
   | some err => pure (.error err)
   | none =>
-      let e ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 3
-      let compute : LeanIn.Task.Async (Except Pump.Error Unit) := do
-        match ← adoptPair fuseFd stopFd with
-        | .error err => pure (.error err)
-        | .ok (fuse, stop) =>
-            let pump ← LeanIn.Task.Async.ofIO (Pump.new config fuse stop handler hooks)
-            pump.runAsync
-      let result ←
-        try
-          LeanIn.Runtime.withCarrierLoop fun lp => LeanIn.Runtime.runOn lp e compute
-        catch err =>
-          pure (.error (.cleanupFailed s!"carrier loop failed: {err}"))
-      LeanIn.Runtime.Io.stop
-      pure result
+      match ← adoptPair fuseFd stopFd with
+      | .error err => pure (.error err)
+      | .ok (fuse, stop) =>
+          let pump ← LeanIn.Task.Async.ofIO (Pump.new config fuse stop handler hooks)
+          pump.runAsync
 
-/-- Run the pump over a live mount. The mount's fuse descriptor is registered as a borrowed
-read/write source on the driving carrier loop — its readiness/reads use the borrowed primary
-registration and its ordered writes use an owned close-on-exec duplicate registration — and the
-separate stop descriptor is registered as a borrowed source. After the pump drains and closes
-both sources once, the stop descriptor is closed and the mount is unmounted through the shim
-exactly once. An invalid configuration is refused before any descriptor is registered. The
-optional `hooks` extend the shutdown hook; `hooks.onBeforeClose` runs inside the pump after drain
-and reply flush while the fuse source is still live, and the unmount/close cleanup always runs
-afterwards in the shutdown hook. -/
-def runMounted (mounted : Shim.Mounted) (stopDesc : Shim.StopDescriptor)
+/-- Mount with `options` and run the pump over the mounted fuse descriptor and the borrowed `stop`
+descriptor on the caller's LeanIn runtime. An invalid configuration is refused before any mount,
+descriptor, source, or hook contact. A mount failure returns `Error.mountFailed` with the shim
+detail after closing the borrowed stop descriptor once, with no unmount and no hooks. After the
+mount, a closed mount or stop descriptor or a failed source registration runs `cleanupMounted`
+once and returns the typed `invalidDescriptor` error with no pump and no hooks. During a pump run
+the pump closes its sources once; the shutdown hook then runs `cleanupMounted` once (stop close
+then `Shim.unmount`) followed by the caller's `hooks.onShutdown`, with a cleanup failure preventing
+the additional hook. The optional remaining `hooks` are forwarded to the pump; `hooks.onBeforeClose`
+runs inside the pump after drain and reply flush while the fuse source is still live. -/
+def runMountedAsync (options : MountOptions) (stop : Shim.StopDescriptor)
     (config : Pump.Config) (handler : Pump.Handler) (hooks : Pump.Hooks := {}) :
-    IO (Except Pump.Error Unit) := do
+    LeanIn.Task.Async (Except Pump.Error Unit) := do
   match invalidConfig? config with
   | some err => pure (.error err)
   | none =>
-      match ← mounted.rawFd?, ← stopDesc.rawFd? with
-      | some fuseFd, some stopFd =>
-          let e ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 3
-          let cleanup := cleanupMounted mounted stopDesc
-          let onShutdown : IO (Except String Unit) := do
-            match ← cleanup with
-            | .error detail => pure (.error detail)
-            | .ok () =>
-                match ← hooks.onShutdown with
-                | .ok () => pure (.ok ())
-                | .error detail => pure (.error detail)
-          let pumpHooks : Pump.Hooks := { hooks with onShutdown := onShutdown }
-          let compute : LeanIn.Task.Async (Except Pump.Error Unit) := do
-            match ← registerPair fuseFd.toNat stopFd.toNat with
-            | .error err =>
-                let _ ← LeanIn.Task.Async.ofIO cleanup
-                pure (.error err)
-            | .ok (fuse, stop) =>
-                let pump ← LeanIn.Task.Async.ofIO
-                  (Pump.new config fuse stop handler pumpHooks)
-                pump.runAsync
-          let result ←
-            try
-              LeanIn.Runtime.withCarrierLoop fun lp => LeanIn.Runtime.runOn lp e compute
-            catch err =>
-              pure (.error (.cleanupFailed s!"carrier loop failed: {err}"))
-          LeanIn.Runtime.Io.stop
-          pure result
-      | _, _ =>
-          pure (.error (.invalidDescriptor "mount or stop descriptor is already closed"))
+      let mountResult : Except String Shim.Mounted ← LeanIn.Task.Async.ofIO do
+        try
+          match ←
+              (if options.writable then
+                Shim.mountWritable options.mountpoint options.fsname
+              else
+                Shim.mount options.mountpoint options.fsname) with
+          | .ok mounted => pure (.ok mounted)
+          | .error err => pure (.error (describeShimError err))
+        catch err =>
+          pure (.error s!"mounting {options.mountpoint}: {err}")
+      match mountResult with
+      | .error detail =>
+          let _ ← LeanIn.Task.Async.ofIO stop.close
+          pure (.error (.mountFailed detail))
+      | .ok mounted =>
+          let fuseFd? ← LeanIn.Task.Async.ofIO mounted.rawFd?
+          let stopFd? ← LeanIn.Task.Async.ofIO stop.rawFd?
+          match fuseFd?, stopFd? with
+          | some fuseFd, some stopFd =>
+              match ← registerPair fuseFd.toNat stopFd.toNat with
+              | .error err =>
+                  let _ ← LeanIn.Task.Async.ofIO (cleanupMounted mounted stop)
+                  pure (.error err)
+              | .ok (fuse, stopSrc) =>
+                  let cleanup := cleanupMounted mounted stop
+                  let onShutdown : IO (Except String Unit) := do
+                    match ← cleanup with
+                    | .error detail => pure (.error detail)
+                    | .ok () =>
+                        match ← hooks.onShutdown with
+                        | .ok () => pure (.ok ())
+                        | .error detail => pure (.error detail)
+                  let pumpHooks : Pump.Hooks := { hooks with onShutdown := onShutdown }
+                  let pump ← LeanIn.Task.Async.ofIO
+                    (Pump.new config fuse stopSrc handler pumpHooks)
+                  pump.runAsync
+          | _, _ =>
+              let _ ← LeanIn.Task.Async.ofIO (cleanupMounted mounted stop)
+              pure (.error (.invalidDescriptor "mount or stop descriptor is already closed"))
 
 end Device
 

@@ -1381,7 +1381,7 @@ private def in4CaptureContext :
   let _ ← LeanIn.Task.Async.ofIO (fuseS.provideRead (.ok (some lookupFrame)))
   let _ ← LeanIn.Task.Async.ofIO (fuseS.provideRead (.ok (none)))
   let _ ← LeanIn.Task.Async.ofIO fuseS.signalReadable
-  let _ ← LeanIn.Task.Async.ofIO pump.run
+  let _ ← pump.runAsync
   LeanIn.Task.Async.ofIO (ctxCell.atomically do pure (← get))
 
 private def in4Group : LeanIn.Task.Async CheckGroup := do

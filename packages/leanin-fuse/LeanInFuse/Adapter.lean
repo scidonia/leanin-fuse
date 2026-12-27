@@ -597,21 +597,17 @@ def emitInvalidations (adapter : Adapter) (invalidations : List Fuse.Invalidatio
 def toSink (adapter : Adapter) : Dynamic.Sink :=
   { emit := fun invalidations => adapter.emitInvalidations invalidations }
 
-/-- Run the adapter on the LeanIn runtime that drives this computation: the pump and writer are
-LeanIn tasks and every dispatched request is spawned as its own LeanIn task, so the computation is
-multi-carrier safe. Returns only after end-of-input completion has flushed all admitted replies. -/
+/-- Run the adapter on the caller's LeanIn runtime that drives this computation: the pump and
+writer are LeanIn tasks and every dispatched request is spawned as its own LeanIn task, so the
+computation is multi-carrier safe. The caller creates the executor and drives this task; the
+adapter constructs no executor or carrier and never stops the runtime. Returns only after
+end-of-input completion has flushed all admitted replies. -/
 def runAsync (adapter : Adapter) : LeanIn.Task.Async (Except Error Unit) := do
   if adapter.config.maxInFlight == 0 || adapter.config.maxQueuedReplies == 0 then
     pure (.error (.invalidConfig adapter.config.maxInFlight adapter.config.maxQueuedReplies))
   else
     let writer ← LeanIn.Task.Async.spawn adapter.writerLoop
     adapter.pump [] writer
-
-/-- Start the adapter on a LeanIn runtime with carriers and return after end-of-input completion. -/
-def run (adapter : Adapter) : IO (Except Error Unit) := do
-  let e ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 3
-  let (_, result) ← LeanIn.Runtime.runCarriers e 3 adapter.runAsync
-  pure result
 
 end Adapter
 

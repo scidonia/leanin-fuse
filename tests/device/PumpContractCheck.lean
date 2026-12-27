@@ -11,7 +11,7 @@ import LeanInFuseDevice
 # `leanin-fuse-pump-contract-check`
 
 Executable behavior contract for the device pump, its generic `Source` boundary, the deterministic
-`ScriptedSource`, and the real LeanIn `IoSource` bridge. Groups PUMP1 through PUMP24 exercise the
+`ScriptedSource`, and the real LeanIn `IoSource` bridge. Groups PUMP1 through PUMP27 exercise the
 public `LeanInFuseDevice` API:
 
 - PUMP1: invalid configuration refused before source or handler contact;
@@ -32,7 +32,8 @@ public `LeanInFuseDevice` API:
 - PUMP12: `BlockingRunner`/`Handler.ofBlockingIO` off-carrier blocking handlers;
 - PUMP13: `Pump.runBlocking` per-operation offload inside an async handler;
 - PUMP14: cooperative `InterruptContext.awaitSignal` interrupt and stop wakeups;
-- PUMP15: LeanIn `v0.34.0` pin, zero `#311` markers, and zero raw `LeanIn.Task.Cancel` usage audit;
+- PUMP15: LeanIn `v0.34.0` pin, zero `#311` markers, zero raw `LeanIn.Task.Cancel` usage, and a
+  comment-stripped library audit with no runtime construction tokens;
 - PUMP16: `Pump.Hooks.onStart` async startup ordering, success, typed failure, cleanup, and error
   precedence;
 - PUMP17: write-intent OPEN and WRITE frames decode through `Pump.Handler` and return whole
@@ -45,7 +46,13 @@ public `LeanInFuseDevice` API:
 - PUMP21: matched INTERRUPT on a pending WRITE task yields cooperative `interrupted = true`, one
   correlated write reply, no fabricated interrupt reply, and clean drain;
 - PUMP22: write replies travel over `Source.write` with no dedicated thread or foreign-thread
-  mechanism.
+  mechanism;
+- PUMP25: READDIRPLUS and STATX reply validity is zeroed while every other field is preserved;
+- PUMP26: extended requests dispatch through `Pump.Handler` and `Pump.newMemHandler` with bounded
+  admission, interrupt, and clean drain;
+- PUMP27: `Device.runSourcesAsync`, `Device.runDescriptorsAsync`, and `Device.runMountedAsync` run
+  on caller-owned runtimes with cleanup-once, typed invalid-config/mount-failure, and `MountOptions`
+  contracts.
 
 Each failing case prints `FAIL` and each group prints `ok` or `FAIL`; the process exits nonzero on
 any failure. No case is skipped silently.
@@ -466,24 +473,8 @@ private def pump1Group (sharedRoute : LeanIn.Task.Item → BaseIO Unit) :
           (0 : Nat) calls ]
   let cases0 ← runOne { maxInFlight := 0, maxQueuedReplies := 16 }
   let cases1 ← runOne { maxInFlight := 16, maxQueuedReplies := 0 }
-  let runCase (config : Pump.Config) (label : String) : LeanIn.Task.Async (List CheckCase) := do
-    let fuseS ← LeanIn.Task.Async.ofIO (ScriptedSource.new)
-    let stopS ← LeanIn.Task.Async.ofIO (ScriptedSource.new)
-    let pump ← LeanIn.Task.Async.ofIO (Pump.new config fuseS.source stopS.source handler)
-    let result ← LeanIn.Task.Async.ofIO pump.run
-    let sf ← LeanIn.Task.Async.ofIO fuseS.snapshot
-    let ss ← LeanIn.Task.Async.ofIO stopS.snapshot
-    pure
-      [ checkEq s!"run refuses {label} with invalidConfig"
-          (Except.error (Pump.Error.invalidConfig config.maxInFlight config.maxQueuedReplies))
-          result
-      , checkEq s!"run {label} contacts neither source"
-          (0 : Nat) (sf.waitCalls + sf.readCalls.length + sf.writes.length + sf.closeCalls +
-            ss.waitCalls + ss.readCalls.length + ss.writes.length + ss.closeCalls) ]
-  let casesRun0 ← runCase { maxInFlight := 0, maxQueuedReplies := 16 } "maxInFlight=0"
-  let casesRun1 ← runCase { maxInFlight := 16, maxQueuedReplies := 0 } "maxQueuedReplies=0"
   let calls ← LeanIn.Task.Async.ofIO (handlerCalls.atomically do pure (← get))
-  pure { name, cases := cases0 ++ cases1 ++ casesRun0 ++ casesRun1 ++
+  pure { name, cases := cases0 ++ cases1 ++
     [checkEq "handler observed zero calls across all invalid-config runs" (0 : Nat) calls] }
 
 -- PUMP2: one-request read sizing, INIT negotiation, protocol errors ----------------------------
@@ -2737,7 +2728,50 @@ private def pump14Group (sharedRoute : LeanIn.Task.Item → BaseIO Unit) :
   cases := cases ++ directCases
   pure { name, cases }
 
--- PUMP15: LeanIn pin, #311 marker, and raw Task.Cancel usage audit -----------------------------
+-- PUMP15: LeanIn pin, #311 marker, raw Task.Cancel, and library runtime-token audit --------------
+
+private def isIdentChar (c : Char) : Bool :=
+  ('a' ≤ c && c ≤ 'z') || ('A' ≤ c && c ≤ 'Z') || ('0' ≤ c && c ≤ '9') || c == '_'
+
+private def stripComments (text : String) : String :=
+  let rec go (fuel : Nat) (state : Nat) (acc : List Char) (cs : List Char) : List Char :=
+    match fuel with
+    | 0 => acc.reverse
+    | fuel' + 1 =>
+      match cs with
+      | [] => acc.reverse
+      | c :: rest =>
+        match state with
+        | 0 =>
+          match c, rest with
+          | '/', '*' :: rest' => go fuel' 2 acc rest'
+          | '/', '-' :: rest' => go fuel' 2 acc rest'
+          | '/', '/' :: rest' => go fuel' 1 acc rest'
+          | '-', '-' :: rest' => go fuel' 1 acc rest'
+          | _, _ => go fuel' 0 (c :: acc) rest
+        | 1 =>
+          if c == '\n' then go fuel' 0 ('\n' :: acc) rest
+          else go fuel' 1 acc rest
+        | _ =>
+          match c, rest with
+          | '*', '/' :: rest' => go fuel' 0 acc rest'
+          | '-', '/' :: rest' => go fuel' 0 acc rest'
+          | _, _ => go fuel' 2 (if c == '\n' then c :: acc else acc) rest
+  String.ofList (go (text.length + 1) 0 [] text.toList)
+
+/-- Whether stripped source text contains a Top-level `def` declaration named exactly `name`;
+the character after the name must not be an identifier character, so `def run` does not match
+`def runAsync` or `def runSourcesAsync`. -/
+private def pump15HasDecl (text : String) (name : String) : Bool :=
+  let needle := "def " ++ name
+  let parts := text.splitOn needle
+  match parts with
+  | [] => false
+  | _ :: tails =>
+    tails.any fun tail =>
+      match tail.toList with
+      | [] => true
+      | c :: _ => !(isIdentChar c)
 
 private def pump15ReadFile? (path : String) : IO (Option String) := do
   try
@@ -2745,7 +2779,7 @@ private def pump15ReadFile? (path : String) : IO (Option String) := do
   catch _ => pure none
 
 private def pump15Group : IO CheckGroup := do
-  let name := "PUMP15 LeanIn v0.34.0 pin, #311 markers, and raw LeanIn.Task.Cancel audit"
+  let name := "PUMP15 LeanIn pin, #311/Task.Cancel markers, and library runtime-token audit"
   let mut cases : List CheckCase := []
   let rootPrefix ← do
     let pkgManifest? ← pump15ReadFile? "packages/leanin-fuse-device/lake-manifest.json"
@@ -2834,6 +2868,103 @@ private def pump15Group : IO CheckGroup := do
     , checkCond "cooperative Pump boundary uses pinned Task.Join/Task.Async names"
         (pumpText.contains "LeanIn.Task.Join" && pumpText.contains "Task.Async")
         "Pump.lean lacks LeanIn.Task.Join or Task.Async" ]
+
+  -- Library-wide runtime-token audit: scan both package libraries with comments stripped.
+  let leaninFusePrefix :=
+    if rootPrefix.isEmpty then "../../packages/leanin-fuse/LeanInFuse/"
+    else "packages/leanin-fuse/LeanInFuse/"
+  let leaninFuseRoot :=
+    if rootPrefix.isEmpty then "../../packages/leanin-fuse/LeanInFuse.lean"
+    else "packages/leanin-fuse/LeanInFuse.lean"
+  let leaninNames : List String :=
+    ["Adapter.lean", "Device.lean", "Dynamic.lean", "FakeDevice.lean"]
+  let deviceLibNames : List String :=
+    ["Backing.lean", "Device.lean", "FakeSource.lean", "Passthrough.lean", "Pump.lean",
+      "Shim.lean", "Source.lean"]
+  let mut libSources : List (String × String) := []
+  let mut libReadFailures : List String := []
+  for src in leaninNames do
+    let path := s!"{leaninFusePrefix}{src}"
+    match ← pump15ReadFile? path with
+    | some text => libSources := libSources ++ [(s!"leanin-fuse/{src}", text)]
+    | none => libReadFailures := libReadFailures ++ [path]
+  for src in deviceLibNames do
+    let path := s!"{rootPrefix}LeanInFuseDevice/{src}"
+    match ← pump15ReadFile? path with
+    | some text => libSources := libSources ++ [(s!"leanin-fuse-device/{src}", text)]
+    | none => libReadFailures := libReadFailures ++ [path]
+  let optionalRoots : List (String × String) :=
+    [("leanin-fuse/LeanInFuse.lean", leaninFuseRoot),
+     ("leanin-fuse-device/LeanInFuseDevice.lean", s!"{rootPrefix}LeanInFuseDevice.lean")]
+  for (label, path) in optionalRoots do
+    match ← pump15ReadFile? path with
+    | some text => libSources := libSources ++ [(label, text)]
+    | none => pure ()
+  let runtimeTokens : List String :=
+    ["Executor.new", "Runtime.run", "Runtime.runCarriers", "Runtime.runOn",
+      "Runtime.withCarrierLoop", "Runtime.Io.stop"]
+  let runtimeTokenHits (text : String) : List String :=
+    runtimeTokens.filter (fun token => text.contains token)
+  let runtimeScanHits : List String :=
+    libSources.foldl (fun acc (label, text) =>
+      acc ++ (runtimeTokenHits (stripComments text)).map
+        (fun token => s!"{label}:{token}")) []
+  let affirmativeControl :=
+    "Executor.new Runtime.run Runtime.runCarriers Runtime.runOn Runtime.withCarrierLoop " ++
+      "Runtime.Io.stop def runSources def runDescriptors def runMounted def run (pump : Pump)"
+  let cleanControl :=
+    "structure MountOptions def runSourcesAsync def runDescriptorsAsync def runMountedAsync " ++
+      "def runAsync def runBlocking mountFailed"
+  let removedDeclNames : List String :=
+    ["runSources", "runDescriptors", "runMounted", "run"]
+  let affirmativeControlHits := runtimeTokenHits affirmativeControl
+  let removedDeclControlHits :=
+    removedDeclNames.filter (fun name => pump15HasDecl affirmativeControl name)
+  let cleanRuntimeHits := runtimeTokenHits cleanControl
+  let cleanDeclHits :=
+    removedDeclNames.filter (fun name => pump15HasDecl cleanControl name)
+  let libText (label : String) : String :=
+    (libSources.find? (fun (name, _) => name == label)).map (·.2) |>.getD ""
+  let deviceLibText := libText "leanin-fuse-device/Device.lean"
+  let pumpLibText := libText "leanin-fuse-device/Pump.lean"
+  let adapterLibText := libText "leanin-fuse/Adapter.lean"
+  let deviceStripped := stripComments deviceLibText
+  let pumpStripped := stripComments pumpLibText
+  let adapterStripped := stripComments adapterLibText
+  let newDeviceDecls : List String :=
+    ["structure MountOptions", "def runSourcesAsync", "def runDescriptorsAsync",
+      "def runMountedAsync"]
+  let missingDeviceDecls :=
+    newDeviceDecls.filter (fun needle => !deviceStripped.contains needle)
+  let missingPumpDecls : List String :=
+    if pumpStripped.contains "mountFailed" then [] else ["mountFailed"]
+  let oldDeviceDecls : List String := ["runSources", "runDescriptors", "runMounted"]
+  let oldDeviceHits :=
+    oldDeviceDecls.filter (fun name => pump15HasDecl deviceStripped name)
+  let oldRunHits :=
+    [("leanin-fuse/Adapter.lean", adapterStripped),
+     ("leanin-fuse-device/Pump.lean", pumpStripped),
+     ("leanin-fuse-device/Device.lean", deviceStripped)].filterMap fun (label, text) =>
+      if pump15HasDecl text "run" then some label else none
+  cases := cases ++
+    [ checkEq "all named library source files readable" ([] : List String) libReadFailures
+    , checkEq "comment-stripped library sources contain zero forbidden runtime tokens"
+        ([] : List String) runtimeScanHits
+    , checkEq "affirmative control detects every seeded forbidden runtime token"
+        runtimeTokens affirmativeControlHits
+    , checkEq "affirmative control detects every seeded removed sync declaration"
+        removedDeclNames removedDeclControlHits
+    , checkEq "clean identifier control has zero forbidden runtime token hits"
+        ([] : List String) cleanRuntimeHits
+    , checkEq "clean identifier control has zero removed declaration hits"
+        ([] : List String) cleanDeclHits
+    , checkEq "Device.lean defines MountOptions and the three async run entries"
+        ([] : List String) missingDeviceDecls
+    , checkEq "Pump.lean defines Error.mountFailed" ([] : List String) missingPumpDecls
+    , checkEq "Device.lean has no old runSources/runDescriptors/runMounted declarations"
+        ([] : List String) oldDeviceHits
+    , checkEq "Adapter/Pump/Device have no old def run declarations"
+        ([] : List String) oldRunHits ]
   pure { name, cases }
 
 -- PUMP16: Pump.Hooks.onStart async startup lifecycle ------------------------------------------
@@ -3809,35 +3940,6 @@ private def pump21Group (sharedRoute : LeanIn.Task.Item → BaseIO Unit) :
   pure { name, cases }
 
 -- PUMP22: write replies over Source.write with no thread/foreign-thread mechanism ------------
-
-private def isIdentChar (c : Char) : Bool :=
-  ('a' ≤ c && c ≤ 'z') || ('A' ≤ c && c ≤ 'Z') || ('0' ≤ c && c ≤ '9') || c == '_'
-
-private def stripComments (text : String) : String :=
-  let rec go (fuel : Nat) (state : Nat) (acc : List Char) (cs : List Char) : List Char :=
-    match fuel with
-    | 0 => acc.reverse
-    | fuel' + 1 =>
-      match cs with
-      | [] => acc.reverse
-      | c :: rest =>
-        match state with
-        | 0 =>
-          match c, rest with
-          | '/', '*' :: rest' => go fuel' 2 acc rest'
-          | '/', '-' :: rest' => go fuel' 2 acc rest'
-          | '/', '/' :: rest' => go fuel' 1 acc rest'
-          | '-', '-' :: rest' => go fuel' 1 acc rest'
-          | _, _ => go fuel' 0 (c :: acc) rest
-        | 1 =>
-          if c == '\n' then go fuel' 0 ('\n' :: acc) rest
-          else go fuel' 1 acc rest
-        | _ =>
-          match c, rest with
-          | '*', '/' :: rest' => go fuel' 0 acc rest'
-          | '-', '/' :: rest' => go fuel' 0 acc rest'
-          | _, _ => go fuel' 2 (if c == '\n' then c :: acc else acc) rest
-  String.ofList (go (text.length + 1) 0 [] text.toList)
 
 private def hasCloneCall (line : String) : Bool :=
   let rec go (prev : Option Char) : List Char → Bool
@@ -4899,6 +5001,404 @@ private def pump26Group (sharedRoute : LeanIn.Task.Item → BaseIO Unit) :
   let mem ← pump26MemCases sharedRoute
   pure { name, cases := dispatch ++ bounded ++ interrupt ++ mem }
 
+-- PUMP27: shared-runtime Device entries on caller-owned runtimes -------------------------------
+
+private def pump27RunFresh {α : Type} (carriers : Nat) (a : LeanIn.Task.Async α) : IO α := do
+  let e ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 carriers
+  let (_, result) ← LeanIn.Runtime.runCarriersWait e carriers a
+  pure result
+
+private def pump27Record (order : Std.Mutex (List String)) (name : String) : IO Unit := do
+  order.atomically do
+    let xs ← get
+    set (xs ++ [name])
+
+private def pump27Count (cell : Std.Mutex Nat) : IO Unit := do
+  cell.atomically do
+    let n ← get
+    set (n + 1)
+
+private def pump27CountGet (cell : Std.Mutex Nat) : IO Nat :=
+  cell.atomically do pure (← get)
+
+private def pump27Index? (needle : String) (xs : List String) : Option Nat :=
+  let rec go : List String → Nat → Option Nat
+    | [], _ => none
+    | y :: ys, i => if y == needle then some i else go ys (i + 1)
+  go xs 0
+
+private def pump27AllHookCount (cell : Std.Mutex Nat) : Pump.Hooks :=
+  { onFuseSource := fun _ => pump27Count cell
+    onPump := fun _ => pump27Count cell
+    onStart := do
+      LeanIn.Task.Async.ofIO (pump27Count cell)
+      pure (.ok ())
+    onBeforeClose := do
+      pump27Count cell
+      pure (.ok ())
+    onShutdown := do
+      pump27Count cell
+      pure (.ok ()) }
+
+private def pump27CountingHandler (cell : Std.Mutex Nat) : Pump.Handler :=
+  Pump.Handler.ofIO (fun _ _ => do
+    pump27Count cell
+    pure (.ok .empty))
+
+private def pump27ProgramA (push : LeanIn.Task.Item → BaseIO Unit) :
+    LeanIn.Task.Async (List CheckCase) := do
+  let u0 : UInt64 := 0x2701
+  let config : Pump.Config := { maxInFlight := 4, maxQueuedReplies := 8 }
+  let order ← LeanIn.Task.Async.ofIO (Std.Mutex.new ([] : List String))
+  let onPumpJoin ← LeanIn.Task.Async.ofIO newJoinUnit
+  let fuseCalls ← LeanIn.Task.Async.ofIO (Std.Mutex.new (0 : Nat))
+  let pumpCalls ← LeanIn.Task.Async.ofIO (Std.Mutex.new (0 : Nat))
+  let shutdownCalls ← LeanIn.Task.Async.ofIO (Std.Mutex.new (0 : Nat))
+  let handlerCalls ← LeanIn.Task.Async.ofIO (Std.Mutex.new (0 : Nat))
+  let pumpCell ← LeanIn.Task.Async.ofIO (Std.Mutex.new (none : Option Pump))
+  let pumpSnapAtHook ← LeanIn.Task.Async.ofIO (Std.Mutex.new (none : Option Pump.Snapshot))
+  let fuseSourceCell ← LeanIn.Task.Async.ofIO (Std.Mutex.new (none : Option Source))
+  let hooks : Pump.Hooks :=
+    { onFuseSource := fun source => do
+        pump27Count fuseCalls
+        fuseSourceCell.atomically do set (some source)
+        pump27Record order "onFuseSource"
+      onPump := fun pump => do
+        pump27Count pumpCalls
+        let snap ← Pump.snapshot pump
+        pumpSnapAtHook.atomically do set (some snap)
+        pumpCell.atomically do set (some pump)
+        pump27Record order "onPump"
+        LeanIn.Task.Join.resolveFirst onPumpJoin push ()
+      onShutdown := do
+        pump27Count shutdownCalls
+        pump27Record order "onShutdown"
+        pure (.ok ()) }
+  let handler := pump27CountingHandler handlerCalls
+  let fuseS ← LeanIn.Task.Async.ofIO (ScriptedSource.new)
+  let stopS ← LeanIn.Task.Async.ofIO (ScriptedSource.new)
+  let pumpTask ← LeanIn.Task.Async.spawn
+    (Device.runSourcesAsync config fuseS.source stopS.source handler hooks)
+  let peerTask ← LeanIn.Task.Async.spawn do
+    let _ ← awaitJoin onPumpJoin
+    LeanIn.Task.Async.ofIO (pump27Record order "peer")
+    pure "peer-completed"
+  let _ ← fuseS.awaitWaitersAtLeast 1
+  let _ ← stopS.awaitWaitersAtLeast 1
+  pushReadIO fuseS (initRequestFrame u0)
+  pushEofIO fuseS
+  let _ ← LeanIn.Task.Async.ofIO fuseS.signalReadable
+  let pumpResult ← LeanIn.Task.Async.await pumpTask
+  let peerResult ← LeanIn.Task.Async.await peerTask
+  let fs ← LeanIn.Task.Async.ofIO fuseS.snapshot
+  let ss ← LeanIn.Task.Async.ofIO stopS.snapshot
+  let orderNow ← LeanIn.Task.Async.ofIO (order.atomically do pure (← get))
+  let fCalls ← LeanIn.Task.Async.ofIO (pump27CountGet fuseCalls)
+  let pCalls ← LeanIn.Task.Async.ofIO (pump27CountGet pumpCalls)
+  let sCalls ← LeanIn.Task.Async.ofIO (pump27CountGet shutdownCalls)
+  let hCalls ← LeanIn.Task.Async.ofIO (pump27CountGet handlerCalls)
+  let pumpOpt ← LeanIn.Task.Async.ofIO (pumpCell.atomically do pure (← get))
+  let snapAtOpt ← LeanIn.Task.Async.ofIO (pumpSnapAtHook.atomically do pure (← get))
+  let liveOk ← match pumpOpt, snapAtOpt with
+    | some pump, some snapAt => do
+        let after ← Pump.snapshot pump
+        pure (pump.config == config && !snapAt.fuseClosed && !snapAt.stopClosed &&
+          snapAt.negotiatedProtocol.isNone && after.fuseClosed && after.stopClosed &&
+          after.inFlight == 0)
+    | _, _ => pure false
+  let fuseSrcOpt ← LeanIn.Task.Async.ofIO (fuseSourceCell.atomically do pure (← get))
+  let capturedFuseClosed ← match fuseSrcOpt with
+    | some src => do
+        let closed ← src.isClosed
+        let raw ← src.rawFd?
+        pure (closed && raw.isNone)
+    | none => pure false
+  let onPumpBeforePeer :=
+    match pump27Index? "onPump" orderNow, pump27Index? "peer" orderNow with
+    | some ip, some iq => ip < iq
+    | _, _ => false
+  let fuseBeforePump :=
+    match pump27Index? "onFuseSource" orderNow, pump27Index? "onPump" orderNow with
+    | some ifu, some ip => ifu < ip
+    | _, _ => false
+
+  -- Invalid configuration on the same caller-owned runtime: zero source/hook/handler contact.
+  let badHookCalls ← LeanIn.Task.Async.ofIO (Std.Mutex.new (0 : Nat))
+  let badHandlerCalls ← LeanIn.Task.Async.ofIO (Std.Mutex.new (0 : Nat))
+  let badFuseS ← LeanIn.Task.Async.ofIO (ScriptedSource.new)
+  let badStopS ← LeanIn.Task.Async.ofIO (ScriptedSource.new)
+  let badConfig : Pump.Config := { maxInFlight := 0, maxQueuedReplies := 16 }
+  let badResult ← Device.runSourcesAsync badConfig badFuseS.source badStopS.source
+    (pump27CountingHandler badHandlerCalls) (pump27AllHookCount badHookCalls)
+  let bf ← LeanIn.Task.Async.ofIO badFuseS.snapshot
+  let bs ← LeanIn.Task.Async.ofIO badStopS.snapshot
+  let badHooks ← LeanIn.Task.Async.ofIO (pump27CountGet badHookCalls)
+  let badHandler ← LeanIn.Task.Async.ofIO (pump27CountGet badHandlerCalls)
+  let badContact :=
+    bf.waitCalls + bf.readCalls.length + bf.writes.length + bf.closeCalls +
+      bs.waitCalls + bs.readCalls.length + bs.writes.length + bs.closeCalls
+  pure
+    [ checkEq "A: runSourcesAsync on caller runtime returns ok" (Except.ok () : Except Pump.Error Unit)
+        pumpResult
+    , checkEq "A: concurrent peer task completes after pump signal" "peer-completed" peerResult
+    , checkCond "A: onPump signals before peer completes" onPumpBeforePeer s!"{repr orderNow}"
+    , checkCond "A: onFuseSource runs before onPump" fuseBeforePump s!"{repr orderNow}"
+    , checkEq "A: onFuseSource called once" (1 : Nat) fCalls
+    , checkEq "A: onPump called once" (1 : Nat) pCalls
+    , checkEq "A: onShutdown called once" (1 : Nat) sCalls
+    , checkEq "A: handler called zero times for INIT-only run" (0 : Nat) hCalls
+    , checkCond "A: onPump receives the live pump (config and live snapshots match)"
+        liveOk "onPump did not observe the matching live pump handle"
+    , checkCond "A: captured fuse source is closed with no live descriptor after run"
+        capturedFuseClosed "captured fuse source still open or missing"
+    , checkEq "A: fuse source closes exactly once" (1 : Nat) fs.closeCalls
+    , checkEq "A: stop source closes exactly once" (1 : Nat) ss.closeCalls
+    , checkCond "A: both scripted sources report closed" (fs.closed && ss.closed)
+        s!"fuse closed {fs.closed}, stop closed {ss.closed}"
+    , checkEq "A: invalid config returns typed invalidConfig"
+        (Except.error (Pump.Error.invalidConfig 0 16)) badResult
+    , checkEq "A: invalid config performs zero source wait/read/write/close" (0 : Nat) badContact
+    , checkEq "A: invalid config performs zero hook contact" (0 : Nat) badHooks
+    , checkEq "A: invalid config performs zero handler contact" (0 : Nat) badHandler ]
+
+private def pump27ProgramB : LeanIn.Task.Async (List CheckCase) := do
+  let config : Pump.Config := { maxInFlight := 4, maxQueuedReplies := 8 }
+  let badConfig : Pump.Config := { maxInFlight := 16, maxQueuedReplies := 0 }
+  let mut cases : List CheckCase := []
+
+  -- Invalid config refuses before descriptor adoption and leaves real descriptors untouched.
+  match ← LeanIn.Task.Async.ofIO Shim.pipePair with
+  | .error err =>
+      cases := cases ++ [failCase "B: Shim.pipePair succeeds for invalid-config case"
+        s!"observed {repr err}"]
+  | .ok (readEnd, writeEnd) =>
+      match ← LeanIn.Task.Async.ofIO Shim.StopDescriptor.create with
+      | .error errno =>
+          cases := cases ++ [failCase "B: stop descriptor creation succeeds"
+            s!"errno {errno}"]
+      | .ok stop =>
+          let readRaw? ← LeanIn.Task.Async.ofIO readEnd.rawFd?
+          let writeRaw? ← LeanIn.Task.Async.ofIO writeEnd.rawFd?
+          let stopRaw? ← LeanIn.Task.Async.ofIO stop.rawFd?
+          match readRaw?, writeRaw?, stopRaw? with
+          | some readRaw, some _writeRaw, some stopRaw =>
+              let hookCalls ← LeanIn.Task.Async.ofIO (Std.Mutex.new (0 : Nat))
+              let handlerCalls ← LeanIn.Task.Async.ofIO (Std.Mutex.new (0 : Nat))
+              let result ← Device.runDescriptorsAsync readRaw.toNat stopRaw.toNat badConfig
+                (pump27CountingHandler handlerCalls) (pump27AllHookCount hookCalls)
+              let hooks ← LeanIn.Task.Async.ofIO (pump27CountGet hookCalls)
+              let hCalls ← LeanIn.Task.Async.ofIO (pump27CountGet handlerCalls)
+              let readStillOpen ← LeanIn.Task.Async.ofIO readEnd.isOpen
+              let writeStillOpen ← LeanIn.Task.Async.ofIO writeEnd.isOpen
+              let stopStillRaw ← LeanIn.Task.Async.ofIO stop.rawFd?
+              let close1 ← LeanIn.Task.Async.ofIO readEnd.close
+              let close2 ← LeanIn.Task.Async.ofIO writeEnd.close
+              let close3 ← LeanIn.Task.Async.ofIO stop.close
+              cases := cases ++
+                [ checkEq "B: invalid config returns typed invalidConfig"
+                    (Except.error (Pump.Error.invalidConfig 16 0)) result
+                , checkEq "B: invalid config performs zero hook contact" (0 : Nat) hooks
+                , checkEq "B: invalid config performs zero handler contact" (0 : Nat) hCalls
+                , checkCond "B: real descriptors remain live after invalid config"
+                    (readStillOpen && writeStillOpen && stopStillRaw == some stopRaw)
+                    s!"read {readStillOpen}, write {writeStillOpen}, stop {repr stopStillRaw}"
+                , checkCond "B: real descriptors close cleanly after invalid config"
+                    (close1 == Except.ok () && close2 == Except.ok () &&
+                      close3 == Except.ok ())
+                    s!"close results {repr close1}, {repr close2}, {repr close3}" ]
+          | _, _, _ =>
+              let _ ← LeanIn.Task.Async.ofIO readEnd.close
+              let _ ← LeanIn.Task.Async.ofIO writeEnd.close
+              let _ ← LeanIn.Task.Async.ofIO stop.close
+              cases := cases ++ [failCase "B: descriptors report live raw fds"
+                s!"read {repr readRaw?}, write {repr writeRaw?}, stop {repr stopRaw?}"]
+
+  -- Valid run on real descriptors with EOF: adopts on calling carrier, closes sources once.
+  match ← LeanIn.Task.Async.ofIO Shim.pipePair with
+  | .error err =>
+      cases := cases ++ [failCase "B: Shim.pipePair succeeds for valid case"
+        s!"observed {repr err}"]
+  | .ok (readEnd, writeEnd) =>
+      match ← LeanIn.Task.Async.ofIO writeEnd.close with
+      | .error errno =>
+          let _ ← LeanIn.Task.Async.ofIO readEnd.close
+          cases := cases ++ [failCase "B: pipe write-end close succeeds"
+            s!"errno {errno}"]
+      | .ok () =>
+          match ← LeanIn.Task.Async.ofIO readEnd.rawFd? with
+          | none =>
+              cases := cases ++ [failCase "B: pipe read-end has a live raw fd" "observed none"]
+          | some fuseRaw =>
+              match ← LeanIn.Task.Async.ofIO Shim.StopDescriptor.create with
+              | .error errno =>
+                  cases := cases ++ [failCase "B: stop descriptor creation succeeds"
+                    s!"errno {errno}"]
+              | .ok stop =>
+                  match ← LeanIn.Task.Async.ofIO stop.rawFd? with
+                  | none =>
+                      cases := cases ++ [failCase "B: stop descriptor has a live raw fd"
+                        "observed none"]
+                  | some stopRaw =>
+                      let order ← LeanIn.Task.Async.ofIO (Std.Mutex.new ([] : List String))
+                      let fuseCalls ← LeanIn.Task.Async.ofIO (Std.Mutex.new (0 : Nat))
+                      let pumpCalls ← LeanIn.Task.Async.ofIO (Std.Mutex.new (0 : Nat))
+                      let shutdownCalls ← LeanIn.Task.Async.ofIO (Std.Mutex.new (0 : Nat))
+                      let handlerCalls ← LeanIn.Task.Async.ofIO (Std.Mutex.new (0 : Nat))
+                      let sourceCell ← LeanIn.Task.Async.ofIO
+                        (Std.Mutex.new (none : Option Source))
+                      let hooks : Pump.Hooks :=
+                        { onFuseSource := fun src => do
+                            pump27Count fuseCalls
+                            sourceCell.atomically do set (some src)
+                            pump27Record order "onFuseSource"
+                          onPump := fun _ => do
+                            pump27Count pumpCalls
+                            pump27Record order "onPump"
+                          onShutdown := do
+                            pump27Count shutdownCalls
+                            pump27Record order "onShutdown"
+                            pure (.ok ()) }
+                      let result ← Device.runDescriptorsAsync fuseRaw.toNat stopRaw.toNat
+                        config (pump27CountingHandler handlerCalls) hooks
+                      let srcOpt ← LeanIn.Task.Async.ofIO
+                        (sourceCell.atomically do pure (← get))
+                      let srcClosed ← match srcOpt with
+                        | some src => do
+                            let closed ← src.isClosed
+                            let raw ← src.rawFd?
+                            pure (closed && raw.isNone)
+                        | none => pure false
+                      let fCalls ← LeanIn.Task.Async.ofIO (pump27CountGet fuseCalls)
+                      let pCalls ← LeanIn.Task.Async.ofIO (pump27CountGet pumpCalls)
+                      let sCalls ← LeanIn.Task.Async.ofIO (pump27CountGet shutdownCalls)
+                      let hCalls ← LeanIn.Task.Async.ofIO (pump27CountGet handlerCalls)
+                      let orderNow ← LeanIn.Task.Async.ofIO
+                        (order.atomically do pure (← get))
+                      let fusedBeforePump :=
+                        match pump27Index? "onFuseSource" orderNow,
+                            pump27Index? "onPump" orderNow with
+                        | some i, some j => i < j
+                        | _, _ => false
+                      cases := cases ++
+                        [ checkEq "B: valid descriptor run returns ok"
+                            (Except.ok () : Except Pump.Error Unit) result
+                        , checkEq "B: onFuseSource called once" (1 : Nat) fCalls
+                        , checkEq "B: onPump called once" (1 : Nat) pCalls
+                        , checkEq "B: onShutdown called once" (1 : Nat) sCalls
+                        , checkEq "B: handler called zero times for EOF-only run" (0 : Nat) hCalls
+                        , checkCond "B: captured adopted fuse source is closed with no live fd"
+                            srcClosed "onFuseSource source still open or missing"
+                        , checkCond "B: onFuseSource runs before onPump" fusedBeforePump
+                            s!"{repr orderNow}" ]
+
+  -- Invalid/huge raw descriptor maps to typed invalidDescriptor with no hooks/handler contact.
+  let hugeHookCalls ← LeanIn.Task.Async.ofIO (Std.Mutex.new (0 : Nat))
+  let hugeHandlerCalls ← LeanIn.Task.Async.ofIO (Std.Mutex.new (0 : Nat))
+  let hugeResult ← Device.runDescriptorsAsync 1000000000 1000000001 config
+    (pump27CountingHandler hugeHandlerCalls) (pump27AllHookCount hugeHookCalls)
+  let hugeHooks ← LeanIn.Task.Async.ofIO (pump27CountGet hugeHookCalls)
+  let hugeHandler ← LeanIn.Task.Async.ofIO (pump27CountGet hugeHandlerCalls)
+  let hugeTyped := match hugeResult with
+    | .error (.invalidDescriptor detail) => !detail.isEmpty
+    | _ => false
+  cases := cases ++
+    [ checkCond "B: huge raw descriptors map to typed invalidDescriptor"
+        hugeTyped s!"observed {describePumpResult hugeResult}"
+    , checkEq "B: invalid descriptor touches zero hooks" (0 : Nat) hugeHooks
+    , checkEq "B: invalid descriptor touches zero handler" (0 : Nat) hugeHandler ]
+  pure cases
+
+private def pump27ProgramC : LeanIn.Task.Async (List CheckCase) := do
+  let config : Pump.Config := { maxInFlight := 4, maxQueuedReplies := 8 }
+  let badConfig : Pump.Config := { maxInFlight := 0, maxQueuedReplies := 16 }
+  let mountpoint := ""
+  let options : Device.MountOptions := { mountpoint := mountpoint }
+  let mut cases : List CheckCase := []
+
+  -- Invalid config refuses before any mount, descriptor, or hook contact.
+  match ← LeanIn.Task.Async.ofIO Shim.StopDescriptor.create with
+  | .error errno =>
+      cases := cases ++ [failCase "C: stop descriptor creation succeeds (invalid config)"
+        s!"errno {errno}"]
+  | .ok stop =>
+      let rawBefore ← LeanIn.Task.Async.ofIO stop.rawFd?
+      let hookCalls ← LeanIn.Task.Async.ofIO (Std.Mutex.new (0 : Nat))
+      let handlerCalls ← LeanIn.Task.Async.ofIO (Std.Mutex.new (0 : Nat))
+      let badResult ← Device.runMountedAsync options stop badConfig
+        (pump27CountingHandler handlerCalls) (pump27AllHookCount hookCalls)
+      let rawAfter ← LeanIn.Task.Async.ofIO stop.rawFd?
+      let hooks ← LeanIn.Task.Async.ofIO (pump27CountGet hookCalls)
+      let hCalls ← LeanIn.Task.Async.ofIO (pump27CountGet handlerCalls)
+      let close1 ← LeanIn.Task.Async.ofIO stop.close
+      let rawClosed ← LeanIn.Task.Async.ofIO stop.rawFd?
+      let close2 ← LeanIn.Task.Async.ofIO stop.close
+      cases := cases ++
+        [ checkEq "C: invalid config returns typed invalidConfig"
+            (Except.error (Pump.Error.invalidConfig 0 16)) badResult
+        , checkEq "C: invalid config performs zero hook contact" (0 : Nat) hooks
+        , checkEq "C: invalid config performs zero handler contact" (0 : Nat) hCalls
+        , checkCond "C: invalid config leaves stop descriptor live"
+            (rawBefore.isSome && rawAfter == rawBefore)
+            s!"before {repr rawBefore}, after {repr rawAfter}"
+        , checkCond "C: stop descriptor closes once and second close is idempotent"
+            (close1 == Except.ok () && close2 == Except.ok () && rawClosed.isNone)
+            s!"close1 {repr close1}, close2 {repr close2}, raw {repr rawClosed}" ]
+
+  -- Empty mountpoint maps to typed mountFailed, closes stop once, no hooks, no unmount.
+  match ← LeanIn.Task.Async.ofIO Shim.StopDescriptor.create with
+  | .error errno =>
+      cases := cases ++ [failCase "C: stop descriptor creation succeeds (mount failure)"
+        s!"errno {errno}"]
+  | .ok stop =>
+      let hookCalls ← LeanIn.Task.Async.ofIO (Std.Mutex.new (0 : Nat))
+      let handlerCalls ← LeanIn.Task.Async.ofIO (Std.Mutex.new (0 : Nat))
+      let result ← Device.runMountedAsync options stop config
+        (pump27CountingHandler handlerCalls) (pump27AllHookCount hookCalls)
+      let rawAfter ← LeanIn.Task.Async.ofIO stop.rawFd?
+      let hooks ← LeanIn.Task.Async.ofIO (pump27CountGet hookCalls)
+      let hCalls ← LeanIn.Task.Async.ofIO (pump27CountGet handlerCalls)
+      let close2 ← LeanIn.Task.Async.ofIO stop.close
+      let typedOk := match result with
+        | .error (.mountFailed detail) =>
+            !detail.isEmpty && (Pump.Error.describe (.mountFailed detail)).contains detail
+        | _ => false
+      cases := cases ++
+        [ checkCond "C: empty mountpoint returns typed mountFailed with nonempty detail"
+            typedOk s!"observed {describePumpResult result}"
+        , checkCond "C: mountFailed describe includes the detail"
+            (match result with
+             | .error (.mountFailed detail) =>
+                 let text := Pump.Error.describe (.mountFailed detail)
+                 text.contains detail && text.contains "mount failed"
+             | _ => false)
+            s!"observed {describePumpResult result}"
+        , checkEq "C: mount failure closes stop descriptor once" true rawAfter.isNone
+        , checkEq "C: second stop close is idempotent" true (close2 == Except.ok ())
+        , checkEq "C: mount failure performs zero hook contact" (0 : Nat) hooks
+        , checkEq "C: mount failure performs zero handler contact" (0 : Nat) hCalls ]
+
+  -- MountOptions defaults and custom field retention.
+  let defaults : Device.MountOptions := { mountpoint := mountpoint }
+  let custom : Device.MountOptions :=
+    { mountpoint := "/tmp/leanin-fuse-custom", fsname := "custom-fs", writable := true }
+  cases := cases ++
+    [ checkEq "C: MountOptions default fsname is leanin-fuse" "leanin-fuse" defaults.fsname
+    , checkEq "C: MountOptions default writable is false" false defaults.writable
+    , checkEq "C: MountOptions retains custom mountpoint" "/tmp/leanin-fuse-custom"
+        custom.mountpoint
+    , checkEq "C: MountOptions retains custom fsname" "custom-fs" custom.fsname
+    , checkEq "C: MountOptions retains custom writable" true custom.writable ]
+  pure cases
+
+private def pump27Group : IO CheckGroup := do
+  let name := "PUMP27 shared-runtime Device entries on caller-owned runtimes"
+  let eA ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 2
+  let pushA := LeanIn.Runtime.sharedPush eA
+  let (_, casesA) ← LeanIn.Runtime.runCarriersWait eA 2 (pump27ProgramA pushA)
+  let casesB ← pump27RunFresh 2 pump27ProgramB
+  let casesC ← pump27RunFresh 2 pump27ProgramC
+  pure { name, cases := casesA ++ casesB ++ casesC }
+
 -- Main ----------------------------------------------------------------------------------------
 
 private def allPumpGroups (sharedRoute : LeanIn.Task.Item → BaseIO Unit) :
@@ -4928,8 +5428,9 @@ private def allPumpGroups (sharedRoute : LeanIn.Task.Item → BaseIO Unit) :
   let g24 ← pump24Group sharedRoute
   let g25 ← pump25Group sharedRoute
   let g26 ← pump26Group sharedRoute
+  let g27 ← LeanIn.Task.Async.ofIO pump27Group
   pure [g1, g2, g3, g4, g5, g6, g7, g8, g10, g11, g12, g13, g14, g15, g16,
-    g17, g18, g19, g20, g21, g22, g23, g24, g25, g26]
+    g17, g18, g19, g20, g21, g22, g23, g24, g25, g26, g27]
 
 def main : IO UInt32 := do
   let e ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 3

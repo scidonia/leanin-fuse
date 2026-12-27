@@ -418,7 +418,7 @@ private def runPumpWithReads (pump : Pump) (fuseS : ScriptedSource)
   for r in reads do
     let _ ← LeanIn.Task.Async.ofIO (fuseS.provideRead r)
   let _ ← LeanIn.Task.Async.ofIO fuseS.signalReadable
-  LeanIn.Task.Async.ofIO pump.run
+  pump.runAsync
 
 private def initThenEof (frame : ByteArray) :
     List (Except SourceFailure (Option ByteArray)) :=
@@ -585,7 +585,7 @@ private def pass8Group : LeanIn.Task.Async CheckGroup := do
   let invalidConfig : Pump.Config := { maxInFlight := 0 }
   let invalidPump ← LeanIn.Task.Async.ofIO
     (Pump.new invalidConfig invalidFuse.source invalidStop.source defaultHandler invalidHooks)
-  let invalidResult ← LeanIn.Task.Async.ofIO invalidPump.run
+  let invalidResult ← invalidPump.runAsync
   let invalidFuseSnap ← LeanIn.Task.Async.ofIO invalidFuse.snapshot
   let invalidStopSnap ← LeanIn.Task.Async.ofIO invalidStop.snapshot
   let invalidObs ← LeanIn.Task.Async.ofIO (invalidSourceCell.atomically do pure (← get))

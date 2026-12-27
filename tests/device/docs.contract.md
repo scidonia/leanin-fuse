@@ -29,8 +29,8 @@ the observable outcome, and why it matters.
   neutralized audit scripts (`tests/example/audit.sh`, `tests/mounted/scope_audit.sh`,
   `tests/passthrough/PassthroughScopeCheck.sh`); the owned source docstrings
   (`packages/leanin-fuse-device/LeanInFuseDevice.lean`,
-  `packages/leanin-fuse-device/LeanInFuseDevice/Shim.lean`, and the checked unchanged docstrings
-  of `Passthrough.lean`, `Backing.lean`, `Pump.lean`, `Device.lean`, and the adapter root,
+  `packages/leanin-fuse-device/LeanInFuseDevice/Shim.lean`, and the owned module docstrings of
+  `Passthrough.lean`, `Backing.lean`, `Pump.lean`, `Device.lean`, and the adapter root,
   `Device`, and `FakeDevice` modules); the non-owned reference files (`README.md`, `AGENTS.md`,
   `ROADMAP.md`); and `git status --porcelain=v1 -uall` before/after (read-only invariant).
 - **Given:** the worktree contents; `LEANIN_FUSE_WORKTREE` may point the script at a disposable
@@ -61,12 +61,13 @@ the observable outcome, and why it matters.
      or revision;
   3. **device-docs:** `packages/leanin-fuse-device/README.md` contains
      `LeanIn.Task.Async`, `Pump.Handler.ofIO`, `Pump.Handler.ofBlockingIO`,
-     `Pump.runBlocking`, `LeanIn.Runtime.BlockingPool`,
+     `Pump.runBlocking`, `Pump.runAsync`, `Device.runMountedAsync`, `MountOptions`,
+     `mountFailed`, `LeanIn.Runtime.BlockingPool`,
      `Pump.InterruptContext.awaitSignal`, `no dedicated reader or writer threads`, the
-     current counts `79 cases`, `101 cases`, `757 cases`, `PUMP1–PUMP26`, and `1706 cases`, the
-     extended-documentation tokens `PUMP25`, `PUMP26`, `PASS25`, `tests/extended-mounted`,
-     `Fuse.setxattrExt`, `READDIRPLUS`, `STATX`, `writeRequests`, and `metadataRequests`, and
-     the writable entries `mountWritable` and `openWritable`;
+     current counts `79 cases`, `101 cases`, `811 cases`, `PUMP1–PUMP27`, and `1706 cases`, the
+     extended-documentation tokens `PUMP25`, `PUMP26`, `PUMP27`, `PASS25`,
+     `tests/extended-mounted`, `Fuse.setxattrExt`, `READDIRPLUS`, `STATX`, `writeRequests`,
+     and `metadataRequests`, and the writable entries `mountWritable` and `openWritable`;
   4. **example-docs:** `examples/cached-projection/README.md` contains `v0.34.0`,
      `Service.handleRequestAsync`, `BlockingPool`, the clause
      `no bridge, second executor, or carrier set`, `866 cases total`, `READLINK`, and
@@ -81,7 +82,7 @@ the observable outcome, and why it matters.
      `34 checks`, or `52 checks`;
   6. **contract-counts:** `tests/device/mounted-smoke.contract.md` contains
      `all checks passed (79 cases)`, `all contract checks passed (101 cases)`, and
-     `all contract checks passed (757 cases)`, and contains none of the stale count lines
+     `all contract checks passed (811 cases)`, and contains none of the stale count lines
      rejected by the audit, including `all checks passed (560 cases)` and
      `all contract checks passed (560 cases)`; `tests/passthrough/passthrough.contract.md`
      contains `all contract checks passed (1706 cases)` and none of the stale count lines
@@ -99,7 +100,7 @@ the observable outcome, and why it matters.
      `384 cases`, and `PUMP1–PUMP24`, stale out-of-scope operation wording variants, and
      pre-combined audit base revisions); the affirmative fixture containing every configured
      stale token is matched by the same detector and the clean fixture containing current
-     documentation wording with `v0.34.0` and the `79/101/757/1706` counts matches nothing
+     documentation wording with `v0.34.0` and the `79/101/811/1706` counts matches nothing
      (`stale-claims-control` passes);
   8. **neutral-vocabulary:** the three READMEs (`packages/leanin-fuse-device/README.md`,
      `examples/cached-projection/README.md`, `tests/mounted/README.md`) and the three audit scripts
@@ -120,26 +121,28 @@ the observable outcome, and why it matters.
       its module docstring, and `packages/leanin-fuse-device/LeanInFuseDevice/Shim.lean` contains
       the normalized clause
       ``the read-only and writable backing path open helpers (`openReadOnly`/`openWritable`)``;
-      the remaining checked owned docstrings (`Passthrough.lean`, `Backing.lean`, `Pump.lean`,
-      `Device.lean`, and the adapter root, `Device`, and `FakeDevice` modules) already describe
-      their delivered behavior accurately and need no edit;
+      the audit makes no further literal token assertions over the owned source docstrings, and
+      the adapter and device source docstrings (`Pump.runAsync`, `Device.lean`'s `MountOptions`,
+      `runSourcesAsync`, `runDescriptorsAsync`, `runMountedAsync`, and `Pump.Error.mountFailed`)
+      describe their explicit-runtime behavior on the caller's LeanIn runtime;
   11. **root-docs:** `README.md`, `AGENTS.md`, and `ROADMAP.md` each contain `v0.34.0` and the
       LeanIn rev `49e73fd50da0d53ab2f9dbf07b659b24ef84397d`; `README.md` and `AGENTS.md` carry
       `tests/integration/run.sh`, the write-support token `tests/writable-mounted`, `ENOSYS`,
       the current counts `1220`, `964`, `752`, `14936`, `1667`, `136`, `562`, `79`, `101`,
-      `757`, `1706`, `866`, `1489`, and `577`, and the extended-operation/API/group tokens
+      `811`, `1706`, `866`, `1489`, and `577`, and the extended-operation/API/group tokens
       `LINK`, `SYMLINK`, `READLINK`, `MKNOD`, `FALLOCATE`, `COPY_FILE_RANGE`, `SETXATTR`,
       `GETXATTR`, `LISTXATTR`, `REMOVEXATTR`, `FSYNCDIR`, `READDIRPLUS`, `LSEEK`, `STATX`,
       `tests/extended-mounted`, `setAliasGroup`, `linkGroup`, `TMPFILE`, `IOCTL`, `SYNCFS`,
       `removemapping`, `Fuse.setxattrExt`, `negotiatedFlags`, `sessionConfig`,
       `zeroValidityPolicy`, `DirentPlus.entry`, `StatxOut`, `ADP19`, `ADP20`, `ALIAS1–ALIAS9`,
-      `XW1–XW9`, `XS1–XS5`, `PUMP25`, `PUMP26`, `PASS25`, `SMOKE12`, `SMOKE13`, and
+      `XW1–XW9`, `XS1–XS5`, `PUMP25`, `PUMP26`, `PUMP27`, `PASS25`, `SMOKE12`, `SMOKE13`, and
       `XM1–XM11`; `ROADMAP.md` carries `write-intent`, `tests/writable-mounted`, `ENOSYS`,
       `CAP_SYS_ADMIN`, and `tests/extended-mounted`;
       `packages/leanin-fuse-device/README.md` carries the current device/passthrough counts
-      `79 cases`, `101 cases`, `757 cases`, `1706 cases`, the group range `PUMP1–PUMP26`, and
-      writable mount/open entries; none of the root documents contains a stale pin, count, or
-      scope token rejected by the audit;
+      `79 cases`, `101 cases`, `811 cases`, `1706 cases`, the group range `PUMP1–PUMP27`, the
+      extended tokens `PUMP25`, `PUMP26`, `PUMP27`, and `PASS25`, and writable mount/open
+      entries; none of the root documents contains a stale pin, count, or scope token rejected
+      by the audit;
   12. **read-only:** `git status --porcelain=v1 -uall` before and after the run is byte-identical;
       the temporary fixture directory is removed by an EXIT trap; the script uses no network,
       clock, sleep, timeout, mount, or `/dev/fuse`.
