@@ -9,7 +9,7 @@ user-scoped cached read-only, dynamic, and writable projections.
 
 Roadmap items P1–P7 and dynamic-filesystem items N1–N4 are landed and tagged `v0.2.0`; the
 dynamic-example delivery (E1–E2) shipped as `v0.3.0`; and the notification-`ENOENT` delivery
-(F1–F2) landed for `v0.3.1`. The write-support items U1 (LeanIn `v0.34.0` pin), G1 (easy library
+(F1–F2) landed for `v0.3.1`. The write-support items U1 (LeanIn `v0.34.2` pin), G1 (easy library
 and adapter gaps), A1 (async pump handler and single-runtime execution), W1–W5 (core write
 protocol/session, writable pure provider and in-memory handler, adapter/device write path,
 writable cached-projection example, and mounted writable verification), and D1 (documentation)
@@ -20,7 +20,7 @@ landed: the pure protocol and model add `LINK`, `SYMLINK`, `READLINK`, `MKNOD`, 
 (`setAliasGroup`), and per-node extended attributes; adapter and device dispatch, the writable
 example, and the mounted `tests/extended-mounted/` verification suite cover the same surface; and
 X6 refreshes the reader-facing documentation and audits. All LeanIn-dependent packages and tests
-pin released LeanIn tag `v0.34.0` (commit `49e73fd50da0d53ab2f9dbf07b659b24ef84397d`, which
+pin released LeanIn tag `v0.34.2` (commit `10af664b9d93b25d63bb23b7f5d16472c01a5964`, which
 provides the `IoSource` and blocking-pool primitives).
 
 The repository contains:
@@ -279,7 +279,7 @@ Mounted checks (each builds and runs the host path; privileged passthrough needs
 `fusermount3`, `/dev/kvm`, and `nix` for the NixOS QEMU VM step):
 
 ```sh
-nix develop "path:$PWD" -c bash tests/device/run.sh            # read-only and writable mounted smokes (SMOKE1–SMOKE13; SMOKE12/SMOKE13 extended)
+nix develop "path:$PWD" -c bash tests/device/run.sh            # read-only and writable mounted smokes (SMOKE1–SMOKE14; SMOKE12/SMOKE13 extended, SMOKE14 multi-carrier runtime)
 nix develop "path:$PWD" -c bash tests/passthrough/run.sh       # host read-only/writable + privileged VM
 nix develop "path:$PWD" -c bash tests/mounted/run.sh           # read-only host evidence + privileged VM
 nix develop "path:$PWD" -c bash tests/writable-mounted/run.sh  # writable host evidence + privileged VM
@@ -290,7 +290,8 @@ nix develop "path:$PWD" -c bash tests/extended-mounted/scope_audit.sh  # static 
 Extended-operation groups are `XW1–XW9` and `XS1–XS5` in the root wire and session checks,
 `ADP19` and `ADP20` in `leanin-fuse-check`, `ALIAS1–ALIAS9` across `FuseMemCheck` and
 `FuseDynamicCheck`, `PUMP25`, `PUMP26`, and `PUMP27` in the device pump contract, `PASS25` in the passthrough
-contract, `SMOKE12` and `SMOKE13` in the mounted smokes, and `XM1–XM11` in
+contract, `SMOKE12` and `SMOKE13` in the mounted smokes, `SMOKE14` for the explicit
+caller-owned multi-carrier mounted runtime, and `XM1–XM11` in
 `tests/extended-mounted/`; `tests/extended-mounted/scope_audit.sh` is the static scope and
 evidence audit. The dynamic slice contract executables and their exact counts are listed in
 `tests/dynamic/README.md`; the dynamic example's DP1–DP8 groups (577 cases) and DP8 audit checks

@@ -305,16 +305,17 @@ private def run (mountpoint reportPath : String) (writable : Bool) : IO UInt32 :
     { mountpoint := mountpoint
       fsname := "leanin-fuse-mounted-smoke"
       writable := writable }
-  -- Sources bind to the calling carrier's loop, so drive the task on one caller-owned carrier loop:
-  -- every pump step then submits on, and is polled by, that loop's owner.
+  -- Drive the pump on a caller-owned multi-carrier runtime: the task starts on one of the
+  -- executor's carriers while the IoSource readiness waits registered from it wake its owner
+  -- carrier across carriers (LeanIn v0.34.2 cross-carrier IoSource owner wake).
   let pumpResult : Except Pump.Error Unit ←
     try
-      let result ← LeanIn.Runtime.withCarrierLoop fun lp =>
-        LeanIn.Runtime.runOn lp e (Device.runMountedAsync options stop config handler hooks)
+      let (_, result) ←
+        LeanIn.Runtime.runCarriersWait e 3
+          (Device.runMountedAsync options stop config handler hooks)
       pure result
     catch err =>
       pure (.error (.cleanupFailed s!"exception: {err}"))
-  LeanIn.Runtime.Io.stop
   let _ ← Shim.uninstallStopSignalHandlers
   match pumpResult with
   | .error (.mountFailed detail) =>

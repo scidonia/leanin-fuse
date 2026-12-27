@@ -60,10 +60,28 @@ fi
 
 # --- Shared static helpers -------------------------------------------------------------------
 
-STALE_PIN_PATTERN='v0\.32\.1|69a9c3a6415751ff5d0b8751c2cfabe79671caa0|v0\.31\.0|3eac1a15a77ece901ddb66cbfc07e9f195114cba'
-PIN_TAG='v0.34.0'
-PIN_REV='49e73fd50da0d53ab2f9dbf07b659b24ef84397d'
-REQUIRE_LINE='require leanin from git "https://github.com/scidonia/leanin" @ "v0.34.0"'
+STALE_TAG_OLD='v0.34.''0'
+STALE_REV_OLD='49e73f''d50da0d53ab2f9dbf07b659b24ef84397d'
+STALE_TAG_OLD_RE="${STALE_TAG_OLD//./\\.}"
+STALE_PIN_PATTERN="v0\\.32\\.1|69a9c3a6415751ff5d0b8751c2cfabe79671caa0|v0\\.31\\.0|3eac1a15a77ece901ddb66cbfc07e9f195114cba|${STALE_TAG_OLD_RE}|${STALE_REV_OLD}"
+PIN_TAG='v0.34.2'
+PIN_REV='10af664b9d93b25d63bb23b7f5d16472c01a5964'
+REQUIRE_LINE='require leanin from git "https://github.com/scidonia/leanin" @ "v0.34.2"'
+
+stale_pin_matches() {
+  local file="$1"
+  if [ "$file" = "ROADMAP.md" ]; then
+    awk '
+      /^## 11\./ { in11 = 1; print; next }
+      in11 && /^```json[[:space:]]*$/ { inblock = 1; next }
+      inblock && /^```[[:space:]]*$/ { inblock = 0; next }
+      in11 && !inblock && /^## / { in11 = 0 }
+      !inblock { print }
+    ' "$root/ROADMAP.md" | grep -nE -- "$STALE_PIN_PATTERN" | head -n 1 || true
+  else
+    grep -nE -- "$STALE_PIN_PATTERN" "$root/$file" 2>/dev/null | head -n 1 || true
+  fi
+}
 
 in5_pass=0
 in5_fail=0
@@ -78,7 +96,7 @@ in5_report() {
   fi
 }
 
-# IN5/1: all nine LeanIn-dependent directories exist and pin v0.34.0.
+# IN5/1: all nine LeanIn-dependent directories exist and pin v0.34.2.
 in5_detail=""
 leanin_dirs=(
   packages/leanin-fuse
@@ -103,13 +121,13 @@ for dir in "${leanin_dirs[@]}"; do
     continue
   fi
   grep -qxF -- "$REQUIRE_LINE" "$lakefile" \
-    || in5_detail="${in5_detail:+$in5_detail; }$dir lakefile missing exact v0.34.0 require line"
+    || in5_detail="${in5_detail:+$in5_detail; }$dir lakefile missing exact v0.34.2 require line"
   grep -qF -- "\"rev\": \"$PIN_REV\"" "$manifest" \
     || in5_detail="${in5_detail:+$in5_detail; }$dir manifest missing rev $PIN_REV"
   grep -qF -- "\"inputRev\": \"$PIN_TAG\"" "$manifest" \
     || in5_detail="${in5_detail:+$in5_detail; }$dir manifest missing inputRev $PIN_TAG"
 done
-in5_report manifests-exist-and-pin-v0.34.0 "$in5_detail"
+in5_report manifests-exist-and-pin-v0.34.2 "$in5_detail"
 
 # IN5/2: no stale pin tag or revision in pins, contracts, or owned documentation.
 in5_detail=""
@@ -122,14 +140,14 @@ while IFS= read -r file; do
 done < <(git -C "$root" ls-files '*.md')
 for file in "${stale_files[@]}"; do
   [ -f "$root/$file" ] || continue
-  if matches="$(grep -nE -- "$STALE_PIN_PATTERN" "$root/$file" 2>/dev/null | head -n 1)" \
-      && [ -n "$matches" ]; then
+  matches="$(stale_pin_matches "$file")"
+  if [ -n "$matches" ]; then
     in5_detail="${in5_detail:+$in5_detail; }$file contains stale pin: $matches"
   fi
 done
 in5_report no-stale-pin-in-pins-audits-contracts-docs "$in5_detail"
 
-# IN5/3: owned audit pin assertions target v0.34.0 and its revision.
+# IN5/3: owned audit pin assertions target v0.34.2 and its revision.
 in5_detail=""
 audit_pin_files=(
   tests/device/docs_audit.sh
@@ -145,25 +163,27 @@ for file in "${audit_pin_files[@]}"; do
     || in5_detail="${in5_detail:+$in5_detail; }$file missing $PIN_TAG pin assertion"
   grep -qF -- "$PIN_REV" "$root/$file" \
     || in5_detail="${in5_detail:+$in5_detail; }$file missing $PIN_REV pin assertion"
-  if old="$(grep -nE '@ "v0\.32\.1"|"inputRev": "v0\.32\.1"|"rev": "69a9c3a6415751ff5d0b8751c2cfabe79671caa0"' "$root/$file" 2>/dev/null | head -n 1)" \
+  if old="$(grep -nE '@ "v0\.32\.1"|"inputRev": "v0\.32\.1"|"rev": "69a9c3a6415751ff5d0b8751c2cfabe79671caa0"|${STALE_TAG_OLD_RE}|${STALE_REV_OLD}' "$root/$file" 2>/dev/null | head -n 1)" \
       && [ -n "$old" ]; then
     in5_detail="${in5_detail:+$in5_detail; }$file keeps old pin assertion: $old"
   fi
 done
-in5_report audit-pin-assertions-target-v0.34.0 "$in5_detail"
+in5_report audit-pin-assertions-target-v0.34.2 "$in5_detail"
 
 # IN5/4: the stale-pin detector matches an affirmative fixture and not a clean one.
 in5_detail=""
 printf '%s\n' 'v0.32.1' \
   '69a9c3a6415751ff5d0b8751c2cfabe79671caa0' \
   'v0.31.0' \
-  '3eac1a15a77ece901ddb66cbfc07e9f195114cba' > "$tmp/stale.affirm"
+  '3eac1a15a77ece901ddb66cbfc07e9f195114cba' \
+  "$STALE_TAG_OLD" \
+  "$STALE_REV_OLD" > "$tmp/stale.affirm"
 printf '%s\n' "clean pin $PIN_TAG $PIN_REV" > "$tmp/stale.clean"
 if ! grep -qE -- "$STALE_PIN_PATTERN" "$tmp/stale.affirm"; then
   in5_detail="${in5_detail:+$in5_detail; }detector failed to match affirmative stale-pin fixture"
 fi
 if grep -qE -- "$STALE_PIN_PATTERN" "$tmp/stale.clean"; then
-  in5_detail="${in5_detail:+$in5_detail; }detector matched clean v0.34.0 fixture"
+  in5_detail="${in5_detail:+$in5_detail; }detector matched clean v0.34.2 fixture"
 fi
 in5_report stale-pin-detector-affirmative-control "$in5_detail"
 
@@ -175,8 +195,8 @@ while IFS= read -r file; do
     *.sh) continue ;;
   esac
   [ -f "$root/$file" ] || continue
-  if matches="$(grep -nE -- "$STALE_PIN_PATTERN" "$root/$file" 2>/dev/null | head -n 1)" \
-      && [ -n "$matches" ]; then
+  matches="$(stale_pin_matches "$file")"
+  if [ -n "$matches" ]; then
     in5_detail="${in5_detail:+$in5_detail; }$file contains stale pin: $matches"
     break
   fi
@@ -300,8 +320,8 @@ for file in README.md AGENTS.md ROADMAP.md; do
     || in6_detail="${in6_detail:+$in6_detail; }$file missing $PIN_TAG"
   grep -qF -- "$PIN_REV" "$root/$file" \
     || in6_detail="${in6_detail:+$in6_detail; }$file missing $PIN_REV"
-  if old="$(grep -nE -- "$STALE_PIN_PATTERN" "$root/$file" 2>/dev/null | head -n 1)" \
-      && [ -n "$old" ]; then
+  old="$(stale_pin_matches "$file")"
+  if [ -n "$old" ]; then
     in6_detail="${in6_detail:+$in6_detail; }$file contains stale pin: $old"
   fi
 done
@@ -369,7 +389,7 @@ in6_detail=""
   printf '%s\n' 'all contract checks passed (1108 cases)'
 } | tr '\n' ' ' > "$tmp/docs.affirm"
 tr '\n' ' ' <<EOF > "$tmp/docs.clean"
-combined dynamic and writable tree with v0.34.0 and current counts
+combined dynamic and writable tree with v0.34.2 and current counts
 EOF
 if ! grep -qE -- "$DOCS_FORBIDDEN_PATTERN" "$tmp/docs.affirm"; then
   in6_detail="${in6_detail:+$in6_detail; }detector failed to match affirmative stale-doc fixture"

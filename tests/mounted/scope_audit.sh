@@ -86,11 +86,15 @@ is_owned_path() {
     packages/leanin-fuse-device/README.md) return 0 ;;
     packages/leanin-fuse-device/c/*) return 0 ;;
     packages/leanin-fuse-device/tests/*) return 0 ;;
-    packages/leanin-fuse-device/lakefile.lean) return 0 ;;
+    packages/leanin-fuse-device/lakefile.lean|\
+    packages/leanin-fuse-device/lake-manifest.json) return 0 ;;
     examples/cached-projection/*) return 0 ;;
     examples/writable-projection/*) return 0 ;;
     examples/dynamic-projection/DynamicProjection/Projector.lean|\
-    examples/dynamic-projection/DynamicProjection/Server.lean) return 0 ;;
+    examples/dynamic-projection/DynamicProjection/Server.lean|\
+    examples/dynamic-projection/README.md|\
+    examples/dynamic-projection/lakefile.lean|\
+    examples/dynamic-projection/lake-manifest.json) return 0 ;;
     tests/FuseCheck.lean|tests/FuseSessionCheck.lean|tests/FuseProjectionCheck.lean|\
     tests/FuseMemCheck.lean|tests/FuseDynamicCheck.lean|tests/FuseNotificationCheck.lean) return 0 ;;
     tests/abi/*|tests/session.contract.md|tests/wire.contract.md|\
@@ -164,10 +168,14 @@ owned_excludes=(
   ':(exclude)packages/leanin-fuse-device/c'
   ':(exclude)packages/leanin-fuse-device/tests'
   ':(exclude)packages/leanin-fuse-device/lakefile.lean'
+  ':(exclude)packages/leanin-fuse-device/lake-manifest.json'
   ':(exclude)examples/cached-projection'
   ':(exclude)examples/writable-projection'
   ':(exclude)examples/dynamic-projection/DynamicProjection/Projector.lean'
   ':(exclude)examples/dynamic-projection/DynamicProjection/Server.lean'
+  ':(exclude)examples/dynamic-projection/README.md'
+  ':(exclude)examples/dynamic-projection/lakefile.lean'
+  ':(exclude)examples/dynamic-projection/lake-manifest.json'
   ':(exclude)tests/FuseCheck.lean'
   ':(exclude)tests/FuseSessionCheck.lean'
   ':(exclude)tests/FuseProjectionCheck.lean'
