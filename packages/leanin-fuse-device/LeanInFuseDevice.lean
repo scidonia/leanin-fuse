@@ -33,6 +33,7 @@ The root module of the `leanin-fuse-device` package. It exposes:
   session state, handler/interrupt context, per-request LeanIn tasks, bounded in-flight and reply
   queues, ordered reply writer, interrupt handling, and shutdown drain; write requests route
   through the async handler;
-- `LeanInFuseDevice.Device`: the mounted and raw-descriptor session entry points; writable mounts
-  use the same `runMounted` drain/unmount path as read-only mounts.
+- `LeanInFuseDevice.Device`: the shared-runtime session entry points (`MountOptions`,
+  `runSourcesAsync`, `runDescriptorsAsync`, and `runMountedAsync`) that run on the caller's LeanIn
+  runtime; writable mounts use the same `runMountedAsync` drain/unmount path as read-only mounts.
 -/

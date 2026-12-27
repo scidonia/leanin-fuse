@@ -393,14 +393,13 @@ fi
 mounted_passthrough=tests/passthrough/MountedPassthrough.lean
 absent_server_fixture="$tmp/absent-server.fixture"
 printf '%s\n' 'CachedProjection.Bridge' 'Control.Executor' 'Runtime.Handle.submit' \
-  'Sched.Executor' 'startCarriers' > "$absent_server_fixture"
+  'startCarriers' > "$absent_server_fixture"
 absent_server_clean="$tmp/absent-server.clean"
 printf '%s\n' 'clean fixture with ordinary server identifiers' > "$absent_server_clean"
 for triple in \
   'CachedProjection\.Bridge|cached-projection-bridge' \
   'Control\.Executor|control-executor' \
   'Runtime\.Handle\.submit|runtime-handle-submit' \
-  'Sched\.Executor|sched-executor' \
   'startCarriers|start-carriers'; do
   pat="${triple%%|*}"
   label="${triple##*|}"
@@ -423,6 +422,64 @@ for triple in \
     fail "absence: $label negative control returned $clean_rc (expected no match)"
   fi
 done
+
+# The mounted server uses the caller's explicit runtime and the shared-runtime entry points.
+mounted_runtime_fixture="$tmp/mounted-runtime.fixture"
+printf '%s\n' 'LeanIn.Sched.Executor.new' 'Device.runMountedAsync' 'MountOptions' \
+  > "$mounted_runtime_fixture"
+mounted_runtime_clean="$tmp/mounted-runtime.clean"
+printf '%s\n' 'clean fixture with ordinary server identifiers' > "$mounted_runtime_clean"
+for triple in \
+  'LeanIn\.Sched\.Executor\.new|explicit-executor' \
+  'Device\.runMountedAsync|shared-runtime-entry' \
+  'MountOptions|mount-options'; do
+  pat="${triple%%|*}"
+  label="${triple##*|}"
+  if grep -qE -e "$pat" "$mounted_runtime_fixture"; then
+    ok "runtime: $label affirmative control matched fixture"
+  else
+    fail "runtime: $label affirmative control did not match fixture"
+  fi
+  matches="$(grep -nE -e "$pat" "$mounted_passthrough" || true)"
+  if [ -n "$matches" ]; then
+    ok "runtime: $label present in MountedPassthrough.lean"
+  else
+    fail "runtime: $label absent from MountedPassthrough.lean"
+  fi
+  grep -qE -e "$pat" "$mounted_runtime_clean"
+  clean_rc=$?
+  if [ "$clean_rc" -eq 1 ]; then
+    ok "runtime: $label negative control matched nothing"
+  else
+    fail "runtime: $label negative control returned $clean_rc (expected no match)"
+  fi
+done
+
+old_mounted_pat='Device\.runMounted([^A-Za-z0-9_]|$)'
+old_mounted_fixture="$tmp/old-mounted.fixture"
+printf '%s\n' 'Device.runMounted mounted stop config handler hooks' \
+  > "$old_mounted_fixture"
+old_mounted_clean="$tmp/old-mounted.clean"
+printf '%s\n' 'Device.runMountedAsync options stop config handler hooks' \
+  > "$old_mounted_clean"
+if grep -qE -e "$old_mounted_pat" "$old_mounted_fixture"; then
+  ok "runtime: removed Device.runMounted detector affirmative control matched fixture"
+else
+  fail "runtime: removed Device.runMounted detector affirmative control did not match fixture"
+fi
+old_matches="$(grep -nE -e "$old_mounted_pat" "$mounted_passthrough" || true)"
+if [ -z "$old_matches" ]; then
+  ok "runtime: removed Device.runMounted call absent from MountedPassthrough.lean"
+else
+  fail "runtime: removed Device.runMounted call present in MountedPassthrough.lean: $old_matches"
+fi
+grep -qE -e "$old_mounted_pat" "$old_mounted_clean"
+old_clean_rc=$?
+if [ "$old_clean_rc" -eq 1 ]; then
+  ok "runtime: removed Device.runMounted detector negative control matched nothing"
+else
+  fail "runtime: removed Device.runMounted detector negative control returned $old_clean_rc (expected no match)"
+fi
 
 if [ "$failed" -ne 0 ]; then
   echo "FAIL PASS7 scope/absence audit" >&2

@@ -90,6 +90,8 @@ inductive Error where
   | protocolError (detail : String)
   /-- The startup hook failed after configuration validation and before the pump loop started. -/
   | startupFailed (detail : String)
+  /-- Mounting the filesystem failed before the pump loop started. -/
+  | mountFailed (detail : String)
   /-- Closing a source or running the shutdown hook failed. -/
   | cleanupFailed (detail : String)
   deriving Repr, BEq, Inhabited
@@ -107,6 +109,7 @@ def describe : Error → String
     s!"short write: wrote {accepted} of {expected} bytes"
   | .protocolError detail => s!"protocol error: {detail}"
   | .startupFailed detail => s!"startup failed: {detail}"
+  | .mountFailed detail => s!"mount failed: {detail}"
   | .cleanupFailed detail => s!"cleanup failed: {detail}"
 
 end Error
@@ -343,7 +346,7 @@ structure Hooks where
 instance : Inhabited Hooks := ⟨{}⟩
 
 /-- Create a pump over separate fuse and stop sources. No source or device operation runs here;
-an invalid configuration is refused by `runAsync`/`run` before any contact. -/
+an invalid configuration is refused by `runAsync` before any contact. -/
 def new (config : Config) (fuse stop : Source) (handler : Handler)
     (hooks : Hooks := {}) : IO Pump := do
   let state ← Std.Mutex.new
@@ -940,9 +943,10 @@ private def runOnPumpHook (pump : Pump) : LeanIn.Task.Async Unit := do
   | some runHook => LeanIn.Task.Async.ofIO (runHook ())
   | none => pure ()
 
-/-- Run the pump on the LeanIn runtime that drives this computation. The writer task, the pump
-loop, and every dispatched request are LeanIn tasks; the fuse and stop sources are only contacted
-after the configuration is validated. -/
+/-- Run the pump on the caller's LeanIn runtime that drives this computation. The writer task, the
+pump loop, and every dispatched request are LeanIn tasks; the fuse and stop sources are only
+contacted after the configuration is validated. The caller creates the executor and drives this
+task; no executor or carrier is constructed and the runtime is never stopped here. -/
 def runAsync (pump : Pump) : LeanIn.Task.Async (Except Error Unit) := do
   if !Config.valid pump.config then
     pure (.error (.invalidConfig pump.config.maxInFlight pump.config.maxQueuedReplies))
@@ -1044,12 +1048,6 @@ def emitInvalidations (pump : Pump) (invalidations : List Fuse.Invalidation) :
 /-- View the pump as a dynamic notification sink. -/
 def toSink (pump : Pump) : LeanInFuse.Dynamic.Sink :=
   { emit := fun invalidations => pump.emitInvalidations invalidations }
-
-/-- Run the pump on a fresh multi-carrier LeanIn runtime and return after the shutdown drain. -/
-def run (pump : Pump) : IO (Except Error Unit) := do
-  let e ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 3
-  let (_, result) ← LeanIn.Runtime.runCarriers e 3 pump.runAsync
-  pure result
 
 /-- A handler over a shared `Fuse.Mem.State`, for the in-memory reference filesystem. Each handle
 runs `Fuse.Mem.handleRequest` under the state mutex. -/

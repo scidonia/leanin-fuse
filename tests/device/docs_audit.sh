@@ -109,10 +109,11 @@ report pins
 # 2. device-docs — owned device README states delivered async/blocking/counts behavior
 device_readme=packages/leanin-fuse-device/README.md
 for token in 'LeanIn.Task.Async' 'Pump.Handler.ofIO' 'Pump.Handler.ofBlockingIO' \
-    'Pump.runBlocking' 'LeanIn.Runtime.BlockingPool' 'Pump.InterruptContext.awaitSignal' \
-    'no dedicated reader or writer threads' '79 cases' '101 cases' '757 cases' \
-    'PUMP1–PUMP26' '1706 cases' 'mountWritable' 'openWritable' 'PUMP25' 'PUMP26' \
-    'PASS25' 'tests/extended-mounted' 'Fuse.setxattrExt' 'READDIRPLUS' 'STATX' \
+    'Pump.runBlocking' 'Pump.runAsync' 'Device.runMountedAsync' 'MountOptions' \
+    'mountFailed' 'LeanIn.Runtime.BlockingPool' 'Pump.InterruptContext.awaitSignal' \
+    'no dedicated reader or writer threads' '79 cases' '101 cases' '811 cases' \
+    'PUMP1–PUMP27' '1706 cases' 'mountWritable' 'openWritable' 'PUMP25' 'PUMP26' \
+    'PUMP27' 'PASS25' 'tests/extended-mounted' 'Fuse.setxattrExt' 'READDIRPLUS' 'STATX' \
     'writeRequests' 'metadataRequests'; do
   require_literal "$device_readme" "$token" "$device_readme"
 done
@@ -146,7 +147,7 @@ report mounted-docs
 # 5. contract-counts — owned contracts report current runner case counts
 smoke_contract=tests/device/mounted-smoke.contract.md
 for token in 'all checks passed (79 cases)' 'all contract checks passed (101 cases)' \
-    'all contract checks passed (757 cases)'; do
+    'all contract checks passed (811 cases)'; do
   require_literal "$smoke_contract" "$token" "$smoke_contract"
 done
 for token in 'all checks passed (50 cases)' 'all contract checks passed (56 cases)' \
@@ -246,7 +247,7 @@ report stale-claims
   printf '%s\n' 'all contract checks passed (560 cases)'
   printf '%s\n' 'all contract checks passed (1108 cases)'
 } > "$TMP_DIR/stale.affirm"
-printf '%s\n' 'current documentation with v0.34.0 and 79/101/757/1706 case counts' > "$TMP_DIR/stale.clean"
+printf '%s\n' 'current documentation with v0.34.0 and 79/101/811/1706 case counts' > "$TMP_DIR/stale.clean"
 if ! grep -qE -- "$STALE_PATTERN" "$TMP_DIR/stale.affirm"; then
   add_detail "stale-claims detector failed to match affirmative fixture"
 fi
@@ -359,7 +360,7 @@ for file in README.md AGENTS.md ROADMAP.md; do
 done
 for file in README.md AGENTS.md; do
   for token in 'tests/integration/run.sh' 'tests/writable-mounted' 'ENOSYS' \
-      '1220' '964' '752' '14936' '1667' '136' '562' '79' '101' '757' '1706' \
+      '1220' '964' '752' '14936' '1667' '136' '562' '79' '101' '811' '1706' \
       '866' '1489' '577' \
       'LINK' 'SYMLINK' 'READLINK' 'MKNOD' 'FALLOCATE' 'COPY_FILE_RANGE' \
       'SETXATTR' 'GETXATTR' 'LISTXATTR' 'REMOVEXATTR' 'FSYNCDIR' 'READDIRPLUS' \
@@ -367,7 +368,7 @@ for file in README.md AGENTS.md; do
       'TMPFILE' 'IOCTL' 'SYNCFS' 'removemapping' 'Fuse.setxattrExt' \
       'negotiatedFlags' 'sessionConfig' 'zeroValidityPolicy' 'DirentPlus.entry' \
       'StatxOut' 'ADP19' 'ADP20' 'ALIAS1–ALIAS9' 'XW1–XW9' 'XS1–XS5' \
-      'PUMP25' 'PUMP26' 'PASS25' 'SMOKE12' 'SMOKE13' 'XM1–XM11'; do
+      'PUMP25' 'PUMP26' 'PUMP27' 'PASS25' 'SMOKE12' 'SMOKE13' 'XM1–XM11'; do
     require_literal "$file" "$token" "$file"
   done
 done
@@ -375,8 +376,8 @@ for token in 'write-intent' 'tests/writable-mounted' 'ENOSYS' 'CAP_SYS_ADMIN' \
     'tests/extended-mounted'; do
   require_literal ROADMAP.md "$token" ROADMAP.md
 done
-for token in 'mountWritable' 'openWritable' '79 cases' '101 cases' '757 cases' '1706 cases' \
-    'PUMP1–PUMP26'; do
+for token in 'mountWritable' 'openWritable' '79 cases' '101 cases' '811 cases' '1706 cases' \
+    'PUMP1–PUMP27' 'PUMP27'; do
   require_literal packages/leanin-fuse-device/README.md "$token" \
     packages/leanin-fuse-device/README.md
 done

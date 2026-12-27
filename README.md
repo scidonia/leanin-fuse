@@ -87,7 +87,8 @@ write-support, and extended-operations delivery history.
 | `tests/` | varies | wire/session/projection/memory and write-model checks including extended wire/session groups, adapter and device contracts including extended dispatch, read-only, dynamic, and writable example composition checks, mounted read-only and writable host/VM suites, the mounted extended-operation suite (`tests/extended-mounted/`), dynamic deterministic and mounted suites, combined integration runner, and C fixtures compiled against `<linux/fuse.h>` |
 
 The core keeps the same split `sc-http-lean` and `leanin-quic` use: the library defines values and
-decisions and performs no I/O; adapters own the device, executor, and tasks.
+decisions and performs no I/O; adapters own the device and the per-request tasks, and run on a
+caller-owned LeanIn runtime whose executor the caller creates and drives.
 
 ## Dynamic snapshots, invalidation, and scopes
 
@@ -265,7 +266,7 @@ Package and composition checks:
 ```sh
 nix develop "path:$PWD" -c bash -c '(cd packages/leanin-fuse && lake build && lake exe leanin-fuse-check)'  # 562 cases (ADP19, ADP20)
 nix develop "path:$PWD" -c bash -c '(cd packages/leanin-fuse-device && lake build)'
-nix develop "path:$PWD" -c bash tests/device/run.sh --deterministic-only       # 79 + 101 + 757 cases across PUMP1–PUMP26 (PUMP25, PUMP26)
+nix develop "path:$PWD" -c bash tests/device/run.sh --deterministic-only       # 79 + 101 + 811 cases across PUMP1–PUMP27 (PUMP25, PUMP26, PUMP27)
 nix develop "path:$PWD" -c bash tests/passthrough/run.sh --deterministic-only  # 1706 cases across PASS1–PASS4, PASS8–PASS16, PASS23–PASS25 (PASS25)
 nix develop "path:$PWD" -c bash tests/example/run.sh            # 866 cases + audit
 nix develop "path:$PWD" -c bash tests/writable-example/run.sh   # 1489 cases across WP1–WP19 + 7 audit checks
@@ -288,7 +289,7 @@ nix develop "path:$PWD" -c bash tests/extended-mounted/scope_audit.sh  # static 
 
 Extended-operation groups are `XW1–XW9` and `XS1–XS5` in the root wire and session checks,
 `ADP19` and `ADP20` in `leanin-fuse-check`, `ALIAS1–ALIAS9` across `FuseMemCheck` and
-`FuseDynamicCheck`, `PUMP25` and `PUMP26` in the device pump contract, `PASS25` in the passthrough
+`FuseDynamicCheck`, `PUMP25`, `PUMP26`, and `PUMP27` in the device pump contract, `PASS25` in the passthrough
 contract, `SMOKE12` and `SMOKE13` in the mounted smokes, and `XM1–XM11` in
 `tests/extended-mounted/`; `tests/extended-mounted/scope_audit.sh` is the static scope and
 evidence audit. The dynamic slice contract executables and their exact counts are listed in
