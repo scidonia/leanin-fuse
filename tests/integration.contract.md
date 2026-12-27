@@ -201,7 +201,7 @@ observable outcome, and why it matters.
   back writable backing opens before or at platform contact, and delegates writable virtual
   writes to userspace with exact statistics.
 
-## IN5 — Combined LeanIn `v0.34.2` pin census across manifests, audits, contracts, and docs
+## IN5 — Combined LeanIn `v0.35.0` pin census across manifests, audits, contracts, and docs
 
 - **Actor:** an integrator or CI job running the static pin audit phase of
   `tests/integration/run.sh`.
@@ -216,24 +216,24 @@ observable outcome, and why it matters.
   detector-control fixtures under `mktemp -d` outside the repository.
 - **When:** run `tests/integration/run.sh`; observe its static phase printing
   `ok IN5/<label>` lines, a final `ok IN5 (5 checks)` line, and exit status. The checks are
-  `manifests-exist-and-pin-v0.34.2`, `no-stale-pin-in-pins-audits-contracts-docs`,
-  `audit-pin-assertions-target-v0.34.2`, `stale-pin-detector-affirmative-control`, and
+  `manifests-exist-and-pin-v0.35.0`, `no-stale-pin-in-pins-audits-contracts-docs`,
+  `audit-pin-assertions-target-v0.35.0`, `stale-pin-detector-affirmative-control`, and
   `final-tree-zero-stale-pins`.
 - **Then:**
   1. all nine directories, including `tests/extended-mounted`, contain a `lakefile.lean` with
      the exact line
-     `require leanin from git "https://github.com/scidonia/leanin" @ "v0.34.2"` and a
-     `lake-manifest.json` with `"rev": "10af664b9d93b25d63bb23b7f5d16472c01a5964"` and
-     `"inputRev": "v0.34.2"`;
+     `require leanin from git "https://github.com/scidonia/leanin" @ "v0.35.0"` and a
+     `lake-manifest.json` with `"rev": "919801f4aae2acb81992d727fce05d5dc84fe33e"` and
+     `"inputRev": "v0.35.0"`;
   2. no stale LeanIn pin tag or revision appears in those lakefiles/manifests, in owned
      contract expectations, or in owned documentation;
-  3. every owned audit script with pin assertions targets `v0.34.2` and its revision and
+  3. every owned audit script with pin assertions targets `v0.35.0` and its revision and
      keeps no affirmative old-pin assertion;
-  4. the same stale-pin detector (including the superseded old pin tag and old revision
-     tokens) matches a temporary fixture containing a stale tag or revision and matches
-     nothing in a temporary clean fixture naming `v0.34.2`; the stale-pin scan exempts only
-     the fenced JSON manifest block in `ROADMAP.md` section 11 and scans every other file and
-     region;
+  4. the same stale-pin detector (including the just-superseded old pin tag and old revision
+     tokens and every earlier pin tag and revision) matches a temporary fixture containing a
+     stale tag or revision and matches nothing in a temporary clean fixture naming `v0.35.0`;
+     the stale-pin scan exempts only the fenced JSON manifest block in `ROADMAP.md` section 12
+     and scans every other file and region;
   5. the final tracked tree contains zero stale pin tags or revisions outside shell detector
      scripts.
 - **Why:** so every LeanIn-dependent package, example, and test materializes the single final
@@ -273,8 +273,8 @@ observable outcome, and why it matters.
   3. owned documents contain no contradictory read-only claim such as `This remains a
      read-only filesystem; no write-support path is included.`, `(read-only; no write
      support)`, or `includes no write-support path`;
-  4. `README.md`, `AGENTS.md`, and `ROADMAP.md` each state the current LeanIn pin `v0.34.2`
-     and revision `10af664b9d93b25d63bb23b7f5d16472c01a5964`;
+  4. `README.md`, `AGENTS.md`, and `ROADMAP.md` each state the current LeanIn pin `v0.35.0`
+     and revision `919801f4aae2acb81992d727fce05d5dc84fe33e`;
   5. `README.md` and `AGENTS.md` document the combined commands
      `tests/integration/run.sh`, `tests/device/run.sh`, `tests/passthrough/run.sh`,
      `tests/mounted/run.sh`, `tests/writable-mounted/run.sh`, `tests/dynamic/run.sh`, and
@@ -286,7 +286,7 @@ observable outcome, and why it matters.
   7. the same stale-claim detector matches a temporary fixture containing a stale read-only
      sentence or a stale count such as `560 cases`, `1108 cases`, `PUMP1–PUMP24`, or
      `all contract checks passed (1108 cases)` and matches nothing in a temporary clean
-     combined fixture naming `v0.34.2`;
+     combined fixture naming `v0.35.0`;
   8. the final tree's owned docs are consistent: all root documents carry both surfaces, the
      extended surface, the current pin and revision, and the combined commands, with no
      forbidden read-only claim and with all owned static audits passing.

@@ -37,7 +37,7 @@ operations are served through the userspace handlers in both modes.
 - `lakefile.lean`, `lean-toolchain`, `lake-manifest.json`: nested package `«extended-mounted»`;
   requires root `fuse` (`../..`), `leanin-fuse` (`../../packages/leanin-fuse`),
   `writable-projection` (`../../examples/writable-projection`), `leanin-fuse-device`
-  (`../../packages/leanin-fuse-device`), and LeanIn git tag `v0.34.2`; toolchain
+  (`../../packages/leanin-fuse-device`), and LeanIn git tag `v0.35.0`; toolchain
   `leanprover/lean4:v4.35.0`; builds library `ExtendedMounted` and executable
   `leanin-fuse-extended-mounted` with the LeanIn/netuv link arguments
   (`.lake/packages/leanin/.lake/build/lib`, `.lake/packages/leanin/leanin-core/.lake/build/lib`,
@@ -367,7 +367,7 @@ exit path.
   `tests/integration/*`, `tests/integration.contract.md`); every path outside that combined set
   is byte-unchanged relative to the base and no untracked path exists outside it;
 - package files, requires and pins (root `fuse`, `leanin-fuse`, `writable-projection`,
-  `leanin-fuse-device`, LeanIn `v0.34.2` manifest pin, Lean `v4.35.0` toolchain), executable
+  `leanin-fuse-device`, LeanIn `v0.35.0` manifest pin, Lean `v4.35.0` toolchain), executable
   target and LeanIn/netuv link arguments;
 - `vm/flake.nix` and `vm/flake.lock` are byte-identical to the `tests/writable-mounted/vm/`
   counterparts and pin nixpkgs `151fa4e8ddfdd8dd25d945ad94ed54a13de9f6e4`;

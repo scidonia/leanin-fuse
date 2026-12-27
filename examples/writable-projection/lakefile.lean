@@ -4,10 +4,10 @@ open Lake DSL
 /-!
 The `writable-projection` example package: a user-scoped writable cached projection with a
 persistent per-user cache and a fake-remote write-through flow, composed from the public
-repository `fuse` library and LeanIn v0.34.2.
+repository `fuse` library and LeanIn v0.35.0.
 
 The package requires the repository root `fuse` library by relative path and pins LeanIn to tag
-`v0.34.2` (commit `10af664b9d93b25d63bb23b7f5d16472c01a5964`). `precompileImports := true` is
+`v0.35.0` (commit `919801f4aae2acb81992d727fce05d5dc84fe33e`). `precompileImports := true` is
 needed because Lean 4.35 elaborates non-module files whose imported LeanIn modules carry
 `@[extern]`-backed initializers.
 -/
@@ -21,7 +21,7 @@ package «writable-projection» where
   fixedToolchain := true
   precompileImports := true
 
-require leanin from git "https://github.com/scidonia/leanin" @ "v0.34.2"
+require leanin from git "https://github.com/scidonia/leanin" @ "v0.35.0"
 require fuse from "../.."
 
 /-- The writable-projection library. Its root module is `WritableProjection`; the submodule

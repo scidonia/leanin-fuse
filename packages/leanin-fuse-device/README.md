@@ -31,7 +31,7 @@ handlers or individual blocking calls run on a `LeanIn.Runtime.BlockingPool` thr
 in-flight handler observe interruption or stop cooperatively.
 
 The package requires the repository root `fuse` library by relative path and pins LeanIn to tag
-`v0.34.2` (commit `10af664b9d93b25d63bb23b7f5d16472c01a5964`, which contains the `IoSource` and
+`v0.35.0` (commit `919801f4aae2acb81992d727fce05d5dc84fe33e`, which contains the `IoSource` and
 blocking-pool primitives). The C shim is built by Lake as the `extern_lib fuse_device_shim` from
 `c/fuse_device_shim.c` against the active `<linux/fuse.h>`, so its ioctl numbers, passthrough
 flags, and ABI sizes — including `struct fuse_backing_map` and the `uint32_t` backing-close

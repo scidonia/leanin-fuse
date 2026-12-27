@@ -359,10 +359,10 @@ the outcome that must hold, and the requirement intent. Check groups use the sam
   scans the Lean sources; run `tests/writable-example/run.sh` and
   `tests/writable-example/audit.sh`.
 - **Then:** every listed package/check file is present as a regular file; `lakefile.lean`
-  contains exact `require leanin from git "https://github.com/scidonia/leanin" @ "v0.34.2"`,
+  contains exact `require leanin from git "https://github.com/scidonia/leanin" @ "v0.35.0"`,
   `require fuse from "../.."`, and `lean_exe «writable-projection-check»` with
   `srcDir := "../../tests/writable-example"`; `lake-manifest.json` contains the exact LeanIn
-  rev `10af664b9d93b25d63bb23b7f5d16472c01a5964`, inputRev `v0.34.2`, fuse dir `../..`, and
+  rev `919801f4aae2acb81992d727fce05d5dc84fe33e`, inputRev `v0.35.0`, fuse dir `../..`, and
   package name `«writable-projection»`; `lean-toolchain` is `leanprover/lean4:v4.35.0`; the root
   module imports all four submodules and documents `Service.handleRequestAsync`; the check
   contains `Service.handleRequestAsync` and exactly one `LeanIn.Sched.Executor.new` occurrence;

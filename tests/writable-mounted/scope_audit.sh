@@ -239,7 +239,7 @@ else
   ok "package-files-present"
   detail=""
   for line in \
-    'require leanin from git "https://github.com/scidonia/leanin" @ "v0.34.2"' \
+    'require leanin from git "https://github.com/scidonia/leanin" @ "v0.35.0"' \
     'require fuse from "../.."' \
     'require «leanin-fuse» from "../../packages/leanin-fuse"' \
     'require «writable-projection» from "../../examples/writable-projection"' \
@@ -251,7 +251,7 @@ else
   while IFS= read -r line; do
     [ -z "$line" ] && continue
     case "$line" in
-      'require leanin from git "https://github.com/scidonia/leanin" @ "v0.34.2"'|\
+      'require leanin from git "https://github.com/scidonia/leanin" @ "v0.35.0"'|\
       'require fuse from "../.."'|\
       'require «leanin-fuse» from "../../packages/leanin-fuse"'|\
       'require «writable-projection» from "../../examples/writable-projection"'|\
@@ -281,8 +281,8 @@ else
     '"dir": "../../examples/writable-projection"' \
     '"dir": "../../packages/leanin-fuse-device"' \
     '"url": "https://github.com/scidonia/leanin"' \
-    '"inputRev": "v0.34.2"' \
-    '"rev": "10af664b9d93b25d63bb23b7f5d16472c01a5964"'; do
+    '"inputRev": "v0.35.0"' \
+    '"rev": "919801f4aae2acb81992d727fce05d5dc84fe33e"'; do
     grep -qF -- "$check" "$manifest" || detail="${detail}${detail:+; }manifest missing $check"
   done
   if [ -z "$detail" ]; then

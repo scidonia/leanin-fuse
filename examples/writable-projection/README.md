@@ -1,7 +1,7 @@
 # `writable-projection`
 
 A consumer reference example that composes the public `Fuse` library (`Fuse.Provider`,
-`Fuse.Mem`, `Fuse.Projection`) with LeanIn v0.34.2 blocking, runtime, task, and sync primitives
+`Fuse.Mem`, `Fuse.Projection`) with LeanIn v0.35.0 blocking, runtime, task, and sync primitives
 into a user-scoped writable cached projection. It adds a persistent per-user cache, a virtual
 `.metadata.json` per directory, fresh per-open permission evaluation, and a `RemoteStorage`
 write-through flow, and it composes the extended operation surface — `SYMLINK`/`READLINK`, hard
@@ -14,7 +14,7 @@ metadata, permission, extended-operation, or write-through backend API to the li
 ## Package layout
 
 - `lakefile.lean`, `lean-toolchain`, `lake-manifest.json` — package `«writable-projection»`;
-  requires `leanin` at `v0.34.2` and `fuse` from `../..`; default library `WritableProjection`
+  requires `leanin` at `v0.35.0` and `fuse` from `../..`; default library `WritableProjection`
   and non-default executable `writable-projection-check` rooted at `../../tests/writable-example`.
 - `WritableProjection.lean` — root module importing the four submodules.
 - `WritableProjection/Types.lean` — `Config`, cache layout/encoding, injected `RemoteStorage` and
