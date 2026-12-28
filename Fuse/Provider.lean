@@ -970,22 +970,52 @@ private def comparePath : Path → Path → Ordering
     | .eq => comparePath as bs
     | other => other
 
-private partial def mergeByPath (a b : List (Path × Entry)) : List (Path × Entry) :=
-  match a, b with
-  | [], ys => ys
-  | xs, [] => xs
-  | (pa, ea) :: xs, (pb, eb) :: ys =>
-    match comparePath pa pb with
-    | .gt => (pb, eb) :: mergeByPath ((pa, ea) :: xs) ys
-    | _ => (pa, ea) :: mergeByPath xs ((pb, eb) :: ys)
+private partial def mergeSortedAux {α : Type} (cmp : α → α → Ordering) (acc : List α) :
+    List α → List α → List α
+  | [], [] => acc.reverse
+  | [], y :: ys => mergeSortedAux cmp (y :: acc) [] ys
+  | x :: xs, [] => mergeSortedAux cmp (x :: acc) xs []
+  | x :: xs, y :: ys =>
+    match cmp x y with
+    | .gt => mergeSortedAux cmp (y :: acc) (x :: xs) ys
+    | _ => mergeSortedAux cmp (x :: acc) xs (y :: ys)
 
-private partial def sortByPath (items : List (Path × Entry)) : List (Path × Entry) :=
+private partial def mergeSorted {α : Type} (cmp : α → α → Ordering) (a b : List α) :
+    List α :=
+  mergeSortedAux cmp [] a b
+
+private partial def sortWith {α : Type} (cmp : α → α → Ordering) (items : List α) :
+    List α :=
   match items with
   | [] => []
   | [item] => [item]
   | _ =>
     let half := items.length / 2
-    mergeByPath (sortByPath (items.take half)) (sortByPath (items.drop half))
+    mergeSorted cmp (sortWith cmp (items.take half)) (sortWith cmp (items.drop half))
+
+private partial def dedupeSortedByAux {α : Type} (cmp : α → α → Ordering)
+    (acc : List α) (prev : Option α) : List α → List α
+  | [] => acc.reverse
+  | x :: xs =>
+    match prev with
+    | none => dedupeSortedByAux cmp (x :: acc) (some x) xs
+    | some p =>
+      match cmp p x with
+      | .eq => dedupeSortedByAux cmp acc (some p) xs
+      | _ => dedupeSortedByAux cmp (x :: acc) (some x) xs
+
+private def dedupeSortedBy {α : Type} (cmp : α → α → Ordering) (items : List α) :
+    List α :=
+  dedupeSortedByAux cmp [] none items
+
+private def sortByPath (items : List (Path × Entry)) : List (Path × Entry) :=
+  sortWith (fun a b => comparePath a.1 b.1) items
+
+private def sortMetaByPath (items : List (Path × Metadata)) : List (Path × Metadata) :=
+  sortWith (fun a b => comparePath a.1 b.1) items
+
+private def sortPathsByPath (paths : List Path) : List Path :=
+  sortWith comparePath paths
 
 private partial def groupByHeadSorted :
     List (Path × Entry) → List (String × List (Path × Entry))
@@ -1334,18 +1364,9 @@ private def snapshotEffectiveEntries (snap : Snapshot) : List (Path × Entry) :=
     | none => nested
   sortByPath all
 
-private partial def dropSamePath (path : Path) :
-    List (Path × Entry) → List (Path × Entry)
-  | [] => []
-  | (p, e) :: rest =>
-    match comparePath path p with
-    | .eq => dropSamePath path rest
-    | _ => (p, e) :: rest
-
-private partial def dedupeSorted :
-    List (Path × Entry) → List (Path × Entry)
-  | [] => []
-  | (p, e) :: rest => (p, e) :: dedupeSorted (dropSamePath p rest)
+private def dedupeSorted (items : List (Path × Entry)) :
+    List (Path × Entry) :=
+  dedupeSortedBy (fun a b => comparePath a.1 b.1) items
 
 private def stateEffectiveEntries (state : State) : List (Path × Entry) :=
   dedupeSorted
@@ -1375,20 +1396,11 @@ private partial def diffEntriesSorted :
         diffEntriesSorted orest nrest ((pn, some en) :: changes) (pn :: changed)
           removed
 
-private def insertMetaPair (pair : Path × Metadata) :
-    List (Path × Metadata) → List (Path × Metadata)
-  | [] => [pair]
-  | existing :: rest =>
-    let existingPath := existing.1
-    match comparePath pair.1 existingPath with
-    | .lt => pair :: existing :: rest
-    | .eq => existing :: rest
-    | .gt => existing :: insertMetaPair pair rest
-
 private def effectiveMetadata (records : List MetadataRecord) (scope : UserScope) :
     List (Path × Metadata) :=
-  (records.filter (fun record => record.scope == scope)).foldl
-    (fun acc record => insertMetaPair (record.path, record.metadata) acc) []
+  let pairs := (records.filter (fun record => record.scope == scope)).map
+    (fun record => (record.path, record.metadata))
+  dedupeSortedBy (fun a b => comparePath a.1 b.1) (sortMetaByPath pairs)
 
 private partial def diffMetadataSorted :
     List (Path × Metadata) → List (Path × Metadata) →
@@ -1412,16 +1424,8 @@ private partial def diffMetadataSorted :
       else
         diffMetadataSorted orest nrest ((pn ++ [metadataFileName]) :: changed) removed
 
-private partial def insertPathSorted (path : Path) : List Path → List Path
-  | [] => [path]
-  | other :: rest =>
-    match comparePath path other with
-    | .lt => path :: other :: rest
-    | .eq => other :: rest
-    | .gt => other :: insertPathSorted path rest
-
 private def sortPathsUnique (paths : List Path) : List Path :=
-  paths.foldl (fun acc path => insertPathSorted path acc) []
+  dedupeSortedBy comparePath (sortPathsByPath paths)
 
 private partial def setAtList (i : Nat) (value : DirChild) :
     List DirChild → List DirChild

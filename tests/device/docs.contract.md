@@ -139,7 +139,7 @@ the observable outcome, and why it matters.
   11. **root-docs:** `README.md`, `AGENTS.md`, and `ROADMAP.md` each contain `v0.35.0` and the
       LeanIn rev `919801f4aae2acb81992d727fce05d5dc84fe33e`; `README.md` and `AGENTS.md` carry
       `tests/integration/run.sh`, the write-support token `tests/writable-mounted`, `ENOSYS`,
-      the current counts `1220`, `964`, `752`, `14936`, `1667`, `136`, `562`, `79`, `101`,
+      the current counts `1220`, `964`, `752`, `14936`, `1675`, `136`, `562`, `79`, `101`,
       `811`, `1706`, `866`, `1489`, and `577`, and the extended-operation/API/group tokens
       `LINK`, `SYMLINK`, `READLINK`, `MKNOD`, `FALLOCATE`, `COPY_FILE_RANGE`, `SETXATTR`,
       `GETXATTR`, `LISTXATTR`, `REMOVEXATTR`, `FSYNCDIR`, `READDIRPLUS`, `LSEEK`, `STATX`,

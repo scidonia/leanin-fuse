@@ -3753,6 +3753,193 @@ def dyn17Group : CheckGroup :=
         fContent3 storedFAttr2
   { name := "DYN17", cases := cases }
 
+-- DYN18 ------------------------------------------------------------------------------------------
+
+private partial def buildLargeLeaves (dirPath : Path) (j : Nat) (inoBase : Nat)
+    (version : UInt64) (acc : List Entry) : List Entry :=
+  if j >= 25 then acc
+  else
+    let leaf : Entry :=
+      { path := dirPath ++ ["f" ++ toString j],
+        kind := .backing (Int32.ofNat (inoBase + j)),
+        attr := backingAttr (UInt64.ofNat (inoBase + j)) 32 20,
+        contentVersion := version }
+    buildLargeLeaves dirPath (j + 1) inoBase version (leaf :: acc)
+
+private partial def buildLargeDirs (g : Nat) (gPath : Path) (j : Nat)
+    (version : UInt64) (acc : List Entry) : List Entry :=
+  if j >= 100 then acc
+  else
+    let dPath := gPath ++ ["d" ++ toString j]
+    let dIno : Nat := 1000 + g * 100 + j
+    let dEntry : Entry :=
+      { path := dPath, kind := .directory,
+        attr := dirAttr (UInt64.ofNat dIno) 10 }
+    let acc := buildLargeLeaves dPath 0 (500000 + g * 10000 + j * 100) version
+      (dEntry :: acc)
+    buildLargeDirs g gPath (j + 1) version acc
+
+private partial def buildLargeGroups (g : Nat) (version : UInt64)
+    (acc : List Entry) : List Entry :=
+  if g >= 40 then acc
+  else
+    let gPath := ["g" ++ toString g]
+    let gEntry : Entry :=
+      { path := gPath, kind := .directory,
+        attr := dirAttr (UInt64.ofNat (500 + g)) 5 }
+    let acc := buildLargeDirs g gPath 0 version (gEntry :: acc)
+    buildLargeGroups (g + 1) version acc
+
+private def buildLargeEntries (version : UInt64) : List Entry :=
+  let rootEntry : Entry := { path := [], kind := .directory, attr := dirAttr 1 1 }
+  buildLargeGroups 0 version [rootEntry]
+
+private partial def buildLargeMetadataLoop (scope : UserScope) (version : UInt64)
+    (idx : Nat) (acc : List MetadataRecord) : List MetadataRecord :=
+  if idx >= 3987 then acc
+  else
+    let g := idx / 100
+    let d := idx % 100
+    let record : MetadataRecord :=
+      { scope := scope, path := ["g" ++ toString g, "d" ++ toString d],
+        metadata := { version := version, entries := [("k", "v")] } }
+    buildLargeMetadataLoop scope version (idx + 1) (record :: acc)
+
+private def buildLargeMetadata (scope : UserScope) (version : UInt64) :
+    List MetadataRecord :=
+  buildLargeMetadataLoop scope version 0 []
+
+private def comparePathLocal : Path → Path → Ordering
+  | [], [] => .eq
+  | [], _ => .lt
+  | _, [] => .gt
+  | a :: as, b :: bs =>
+    match String.compare a b with
+    | .eq => comparePathLocal as bs
+    | other => other
+
+private def strictlyAscendingPaths (paths : List Path) : Bool :=
+  let rec loop : List Path → Option Path → Bool
+    | [], _ => true
+    | p :: rest, none => loop rest (some p)
+    | p :: rest, some prev =>
+      match comparePathLocal prev p with
+      | .lt => loop rest (some p)
+      | _ => false
+  loop paths none
+
+private def resolvedKind? : Resolution → Option NodeKind
+  | .found target _ => some target.kind
+  | _ => none
+
+def dyn18Group : IO CheckGroup := do
+  let scopeA : UserScope := { uid := 1000, gid := 2000 }
+  let scopeB : UserScope := { uid := 1001, gid := 2001 }
+  let rootEntry : Entry := { path := [], kind := .directory, attr := dirAttr 1 1 }
+  let storeDir : Entry := { path := ["store"], kind := .directory, attr := dirAttr 10 2 }
+  let aDir : Entry := { path := ["a"], kind := .directory, attr := dirAttr 11 3 }
+  let qDir : Entry := { path := ["q"], kind := .directory, attr := dirAttr 12 4 }
+  let zDir : Entry := { path := ["z"], kind := .directory, attr := dirAttr 13 5 }
+  let storeB : Entry :=
+    { path := ["store", "b"], kind := .backing 20, attr := backingAttr 20 100 10,
+      contentVersion := 1 }
+  let storeC1 : Entry :=
+    { path := ["store", "c"], kind := .backing 21, attr := backingAttr 21 200 11,
+      contentVersion := 1 }
+  let storeC2 : Entry :=
+    { path := ["store", "c"], kind := .backing 21, attr := backingAttr 21 200 11,
+      contentVersion := 2 }
+  let storedMeta1 : Entry :=
+    { path := ["store", metadataFileName], kind := .backing 22,
+      attr := backingAttr 22 60 12, contentVersion := 1 }
+  let storedMeta2 : Entry :=
+    { path := ["store", metadataFileName], kind := .backing 22,
+      attr := backingAttr 22 61 14, contentVersion := 2 }
+  let storeNew : Entry :=
+    { path := ["store", "new"], kind := .backing 23, attr := backingAttr 23 50 13,
+      contentVersion := 1 }
+  let mStore2 : Metadata := { version := 2, entries := [("k", "s2")] }
+  let mStore3 : Metadata := { version := 3, entries := [("k", "s3")] }
+  let mStore9 : Metadata := { version := 9, entries := [("k", "s9")] }
+  let mStore10 : Metadata := { version := 10, entries := [("k", "s10")] }
+  let mStore99 : Metadata := { version := 99, entries := [("k", "s99")] }
+  let mQ1 : Metadata := { version := 1, entries := [("k", "q1")] }
+  let mA4 : Metadata := { version := 4, entries := [("k", "a4")] }
+  let mZSub6 : Metadata := { version := 6, entries := [("k", "z6")] }
+  let mB7 : Metadata := { version := 7, entries := [("k", "b7")] }
+  let mB8 : Metadata := { version := 8, entries := [("k", "b8")] }
+  let initialState : State :=
+    { baseEntries :=
+        [ rootEntry, storeDir, aDir, qDir, zDir, storeB, storeC1, storedMeta1 ]
+      metadata :=
+        [ { scope := scopeA, path := ["store"], metadata := mStore2 },
+          { scope := scopeA, path := ["q"], metadata := mQ1 },
+          { scope := scopeA, path := ["store"], metadata := mStore9 },
+          { scope := scopeA, path := ["a"], metadata := mA4 },
+          { scope := scopeB, path := ["store"], metadata := mB7 } ] }
+  let stateDesired : State :=
+    { baseEntries :=
+        [ rootEntry, aDir, storeDir, zDir, storeC2, storeNew, storedMeta2 ]
+      metadata :=
+        [ { scope := scopeA, path := ["store"], metadata := mStore3 },
+          { scope := scopeA, path := ["a"], metadata := mA4 },
+          { scope := scopeA, path := ["store"], metadata := mStore99 },
+          { scope := scopeA, path := ["z", "sub"], metadata := mZSub6 },
+          { scope := scopeB, path := ["store"], metadata := mB8 } ] }
+  let stateDupChanged : State :=
+    { initialState with
+      metadata :=
+        [ { scope := scopeA, path := ["store"], metadata := mStore2 },
+          { scope := scopeA, path := ["q"], metadata := mQ1 },
+          { scope := scopeA, path := ["store"], metadata := mStore10 },
+          { scope := scopeA, path := ["a"], metadata := mA4 },
+          { scope := scopeB, path := ["store"], metadata := mB7 } ] }
+  let snapInitial := Snapshot.ofState initialState scopeA 5
+  let (snapRefreshed, reportSmall) := Snapshot.refresh snapInitial stateDesired
+  let metaPath : Path := ["store", metadataFileName]
+  let expectedChanged : List Path :=
+    [ ["store", metadataFileName], ["store", "c"], ["store", "new"],
+      ["z", "sub", metadataFileName] ]
+  let expectedRemoved : List Path :=
+    [ ["q"], ["q", metadataFileName], ["store", "b"] ]
+  let (resolveRefreshed, _) := Snapshot.resolve snapRefreshed metaPath
+  let (resolveInitial, _) := Snapshot.resolve snapInitial metaPath
+  let expectedRefreshedKind : Option NodeKind :=
+    some (.virtual { version := 3, data := Metadata.renderJson mStore3 })
+  let expectedInitialKind : Option NodeKind :=
+    some (.virtual { version := 2, data := Metadata.renderJson mStore2 })
+  let (snapNoop, reportNoop) := Snapshot.refresh snapInitial stateDupChanged
+  let stateLargeInitial : State :=
+    { baseEntries := buildLargeEntries 1, metadata := buildLargeMetadata scopeA 1 }
+  let stateLargeDesired : State :=
+    { baseEntries := buildLargeEntries 2, metadata := buildLargeMetadata scopeA 2 }
+  let snapLargeInitial := Snapshot.ofState stateLargeInitial scopeA 1
+  let t0 ← IO.monoMsNow
+  let (_, reportLarge) := Snapshot.refresh snapLargeInitial stateLargeDesired
+  let largeChangedLength := reportLarge.changed.length
+  let t1 ← IO.monoMsNow
+  let elapsedMs := t1 - t0
+  IO.println s!"info DYN18 large refresh elapsed {elapsedMs} ms"
+  let cases : List CheckCase :=
+    [ checkEq "refresh changed lists ascending deduped entry and metadata paths"
+        expectedChanged reportSmall.changed
+    , checkEq "refresh removed lists ascending entry and metadata paths"
+        expectedRemoved reportSmall.removed
+    , checkEq "stored metadata path collision appears once" (1 : Nat)
+        (reportSmall.changed.filter (fun p => p == metaPath)).length
+    , checkEq "refreshed metadata resolution uses first desired record"
+        expectedRefreshedKind (resolvedKind? resolveRefreshed)
+    , checkEq "initial metadata resolution uses first initial record"
+        expectedInitialKind (resolvedKind? resolveInitial)
+    , checkBool "duplicate later metadata record refresh is a no-op"
+        (snapNoop == snapInitial && snapNoop.generation == 5 &&
+          reportNoop == ({ generation := 5 } : RefreshReport))
+    , checkBool "large refresh completes within 30000 ms" (elapsedMs <= 30000)
+    , checkBool "large refresh report binds count generation removal and strict order"
+        (largeChangedLength == 103987 && reportLarge.generation == 2 &&
+          reportLarge.removed == [] && strictlyAscendingPaths reportLarge.changed) ]
+  pure { name := "DYN18", cases := cases }
+
 -- ALIAS4 -----------------------------------------------------------------------------------------
 
 def alias4Group : CheckGroup :=
@@ -4103,9 +4290,10 @@ def alias6Group : CheckGroup :=
   { name := "ALIAS6", cases := cases }
 
 def main : IO Unit := do
+  let dyn18 ← dyn18Group
   let groups := [dyn3Group, dyn4Group, dyn1Group, dyn5Group, dyn8Group, dyn9Group,
     dyn10Group, dyn2Group, dyn6Group, dyn7Group, dyn11Group, dyn12Group,
-    dyn13Group, dyn14Group, dyn15Group, dyn16Group, dyn17Group,
+    dyn13Group, dyn14Group, dyn15Group, dyn16Group, dyn17Group, dyn18,
     alias4Group, alias6Group]
   let ok ← runGroups groups
   if !ok then IO.Process.exit 1

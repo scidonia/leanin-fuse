@@ -384,7 +384,7 @@ for file in README.md AGENTS.md ROADMAP.md; do
 done
 for file in README.md AGENTS.md; do
   for token in 'tests/integration/run.sh' 'tests/writable-mounted' 'ENOSYS' \
-      '1220' '964' '752' '14936' '1667' '136' '562' '79' '101' '811' '1706' \
+      '1220' '964' '752' '14936' '1675' '136' '562' '79' '101' '811' '1706' \
       '866' '1489' '577' \
       'LINK' 'SYMLINK' 'READLINK' 'MKNOD' 'FALLOCATE' 'COPY_FILE_RANGE' \
       'SETXATTR' 'GETXATTR' 'LISTXATTR' 'REMOVEXATTR' 'FSYNCDIR' 'READDIRPLUS' \
