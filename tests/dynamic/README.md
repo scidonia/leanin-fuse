@@ -403,7 +403,7 @@ nix develop "path:$PWD" -c bash -c '
 | `leanin-fuse-dynamic-delta-contract-check` | `DYNAD10` | 18 |
 
 The five slice executables total 265 deterministic cases. Their behavior contracts are
-`adapter.contract.md` and `pump.contract.md`; `tests/FuseDynamicCheck.lean` (1667 cases, including
+`adapter.contract.md` and `pump.contract.md`; `tests/FuseDynamicCheck.lean` (1675 cases, including
 the extended-operation and alias-group snapshot checks) and `tests/FuseNotificationCheck.lean`
 (136 cases) cover the pure core layers, and `tests/dynamic.contract.md` and
 `tests/notification.contract.md` record those pure scenarios.

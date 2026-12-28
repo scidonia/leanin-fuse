@@ -1074,7 +1074,7 @@ Every LeanIn-dependent package and test pins `v0.35.0` (commit
 `919801f4aae2acb81992d727fce05d5dc84fe33e`). The combined documented check commands and counts on
 the extended-operations tree are the observed runs: root `fuse-check` 1220 (including `XW1–XW9`),
 `fuse-session-check` 964 (including `XS1–XS5`), `FuseProjectionCheck` 752, `FuseMemCheck` 14936
-(including `ALIAS1–ALIAS3`, `ALIAS5`, and `ALIAS7–ALIAS9`), `FuseDynamicCheck` 1667
+(including `ALIAS1–ALIAS3`, `ALIAS5`, and `ALIAS7–ALIAS9`), `FuseDynamicCheck` 1675
 (including `ALIAS4` and `ALIAS6`), `FuseNotificationCheck` 136;
 `leanin-fuse-check` 562 (including `ADP19`/`ADP20`); device checks 79, shim contract 101, pump
 contract 811 across `PUMP1–PUMP27` (`PUMP25`/`PUMP26`/`PUMP27`); passthrough contract 1706 across
@@ -1654,3 +1654,21 @@ first-record-wins semantics. The single JSON block below records the manifest fo
   ]
 }
 ```
+
+## 14. Provider refresh sort delivery (v0.6.3)
+
+`Fuse.Provider.Snapshot.refresh` replaces the quadratic linear-insertion sorts in
+`effectiveMetadata` and `sortPathsUnique` with a stable comparator-parameterized merge sort
+(O(n log n)) plus linear adjacent dedupe keeping the first `.metadata.json` record on duplicate
+paths. Path ordering remains component-wise `String.compare`. `dedupeSorted` now uses the same
+tail-recursive linear dedupe, and `insertChildSortedList` is unchanged (refresh inserts only
+genuinely added children; the large publish's directories have moderate fan-out, and this is not
+the quadratic path). The pure module still imports only `Fuse.Projection`.
+
+The `FuseDynamicCheck` suite is 1675 cases; DYN18 adds 8 cases covering unsorted changed/removed
+ordering and dedupe, first-record-wins duplicate metadata on initial and refreshed resolve, no-op
+when only a shadowed duplicate changes, and a 100,000-leaf / 3,987-metadata refresh whose elapsed
+bound is 30,000 ms. Measured performance: the fixed implementation completes that refresh in
+~4.8 s on this host, while the prior linear-insertion implementation did not complete the same
+100,000-leaf / 3,987-metadata input within 120 s and took ~35.4 s on a 12,000-leaf /
+500-metadata probe against a 4 s bound (fixed ~0.8 s).
