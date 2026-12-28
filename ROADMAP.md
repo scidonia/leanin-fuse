@@ -1573,7 +1573,7 @@ metered lifecycle counters, bounded owner-wait slice, carrying the #332 cross-ca
 fix) and re-verifies the multi-carrier mounted smoke. The single JSON block below records the
 manifest for `dag/leanin-pin-0350`:
 
-```json
+```text
 {
   "version": 2,
   "collector": "dag/leanin-pin-0350",
@@ -1606,6 +1606,50 @@ manifest for `dag/leanin-pin-0350`:
         "root checks, package/device/passthrough/example/dynamic/mounted checks, scope audits, stale-API census, integration runner, and docs audit green on the final tree"
       ],
       "commit": "Pin LeanIn v0.35.0"
+    }
+  ]
+}
+```
+
+## 13. Provider refresh sort work-DAG manifest
+
+This DAG removes the quadratic linear-insertion sorts in `Fuse.Provider.Snapshot.refresh`
+(`sortPathsUnique` and `effectiveMetadata`) that stall the first large progressive publish,
+replacing them with an O(n log n) path sort and adjacent dedupe while preserving ordering and
+first-record-wins semantics. The single JSON block below records the manifest for
+`dag/provider-refresh-sort`:
+
+```json
+{
+  "version": 2,
+  "collector": "dag/provider-refresh-sort",
+  "base": "main",
+  "merge": "merge",
+  "delivery": "branch",
+  "ci": "advisory",
+  "gate": "nix develop \"path:$PWD\" -c bash -c 'set -e; lake build; lake build fuse-check fuse-session-check; lake exe fuse-check; lake exe fuse-session-check; for f in tests/FuseProjectionCheck.lean tests/FuseMemCheck.lean tests/FuseDynamicCheck.lean tests/FuseNotificationCheck.lean; do if [ -f \"$f\" ]; then lake env lean --run \"$f\"; fi; done; (cd packages/leanin-fuse && lake build && lake exe leanin-fuse-check); (cd packages/leanin-fuse-device && lake build && lake build leanin-fuse-device-check leanin-fuse-shim-contract-check leanin-fuse-pump-contract-check leanin-fuse-integration-check leanin-fuse-mounted-smoke leanin-fuse-dynamic-contract-check leanin-fuse-passthrough-contract-check leanin-fuse-mounted-passthrough); bash tests/device/run.sh; bash tests/passthrough/run.sh --deterministic-only; bash tests/passthrough/PassthroughScopeCheck.sh; bash tests/example/run.sh; bash tests/writable-example/run.sh; bash tests/dynamic-example/run.sh; for d in tests/mounted tests/writable-mounted tests/extended-mounted tests/dynamic examples/cached-projection examples/writable-projection examples/dynamic-projection; do if [ -f \"$d/lakefile.lean\" ]; then (cd \"$d\" && lake build); fi; done; bash tests/mounted/scope_audit.sh; bash tests/mounted/stale_api_census.sh; bash tests/writable-mounted/scope_audit.sh; bash tests/extended-mounted/scope_audit.sh; bash tests/integration/run.sh; bash tests/device/docs_audit.sh'",
+  "interfaces": [],
+  "settlements": [],
+  "items": [
+    {
+      "id": "F1",
+      "title": "Eliminate quadratic provider refresh sorting",
+      "outcome": "Fuse.Provider Snapshot.refresh sorts changed/removed paths and effective metadata with an O(n log n) path sort and linear adjacent dedupe instead of linear insertion into a sorted list, preserving exact ordering and first-record-wins dedupe semantics; a large progressive publish (100k changed paths, ~4k metadata records) completes in linear-logarithmic time rather than pegging a carrier for minutes; Provider check coverage pins the ordering/dedup equivalence and large-input performance, and root/package/device/example/mounted/integration/docs checks stay green.",
+      "dependsOn": [],
+      "ownedPaths": [
+        "Fuse/Provider.lean",
+        "tests/",
+        "README.md",
+        "AGENTS.md",
+        "ROADMAP.md"
+      ],
+      "profile": "Standard",
+      "workflow": "build-first",
+      "evidence": [
+        "large-input Provider refresh check (100k changed paths and thousands of metadata records) completes within a small deterministic bound on the fixed tree while the base tree takes quadratic time/grows superlinearly; semantics check proves sorted unique order and first-metadata-wins equivalence with the old insertion behavior",
+        "root checks and package leanin-fuse/device checks pass; full manifest gate green"
+      ],
+      "commit": "Sort provider snapshot paths and metadata in O(n log n)"
     }
   ]
 }
