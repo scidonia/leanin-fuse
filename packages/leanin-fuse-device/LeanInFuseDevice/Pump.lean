@@ -314,6 +314,7 @@ structure Pump where
   private abortSignal : LeanIn.Task.Join Unit
   private emitMutex : LeanIn.Task.Sync.Mutex
   private emitterGroup : LeanIn.Task.Sync.WaitGroup
+  private requestGroup : LeanIn.Task.Sync.WaitGroup
 
 namespace Pump
 
@@ -369,6 +370,7 @@ def new (config : Config) (fuse stop : Source) (handler : Handler)
     (LeanIn.Task.Join.new : IO (LeanIn.Task.Join Unit))
   let emitMutex ← LeanIn.Task.Sync.Mutex.new
   let emitterGroup ← LeanIn.Task.Sync.WaitGroup.new
+  let requestGroup ← LeanIn.Task.Sync.WaitGroup.new
   let onPumpCell ← Std.Mutex.new (none : Option (Unit → IO Unit))
   let callbacks : HookCallbacks :=
     { onShutdown := hooks.onShutdown
@@ -378,7 +380,7 @@ def new (config : Config) (fuse stop : Source) (handler : Handler)
       onBeforeClose := hooks.onBeforeClose }
   let pump : Pump :=
     { config, fuse, stop, handler, hooks := callbacks, onPumpCell, state, replySignal,
-      replyCapacity, inFlightCapacity, abortSignal, emitMutex, emitterGroup }
+      replyCapacity, inFlightCapacity, abortSignal, emitMutex, emitterGroup, requestGroup }
   onPumpCell.atomically do
     set (some (fun () => hooks.onPump pump))
   pure pump
@@ -632,9 +634,11 @@ private def abortOnWriteFailure (pump : Pump) (err : Error) :
 /-- One dispatched request's LeanIn task: run the handler, settle the unique through
 `Fuse.Session.onReply`, and enqueue the single complete encoded reply frame (if the session emits
 one) atomically with removing the pending handle. The reply correlates to the requesting unique and
-is emitted at most once. A write-side abort filters the frame out. -/
+is emitted at most once. A write-side abort filters the frame out. Finishing one unit of
+`requestGroup` is the last step, so the shutdown drain observes a fully settled request without the
+pump retaining a handle to it. -/
 private def requestTask (pump : Pump) (request : Fuse.Request) (context : InterruptContext) :
-    LeanIn.Task.Async (Except Fuse.Errno Fuse.Reply) := do
+    LeanIn.Task.Async Unit := do
   let result ← pump.handler.handle request context
   let _ ← LeanIn.Task.Sync.Semaphore.acquire pump.replyCapacity
   let frames ← pump.modifyState fun st =>
@@ -654,14 +658,11 @@ private def requestTask (pump : Pump) (request : Fuse.Request) (context : Interr
     releaseCount pump.replyCapacity 1
   releaseCount pump.replySignal frames.length
   releaseCount pump.inFlightCapacity 1
-  pure result
+  LeanIn.Task.Async.ofIO pump.requestGroup.done
 
-private structure ActionEffects where
-  tasks : List (LeanIn.Task.Task (Except Fuse.Errno Fuse.Reply)) := []
-  stop : Bool := false
-
+/-- Perform one session action, returning whether it stops the pump. -/
 private def performAction (pump : Pump) (action : Fuse.Session.Action) :
-    LeanIn.Task.Async ActionEffects := do
+    LeanIn.Task.Async Bool := do
   match action with
   | .dispatch request =>
       let push ← LeanIn.Task.Async.resumeShared
@@ -670,8 +671,9 @@ private def performAction (pump : Pump) (action : Fuse.Session.Action) :
         { unique := request.header.unique, context := context }
       pump.modifyState fun st =>
         ((), { st with pending := st.pending ++ [handle] })
-      let task ← LeanIn.Task.Async.spawn (pump.requestTask request context)
-      pure { tasks := [task] }
+      LeanIn.Task.Async.ofIO (pump.requestGroup.add 1)
+      let _ ← LeanIn.Task.Async.spawn (pump.requestTask request context)
+      pure false
   | .reply unique result =>
       let frame := encodeReplyFrame unique result
       let _ ← LeanIn.Task.Sync.Semaphore.acquire pump.replyCapacity
@@ -684,33 +686,31 @@ private def performAction (pump : Pump) (action : Fuse.Session.Action) :
         releaseCount pump.replySignal 1
       else
         releaseCount pump.replyCapacity 1
-      pure {}
+      pure false
   | .forget nodeid nlookup =>
       pump.handler.forget nodeid nlookup
-      pure {}
+      pure false
   | .batchForget items =>
       items.forM fun item => pump.handler.forget item.nodeid item.nlookup
-      pure {}
+      pure false
   | .interrupt target =>
       let context? ← pump.modifyState fun st =>
         ((st.pending.find? (fun handle => handle.unique == target)).map (·.context), st)
       match context? with
       | some context => LeanIn.Task.Async.ofIO (context.signal)
       | none => pure ()
-      pure {}
+      pure false
   | .close =>
       pump.signalPending
-      pure { stop := true }
+      pure true
 
 private def performActions (pump : Pump) (actions : List Fuse.Session.Action) :
-    LeanIn.Task.Async ActionEffects := do
-  let mut effects : ActionEffects := {}
+    LeanIn.Task.Async Bool := do
+  let mut stop := false
   for action in actions do
     let next ← pump.performAction action
-    effects :=
-      { tasks := effects.tasks ++ next.tasks
-        stop := effects.stop || next.stop }
-  pure effects
+    stop := stop || next
+  pure stop
 
 private def validateRequestFrame (bytes : ByteArray) : Except String Unit :=
   match Fuse.decodeInHeader bytes with
@@ -855,13 +855,11 @@ tables, run the before-close hook while the fuse source is still live, close the
 sources once each, run the shutdown hook once, and return the typed result (the first recorded
 connection/cleanup failure, or ok). -/
 private def finish (pump : Pump)
-    (tasks : List (LeanIn.Task.Task (Except Fuse.Errno Fuse.Reply)))
     (writer : LeanIn.Task.Task (Except Error Unit)) :
     LeanIn.Task.Async (Except Error Unit) := do
   pump.modifyState fun st => ((), { st with emissionsClosed := true })
   pump.signalPending
-  for task in tasks do
-    let _ ← LeanIn.Task.Async.await task
+  let _ ← pump.requestGroup.wait
   let _ ← pump.emitterGroup.wait
   pump.modifyState fun st => ((), { st with writerStop := true })
   releaseCount pump.replySignal 1
@@ -881,28 +879,27 @@ private def finish (pump : Pump)
 /-- The pump loop: admit one in-flight slot, race readiness, issue one read, validate exactly one
 request frame, perform every session action, and continue until stop, EOF, close, or failure. -/
 private partial def pumpLoop (pump : Pump)
-    (tasks : List (LeanIn.Task.Task (Except Fuse.Errno Fuse.Reply)))
     (writer : LeanIn.Task.Task (Except Error Unit)) :
     LeanIn.Task.Async (Except Error Unit) := do
   match ← pump.admit with
   | .stopped =>
-      pump.finish tasks writer
+      pump.finish writer
   | .acquired =>
       let abort? ← pump.abortError
       match abort? with
       | some _ =>
           releaseCount pump.inFlightCapacity 1
-          pump.finish tasks writer
+          pump.finish writer
       | none =>
           match ← pump.raceReadiness with
           | .stopped | .aborted =>
               releaseCount pump.inFlightCapacity 1
-              pump.finish tasks writer
+              pump.finish writer
           | .fuseFailed failure =>
               releaseCount pump.inFlightCapacity 1
               pump.recordFailure
                 (.readFailed s!"waiting for fuse readiness: {SourceFailure.describe failure}")
-              pump.finish tasks writer
+              pump.finish writer
           | .fuseReady =>
               let bufferSize ← pump.modifyState fun st => (st.readBufferSize, st)
               match ← pump.fuse.read bufferSize with
@@ -910,31 +907,30 @@ private partial def pumpLoop (pump : Pump)
                   releaseCount pump.inFlightCapacity 1
                   pump.recordFailure
                     (.readFailed s!"reading request frame: {SourceFailure.describe failure}")
-                  pump.finish tasks writer
+                  pump.finish writer
               | .ok none =>
                   releaseCount pump.inFlightCapacity 1
-                  pump.finish tasks writer
+                  pump.finish writer
               | .ok (some bytes) =>
                   match validateRequestFrame bytes with
                   | .error detail =>
                       releaseCount pump.inFlightCapacity 1
                       pump.recordFailure (.protocolError detail)
-                      pump.finish tasks writer
+                      pump.finish writer
                   | .ok () =>
                       let actions ← pump.advanceSession bytes
                       let dispatched := actions.any fun action =>
                         match action with
                         | .dispatch _ => true
                         | _ => false
-                      let effects ← pump.performActions actions
+                      let stop ← pump.performActions actions
                       unless dispatched do
                         releaseCount pump.inFlightCapacity 1
-                      let tasks := tasks ++ effects.tasks
                       let stalled ← pump.abortError
-                      if effects.stop || stalled.isSome then
-                        pump.finish tasks writer
+                      if stop || stalled.isSome then
+                        pump.finish writer
                       else
-                        pumpLoop pump tasks writer
+                        pumpLoop pump writer
 
 private def runOnPumpHook (pump : Pump) : LeanIn.Task.Async Unit := do
   let runHook? ← LeanIn.Task.Async.ofIO <| pump.onPumpCell.atomically do
@@ -961,10 +957,10 @@ def runAsync (pump : Pump) : LeanIn.Task.Async (Except Error Unit) := do
     | .error detail =>
         pump.recordFailure (.startupFailed detail)
         let writer ← LeanIn.Task.Async.spawn (writerLoop pump)
-        pump.finish [] writer
+        pump.finish writer
     | .ok () =>
         let writer ← LeanIn.Task.Async.spawn (writerLoop pump)
-        pumpLoop pump [] writer
+        pumpLoop pump writer
 
 private structure EmitItem where
   invalidation : Fuse.Invalidation
