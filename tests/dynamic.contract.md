@@ -36,6 +36,15 @@
 - **Then:** unchanged refresh returns a snapshot equal (`BEq`) to the input snapshot with generation `7` and report generation `7`, empty `changed`, `removed`, and `invalidatedCache`, `rebuiltDirectories = 0`, and `copiedEntries = 0`; single-path refresh reports generation `8`, `changed = [["d7","e33"]]`, `removed = []`, `rebuiltDirectories = 2` (only the root and `d7` ancestors), `copiedEntries = 80` (root's 16 child slots plus `d7`'s 64 child slots), and `copiedEntries * 8 < 1040`; the new snapshot lookup for `["d7","e33"]` has `contentVersion = 99`, the old snapshot lookup retains `contentVersion = 34`, and an untouched leaf `["d0","e0"]` is still found in the new snapshot.
 - **Why:** so an unchanged refresh does no whole-tree copy and a single-path change rebuilds only affected ancestors while sharing the untouched tree.
 
+### DYN19 — Batched refresh and on-demand insertion equal a rebuilt snapshot
+
+- **Actor:** a pure provider harness refreshing snapshots in-process.
+- **Boundary:** public `Fuse.Provider.Snapshot.ofState`, `Snapshot.refresh`, `Snapshot.insertEntries`, and `RefreshReport` counters.
+- **Given:** a small state and a changed one that differ by added, removed, replaced, and implied nested entries, and a state adding 20,000 directories with one file each below one directory.
+- **When:** refresh between them in both directions, to and from an empty state, and insert new and replacement entries into a snapshot.
+- **Then:** every resulting snapshot equals (`BEq`) `Snapshot.ofState` of the target state; the large refresh reports 20,002 rebuilt directories and one copied entry; insertion keeps the generation.
+- **Why:** so a refresh with many changes under one directory costs one pass over that directory rather than one per change.
+
 ### DYN8 — Per-path cache invalidation scoped to changed/removed paths
 
 - **Actor:** a pure provider harness constructing a cached state and per-scope snapshots in-process.
