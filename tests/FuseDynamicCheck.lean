@@ -570,6 +570,48 @@ def dyn5Group : CheckGroup :=
     ]
   { name := "DYN5", cases := cases }
 
+-- DYN19 -----------------------------------------------------------------------------------------
+
+/-- A refresh with many changes must install the same index as a snapshot built from scratch, and
+rebuild each affected directory once however many of its children change. -/
+def dyn19Group : CheckGroup :=
+  let dir (path : Path) : Entry := { path := path, kind := .directory, attr := dirAttr 1 1 }
+  let file (path : Path) (version : UInt64) : Entry :=
+    { path := path, kind := .backing 1, attr := backingAttr 1 10 10, contentVersion := version }
+  let state (entries : List Entry) : State := { baseEntries := entries }
+  let old := state
+    [ dir ["a"], file ["a", "drop"] 1, file ["a", "keep"] 1, file ["a", "swap"] 1,
+      dir ["gone"], dir ["gone", "sub"], file ["gone", "sub", "f"] 1,
+      file ["implied", "deep", "f"] 1, dir ["same"], file ["same", "f"] 1, dir ["top"],
+      file ["top", "f"] 1 ]
+  let new := state
+    [ file ["a", "first"] 1, dir ["a"], file ["a", "keep"] 1, file ["a", "swap"] 2,
+      file ["a", "zlast", "deep", "f"] 1, file ["b", "f"] 1, dir ["same"], file ["same", "f"] 1,
+      file ["top", "f"] 1, file ["top", "g"] 1 ]
+  let agrees (source target : State) : Bool :=
+    (Snapshot.refresh (Snapshot.ofState source dyn4Scope 1) target).1 ==
+      Snapshot.ofState target dyn4Scope 2
+  let count := 20000
+  let large := state (dir ["d"] :: (List.range count).flatMap fun i =>
+    [dir ["d", s!"n{i}"], file ["d", s!"n{i}", "f"] 1])
+  let (_, grown) := Snapshot.refresh (Snapshot.ofState (state [dir ["d"]]) dyn4Scope 1) large
+  let cases : List CheckCase :=
+    [ checkBool "mixed refresh equals rebuilt snapshot" (agrees old new)
+    , checkBool "reverse refresh equals rebuilt snapshot" (agrees new old)
+    , checkBool "refresh from empty equals rebuilt snapshot" (agrees (state []) new)
+    , checkBool "refresh to empty equals rebuilt snapshot" (agrees new (state []))
+    , checkBool "large refresh equals rebuilt snapshot"
+        (agrees (state [dir ["d"]]) large && agrees large (state [dir ["d"]]))
+    , checkBool "inserted entries equal rebuilt snapshot"
+        (Snapshot.insertEntries (Snapshot.ofState old dyn4Scope 1)
+            [file ["top", "new", "g"] 1, file ["a", "swap"] 2] ==
+          Snapshot.ofState (state (file ["top", "new", "g"] 1 :: old.baseEntries.map fun entry =>
+            if entry.path == ["a", "swap"] then file ["a", "swap"] 2 else entry)) dyn4Scope 1)
+    , checkEq "large refresh rebuilds each directory once" (count + 2)
+        grown.rebuiltDirectories
+    , checkEq "large refresh copies only existing children" (1 : Nat) grown.copiedEntries ]
+  { name := "DYN19", cases := cases }
+
 -- DYN8 ------------------------------------------------------------------------------------------
 
 def dyn8ScopeA : UserScope := { uid := 1000, gid := 2000 }
@@ -4291,7 +4333,7 @@ def alias6Group : CheckGroup :=
 
 def main : IO Unit := do
   let dyn18 ← dyn18Group
-  let groups := [dyn3Group, dyn4Group, dyn1Group, dyn5Group, dyn8Group, dyn9Group,
+  let groups := [dyn3Group, dyn4Group, dyn1Group, dyn5Group, dyn19Group, dyn8Group, dyn9Group,
     dyn10Group, dyn2Group, dyn6Group, dyn7Group, dyn11Group, dyn12Group,
     dyn13Group, dyn14Group, dyn15Group, dyn16Group, dyn17Group, dyn18,
     alias4Group, alias6Group]

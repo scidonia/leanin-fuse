@@ -984,14 +984,23 @@ private partial def mergeSorted {α : Type} (cmp : α → α → Ordering) (a b 
     List α :=
   mergeSortedAux cmp [] a b
 
-private partial def sortWith {α : Type} (cmp : α → α → Ordering) (items : List α) :
+private partial def mergeSortWith {α : Type} (cmp : α → α → Ordering) (items : List α) :
     List α :=
   match items with
   | [] => []
   | [item] => [item]
   | _ =>
     let half := items.length / 2
-    mergeSorted cmp (sortWith cmp (items.take half)) (sortWith cmp (items.drop half))
+    mergeSorted cmp (mergeSortWith cmp (items.take half)) (mergeSortWith cmp (items.drop half))
+
+private def isSortedBy {α : Type} (cmp : α → α → Ordering) : List α → Bool
+  | a :: b :: rest => cmp a b != .gt && isSortedBy cmp (b :: rest)
+  | _ => true
+
+/-- Stable sort. Providers mostly supply entries in tree order, which is already sorted, so that
+case is one linear pass. -/
+private def sortWith {α : Type} (cmp : α → α → Ordering) (items : List α) : List α :=
+  if isSortedBy cmp items then items else mergeSortWith cmp items
 
 private partial def dedupeSortedByAux {α : Type} (cmp : α → α → Ordering)
     (acc : List α) (prev : Option α) : List α → List α
@@ -1017,30 +1026,29 @@ private def sortMetaByPath (items : List (Path × Metadata)) : List (Path × Met
 private def sortPathsByPath (paths : List Path) : List Path :=
   sortWith comparePath paths
 
-private partial def groupByHeadSorted :
-    List (Path × Entry) → List (String × List (Path × Entry))
-  | [] => []
-  | (path, entry) :: rest =>
-    match path with
-    | [] => groupByHeadSorted rest
-    | name :: tail =>
-      let rec takeSame : List (Path × Entry) →
-          List (Path × Entry) × List (Path × Entry)
-        | [] => ([], [])
-        | (p, e) :: ys =>
-          match p with
-          | h :: t =>
-            if h == name then
-              let (same, remaining) := takeSame ys
-              ((t, e) :: same, remaining)
-            else ([], (p, e) :: ys)
-          | [] => ([], (p, e) :: ys)
-      let (same, remaining) := takeSame rest
-      (name, (tail, entry) :: same) :: groupByHeadSorted remaining
+/-- Group path-sorted items by first component, dropping it from each path. -/
+private partial def groupByHead {α : Type} (items : List (Path × α)) :
+    Array (String × List (Path × α)) :=
+  go items #[]
+where
+  go (items : List (Path × α)) (groups : Array (String × List (Path × α))) :
+      Array (String × List (Path × α)) :=
+    match items with
+    | [] => groups
+    | ([], _) :: rest => go rest groups
+    | (name :: tail, value) :: rest =>
+      let (same, remaining) := takeSame name rest [(tail, value)]
+      go remaining (groups.push (name, same))
+  takeSame (name : String) (items same : List (Path × α)) :
+      List (Path × α) × List (Path × α) :=
+    match items with
+    | (head :: tail, value) :: rest =>
+      if head == name then takeSame name rest ((tail, value) :: same)
+      else (same.reverse, items)
+    | _ => (same.reverse, items)
 
 private partial def buildNode (items : List (Path × Entry)) : DirIndex :=
-  let groups := groupByHeadSorted items
-  let children := groups.map fun group =>
+  let children := (groupByHead items).map fun group =>
     let name := group.1
     let entries := group.2
     let direct? := entries.find? (fun item => item.1.isEmpty)
@@ -1050,7 +1058,7 @@ private partial def buildNode (items : List (Path × Entry)) : DirIndex :=
     ({ name := name
        entry? := direct?.map (fun item => item.2)
        subtree := subtree } : DirChild)
-  DirIndex.node children.toArray
+  DirIndex.node children
 
 private def buildSnapshotIndex (entries : List Entry) : Option Entry × DirIndex :=
   let rootEntry? := entries.find? (fun entry => entry.path.isEmpty)
@@ -1112,10 +1120,17 @@ structure Snapshot where
   root : DirIndex := emptyDirIndex
   rootEntry? : Option Entry := none
   remaps : List RemapRule := []
-  metadata : List MetadataRecord := []
+  /-- The scope's directory metadata, sorted by path and path-unique. -/
+  metadata : Array (Path × Metadata) := #[]
   policies : List PolicyRecord := []
   cache : List CacheEntry := []
   deriving Repr, BEq, Inhabited
+
+private def effectiveMetadata (records : List MetadataRecord) (scope : UserScope) :
+    List (Path × Metadata) :=
+  let pairs := (records.filter (fun record => record.scope == scope)).map
+    (fun record => (record.path, record.metadata))
+  dedupeSortedBy (fun a b => comparePath a.1 b.1) (sortMetaByPath pairs)
 
 /-- Build the immutable snapshot for `scope` from a provider state, preserving shadow precedence
 over base entries, scope-keyed metadata and cache, remap rules, and policy overrides. Effective
@@ -1129,7 +1144,7 @@ def Snapshot.ofState (state : State) (scope : UserScope) (generation : UInt64 :=
     root := root
     rootEntry? := rootEntry?
     remaps := state.remaps
-    metadata := state.metadata.filter (fun record => record.scope == scope)
+    metadata := (effectiveMetadata state.metadata scope).toArray
     policies := state.policies
     cache := state.cache.filter (fun cached => cached.scope == scope) }
 
@@ -1143,8 +1158,18 @@ private def snapshotLookupStorage (snap : Snapshot) (storagePath : Path) :
   snapshotLookupStorageFrom snap storagePath {}
 
 private def snapshotFindMetadata? (snap : Snapshot) (dir : Path) : Option Metadata :=
-  (snap.metadata.find? (fun record =>
-    record.scope == snap.scope && record.path == dir)).map (fun record => record.metadata)
+  let rec search (lo hi : Nat) : Option Metadata :=
+    if lo < hi then
+      let mid := lo + (hi - lo) / 2
+      match snap.metadata[mid]? with
+      | none => none
+      | some (path, metadata) =>
+        match comparePath dir path with
+        | .eq => some metadata
+        | .lt => search lo mid
+        | .gt => search (mid + 1) hi
+    else none
+  search 0 snap.metadata.size
 
 /-- Whether `logicalPath` maps to the synthetic `.metadata.json` namespace of a stored directory
 in the snapshot's indexed view, with the same semantics as `isMetadataTarget` for the snapshot's
@@ -1346,23 +1371,21 @@ structure RefreshReport where
   invalidatedCache : List Path := []
   deriving Repr, BEq, Inhabited
 
+/-- Prepend a node's entries in path order. -/
 private partial def collectIndexEntries (basePath : Path) (node : DirIndex)
     (acc : List (Path × Entry)) : List (Path × Entry) :=
-  (dirChildren node).toList.foldl (fun acc child =>
+  (dirChildren node).foldr (init := acc) fun child acc =>
     let path := basePath ++ [child.name]
-    let acc :=
-      match child.entry? with
-      | some entry => (path, entry) :: acc
-      | none => acc
-    collectIndexEntries path child.subtree acc) acc
+    let acc := collectIndexEntries path child.subtree acc
+    match child.entry? with
+    | some entry => (path, entry) :: acc
+    | none => acc
 
 private def snapshotEffectiveEntries (snap : Snapshot) : List (Path × Entry) :=
   let nested := collectIndexEntries [] snap.root []
-  let all :=
-    match snap.rootEntry? with
-    | some entry => ([], entry) :: nested
-    | none => nested
-  sortByPath all
+  match snap.rootEntry? with
+  | some entry => ([], entry) :: nested
+  | none => nested
 
 private def dedupeSorted (items : List (Path × Entry)) :
     List (Path × Entry) :=
@@ -1396,12 +1419,6 @@ private partial def diffEntriesSorted :
         diffEntriesSorted orest nrest ((pn, some en) :: changes) (pn :: changed)
           removed
 
-private def effectiveMetadata (records : List MetadataRecord) (scope : UserScope) :
-    List (Path × Metadata) :=
-  let pairs := (records.filter (fun record => record.scope == scope)).map
-    (fun record => (record.path, record.metadata))
-  dedupeSortedBy (fun a b => comparePath a.1 b.1) (sortMetaByPath pairs)
-
 private partial def diffMetadataSorted :
     List (Path × Metadata) → List (Path × Metadata) →
     List Path → List Path → List Path × List Path
@@ -1427,120 +1444,63 @@ private partial def diffMetadataSorted :
 private def sortPathsUnique (paths : List Path) : List Path :=
   dedupeSortedBy comparePath (sortPathsByPath paths)
 
-private partial def setAtList (i : Nat) (value : DirChild) :
-    List DirChild → List DirChild
-  | [] => []
-  | existing :: rest =>
-    if i == 0 then value :: rest else existing :: setAtList (i - 1) value rest
+/-- Merge name-sorted edits into name-sorted children: an edit replaces, inserts, or (`none`)
+removes the child of its name. -/
+private partial def mergeChildEdits (children : Array DirChild)
+    (edits : Array (String × Option DirChild)) (i j : Nat) (merged : Array DirChild) :
+    Array DirChild :=
+  match children[i]?, edits[j]? with
+  | none, none => merged
+  | some child, none => mergeChildEdits children edits (i + 1) j (merged.push child)
+  | none, some (_, edit?) =>
+    mergeChildEdits children edits i (j + 1) (edit?.elim merged merged.push)
+  | some child, some (name, edit?) =>
+    match String.compare child.name name with
+    | .lt => mergeChildEdits children edits (i + 1) j (merged.push child)
+    | .eq => mergeChildEdits children edits (i + 1) (j + 1) (edit?.elim merged merged.push)
+    | .gt => mergeChildEdits children edits i (j + 1) (edit?.elim merged merged.push)
 
-private partial def removeAtList (i : Nat) : List DirChild → List DirChild
-  | [] => []
-  | existing :: rest =>
-    if i == 0 then rest else existing :: removeAtList (i - 1) rest
-
-private partial def insertChildSortedList (child : DirChild) :
-    List DirChild → List DirChild
-  | [] => [child]
-  | existing :: rest =>
-    match String.compare child.name existing.name with
-    | .lt => child :: existing :: rest
-    | _ => existing :: insertChildSortedList child rest
-
-private partial def buildIndexChain (path : Path) (entry? : Option Entry) :
-    DirIndex × Nat :=
-  match path with
-  | [] => (emptyDirIndex, 0)
-  | [name] =>
-    (.node #[{ name := name, entry? := entry?, subtree := emptyDirIndex }], 1)
-  | name :: rest =>
-    let (subtree, count) := buildIndexChain rest entry?
-    (.node #[{ name := name, entry? := none, subtree := subtree }], count + 1)
-
-private partial def updateIndexPath (node : DirIndex) (path : Path)
-    (entry? : Option Entry) : DirIndex × Nat × Nat :=
-  match path with
-  | [] => (node, 0, 0)
-  | name :: rest =>
-    let children := dirChildren node
-    let (idx?, _) := binarySearchChild children name 0 children.size {}
-    match idx? with
-    | some i =>
-      match children[i]? with
-      | none => (node, 0, 0)
-      | some child =>
-        match rest with
-        | [] =>
-          match entry? with
-          | none =>
-            if (dirChildren child.subtree).isEmpty then
-              if child.entry?.isNone then
-                (node, 0, 0)
-              else
-                (.node (removeAtList i children.toList).toArray, 1, children.size)
-            else
-              match child.entry? with
-              | none => (node, 0, 0)
-              | some _ =>
-                (.node
-                  (setAtList i { child with entry? := none } children.toList).toArray,
-                  1, children.size)
-          | some newEntry =>
-            match child.entry? with
-            | some oldEntry =>
-              if oldEntry == newEntry then
-                (node, 0, 0)
-              else
-                (.node
-                  (setAtList i { child with entry? := some newEntry } children.toList).toArray,
-                  1, children.size)
-            | none =>
-              (.node
-                (setAtList i { child with entry? := some newEntry } children.toList).toArray,
-                1, children.size)
-        | _ :: _ =>
-          let (newSubtree, rebuilt, copied) := updateIndexPath child.subtree rest entry?
-          if rebuilt == 0 then
-            (node, 0, 0)
-          else
-            let newChild := { child with subtree := newSubtree }
-            if entry?.isNone && child.entry?.isNone &&
-                (dirChildren newSubtree).isEmpty then
-              (.node (removeAtList i children.toList).toArray, rebuilt + 1,
-                copied + children.size)
-            else
-              (.node (setAtList i newChild children.toList).toArray, rebuilt + 1,
-                copied + children.size)
-    | none =>
-      match rest with
-      | [] =>
-        match entry? with
-        | none => (node, 0, 0)
-        | some newEntry =>
-          let newChild : DirChild :=
-            { name := name, entry? := some newEntry, subtree := emptyDirIndex }
-          (.node (insertChildSortedList newChild children.toList).toArray, 1,
-            children.size)
-      | _ :: _ =>
-        match entry? with
-        | none => (node, 0, 0)
-        | some newEntry =>
-          let (subtree, built) := buildIndexChain rest (some newEntry)
-          let newChild : DirChild :=
-            { name := name, entry? := none, subtree := subtree }
-          (.node (insertChildSortedList newChild children.toList).toArray,
-            built + 1, children.size)
+/-- Apply path-sorted, path-unique changes below a directory, rebuilding each affected directory
+once and sharing untouched subtrees. A child left with neither an entry nor children is dropped.
+Returns the node, the number of rebuilt directories, and the number of child records copied. -/
+private partial def updateIndex (node : DirIndex) (changes : List (Path × Option Entry)) :
+    DirIndex × Nat × Nat :=
+  let children := dirChildren node
+  let (edits, rebuilt, copied) :=
+    (groupByHead changes).foldl (init := (#[], 0, 0)) fun (edits, rebuilt, copied) group =>
+      let (name, items) := group
+      let existing? :=
+        (binarySearchChild children name 0 children.size {}).1.bind (children[·]?)
+      let child := existing?.getD { name := name, subtree := emptyDirIndex }
+      -- The child's own change sorts before the changes below it.
+      let (entry?, nested) :=
+        match items with
+        | ([], entry?) :: nested => (entry?, nested)
+        | _ => (child.entry?, items)
+      let (subtree, below, belowCopied) :=
+        if nested.isEmpty then (child.subtree, 0, 0) else updateIndex child.subtree nested
+      if below == 0 && entry? == child.entry? then
+        (edits, rebuilt, copied)
+      else
+        let edit? :=
+          if entry?.isNone && (dirChildren subtree).isEmpty then none
+          else some { child with entry? := entry?, subtree := subtree }
+        (edits.push (name, edit?), rebuilt + below, copied + belowCopied)
+  if edits.isEmpty then
+    (node, 0, 0)
+  else
+    (.node (mergeChildEdits children edits 0 0
+      (Array.mkEmpty (children.size + edits.size))), rebuilt + 1, copied + children.size)
 
 private def applyIndexChanges (root : DirIndex) (rootEntry? : Option Entry)
     (changes : List (Path × Option Entry)) :
     DirIndex × Option Entry × Nat × Nat :=
-  changes.foldl (fun state change =>
-    let (path, entry?) := change
-    match path with
-    | [] => (state.1, entry?, state.2.2.1, state.2.2.2)
-    | _ =>
-      let (nextRoot, rebuilt, copied) := updateIndexPath state.1 path entry?
-      (nextRoot, state.2.1, state.2.2.1 + rebuilt, state.2.2.2 + copied))
-    (root, rootEntry?, 0, 0)
+  let rootEntry? :=
+    match changes with
+    | ([], entry?) :: _ => entry?
+    | _ => rootEntry?
+  let (root, rebuilt, copied) := updateIndex root changes
+  (root, rootEntry?, rebuilt, copied)
 
 /-- Atomically install a refreshed snapshot for the current snapshot's scope from a desired
 provider state. Effective stored entries (shadow precedence over base) are compared with the
@@ -1558,7 +1518,7 @@ def Snapshot.refresh (snap : Snapshot) (desired : State) :
   let newEntries := stateEffectiveEntries desired
   let (entryChanges, entryChanged, entryRemoved) :=
     diffEntriesSorted oldEntries newEntries [] [] []
-  let oldMeta := effectiveMetadata snap.metadata snap.scope
+  let oldMeta := snap.metadata.toList
   let newMeta := effectiveMetadata desired.metadata snap.scope
   let (metaChanged, metaRemoved) := diffMetadataSorted oldMeta newMeta [] []
   let changed := sortPathsUnique (entryChanged ++ metaChanged)
@@ -1586,7 +1546,7 @@ def Snapshot.refresh (snap : Snapshot) (desired : State) :
         root := nextRoot
         rootEntry? := nextRootEntry?
         remaps := desired.remaps
-        metadata := desired.metadata.filter (fun record => record.scope == snap.scope)
+        metadata := newMeta.toArray
         policies := desired.policies
         cache := nextCache }
     (next,
@@ -1596,6 +1556,16 @@ def Snapshot.refresh (snap : Snapshot) (desired : State) :
         rebuiltDirectories := rebuilt
         copiedEntries := copied
         invalidatedCache := invalidatedCache })
+
+/-- Add stored entries to a snapshot, or replace those at the same paths, touching only the
+directories on their paths. For a provider that fills in part of its tree on demand: the
+generation is kept, so requests already bound to it stay valid. The entries must have distinct
+paths and already carry their final link counts. -/
+def Snapshot.insertEntries (snap : Snapshot) (entries : List Entry) : Snapshot :=
+  let changes := sortWith (fun a b => comparePath a.1 b.1)
+    (entries.map fun entry => (entry.path, some entry))
+  let (root, rootEntry?, _, _) := applyIndexChanges snap.root snap.rootEntry? changes
+  { snap with root := root, rootEntry? := rootEntry? }
 
 /-- Observe the cache entry for a path in the snapshot's scope, regardless of version or
 generation. -/

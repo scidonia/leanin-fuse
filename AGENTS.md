@@ -76,7 +76,7 @@ blocking-pool primitives).
   machine driven through encoded request bytes and captured actions/replies, 964 cases including
   `XS1–XS5`), plus `tests/FuseProjectionCheck.lean` (752 cases), `tests/FuseMemCheck.lean`
   (14936 cases including `ALIAS1–ALIAS3`, `ALIAS5`, and `ALIAS7–ALIAS9`),
-  `tests/FuseDynamicCheck.lean` (1675 cases including `ALIAS4` and `ALIAS6`), and
+  `tests/FuseDynamicCheck.lean` (1683 cases including `ALIAS4` and `ALIAS6`), and
   `tests/FuseNotificationCheck.lean` (136 cases); the `ALIAS1–ALIAS9` groups span both the
   memory and dynamic checks. Adapter checks are `packages/leanin-fuse`
   (`leanin-fuse-check`, 562 cases including `ADP19` and `ADP20`); device checks are
