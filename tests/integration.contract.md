@@ -115,7 +115,7 @@ observable outcome, and why it matters.
   `ok   IN3 (9 cases)` / `FAIL IN3/...` and exit status. The cases exercise:
   `async-handler-ofio-and-onstart-order`, `dynamic-emission-from-onpump-sink`,
   `ordered-writer-reply-then-notification`,
-  `notification-enoent-suppressed-later-frames-continue`, `non-notification-enoent-fatal`,
+  `notification-enoent-suppressed-later-frames-continue`, `aborted-request-enoent-dropped`,
   `notification-non-enoent-fatal`, `notification-short-write-fatal`,
   `emission-summary-and-suppression-reasons`, and `shutdown-drains-emitter-and-sources`.
 - **Then:**
@@ -130,8 +130,8 @@ observable outcome, and why it matters.
   4. a scripted `ENOENT` write failure on a notification frame suppresses only that head
      frame; the following queued notification and later reply are still written and the pump
      returns ok;
-  5. a scripted `ENOENT` failure on a non-notification reply frame returns typed
-     `Pump.Error.writeFailed` naming `ENOENT (-2)` and drops later frames;
+  5. a scripted `ENOENT` failure on a reply frame, as for a request that was aborted, drops only
+     that reply; the reply to the next request is still written and the pump returns ok;
   6. a scripted non-`ENOENT` (`EIO (-5)`) failure on a notification frame returns typed
      `Pump.Error.writeFailed` naming `EIO (-5)` and drops later frames;
   7. a scripted short write on a notification frame returns typed

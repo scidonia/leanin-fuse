@@ -28,8 +28,8 @@ public package surface over deterministic fakes:
   including backing open rewrite, virtual files, metadata pass-through, backing-read `ENOSYS`,
   denied opens, rollback, release failure replies, statistics, and `errnoToFuse`;
 - PASS23: adapter notification `ENOENT` suppression continues later frames;
-- PASS24: fatal adapter write regressions — a non-notification `ENOENT` reply failure and a
-  notification failure with a non-`ENOENT` error drop later queued frames.
+- PASS24: adapter write failures — an `ENOENT` reply to an aborted request drops only that reply,
+  while a notification failure with a non-`ENOENT` error drops later queued frames.
 - PASS9: optional `Pump.BlockingRunner` offload of adapter registration and release through
   `Passthrough.handlerWithStats`/`handler`, with inline behavior when absent and preserved replies
   and statistics under blocking failures;
@@ -2792,22 +2792,19 @@ private def pass10NonNotificationEnoent (sharedRoute : LeanIn.Task.Item → Base
   let attemptFailed := attemptsList.map (fun p => p.2)
   let fakeSnap ← LeanIn.Task.Async.ofIO fake.snapshot
   let adapterSnap ← LeanIn.Task.Async.ofIO adapter.snapshot
-  let detailOk := match result with
-    | .error (.writeFailed detail) => detail.contains "ENOENT (-2)"
-    | _ => false
   pure
-    [ checkCond "non-notification U1 ENOENT reply failure returns typed writeFailed"
-        detailOk (describeAdapterResult result)
-    , checkEq "both INIT and U1 reply were attempted" [u0, u1]
+    [ checkCond "adapter survives an ENOENT reply to an aborted request"
+        (adapterSucceeded result) (describeAdapterResult result)
+    , checkEq "INIT, the U1 reply, and the later notification were attempted" [u0, u1, 0]
         (passUniquesOfFrames attemptFrames)
-    , checkEq "only the U1 reply attempt failed" [false, true] attemptFailed
+    , checkEq "only the U1 reply attempt failed" [false, true, false] attemptFailed
     , checkEq "failing U1 reply frame attempted exactly once" (1 : Nat)
         (countFrameUnique u1 attemptFrames)
     , checkEq "later notification frame was queued before the failing write"
         (2 : Nat) midSnap.queuedReplies
-    , checkEq "later notification frame was never attempted" (0 : Nat)
+    , checkEq "later notification frame was attempted once" (1 : Nat)
         (notificationCount inv1 attemptFrames)
-    , checkEq "device accepted only the INIT reply" [u0]
+    , checkEq "device accepted the INIT reply and the notification" [u0, 0]
         (passUniquesOfFrames fakeSnap.replies)
     , checkEq "device closed exactly once" (1 : Nat) fakeSnap.closes
     , checkEq "final adapter queuedReplies is 0" (0 : Nat) adapterSnap.queuedReplies
@@ -2920,7 +2917,7 @@ private def pass10NotificationFatal (sharedRoute : LeanIn.Task.Item → BaseIO U
 
 private def pass24Group (sharedRoute : LeanIn.Task.Item → BaseIO Unit) :
     LeanIn.Task.Async CheckGroup := do
-  let name := "PASS24 fatal adapter write regressions drop later queued frames"
+  let name := "PASS24 an aborted reply is dropped, other adapter write failures are fatal"
   let mut cases : List CheckCase := []
   cases := cases ++ (← pass10NonNotificationEnoent sharedRoute)
   cases := cases ++ (← pass10NotificationFatal sharedRoute "notification EIO (-5)"

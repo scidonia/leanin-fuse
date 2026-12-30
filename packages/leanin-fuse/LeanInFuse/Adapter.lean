@@ -379,19 +379,13 @@ private def isEnoentError (error : IO.Error) : Bool :=
   | .userError message => parseLibuvErrno message == some 2
   | _ => false
 
-/-- Whether `frame` is a complete, valid, known kernel notification frame accepted by
-`Fuse.decodeNotification`. Malformed and non-notification frames remain fatal on write failure. -/
-private def isNotificationFrame (frame : ByteArray) : Bool :=
-  match Fuse.decodeNotification frame with
-  | .ok _ => true
-  | .error _ => false
-
 /-- The reply writer: waits for a queued frame, awaits cooperative write readiness, and writes one
 complete reply frame per `writeReply` call. The head frame stays queued (and its reserved capacity
 stays held) until the whole frame has been written, then it is removed and the capacity permit is
-returned. A `writeReply` exception for a valid notification frame classified as libuv `ENOENT`
-suppresses just that head frame and continues with later queued frames; any other exception
-aborts the connection with the existing error detail. It drains every queued frame before exiting
+returned. The kernel answers `ENOENT` when nothing waits for
+a frame any more: a reply to a request that was aborted, for example because the calling process
+was killed, or a notification about a node it does not know. Only that frame is dropped. Any
+other exception aborts the connection with the existing error detail. It drains every queued frame before exiting
 after the pump marks the writer stopped. -/
 private partial def writerLoop (adapter : Adapter) : LeanIn.Task.Async (Except Error Unit) := do
   let _ ← LeanIn.Task.Sync.Semaphore.acquire adapter.replySignal
@@ -419,7 +413,7 @@ private partial def writerLoop (adapter : Adapter) : LeanIn.Task.Async (Except E
       releaseCapacity adapter.replyCapacity
       writerLoop adapter
     | some error =>
-      if isNotificationFrame frame && isEnoentError error then
+      if isEnoentError error then
         adapter.modifyState fun st =>
           let replies :=
             match st.replies with

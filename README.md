@@ -124,10 +124,10 @@ The read-only dynamic path is documented in `tests/dynamic/README.md`. In summar
   and no invalidations for added paths. `LeanInFuse.Adapter` and `LeanInFuseDevice.Pump` emit
   accepted frames through the ordered complete-frame write path, return an `EmissionSummary`
   with typed suppressions, wait for admitted emitters during shutdown, and suppress post-close
-  emissions without writing. A valid notification frame (unique `0`) whose ordered write fails
-  with libuv `ENOENT` (errno `2`) is dropped as a benign suppression and later queued frames
-  continue in FIFO order; non-notification replies (even `ENOENT`), other notification errnos,
-  short or over-accepted writes, malformed/non-notification framing, and protocol errors remain
+  emissions without writing. A notification or reply frame whose ordered write fails
+  with libuv `ENOENT` (errno `2`) is dropped and later queued frames continue in FIFO order: the
+  kernel answers so when nothing waits for the frame any more, for example after the calling
+  process was killed. Other errnos, short or over-accepted writes, and protocol errors remain
   fatal. `SourceFailure.ioErrno`/`enoent?` carry the typed libuv errno classification. Every
   entry/attribute reply carries zero entry and attribute validity (`zeroValidityPolicy`), so
   kernel caching is bounded even when notifications are unsupported, rejected, or lost;

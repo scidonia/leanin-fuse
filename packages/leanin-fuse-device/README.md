@@ -199,16 +199,14 @@ All modules live under `LeanInFuseDevice`:
   least `maxWrite + Fuse.inHeaderSize + 4096`, capped at `IoSource.maxReadSize` (4 MiB). Each
   dispatched request runs as its own LeanIn task, replies are correlated by the requesting
   `unique`, and each reply is written as one complete concatenated frame; a short accepted count
-  aborts with `Error.shortWrite` and no retry or remainder. A write failure of a valid kernel
-  notification frame (unique `0`, accepted by `Fuse.decodeNotification`) that is classified as
-  libuv `ENOENT` (errno `2` through `SourceFailure.enoent?`) is a benign suppression: only that
+  aborts with `Error.shortWrite` and no retry or remainder. A write failure classified as
+  libuv `ENOENT` (errno `2` through `SourceFailure.enoent?`) means that nothing waits for the frame
+  any more, such as a reply to a request whose process was killed: only that
   head frame is dropped, its capacity permit is released, `Pump.Snapshot.abort` stays unset, and
   the writer continues with later queued replies and notifications in FIFO order. Every other
-  write failure remains fatal and aborts the connection with later queued frames dropped: a
-  non-notification reply even with `ENOENT`, a notification failure with any other errno or an
-  unclassified `.io` failure, a short or over-accepted write, malformed or non-notification
-  framing, and protocol errors. `LeanInFuse.Adapter`'s ordered writer applies the same
-  notification-`ENOENT` suppression in its transport-neutral path. A matched `INTERRUPT` marks the
+  write failure remains fatal and aborts the connection with later queued frames dropped: any other
+  errno or an unclassified `.io` failure, a short or over-accepted write, and protocol errors.
+  `LeanInFuse.Adapter`'s ordered writer applies the same rule in its transport-neutral path. A matched `INTERRUPT` marks the
   target context with no extra reply, while an absent or settled target is answered `EAGAIN` by
   the session. Stop, EOF, `DESTROY`, read/protocol error, or write failure drains pending work, flushes
   the complete reply queue, runs `onBeforeClose`, closes both sources once, and runs the shutdown

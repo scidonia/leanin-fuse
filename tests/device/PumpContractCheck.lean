@@ -25,8 +25,9 @@ public `LeanInFuseDevice` API:
 - PUMP9: real descriptor `IoSource` bridge under `Runtime.withCarrierLoop`/`runOn`;
 - PUMP23: a valid notification write failing with libuv `ENOENT` is suppressed while later frames
   are delivered, and the pump continues;
-- PUMP24: fatal regressions — a non-notification `ENOENT` reply failure, a notification failure
-  with a non-`ENOENT` failure, and a notification short write abort with queued frames dropped.
+- PUMP24: write failures — an `ENOENT` reply to an aborted request drops only that reply, while a
+  notification failure with a non-`ENOENT` failure and a notification short write abort with queued
+  frames dropped.
 - PUMP10: async `Pump.Handler` awaited directly with bounded admission and suspended handlers;
 - PUMP11: `Handler.ofIO` sync-to-async adaptation and typed thrown-error mapping;
 - PUMP12: `BlockingRunner`/`Handler.ofBlockingIO` off-carrier blocking handlers;
@@ -1618,25 +1619,35 @@ private def pump11NonNotificationEnoent (sharedRoute : LeanIn.Task.Item → Base
   let summary ← Pump.emitInvalidations h.pump [inv1]
   let midQueued ← LeanIn.Task.Async.ofIO h.pump.snapshot
   LeanIn.Task.Async.ofIO (LeanIn.Task.Join.resolve h.gate.release sharedRoute ())
+  let hWrite ← LeanIn.Task.Async.spawn
+    (sharedSpawnRoute sharedRoute (do
+      let _ ← h.probe.tracker.awaitAtLeast 3
+      pure ()))
+  let hDone ← LeanIn.Task.Async.spawn
+    (sharedSpawnRoute sharedRoute (do
+      let _ ← LeanIn.Task.Async.await h.task
+      pure ()))
+  let (winner, _) ← LeanIn.Task.select hWrite [hDone]
+  LeanIn.Task.Async.ofIO (LeanIn.Task.Task.cancel
+    (if winner == 0 then hDone else hWrite) sharedRoute ())
+  LeanIn.Task.Async.ofIO h.stopS.signalReadable
+  pushEofIO fuseS
   let result ← LeanIn.Task.Async.await h.task
   let fs ← LeanIn.Task.Async.ofIO fuseS.snapshot
   let ss ← LeanIn.Task.Async.ofIO h.stopS.snapshot
   let writesAfter ← h.probe.writesAfterCloseCount
   let writes := fs.writes
   let uniques := uniquesOfFrames writes
-  let detailOk := match result with
-    | .error (.writeFailed detail) => detail.contains "ENOENT (-2)"
-    | _ => false
   pure
-    [ checkCond "non-notification U1 ENOENT reply failure returns typed writeFailed"
-        detailOk (describePumpResult result)
-    , checkEq "failing U1 reply frame attempted exactly once" [u0, u1] uniques
+    [ checkCond "pump survives an ENOENT reply to an aborted request"
+        (pumpSucceeded result) (describePumpResult result)
+    , checkEq "the U1 reply is attempted once and the later frame follows" [u0, u1, 0] uniques
     , checkEq "later queued notification frame was present before the failing write"
         (2 : Nat) midQueued.queuedReplies
     , checkEq "first emission reported one queued frame" (1 : Nat) summary.emitted
-    , checkEq "later queued frame was not written (only INIT and U1 attempted)"
-        (2 : Nat) writes.length
-    , checkEq "no notification frame attempted" (0 : Nat)
+    , checkEq "exactly three write attempts were made"
+        (3 : Nat) writes.length
+    , checkEq "later queued notification frame was written" (1 : Nat)
         (writes.foldl (fun n f => n + (if frameUnique? f == some 0 then 1 else 0)) 0)
     , checkEq "fuse source closed once" (1 : Nat) fs.closeCalls
     , checkEq "stop source closed once" (1 : Nat) ss.closeCalls
@@ -1739,7 +1750,7 @@ private def pump11ShortWrite (sharedRoute : LeanIn.Task.Item → BaseIO Unit) :
 
 private def pump24Group (sharedRoute : LeanIn.Task.Item → BaseIO Unit) :
     LeanIn.Task.Async CheckGroup := do
-  let name := "PUMP24 fatal write regressions drop later queued frames"
+  let name := "PUMP24 an aborted reply is dropped, other write failures are fatal"
   let mut cases : List CheckCase := []
   cases := cases ++ (← pump11NonNotificationEnoent sharedRoute)
   cases := cases ++ (← pump11NotificationFailure sharedRoute "notification EIO (-5)"
