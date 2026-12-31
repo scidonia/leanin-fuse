@@ -87,15 +87,15 @@ patterns section below gives the downstream-facing guidance.
   and flushes their frames before closing sources/device once; post-close emissions are
   suppressed as `unavailable` and write nothing. Writes use the same complete-frame ordered path
   as ordinary replies, and a short write still aborts without a remainder.
-- A valid kernel notification frame (unique `0`, accepted by `Fuse.decodeNotification`) whose
+- A notification or reply frame whose
   ordered write fails with libuv `ENOENT` (errno `2`, typed as `SourceFailure.ioErrno 2 _` and
   recognized by `SourceFailure.enoent?` from the terminal libuv status report, never from
-  arbitrary message text) is a benign suppression: `LeanInFuse.Adapter` and
+  arbitrary message text) means that nothing waits for it any more: `LeanInFuse.Adapter` and
   `LeanInFuseDevice.Pump` drop just that frame, release its capacity permit, leave the
   connection un-aborted, and continue with later queued replies and
-  notifications in FIFO order. Non-notification replies (including `ENOENT`), notification
-  failures with any other errno or unclassified `.io` failure, short or over-accepted writes,
-  malformed or non-notification framing, and protocol errors remain fatal and abort with later
+  notifications in FIFO order. Failures
+  with any other errno or unclassified `.io` failure, short or over-accepted writes,
+  and protocol errors remain fatal and abort with later
   queued frames dropped. `SourceFailure` carries `ioErrno (errno : Int32) (message : String)` for
   the libuv errno parsed from a LeanIn `IoSource` OS-failure report. The device pump contract
   verifies this in PUMP23/PUMP24 (14 + 39 cases), with PUMP25/PUMP26 covering zero-validity

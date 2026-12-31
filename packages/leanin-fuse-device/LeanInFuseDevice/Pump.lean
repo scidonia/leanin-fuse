@@ -43,9 +43,9 @@ reply writer start; a startup failure is recorded as `Error.startupFailed` and f
 cleanup path. On stop, EOF, `DESTROY`/close, read/protocol error, or a write failure, the pump
 stops admission and reading, signals every pending context, awaits all request tasks, flushes the
 complete reply queue (`DESTROY`'s reply included once), closes both sources once, runs the
-one-shot shutdown hook (unmount) once, and returns a typed result. A write of a valid kernel
-notification frame that fails with libuv `ENOENT` is suppressed by dropping just that frame;
-every other write failure still aborts the connection.
+one-shot shutdown hook (unmount) once, and returns a typed result. A write that fails with
+libuv `ENOENT`, which the kernel answers when nothing waits for the frame any more, drops just that
+frame; every other write failure still aborts the connection.
 -/
 
 namespace LeanInFuseDevice
@@ -775,18 +775,11 @@ private def advanceSession (pump : Pump) (bytes : ByteArray) :
   | none => pure ()
   pure actions
 
-/-- Whether `frame` is a complete, valid, known kernel notification frame accepted by
-`Fuse.decodeNotification`. Malformed and non-notification frames remain fatal on write failure. -/
-private def isNotificationFrame (frame : ByteArray) : Bool :=
-  match Fuse.decodeNotification frame with
-  | .ok _ => true
-  | .error _ => false
-
 /-- The single ordered reply writer. Waits for a queued frame, writes the complete frame in one
 `write` call, accepts only an exact accepted count, and removes the frame and returns its capacity
-permit only after the complete write succeeded. A write failure of a valid notification frame with
-libuv `ENOENT` is suppressed by dropping just that head frame and continuing with later queued
-frames. A short write or any other write failure aborts the connection through
+permit only after the complete write succeeded. The kernel answers `ENOENT` when nothing waits for
+a frame any more: a reply to a request that was aborted, for example because the calling process
+was killed, or a notification about a node it does not know. Only that frame is dropped. A short write or any other write failure aborts the connection through
 `abortOnWriteFailure`, clearing all remaining frames with no remainder or retry. After drain it
 exits once the queue is empty and the pump marked writerStop. -/
 private partial def writerLoop (pump : Pump) : LeanIn.Task.Async (Except Error Unit) := do
@@ -799,7 +792,7 @@ private partial def writerLoop (pump : Pump) : LeanIn.Task.Async (Except Error U
   | some frame =>
       match ← pump.fuse.write frame with
       | .error failure =>
-          if isNotificationFrame frame && failure.enoent? then
+          if failure.enoent? then
             pump.modifyState fun st =>
               let replies :=
                 match st.replies with

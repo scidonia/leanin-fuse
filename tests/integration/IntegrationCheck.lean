@@ -1005,21 +1005,22 @@ private def in3Group (sharedRoute : LeanIn.Task.Item → BaseIO Unit) :
                 in3ReplyHeaderOk f3 0x402)
               (in3PumpOk result4))) ]
 
-  -- IN3/non-notification-enoent-fatal
+  -- IN3/aborted-request-enoent-dropped
   let h5 ← in3Start sharedRoute in3DefaultHandler {}
   let _ ← LeanIn.Task.Async.ofIO (h5.fuseS.pushRead (in3InitFrame 0x501))
   let _ ← h5.tracker.awaitAtLeast 1
   let _ ← LeanIn.Task.Async.ofIO (h5.fuseS.pushWriteFailure in3EnoentFailure)
   let _ ← LeanIn.Task.Async.ofIO (h5.fuseS.pushRead (in3GetattrFrame 0x502 10 1))
-  let result5 ← LeanIn.Task.Async.await h5.task
+  let _ ← h5.tracker.awaitAtLeast 2
+  let _ ← LeanIn.Task.Async.ofIO (h5.fuseS.pushRead (in3GetattrFrame 0x503 10 1))
+  let _ ← h5.tracker.awaitAtLeast 3
+  let result5 ← in3Shutdown h5
   let fs5 ← LeanIn.Task.Async.ofIO h5.fuseS.snapshot
-  let detail5 := match result5 with
-    | .error (.writeFailed detail) => detail.contains "ENOENT (-2)"
-    | _ => false
+  let laterReply5 := in3ReplyHeaderOk (nth? fs5.writes 2 |>.getD ByteArray.empty) 0x503
   cases := cases ++
-    [ checkEq "non-notification-enoent-fatal"
-        (Obs3.mk ([0x501, 0x502] : List UInt64) true false)
-        (Obs3.mk (in3Uniques fs5.writes) detail5 (in3PumpOk result5)) ]
+    [ checkEq "aborted-request-enoent-dropped"
+        (Obs3.mk ([0x501, 0x502, 0x503] : List UInt64) true true)
+        (Obs3.mk (in3Uniques fs5.writes) laterReply5 (in3PumpOk result5)) ]
 
   -- IN3/notification-non-enoent-fatal
   let capCell6 ← LeanIn.Task.Async.ofIO
